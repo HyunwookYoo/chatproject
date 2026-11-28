@@ -56,6 +56,11 @@ async fn accounts_with(
         a.push(device(A, *seed, &ra, &net).await);
     }
     let b1 = device(B, B1, &rb, &net).await;
+    // The dials below go one at a time; invite introductions would dial on their own (and the
+    // contacts are mutual, so they would change nothing else).
+    for x in a.iter().chain([&b1]) {
+        x.account.intro_test_hold(true).await.unwrap();
+    }
     for (i, x) in a.iter().enumerate() {
         link(x, &b1).await;
         for y in &a[i + 1..] {
