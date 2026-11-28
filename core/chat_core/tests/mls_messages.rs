@@ -227,7 +227,7 @@ async fn recipient_that_never_gets_the_missing_commit_fails_the_message() {
 
 #[tokio::test]
 async fn m4_peer_keeps_message_waiting_not_failed() {
-    let (a1, b1, _net, _conv) = setup(&[B1]).await;
+    let (a1, b1, _net, _conv) = setup_without_intros(&[B1]).await;
     b1.account.message_test_m4_peer(true).await.unwrap();
     let sent = send(&a1, &b1, 1, SENTINEL).await;
     settle!([&a1, &b1], outbox(&a1, sent.key).await.waiting_peer_update);
@@ -253,7 +253,7 @@ async fn m4_peer_keeps_message_waiting_not_failed() {
 
 #[tokio::test]
 async fn m4_peer_text_is_accepted_during_transition() {
-    let (a1, b1, _net, conv) = setup(&[B1]).await;
+    let (a1, b1, _net, conv) = setup_without_intros(&[B1]).await;
     b1.account.message_test_m4_peer(true).await.unwrap();
     b1.account.connect_account(a1.peer).await.unwrap();
     let sent = send(&b1, &a1, 1, "from an M4 app").await;
@@ -271,7 +271,7 @@ async fn m4_peer_text_is_accepted_during_transition() {
 
 #[tokio::test]
 async fn pre_update_m4_receipts_still_apply() {
-    let (a1, b1, _net, conv) = setup(&[B1]).await;
+    let (a1, b1, _net, conv) = setup_without_intros(&[B1]).await;
     // Before the update both apps are M4 and exchange plaintext texts.
     a1.account.message_test_m4_peer(true).await.unwrap();
     b1.account.message_test_m4_peer(true).await.unwrap();
