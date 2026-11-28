@@ -10,11 +10,12 @@ import 'package:flutter_test/flutter_test.dart';
 account.AccountView view(
   BigInt revision, {
   account.AccountPhase phase = account.AccountPhase.unconfigured,
+  List<account.ContactView> contacts = const [],
 }) => account.AccountView(
   revision: revision,
   phase: phase,
   devices: [],
-  contacts: [],
+  contacts: contacts,
   remoteRecords: [],
   publishIntents: [],
   publication: account.PublicationView(

@@ -37,7 +37,8 @@ String messageTime(BigInt milliseconds) {
 }
 
 String blockLabel(BlockReason? reason) => switch (reason) {
-  BlockReason.contactRequired => '양쪽에서 상호 연락처를 등록한 뒤 다시 시도해 주세요.',
+  BlockReason.contactRequired =>
+    '상대가 아직 나를 연락처에 추가하지 않았어요. 상대에게 새 초대를 받아 다시 추가해 주세요.',
   BlockReason.account => '계정과 기기 상태를 확인한 뒤 다시 시도해 주세요.',
   BlockReason.storage => '기기 잠금과 저장 공간을 확인한 뒤 다시 시도해 주세요.',
   null => '전송 조건을 확인한 뒤 다시 시도해 주세요.',

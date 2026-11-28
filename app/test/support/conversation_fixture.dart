@@ -42,7 +42,11 @@ class ConversationFixture {
     accounts = AccountModel(accountClient);
     await accounts.open();
     accounts.applySnapshot(
-      fixture.view(BigInt.two, phase: account.AccountPhase.localReady),
+      fixture.view(
+        BigInt.two,
+        phase: account.AccountPhase.localReady,
+        contacts: [contact(2), contact(3)],
+      ),
     );
     model = MessageModel(client, account: accounts);
   }
@@ -57,7 +61,21 @@ class ConversationFixture {
   void lock() => accounts.applySnapshot(
     fixture.view(BigInt.from(3), phase: account.AccountPhase.locked),
   );
+
+  /// Drops every contact; the conversations stay, as after a delete.
+  void deleteContacts() => accounts.applySnapshot(
+    fixture.view(BigInt.from(3), phase: account.AccountPhase.localReady),
+  );
 }
+
+account.ContactView contact(int peer) => account.ContactView(
+  peerId: bytes(peer),
+  alias: 'Contact $peer',
+  verified: false,
+  newDevice: false,
+  deviceUnverified: false,
+  introducing: false,
+);
 
 MessageView row(
   int id, {

@@ -305,11 +305,11 @@ class _AccountRoutesState extends State<AccountRoutes>
     }
   }
 
-  Future<void> _add(String name) async {
+  Future<void> _add(String name, String? myName) async {
     final input = _invite;
     if (input == null) return;
     final ticket = _ticket;
-    final contact = await model.acceptInvite(input, name);
+    final contact = await model.acceptInvite(input, name, myName);
     if (_current(ticket) && contact != null) {
       setState(() {
         _contact = null;
@@ -356,6 +356,36 @@ class _AccountRoutesState extends State<AccountRoutes>
     }
   }
 
+  Future<void> _delete() async {
+    final peer = List<int>.of(_contact!.peerId);
+    final ticket = _ticket;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('이 연락처를 삭제할까요?'),
+        content: const Text(
+          '대화 기록은 이 기기에 남아요. 아직 보내지 못한 메시지는 전송 취소돼요. '
+          '상대는 전에 받은 내 초대로 다시 추가되지 않아요. 내 다른 기기의 연락처는 그대로예요.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('유지'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('연락처 삭제'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !_current(ticket)) return;
+    if (await model.deleteContact(peer) && _current(ticket)) {
+      _contact = null;
+      _go(_Page.home);
+    }
+  }
+
   void _go(_Page page) {
     ++_ticket;
     setState(() {
@@ -397,6 +427,7 @@ class _AccountRoutesState extends State<AccountRoutes>
           style: Theme.of(context).textTheme.headlineSmall,
         ),
         Text(_contact!.verified ? '안전번호 확인됨' : '안전번호 미확인'),
+        if (_contact!.introducing) const Text('상대에게 연락처 추가를 알리는 중이에요.'),
         if (_contact!.newDevice) const Text('새 기기가 있어요'),
         if (remote?.cached == true)
           const Text('저장된 기기 목록으로 인증했어요. 최신 공개 목록은 확인하지 못했어요.'),
@@ -431,6 +462,10 @@ class _AccountRoutesState extends State<AccountRoutes>
         FilledButton(
           onPressed: model.busy ? null : _showSafety,
           child: const Text('안전번호 확인'),
+        ),
+        TextButton(
+          onPressed: model.busy ? null : _delete,
+          child: const Text('연락처 삭제'),
         ),
       ],
     );

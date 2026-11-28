@@ -15,6 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chat_core::account::storage::KeyProtector;
+use chat_core::message::ConversationId;
 use chat_core::push::{PushConfig, PushOutcome, ReceivedPush, Tag, FETCH_MAX_MS};
 use chat_core::{CoreConfig, CoreError, CoreEvent, CoreSlot, ErrorCode, EventBus, EventSink};
 use push_wire::{Platform, BASE64URL_NOPAD, PUSH_CIPHER_MAX};
@@ -442,6 +443,25 @@ fn native_items(items: Vec<chat_core::NotifyItem>, open: Option<i32>) -> Vec<Nat
         .collect()
 }
 
+/// The inviter's notification of a new contact (invite consent spec 4); the first message
+/// from that contact replaces it, since both use the conversation's id.
+fn intro_item(conversation: &ConversationId, alias: &str) -> NativeNotifyItem {
+    let body = if alias.is_empty() {
+        "내 초대로 새 연락처가 추가됐어요".to_owned()
+    } else {
+        format!("\u{2068}{alias}\u{2069}님이 내 초대로 연락처에 추가됐어요")
+    };
+    NativeNotifyItem {
+        id: notification_id(&conversation.0),
+        title: "새 연락처".to_owned(),
+        body,
+        update: false,
+        silent: false,
+        cancel: false,
+        conversation: conversation.0.to_vec(),
+    }
+}
+
 /// Batches waiting for the notifier thread; more are dropped rather than stall the core.
 const NOTIFY_QUEUE: usize = 64;
 
@@ -490,12 +510,10 @@ impl Forwarder {
     }
 
     /// Queues the items to show; false once the notifier thread is gone.
-    fn forward(&self, items: Vec<chat_core::NotifyItem>) -> bool {
+    fn forward(&self, items: Vec<NativeNotifyItem>) -> bool {
         let Some(queue) = &self.queue else {
             return false;
         };
-        let open = self.open.lock().map_or(None, |open| *open);
-        let items = native_items(items, open);
         if items.is_empty() {
             return true;
         }
@@ -509,7 +527,14 @@ impl Forwarder {
 impl EventSink for Forwarder {
     fn send(&self, event: CoreEvent) -> bool {
         match event {
-            CoreEvent::Notify { items } => self.forward(items),
+            CoreEvent::Notify { items } => {
+                let open = self.open.lock().map_or(None, |open| *open);
+                self.forward(native_items(items, open))
+            }
+            // Not left out for the open conversation: it says who was added, not what they sent.
+            CoreEvent::ContactIntroduced { conversation, alias, .. } => {
+                self.forward(vec![intro_item(&conversation, &alias)])
+            }
             _ => true,
         }
     }
@@ -541,7 +566,6 @@ pub fn native_set_open_conversation(id: Option<i32>) {
 mod tests {
     use super::*;
     use chat_core::account::{PeerId, Secret32, StoreId};
-    use chat_core::message::ConversationId;
 
     // This test exclusively owns starting the process-global core; other tests use local CoreSlots.
     #[tokio::test]
@@ -844,6 +868,32 @@ mod tests {
         forwarder.set_open(None);
         assert!(forwarder.send(CoreEvent::Notify { items: vec![item(open, 1, 1, "Alice", Some("back"))] }));
         assert_eq!(next(&received)[0].body, "back");
+    }
+
+    #[test]
+    fn contact_introduced_maps_to_one_alerting_item() {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&[1, 2, 3, 4]);
+        let conv = ConversationId(id);
+        let item = intro_item(&conv, "에이");
+        assert_eq!((item.id, item.title.as_str()), (notification_id(&conv.0), "새 연락처"));
+        assert_eq!(item.body, "\u{2068}에이\u{2069}님이 내 초대로 연락처에 추가됐어요");
+        assert!(!item.update && !item.silent && !item.cancel);
+        assert_eq!(item.conversation, conv.0.to_vec());
+        assert_eq!(intro_item(&conv, "").body, "내 초대로 새 연락처가 추가됐어요");
+    }
+
+    #[test]
+    fn forwarder_posts_an_introduction_even_for_the_open_conversation() {
+        let (forwarder, received) = recording();
+        let conv = conversation([0x12, 0x34, 0x56, 0x78]);
+        forwarder.set_open(Some(0x1234_5678));
+        assert!(forwarder.send(CoreEvent::ContactIntroduced {
+            peer: PeerId([3; 32]),
+            conversation: conv,
+            alias: "에이".into(),
+        }));
+        assert_eq!(next(&received), vec![intro_item(&conv, "에이")]);
     }
 
     #[test]

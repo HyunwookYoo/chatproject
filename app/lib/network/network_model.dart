@@ -84,6 +84,7 @@ class NetworkModel extends ChangeNotifier {
       case rust.ChatEvent_AccountCacheUsed():
       case rust.ChatEvent_ConnectionState():
       case rust.ChatEvent_Notify():
+      case rust.ChatEvent_ContactIntroduced():
         break;
     }
   }

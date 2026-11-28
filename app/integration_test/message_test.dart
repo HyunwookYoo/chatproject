@@ -140,10 +140,20 @@ void main() {
       );
 
       final model = MessageModel(client, account: accounts);
+      // The fixture peer is not a contact, so the room has no composer
+      // (invite consent spec 13.1): the input probe types into a field below
+      // the rendered room instead.
       await tester.pumpWidget(
         MaterialApp(
           theme: buildAppTheme(),
-          home: ConversationScreen(model: model, peer: peer),
+          home: Column(
+            children: [
+              Expanded(
+                child: ConversationScreen(model: model, peer: peer),
+              ),
+              const Material(child: TextField()),
+            ],
+          ),
         ),
       );
       final openingDeadline = DateTime.now().add(const Duration(seconds: 10));
@@ -193,7 +203,7 @@ void main() {
       final metrics = <String, Object?>{
         'phase': phase,
         'scope':
-            'native debug; automation input to framework frame; checked sendText durable return; frame build/raster',
+            'native debug; automation input to framework frame (a field below a room without a composer); checked sendText durable return; frame build/raster',
         'input_to_frame_us': inputToFrameUs,
         'input_target_16ms_met': inputToFrameUs <= 16000,
         'durable_commit_us': commitMicros,

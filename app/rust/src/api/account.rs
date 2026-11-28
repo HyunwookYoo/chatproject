@@ -100,6 +100,8 @@ pub struct ContactView {
     pub verified: bool,
     pub new_device: bool,
     pub device_unverified: bool,
+    /// The introduction to the inviter is still being sent (invite consent spec 4).
+    pub introducing: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairRole { Existing, New }
@@ -266,11 +268,15 @@ pub async fn recover(words: String, confirm_replacement: bool) -> Result<(), Cor
 pub async fn create_invite(name: Option<String>) -> Result<String, CoreError> {
     handle()?.create_invite(name).await.map_err(Into::into)
 }
-pub async fn accept_invite(input: String, alias: String) -> Result<ContactView, CoreError> {
+pub async fn accept_invite(
+    input: String,
+    alias: String,
+    my_name: Option<String>,
+) -> Result<ContactView, CoreError> {
     let mut input = zeroize::Zeroizing::new(input);
     let account = handle()?;
     account
-        .accept_invite(std::mem::take(&mut *input), alias, None)
+        .accept_invite(std::mem::take(&mut *input), alias, my_name)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -285,6 +291,13 @@ pub async fn contacts() -> Result<Vec<ContactView>, CoreError> {
 pub async fn confirm_safety(peer: Vec<u8>, digest: Vec<u8>) -> Result<(), CoreError> {
     handle()?
         .confirm_safety(chat_core::account::PeerId(id(peer)?), id(digest)?)
+        .await
+        .map_err(Into::into)
+}
+/// Deletes the contact on this device; history stays (invite consent spec 13).
+pub async fn delete_contact(peer: Vec<u8>) -> Result<(), CoreError> {
+    handle()?
+        .delete_contact(chat_core::account::PeerId(id(peer)?))
         .await
         .map_err(Into::into)
 }

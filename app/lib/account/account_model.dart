@@ -213,8 +213,11 @@ class AccountModel extends ChangeNotifier {
       false;
   Future<String?> createInvite(String? name) =>
       _result(() => client.createInvite(name));
-  Future<account.ContactView?> acceptInvite(String input, String alias) =>
-      _result(() => client.acceptInvite(input, alias));
+  Future<account.ContactView?> acceptInvite(
+    String input,
+    String alias,
+    String? myName,
+  ) => _result(() => client.acceptInvite(input, alias, myName));
   Future<account.InvitePreview?> parseInvite(String input, BigInt now) =>
       _result(() => client.parseInvite(input, now));
   Future<account.SafetyDisplay?> safetyDisplay(
@@ -223,6 +226,8 @@ class AccountModel extends ChangeNotifier {
   ) => _result(() => client.safetyDisplay(local, peer));
   Future<bool> confirmSafety(List<int> peer, List<int> digest) =>
       _command(() => client.confirmSafety(peer, digest));
+  Future<bool> deleteContact(List<int> peer) =>
+      _command(() => client.deleteContact(peer));
   Future<bool> connectAccount(List<int> peer) =>
       _command(() => client.connectAccount(peer));
   Future<bool> refreshRecord(List<int> peer) =>

@@ -37,7 +37,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.11.1";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1506957663;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -823389474;
 
 // Section: executor
 
@@ -69,12 +69,14 @@ fn wire__crate__api__account__accept_invite_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_input = <String>::sse_decode(&mut deserializer);
             let api_alias = <String>::sse_decode(&mut deserializer);
+            let api_my_name = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::chat::CoreError>(
                     (move || async move {
                         let output_ok =
-                            crate::api::account::accept_invite(api_input, api_alias).await?;
+                            crate::api::account::accept_invite(api_input, api_alias, api_my_name)
+                                .await?;
                         Ok(output_ok)
                     })()
                     .await,
@@ -538,6 +540,42 @@ fn wire__crate__api__account__create_invite_impl(
                 transform_result_sse::<_, crate::api::chat::CoreError>(
                     (move || async move {
                         let output_ok = crate::api::account::create_invite(api_name).await?;
+                        Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__account__delete_contact_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "delete_contact",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_peer = <Vec<u8>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::chat::CoreError>(
+                    (move || async move {
+                        let output_ok = crate::api::account::delete_contact(api_peer).await?;
                         Ok(output_ok)
                     })()
                     .await,
@@ -2437,6 +2475,16 @@ impl SseDecode for crate::api::chat::ChatEvent {
                 let mut var_items = <Vec<crate::api::chat::NotifyItem>>::sse_decode(deserializer);
                 return crate::api::chat::ChatEvent::Notify { items: var_items };
             }
+            11 => {
+                let mut var_peer = <Vec<u8>>::sse_decode(deserializer);
+                let mut var_conversation = <Vec<u8>>::sse_decode(deserializer);
+                let mut var_alias = <String>::sse_decode(deserializer);
+                return crate::api::chat::ChatEvent::ContactIntroduced {
+                    peer: var_peer,
+                    conversation: var_conversation,
+                    alias: var_alias,
+                };
+            }
             _ => {
                 unimplemented!("");
             }
@@ -2452,12 +2500,14 @@ impl SseDecode for crate::api::account::ContactView {
         let mut var_verified = <bool>::sse_decode(deserializer);
         let mut var_newDevice = <bool>::sse_decode(deserializer);
         let mut var_deviceUnverified = <bool>::sse_decode(deserializer);
+        let mut var_introducing = <bool>::sse_decode(deserializer);
         return crate::api::account::ContactView {
             peer_id: var_peerId,
             alias: var_alias,
             verified: var_verified,
             new_device: var_newDevice,
             device_unverified: var_deviceUnverified,
+            introducing: var_introducing,
         };
     }
 }
@@ -3506,64 +3556,65 @@ fn pde_ffi_dispatcher_primary_impl(
         11 => wire__crate__api__account__contacts_impl(port, ptr, rust_vec_len, data_len),
         12 => wire__crate__api__chat__core_start_impl(port, ptr, rust_vec_len, data_len),
         14 => wire__crate__api__account__create_invite_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__account__discard_pending_import_impl(
+        15 => wire__crate__api__account__delete_contact_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__account__discard_pending_import_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        16 => wire__crate__api__chat__disconnect_peer_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__chat__events_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__chat__init_app_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__message__list_conversations_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__message__load_messages_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__mailbox__mailbox_background_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__mailbox__mailbox_foreground_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__mailbox__mailbox_state_impl(port, ptr, rust_vec_len, data_len),
-        24 => {
+        17 => wire__crate__api__chat__disconnect_peer_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__chat__events_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__chat__init_app_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__message__list_conversations_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__message__load_messages_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__mailbox__mailbox_background_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__mailbox__mailbox_foreground_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__mailbox__mailbox_state_impl(port, ptr, rust_vec_len, data_len),
+        25 => {
             wire__crate__api__mailbox__mark_first_link_shown_impl(port, ptr, rust_vec_len, data_len)
         }
-        25 => wire__crate__api__message__mark_read_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__chat__network_info_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__chat__network_start_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__chat__network_stop_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__account__open_account_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__message__open_dm_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__account__pair_approve_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__account__pair_begin_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__account__pair_cancel_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__account__pair_confirm_code_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__account__pair_scan_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__account__pair_view_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__account__parse_invite_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__account__prepare_candidate_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__push__push_configure_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__push__push_conversation_of_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__push__push_ingest_inbox_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__push__push_set_enabled_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__push__push_set_token_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__push__push_status_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__queue__queue_configure_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__queue__queue_set_mode_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__queue__queue_state_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__account__recover_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__account__refresh_record_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__account__republish_accepted_record_impl(
+        26 => wire__crate__api__message__mark_read_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__chat__network_info_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__chat__network_start_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__chat__network_stop_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__account__open_account_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__message__open_dm_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__account__pair_approve_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__account__pair_begin_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__account__pair_cancel_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__account__pair_confirm_code_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__account__pair_scan_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__account__pair_view_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__account__parse_invite_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__account__prepare_candidate_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__push__push_configure_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__push__push_conversation_of_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__push__push_ingest_inbox_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__push__push_set_enabled_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__push__push_set_token_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__push__push_status_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__queue__queue_configure_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__queue__queue_set_mode_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__queue__queue_state_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__account__recover_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__account__refresh_record_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__account__republish_accepted_record_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        51 => wire__crate__api__account__retry_open_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__message__retry_send_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__account__revoke_device_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__account__safety_display_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__chat__send_probe_text_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__message__send_text_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__mailbox__set_mailbox_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__account__snapshot_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__chat__test_hooks_start_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__account__test_storage_start_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__account__retry_open_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__message__retry_send_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__account__revoke_device_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__account__safety_display_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__chat__send_probe_text_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__message__send_text_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__mailbox__set_mailbox_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__account__snapshot_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__chat__test_hooks_start_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__account__test_storage_start_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3772,6 +3823,17 @@ impl flutter_rust_bridge::IntoDart for crate::api::chat::ChatEvent {
             crate::api::chat::ChatEvent::Notify { items } => {
                 [10.into_dart(), items.into_into_dart().into_dart()].into_dart()
             }
+            crate::api::chat::ChatEvent::ContactIntroduced {
+                peer,
+                conversation,
+                alias,
+            } => [
+                11.into_dart(),
+                peer.into_into_dart().into_dart(),
+                conversation.into_into_dart().into_dart(),
+                alias.into_into_dart().into_dart(),
+            ]
+            .into_dart(),
             _ => {
                 unimplemented!("");
             }
@@ -3795,6 +3857,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::account::ContactView {
             self.verified.into_into_dart().into_dart(),
             self.new_device.into_into_dart().into_dart(),
             self.device_unverified.into_into_dart().into_dart(),
+            self.introducing.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4906,6 +4969,16 @@ impl SseEncode for crate::api::chat::ChatEvent {
                 <i32>::sse_encode(10, serializer);
                 <Vec<crate::api::chat::NotifyItem>>::sse_encode(items, serializer);
             }
+            crate::api::chat::ChatEvent::ContactIntroduced {
+                peer,
+                conversation,
+                alias,
+            } => {
+                <i32>::sse_encode(11, serializer);
+                <Vec<u8>>::sse_encode(peer, serializer);
+                <Vec<u8>>::sse_encode(conversation, serializer);
+                <String>::sse_encode(alias, serializer);
+            }
             _ => {
                 unimplemented!("");
             }
@@ -4921,6 +4994,7 @@ impl SseEncode for crate::api::account::ContactView {
         <bool>::sse_encode(self.verified, serializer);
         <bool>::sse_encode(self.new_device, serializer);
         <bool>::sse_encode(self.device_unverified, serializer);
+        <bool>::sse_encode(self.introducing, serializer);
     }
 }
 

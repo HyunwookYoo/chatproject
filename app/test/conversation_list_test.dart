@@ -110,6 +110,7 @@ void main() {
             verified: false,
             newDevice: false,
             deviceUnverified: false,
+            introducing: false,
           ),
         ];
       final accounts = AccountModel(client);

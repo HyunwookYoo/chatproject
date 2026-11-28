@@ -60,6 +60,7 @@ extension ChatEventPatterns on ChatEvent {
     TResult Function(ChatEvent_PeerChanged value)? peerChanged,
     TResult Function(ChatEvent_ProbeTextReceived value)? probeTextReceived,
     TResult Function(ChatEvent_Notify value)? notify,
+    TResult Function(ChatEvent_ContactIntroduced value)? contactIntroduced,
     required TResult orElse(),
   }) {
     final _that = this;
@@ -86,6 +87,8 @@ extension ChatEventPatterns on ChatEvent {
         return probeTextReceived(_that);
       case ChatEvent_Notify() when notify != null:
         return notify(_that);
+      case ChatEvent_ContactIntroduced() when contactIntroduced != null:
+        return contactIntroduced(_that);
       case _:
         return orElse();
     }
@@ -121,6 +124,8 @@ extension ChatEventPatterns on ChatEvent {
     required TResult Function(ChatEvent_ProbeTextReceived value)
     probeTextReceived,
     required TResult Function(ChatEvent_Notify value) notify,
+    required TResult Function(ChatEvent_ContactIntroduced value)
+    contactIntroduced,
   }) {
     final _that = this;
     switch (_that) {
@@ -146,6 +151,8 @@ extension ChatEventPatterns on ChatEvent {
         return probeTextReceived(_that);
       case ChatEvent_Notify():
         return notify(_that);
+      case ChatEvent_ContactIntroduced():
+        return contactIntroduced(_that);
     }
   }
 
@@ -174,6 +181,7 @@ extension ChatEventPatterns on ChatEvent {
     TResult? Function(ChatEvent_PeerChanged value)? peerChanged,
     TResult? Function(ChatEvent_ProbeTextReceived value)? probeTextReceived,
     TResult? Function(ChatEvent_Notify value)? notify,
+    TResult? Function(ChatEvent_ContactIntroduced value)? contactIntroduced,
   }) {
     final _that = this;
     switch (_that) {
@@ -199,6 +207,8 @@ extension ChatEventPatterns on ChatEvent {
         return probeTextReceived(_that);
       case ChatEvent_Notify() when notify != null:
         return notify(_that);
+      case ChatEvent_ContactIntroduced() when contactIntroduced != null:
+        return contactIntroduced(_that);
       case _:
         return null;
     }
@@ -242,6 +252,8 @@ extension ChatEventPatterns on ChatEvent {
     TResult Function(BigInt revision, PeerInfo peer)? peerChanged,
     TResult Function(String peerId, String text)? probeTextReceived,
     TResult Function(List<NotifyItem> items)? notify,
+    TResult Function(Uint8List peer, Uint8List conversation, String alias)?
+    contactIntroduced,
     required TResult orElse(),
   }) {
     final _that = this;
@@ -282,6 +294,8 @@ extension ChatEventPatterns on ChatEvent {
         return probeTextReceived(_that.peerId, _that.text);
       case ChatEvent_Notify() when notify != null:
         return notify(_that.items);
+      case ChatEvent_ContactIntroduced() when contactIntroduced != null:
+        return contactIntroduced(_that.peer, _that.conversation, _that.alias);
       case _:
         return orElse();
     }
@@ -327,6 +341,12 @@ extension ChatEventPatterns on ChatEvent {
     required TResult Function(BigInt revision, PeerInfo peer) peerChanged,
     required TResult Function(String peerId, String text) probeTextReceived,
     required TResult Function(List<NotifyItem> items) notify,
+    required TResult Function(
+      Uint8List peer,
+      Uint8List conversation,
+      String alias,
+    )
+    contactIntroduced,
   }) {
     final _that = this;
     switch (_that) {
@@ -366,6 +386,8 @@ extension ChatEventPatterns on ChatEvent {
         return probeTextReceived(_that.peerId, _that.text);
       case ChatEvent_Notify():
         return notify(_that.items);
+      case ChatEvent_ContactIntroduced():
+        return contactIntroduced(_that.peer, _that.conversation, _that.alias);
     }
   }
 
@@ -407,6 +429,8 @@ extension ChatEventPatterns on ChatEvent {
     TResult? Function(BigInt revision, PeerInfo peer)? peerChanged,
     TResult? Function(String peerId, String text)? probeTextReceived,
     TResult? Function(List<NotifyItem> items)? notify,
+    TResult? Function(Uint8List peer, Uint8List conversation, String alias)?
+    contactIntroduced,
   }) {
     final _that = this;
     switch (_that) {
@@ -446,6 +470,8 @@ extension ChatEventPatterns on ChatEvent {
         return probeTextReceived(_that.peerId, _that.text);
       case ChatEvent_Notify() when notify != null:
         return notify(_that.items);
+      case ChatEvent_ContactIntroduced() when contactIntroduced != null:
+        return contactIntroduced(_that.peer, _that.conversation, _that.alias);
       case _:
         return null;
     }
@@ -1346,6 +1372,103 @@ class _$ChatEvent_NotifyCopyWithImpl<$Res>
             ? _self._items
             : items // ignore: cast_nullable_to_non_nullable
                   as List<NotifyItem>,
+      ),
+    );
+  }
+}
+
+/// @nodoc
+
+class ChatEvent_ContactIntroduced extends ChatEvent {
+  const ChatEvent_ContactIntroduced({
+    required this.peer,
+    required this.conversation,
+    required this.alias,
+  }) : super._();
+
+  final Uint8List peer;
+  final Uint8List conversation;
+  final String alias;
+
+  /// Create a copy of ChatEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  @pragma('vm:prefer-inline')
+  $ChatEvent_ContactIntroducedCopyWith<ChatEvent_ContactIntroduced>
+  get copyWith =>
+      _$ChatEvent_ContactIntroducedCopyWithImpl<ChatEvent_ContactIntroduced>(
+        this,
+        _$identity,
+      );
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is ChatEvent_ContactIntroduced &&
+            const DeepCollectionEquality().equals(other.peer, peer) &&
+            const DeepCollectionEquality().equals(
+              other.conversation,
+              conversation,
+            ) &&
+            (identical(other.alias, alias) || other.alias == alias));
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    runtimeType,
+    const DeepCollectionEquality().hash(peer),
+    const DeepCollectionEquality().hash(conversation),
+    alias,
+  );
+
+  @override
+  String toString() {
+    return 'ChatEvent.contactIntroduced(peer: $peer, conversation: $conversation, alias: $alias)';
+  }
+}
+
+/// @nodoc
+abstract mixin class $ChatEvent_ContactIntroducedCopyWith<$Res>
+    implements $ChatEventCopyWith<$Res> {
+  factory $ChatEvent_ContactIntroducedCopyWith(
+    ChatEvent_ContactIntroduced value,
+    $Res Function(ChatEvent_ContactIntroduced) _then,
+  ) = _$ChatEvent_ContactIntroducedCopyWithImpl;
+  @useResult
+  $Res call({Uint8List peer, Uint8List conversation, String alias});
+}
+
+/// @nodoc
+class _$ChatEvent_ContactIntroducedCopyWithImpl<$Res>
+    implements $ChatEvent_ContactIntroducedCopyWith<$Res> {
+  _$ChatEvent_ContactIntroducedCopyWithImpl(this._self, this._then);
+
+  final ChatEvent_ContactIntroduced _self;
+  final $Res Function(ChatEvent_ContactIntroduced) _then;
+
+  /// Create a copy of ChatEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @pragma('vm:prefer-inline')
+  $Res call({
+    Object? peer = null,
+    Object? conversation = null,
+    Object? alias = null,
+  }) {
+    return _then(
+      ChatEvent_ContactIntroduced(
+        peer: null == peer
+            ? _self.peer
+            : peer // ignore: cast_nullable_to_non_nullable
+                  as Uint8List,
+        conversation: null == conversation
+            ? _self.conversation
+            : conversation // ignore: cast_nullable_to_non_nullable
+                  as Uint8List,
+        alias: null == alias
+            ? _self.alias
+            : alias // ignore: cast_nullable_to_non_nullable
+                  as String,
       ),
     );
   }

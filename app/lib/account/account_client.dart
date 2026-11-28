@@ -15,9 +15,14 @@ abstract interface class AccountClient {
   Future<void> cancelCreate(List<int> flow);
   Future<void> recover(String words, bool confirmReplacement);
   Future<String> createInvite(String? name);
-  Future<account.ContactView> acceptInvite(String input, String alias);
+  Future<account.ContactView> acceptInvite(
+    String input,
+    String alias,
+    String? myName,
+  );
   Future<List<account.ContactView>> contacts();
   Future<void> confirmSafety(List<int> peer, List<int> digest);
+  Future<void> deleteContact(List<int> peer);
   Future<void> connectAccount(List<int> peer);
   Future<void> refreshRecord(List<int> peer);
   Future<void> revokeDevice(List<int> target);
@@ -67,13 +72,19 @@ class FrbAccountClient implements AccountClient {
   @override
   Future<String> createInvite(String? name) => account.createInvite(name: name);
   @override
-  Future<account.ContactView> acceptInvite(String input, String alias) =>
-      account.acceptInvite(input: input, alias: alias);
+  Future<account.ContactView> acceptInvite(
+    String input,
+    String alias,
+    String? myName,
+  ) => account.acceptInvite(input: input, alias: alias, myName: myName);
   @override
   Future<List<account.ContactView>> contacts() => account.contacts();
   @override
   Future<void> confirmSafety(List<int> peer, List<int> digest) =>
       account.confirmSafety(peer: peer, digest: digest);
+  @override
+  Future<void> deleteContact(List<int> peer) =>
+      account.deleteContact(peer: peer);
   @override
   Future<void> connectAccount(List<int> peer) =>
       account.connectAccount(peer: peer);

@@ -544,7 +544,8 @@ void main() {
   );
 
   testWidgets(
-    'blocked mutual contact reason supports explicit retry and cancellation warns',
+    'contact required block shows the new copy, explicit retry, and a '
+    'cancellation warning',
     (t) async {
       await f.open();
       f.client.rows = [
@@ -555,7 +556,10 @@ void main() {
         ),
       ];
       await show(t);
-      expect(find.textContaining('상호 연락처'), findsOneWidget);
+      expect(
+        find.text('상대가 아직 나를 연락처에 추가하지 않았어요. 상대에게 새 초대를 받아 다시 추가해 주세요.'),
+        findsOneWidget,
+      );
       await t.tap(find.text('다시 시도'));
       await t.pumpAndSettle();
       expect(f.client.retries.length, 1);
@@ -565,6 +569,69 @@ void main() {
       await t.tap(find.text('전송 중단'));
       await t.pumpAndSettle();
       expect(f.client.cancellations.length, 1);
+    },
+  );
+
+  testWidgets(
+    'conversation with a deleted contact keeps history without a composer',
+    (t) async {
+      await t.binding.setSurfaceSize(const Size(800, 1600));
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      await f.open();
+      f.deleteContacts();
+      f.client.rows = [
+        row(1, body: 'Public received', outgoing: false),
+        row(2, body: 'Public sent', state: DeliveryState.sentDirect),
+        row(3, state: DeliveryState.cancelled, cancelled: true),
+        row(
+          4,
+          state: DeliveryState.blocked,
+          block: BlockReason.contactRequired,
+        ),
+      ];
+      await show(t);
+      expect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.text('상대 02020202'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Public received'), findsOneWidget);
+      expect(find.text('Public sent'), findsOneWidget);
+      expect(find.text('메시지 입력'), findsNothing);
+      expect(find.byType(TextField), findsNothing);
+      expect(find.text('보내기'), findsNothing);
+      expect(
+        find.text('연락처에서 삭제한 상대예요. 다시 연락처에 추가하면 메시지를 보낼 수 있어요.'),
+        findsOneWidget,
+      );
+      expect(find.text('새 메시지로 보내기'), findsNothing);
+      expect(find.text('다시 시도'), findsNothing);
+      expect(
+        find.widgetWithText(TextButton, '전송 취소'),
+        findsNWidgets(2),
+        reason: 'the sent and the blocked row can still be cancelled',
+      );
+    },
+  );
+
+  testWidgets(
+    'a delete cancels queued rows through one conversation-wide change',
+    (t) async {
+      await f.open();
+      f.client.rows = [row(1)];
+      await show(t);
+      expect(find.text('보내기 대기'), findsOneWidget);
+      // CancelPeer emits only MessagesChanged, no per-row MessageStateChanged.
+      f.client.rows = [row(1, state: DeliveryState.cancelled, cancelled: true)];
+      f.deleteContacts();
+      f.client.changed(2);
+      await t.pumpAndSettle();
+      expect(find.text('보내기 대기'), findsNothing);
+      expect(find.text('전송 취소'), findsOneWidget);
+      expect(find.widgetWithText(TextButton, '전송 취소'), findsNothing);
+      expect(find.text('새 메시지로 보내기'), findsNothing);
     },
   );
 
