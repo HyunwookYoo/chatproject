@@ -425,6 +425,8 @@ pub(crate) enum MlsTest {
     M4Close(bool),
     Frames,
     Exchange(InstallationId, MlsFrame),
+    /// An `Exchange` of the introduction an invite (and a name) makes.
+    Intro(String, Option<String>),
     HoldDials(bool),
     Dial(PeerId, InstallationId),
     Sessions,
@@ -567,6 +569,18 @@ impl AccountHandle {
             _ => unreachable!(),
         }
     }
+    /// Sends the introduction `invite` makes (its nonce, and `name`) to the installation that
+    /// issued it, over the ready session with it, and returns the answer.
+    pub async fn intro_test_send(
+        &self,
+        invite: String,
+        name: Option<String>,
+    ) -> Result<MlsReply, CoreError> {
+        match self.mls_test(MlsTest::Intro(invite, name)).await? {
+            MlsTestReply::Reply(reply) => Ok(reply),
+            _ => unreachable!(),
+        }
+    }
     /// Holds the dials this core spawns (`start_dial`) before they connect, or lets them go.
     pub async fn mls_test_hold_dials(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldDials(hold)).await.map(|_| ())
@@ -649,17 +663,13 @@ impl Manager {
             MlsTest::Frames => {
                 MlsTestReply::Frames(self.messages.mls.frames.lock().unwrap().clone())
             }
-            MlsTest::Exchange(installation, frame) => {
-                // Test only: this actor waits on the answer.
-                let session = self
-                    .mls_sessions()
-                    .into_iter()
-                    .find(|s| s.grant.installation == installation)
-                    .ok_or_else(|| unavailable(ErrorCode::PeerNotConnected))?;
-                let reply = exchange(&session, &frame.encode())
-                    .await
-                    .map_err(unavailable)?;
-                MlsTestReply::Reply(reply)
+            MlsTest::Exchange(installation, frame) => self.test_exchange(installation, frame).await?,
+            MlsTest::Intro(invite, name) => {
+                let now = self.services.clock.unix_seconds();
+                let (preview, nonce) = crate::account::invite::parse_with_nonce(&invite, now)?;
+                let frame = MlsFrame::ContactIntro { nonce, name };
+                self.test_exchange(preview.issuing_cert.installation_id, frame)
+                    .await?
             }
             MlsTest::Held => MlsTestReply::Count(self.messages.mls.held),
             MlsTest::Rejoined => MlsTestReply::Count(self.messages.mls.rejoined),
@@ -714,6 +724,24 @@ impl Manager {
                 MlsTestReply::Answers(answers)
             }
         })
+    }
+
+    /// Test only: this actor waits on the answer.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    async fn test_exchange(
+        &self,
+        installation: InstallationId,
+        frame: MlsFrame,
+    ) -> Result<MlsTestReply, CoreError> {
+        let session = self
+            .mls_sessions()
+            .into_iter()
+            .find(|s| s.grant.installation == installation)
+            .ok_or_else(|| unavailable(ErrorCode::PeerNotConnected))?;
+        let reply = exchange(&session, &frame.encode())
+            .await
+            .map_err(unavailable)?;
+        Ok(MlsTestReply::Reply(reply))
     }
 
     async fn group_db(
@@ -1067,20 +1095,18 @@ impl Manager {
         };
         let local = self.local()?;
         if !local.contacts.iter().any(|c| c.peer == peer) {
-            if local.contacts.len() >= 1000 {
+            if local.contacts.len() >= crate::account::contacts::MAX_CONTACTS {
                 return Ok(Err(MlsReply::ContactRequired));
             }
-            let mut contacts = local.contacts.clone();
-            contacts.push(crate::account::contacts::Contact {
+            let contact = crate::account::contacts::Contact {
                 peer,
                 alias: String::new(),
                 verified_digest: None,
                 known_installation: None,
                 new_device: false,
                 intro: None,
-            });
-            contacts.sort_by_key(|c| c.peer);
-            self.commit_contacts(contacts, request).await?;
+            };
+            self.add_contact(contact, request).await?;
         }
         Ok(Ok(peer))
     }
@@ -2316,6 +2342,10 @@ impl Manager {
                 }
                 Err(_) => MlsReply::Busy,
             },
+            // Only here: the session proves who introduces itself (`mls_request` refuses others).
+            Ok(MlsFrame::ContactIntro { nonce, name }) => {
+                self.receive_intro(from, nonce, name, request).await
+            }
             Ok(frame) => match self.mls_request(from, frame, &via, request).await {
                 Ok(reply) => reply,
                 Err(error)

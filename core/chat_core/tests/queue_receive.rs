@@ -952,3 +952,47 @@ async fn large_answer_is_taken_64_a_turn() {
         .sum();
     assert_eq!(read, 150);
 }
+
+/// The nonce of an invite string (`chatproject:identity-invite/1/<base64url>`, field 5).
+fn invite_nonce(invite: &str) -> [u8; 16] {
+    let bytes = data_encoding::BASE64URL_NOPAD
+        .decode(invite.rsplit('/').next().unwrap().as_bytes())
+        .unwrap();
+    let mut d = minicbor::Decoder::new(&bytes);
+    d.array().unwrap();
+    d.u8().unwrap();
+    d.bytes().unwrap();
+    d.skip().unwrap();
+    d.array().unwrap();
+    d.bytes().unwrap();
+    d.skip().unwrap();
+    d.bytes().unwrap().try_into().unwrap()
+}
+
+/// Invite-consent spec 8: only a direct session proves who introduces itself. An introduction
+/// in a queue entry, with the nonce of one of B1's invites and naming an account B1 does not
+/// know, is taken from the queue and changes nothing: no contact, no event.
+#[tokio::test]
+async fn intro_from_queue_entry_adds_no_contact() {
+    let (a1, b1, _net, _conv, server) = announced().await;
+    let queue = active(&b1).await.remove(0);
+    let invite = b1.account.create_invite(None).await.unwrap();
+    let intro = MlsFrame::ContactIntro {
+        nonce: invite_nonce(&invite),
+        name: Some("씨".into()),
+    };
+    let entry = QueueEntry {
+        sender_peer: PeerId([3; 32]),
+        sender_install: chat_core::account::InstallationId([15; 32]),
+        frame: intro.encode().to_vec(),
+    }
+    .seal(&queue.sender_secret);
+    put(&server, &queue, &entry).await;
+    // `queue_configure` asks for a fetch.
+    configure(&b1, QUEUE_URL);
+    within!(10, held(&server, &queue).await == 0);
+    let contacts = b1.account.contacts().await.unwrap();
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].peer_id, a1.peer);
+    assert!(b1.introduced().is_empty());
+}

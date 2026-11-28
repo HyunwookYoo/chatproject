@@ -141,6 +141,7 @@ impl From<chat_core::CoreEvent> for ChatEvent {
             chat_core::CoreEvent::Notify { items } => {
                 Self::Notify { items: items.into_iter().map(NotifyItem::from).collect() }
             }
+            chat_core::CoreEvent::ContactIntroduced { .. } => unreachable!("FrbSink drops it"),
         }
     }
 }
@@ -164,6 +165,10 @@ pub(crate) struct FrbSink(pub(crate) StreamSink<ChatEvent>);
 
 impl chat_core::EventSink for FrbSink {
     fn send(&self, event: chat_core::CoreEvent) -> bool {
+        // Dart has no event for an introduction yet.
+        if matches!(event, chat_core::CoreEvent::ContactIntroduced { .. }) {
+            return true;
+        }
         self.0.add(event.into()).is_ok()
     }
 }

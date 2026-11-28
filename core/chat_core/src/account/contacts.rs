@@ -6,6 +6,7 @@ use super::{
 use crate::CoreError;
 use minicbor::{Decoder, Encoder, data::Type};
 use zeroize::{Zeroize, Zeroizing};
+pub(crate) const MAX_CONTACTS: usize = 1000;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Contact {
     pub peer: PeerId,
@@ -105,7 +106,7 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
         .array()
         .map_err(|_| wire::invalid())?
         .ok_or_else(wire::invalid)?;
-    if n > 1000 {
+    if n > MAX_CONTACTS as u64 {
         return Err(wire::invalid());
     }
     let mut contacts = Vec::with_capacity(n as usize);

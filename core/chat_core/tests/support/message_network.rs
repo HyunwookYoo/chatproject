@@ -345,6 +345,21 @@ impl Fixture {
     async fn view(&self) -> AccountView {
         self.account.snapshot().await.unwrap()
     }
+    /// Every account this core announced as added through one of its invites, with the alias
+    /// it got, in order.
+    #[allow(dead_code)] // Shared harness; only the invite-consent tests count these.
+    fn introduced(&self) -> Vec<(PeerId, String)> {
+        self.events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                CoreEvent::ContactIntroduced { peer, alias, .. } => Some((*peer, alias.clone())),
+                _ => None,
+            })
+            .collect()
+    }
 }
 async fn pair() -> (Fixture, Fixture, Arc<Backend>) {
     let a = packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000);

@@ -43,6 +43,10 @@ pub enum CoreEvent {
     /// New messages to notify about, grouped by conversation (M6): one event per directly
     /// received text, and one per own-device sync once it ends.
     Notify { items: Vec<NotifyItem> },
+    /// An account that holds one of this installation's invites introduced itself and was added
+    /// as a contact with `alias`, the name it shows (empty without one). Sent when it is added,
+    /// not for a repeated introduction.
+    ContactIntroduced { peer: crate::account::PeerId, conversation: crate::message::ConversationId, alias: String },
 }
 
 /// One conversation of a [`CoreEvent::Notify`].

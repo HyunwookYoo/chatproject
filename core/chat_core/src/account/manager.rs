@@ -3572,6 +3572,38 @@ impl Manager {
         }
         result
     }
+    /// The one place a contact is added (spec 10): `StorageFull` at the contact limit, else one
+    /// commit keeping peer order, then `release_contact`.
+    async fn add_contact(
+        &mut self,
+        contact: super::contacts::Contact,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let local = self.local()?;
+        if local.contacts.len() >= super::contacts::MAX_CONTACTS {
+            return Err(unavailable(ErrorCode::StorageFull));
+        }
+        let peer = contact.peer;
+        self.commit_local(request, |l| {
+            let at = l.contacts.partition_point(|c| c.peer < peer);
+            debug_assert!(l.contacts.get(at).is_none_or(|c| c.peer != peer));
+            l.contacts.insert(at, contact);
+        })
+        .await?;
+        self.release_contact(peer).await;
+        Ok(())
+    }
+    /// Both accounts have each other now (spec 10): the texts `peer` refused may go again, and
+    /// the conversation's group back-off ends. Without `peer`'s record the release fails here;
+    /// the next session's `install_grant` does it.
+    async fn release_contact(&mut self, peer: PeerId) {
+        let _ = self.release_message_peer(peer).await;
+        if let Ok(own) = self.local().map(|l| l.keys.peer_id())
+            && let Ok(conversation) = crate::message::store::conversation_id(own, peer)
+        {
+            self.retry_group_now(conversation);
+        }
+    }
     async fn accept_invite(
         &mut self,
         input: &str,
@@ -3604,10 +3636,6 @@ impl Manager {
             }
             return Ok(self.contact_view(&self.local()?.contacts[i]));
         }
-        if local.contacts.len() >= 1000 {
-            return Err(unavailable(ErrorCode::StorageFull));
-        }
-        let mut contacts = local.contacts.clone();
         let contact = super::contacts::Contact {
             peer: preview.peer_id,
             alias,
@@ -3616,9 +3644,7 @@ impl Manager {
             new_device: false,
             intro: Some(intro),
         };
-        contacts.push(contact.clone());
-        contacts.sort_by_key(|c| c.peer);
-        self.commit_contacts(contacts, request).await?;
+        self.add_contact(contact.clone(), request).await?;
         Ok(self.contact_view(&contact))
     }
     async fn confirm_safety(&mut self, peer: PeerId, digest: [u8; 32]) -> Result<(), CoreError> {
@@ -4116,6 +4142,7 @@ pub(super) mod messages;
 pub use messages::{MessageMutation,MessagePause,MessagePoint};
 pub(super) mod mls;
 pub use mls::GroupState;
+mod intro;
 pub(super) mod mailbox;
 pub(super) mod push;
 pub(super) mod queue;

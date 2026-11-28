@@ -30,7 +30,6 @@ impl IssuedInvites {
         }
         self.0.push(invite);
     }
-    #[allow(dead_code)] // Read by the inviter's intro handling (Task 3).
     pub(crate) fn check(&self, nonce: &[u8; 16], now: u64) -> Result<IssuedInvite, IntroResult> {
         let invite = *self
             .0
