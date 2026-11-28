@@ -1570,6 +1570,9 @@ async fn contact_device_status_requires_live_fresh_proof_and_preserves_safety() 
         .create_invite(Some("untrusted claim".into()))
         .await
         .unwrap();
+    // The introduction to the stale device would end once B's record is looked up, and adding
+    // the invite again would renew it: the views compared below would differ by `introducing`.
+    a.account.intro_test_hold(true).await.unwrap();
     let contact = a
         .account
         .accept_invite(invite.clone(), "local".into(), None)
