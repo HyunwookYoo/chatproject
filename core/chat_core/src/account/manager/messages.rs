@@ -64,6 +64,8 @@ pub(super) struct Reach {
 }
 struct Pending {
     peer: PeerId,
+    /// An introduction to `peer` was pending when the attempt went out.
+    introducing: bool,
     lease: SessionLease,
     receipt: Option<ReceiptFrame>,
     reply: Option<oneshot::Sender<Result<(), CoreError>>>,
@@ -1165,10 +1167,12 @@ impl Manager {
                 let _ = reply.send(Err(e));
             }
             Ok((peer, receipt, job, lease, attempt)) => {
+                let introducing = self.intro_pending(peer);
                 self.messages.pending.insert(
                     key,
                     Pending {
                         peer,
+                        introducing,
                         lease: lease.clone(),
                         receipt,
                         reply: Some(reply),
@@ -1275,10 +1279,10 @@ impl Manager {
                     self.speaks_mls(recipient);
                 }
                 AttemptOutcome::PeerUpdateRequired => self.mark_outdated(pending.peer, recipient),
-                // Not added yet while this account's introduction is on its way (invite consent
-                // spec 9.3): tried again later instead of held.
+                // Not added yet while this account's introduction is on its way, or was when the
+                // attempt went out (invite consent spec 9.3): tried again later instead of held.
                 AttemptOutcome::Blocked(BlockReason::ContactRequired)
-                    if self.intro_pending(pending.peer) =>
+                    if pending.introducing || self.intro_pending(pending.peer) =>
                 {
                     result.outcome = AttemptOutcome::Transient(ErrorCode::ContactRequired);
                 }

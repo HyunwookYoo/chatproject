@@ -103,6 +103,8 @@ enum Phase {
         peer_devices: BTreeSet<InstallationId>,
         peer_answered: bool,
         peer_refused: bool,
+        /// An introduction to the peer was pending when the requests went out.
+        introducing: bool,
     },
     Joining {
         since: u64,
@@ -1312,6 +1314,7 @@ impl Manager {
             self.idle(conversation);
             return Ok(());
         }
+        let introducing = self.intro_pending(peer);
         self.messages.mls.phases.insert(
             conversation,
             Phase::Collecting {
@@ -1325,6 +1328,7 @@ impl Manager {
                     .collect(),
                 peer_answered: false,
                 peer_refused: false,
+                introducing,
             },
         );
         let body = MlsFrame::KeyPackageRequest.encode().to_vec();
@@ -1375,6 +1379,7 @@ impl Manager {
             key_packages,
             peer_answered,
             peer_refused,
+            introducing,
             ..
         }) = self.messages.mls.phases.remove(&conversation)
         else {
@@ -1382,9 +1387,14 @@ impl Manager {
         };
         if peer_refused && !peer_answered {
             // Not added yet while this account's introduction is on its way (invite consent spec
-            // 9.3): the texts wait, and the group setup asks again later or once it is answered.
+            // 9.3): the texts wait for it. One answered while these requests were out may have
+            // reached the peer after them: the setup asks again soon.
             if self.intro_pending(peer) {
                 self.idle_for(conversation, crate::account::intro::INTRO_WAIT_MS);
+                return Ok(());
+            }
+            if introducing {
+                self.idle(conversation);
                 return Ok(());
             }
             // The peer has not added this account: M4's contact hold (spec 3, 4.4a). Nothing is
