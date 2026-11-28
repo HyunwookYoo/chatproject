@@ -404,6 +404,7 @@ fn label(body: &[u8]) -> String {
         MlsFrame::JoinRequest { .. } => "join_request".into(),
         MlsFrame::Commit { commit, .. } => format!("commit:{}", content_kind(&commit)),
         MlsFrame::Welcome { .. } => "welcome".into(),
+        MlsFrame::ContactIntro { .. } => "contact_intro".into(),
     }
 }
 
@@ -2609,6 +2610,8 @@ impl Manager {
             }
             // Answered by `receive_app`.
             MlsFrame::App { .. } => MlsReply::Busy,
+            // Only a direct session proves who introduces itself; any other path changes nothing.
+            MlsFrame::ContactIntro { .. } => MlsReply::Busy,
         })
     }
 
