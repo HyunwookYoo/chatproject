@@ -245,8 +245,7 @@ impl Manager {
 
     /// A lookup of `peer`'s record came back (spec 9.2 step 4). When this introduction asked
     /// for it and the record found no longer lists the inviting installation, the introduction
-    /// ends. When it does, that installation is dialed: the same try as the lookup, so the next
-    /// one still waits `INTRO_RETRY_MS`.
+    /// ends. Otherwise the next try (a dial, now that the record is held) waits as it was.
     pub(super) async fn intro_looked_up(&mut self, peer: PeerId, found: bool, request: Request) {
         if !self.messages.intro.looked_up.remove(&peer) || !found {
             return;
@@ -254,14 +253,8 @@ impl Manager {
         let Some(to) = self.pending_intro(peer).map(|intro| intro.to) else {
             return;
         };
-        match self.held_lists(peer, to) {
-            Some(true) => {
-                self.start_dial(peer, to, request);
-            }
-            Some(false) => {
-                self.end_intro(peer, request).await;
-            }
-            None => {}
+        if self.held_lists(peer, to) == Some(false) {
+            self.end_intro(peer, request).await;
         }
     }
 
