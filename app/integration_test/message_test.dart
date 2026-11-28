@@ -140,6 +140,7 @@ void main() {
       );
 
       final model = MessageModel(client, account: accounts);
+      final probe = TextEditingController();
       // The fixture peer is not a contact, so the room has no composer
       // (invite consent spec 13.1): the input probe types into a field below
       // the rendered room instead.
@@ -151,7 +152,7 @@ void main() {
               Expanded(
                 child: ConversationScreen(model: model, peer: peer),
               ),
-              const Material(child: TextField()),
+              Material(child: TextField(controller: probe)),
             ],
           ),
         ),
@@ -189,11 +190,7 @@ void main() {
       tester.testTextInput.enterText('Public input probe');
       await tester.pump();
       final inputToFrameUs = await rendered.future;
-      expect(
-        tester.widget<TextField>(find.byType(TextField)).controller!.text ==
-            'Public input probe',
-        true,
-      );
+      expect(probe.text == 'Public input probe', true);
       await tester.pumpAndSettle();
       WidgetsBinding.instance.removeTimingsCallback(timings);
       if (phase == 'write') {
@@ -225,6 +222,7 @@ void main() {
       binding.reportData = metrics;
       await tester.pumpWidget(const SizedBox());
       model.dispose();
+      probe.dispose();
       await accounts.close();
       accounts.dispose();
       await subscription.cancel();
