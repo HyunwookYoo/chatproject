@@ -168,6 +168,7 @@ pub fn migration_states() -> Vec<Option<StoredPlaintext>> {
         contacts: vec![contact],
         pairs,
         invites: Default::default(),
+        removed: Default::default(),
     }))
     .encode();
     let states = vec![
@@ -317,6 +318,7 @@ pub fn mls_account(own: (u8, u8), other: (u8, u8)) -> MlsAccount {
         contacts: vec![contact],
         pairs: crate::account::pair::transaction::PairState::default(),
         invites: Default::default(),
+        removed: Default::default(),
     }))
     .encode();
     assert!(AccountState::decode(&state).is_ok(), "invalid mls fixture");

@@ -2,9 +2,9 @@
 //! account state alone, and `add_contact` keeping one entry per account.
 use super::super::mls::Origin;
 use super::*;
-use crate::account::contacts::{Contact, MAX_CONTACTS};
 use crate::account::clock::Clock;
-use crate::account::intro::IssuedInvite;
+use crate::account::contacts::{Contact, MAX_CONTACTS};
+use crate::account::intro::{INTRO_SILENT_LIMIT, IssuedInvite, PendingIntro};
 use crate::mls::wire::{IntroResult, MlsReply};
 
 const NONCE: [u8; 16] = [7; 16];
@@ -134,7 +134,7 @@ async fn unauthorized_device_looks_up_once_per_retry_window() {
     local.records.state = PublicationState::Conflict;
     let inviter = local_fixture(2);
     let mut invited = contact(inviter.keys.peer_id());
-    invited.intro = Some(crate::account::intro::PendingIntro {
+    invited.intro = Some(PendingIntro {
         to: inviter.device.installation_id(),
         nonce: NONCE,
         expires_at: NOW + 86_400,
@@ -162,4 +162,60 @@ async fn unauthorized_device_looks_up_once_per_retry_window() {
     }
     assert_eq!(lookups(&h), 1);
     assert!(h.manager.local().unwrap().contacts[0].intro.is_some());
+}
+
+/// Spec 9.1: adding a contact's newer invite replaces its introduction. What the old one left
+/// does not end the new one: neither an answer to the old nonce still on its way, nor the old
+/// one's sends that got no answer.
+#[tokio::test]
+async fn replaced_intro_ignores_the_old_answer_and_silent_count() {
+    let inviter = local_fixture(2);
+    let peer = inviter.keys.peer_id();
+    let mut local = local_fixture(1);
+    let mut invited = contact(peer);
+    invited.intro = Some(PendingIntro {
+        to: inviter.device.installation_id(),
+        nonce: NONCE,
+        expires_at: NOW + 86_400,
+        name: None,
+    });
+    local.contacts = vec![invited];
+    let mut h = Harness::new(local, None).await;
+    let request = h.manager.ready().unwrap();
+    for _ in 0..INTRO_SILENT_LIMIT - 1 {
+        h.manager
+            .intro_answered(peer, NONCE, Err(ErrorCode::PeerNotConnected), request)
+            .await;
+    }
+    let (text, issued) =
+        crate::account::invite::create(&inviter.keys, &inviter.cert, None, NOW).unwrap();
+    h.manager
+        .accept_invite(&text, "비".into(), None)
+        .await
+        .unwrap();
+    let pending = |h: &Harness| {
+        h.manager.local().unwrap().contacts[0]
+            .intro
+            .as_ref()
+            .map(|i| i.nonce)
+    };
+    assert_eq!(pending(&h), Some(issued.nonce));
+    h.manager
+        .intro_answered(
+            peer,
+            NONCE,
+            Ok(MlsReply::Introduced(IntroResult::Expired)),
+            request,
+        )
+        .await;
+    assert_eq!(pending(&h), Some(issued.nonce));
+    h.manager
+        .intro_answered(
+            peer,
+            issued.nonce,
+            Err(ErrorCode::PeerNotConnected),
+            request,
+        )
+        .await;
+    assert_eq!(pending(&h), Some(issued.nonce));
 }

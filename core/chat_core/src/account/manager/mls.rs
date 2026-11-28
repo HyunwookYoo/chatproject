@@ -260,9 +260,11 @@ pub(super) enum Task {
     },
     /// A dial of a delivery recipient that had no session.
     Dial,
-    /// The pending introduction to `peer`'s inviting installation (`manager/intro.rs`).
+    /// The pending introduction to `peer`'s inviting installation (`manager/intro.rs`), with
+    /// its nonce: the answer is for that introduction only.
     Intro {
         peer: PeerId,
+        nonce: [u8; 16],
     },
 }
 
@@ -1117,7 +1119,10 @@ impl Manager {
         };
         let local = self.local()?;
         if !local.contacts.iter().any(|c| c.peer == peer) {
-            if local.contacts.len() >= crate::account::contacts::MAX_CONTACTS {
+            // Deleted on this device: only adding it by hand brings it back (spec 13.3).
+            if local.removed.contains(peer)
+                || local.contacts.len() >= crate::account::contacts::MAX_CONTACTS
+            {
                 return Ok(Err(MlsReply::ContactRequired));
             }
             let contact = crate::account::contacts::Contact {
@@ -1207,6 +1212,13 @@ impl Manager {
             self.launch(session, body.clone(), task, request);
         }
         Ok(GroupState::WaitingForPeer)
+    }
+
+    /// The conversation stops getting a group: it is not driven again, and answers to the
+    /// requests still out find no setup to continue.
+    pub(super) fn stop_group_setup(&mut self, conversation: ConversationId) {
+        self.messages.mls.wanted.remove(&conversation);
+        self.messages.mls.phases.remove(&conversation);
     }
 
     /// The user retried a text of the conversation: a group setup that is backing off asks
@@ -2243,9 +2255,7 @@ impl Manager {
                     .learning
                     .remove(&(conversation, installation));
             }
-            Task::Intro { peer } => {
-                self.messages.intro.sending.remove(&peer);
-            }
+            Task::Intro { peer, nonce } => self.intro_sent(peer, nonce),
             _ => {}
         }
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
@@ -2334,8 +2344,8 @@ impl Manager {
                 self.delivery_done(conversation, recipient, kind, epoch, outcome, request)
                     .await
             }
-            Task::Intro { peer } => {
-                self.intro_answered(peer, result, request).await;
+            Task::Intro { peer, nonce } => {
+                self.intro_answered(peer, nonce, result, request).await;
                 Ok(())
             }
             Task::Lookup { .. } | Task::Dial => Ok(()),

@@ -1,9 +1,10 @@
-//! Invite-consent state: the inviter's issued invites and the invitee's
-//! pending introduction. Rules are pure; the account actor applies results.
-use super::{InstallationId, wire};
+//! Invite-consent state: the inviter's issued invites, the invitee's pending
+//! introduction, and the accounts this device deleted as contacts. Rules are pure;
+//! the account actor applies results.
+use super::{InstallationId, PeerId, wire};
 use crate::{CoreError, mls::wire::IntroResult};
 use minicbor::{Decoder, Encoder};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 pub(crate) const INVITE_SKEW_S: u64 = 300;
 pub(crate) const MAX_ISSUED_INVITES: usize = 32;
 /// The invitee tries a pending introduction (dial, lookup or send) again after this long.
@@ -12,6 +13,8 @@ pub(crate) const INTRO_RETRY_MS: u64 = 30_000;
 pub(crate) const INTRO_WAIT_MS: u64 = 30_000;
 /// Sends in a row that got no answer end an introduction.
 pub(crate) const INTRO_SILENT_LIMIT: u8 = 3;
+/// Deleted contacts remembered; past this the earliest deleted is forgotten.
+pub(crate) const MAX_REMOVED_PEERS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IssuedInvite {
     pub nonce: [u8; 16],
@@ -119,6 +122,100 @@ impl Zeroize for PendingIntro {
         self.name.zeroize();
     }
 }
+/// An account deleted as a contact, and when (unix seconds).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemovedPeer {
+    pub peer: PeerId,
+    pub removed_at: u64,
+}
+impl Zeroize for RemovedPeer {
+    fn zeroize(&mut self) {
+        self.peer.0.zeroize();
+        self.removed_at.zeroize();
+    }
+}
+/// In the order recorded, no duplicate peer, at most `MAX_REMOVED_PEERS`. Whom this device
+/// deleted is as private as its contacts: cleared on drop.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct RemovedPeers(Vec<RemovedPeer>);
+impl Drop for RemovedPeers {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl RemovedPeers {
+    /// Drops any entry of `peer`, then the earliest when full, then appends `(peer, now)`.
+    pub(crate) fn record(&mut self, peer: PeerId, now: u64) {
+        self.remove(peer);
+        if self.0.len() >= MAX_REMOVED_PEERS {
+            self.0.remove(0);
+        }
+        self.0.push(RemovedPeer {
+            peer,
+            removed_at: now,
+        });
+    }
+    /// Whether `peer` was in the list.
+    pub(crate) fn remove(&mut self, peer: PeerId) -> bool {
+        let before = self.0.len();
+        self.0.retain(|r| r.peer != peer);
+        self.0.len() != before
+    }
+    pub(crate) fn contains(&self, peer: PeerId) -> bool {
+        self.0.iter().any(|r| r.peer == peer)
+    }
+    /// Whether an invite issued at `issued_at` may not add `peer` again: it was made by the time
+    /// `peer` was deleted.
+    pub(crate) fn blocks(&self, peer: PeerId, issued_at: u64) -> bool {
+        self.0
+            .iter()
+            .any(|r| r.peer == peer && issued_at <= r.removed_at)
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[allow(dead_code)] // Read only by tests.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+    /// `[[peer, removed_at], ...]`
+    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(9 + self.0.len() * 44));
+        let mut e = Encoder::new(&mut *bytes);
+        e.array(self.0.len() as u64).unwrap();
+        for r in &self.0 {
+            e.array(2)
+                .unwrap()
+                .bytes(&r.peer.0)
+                .unwrap()
+                .u64(r.removed_at)
+                .unwrap();
+        }
+        bytes
+    }
+    pub(crate) fn decode(input: &[u8]) -> Result<Self, CoreError> {
+        let mut d = Decoder::new(input);
+        let n = d
+            .array()
+            .map_err(|_| wire::invalid())?
+            .ok_or_else(wire::invalid)?;
+        if n == 0 || n > MAX_REMOVED_PEERS as u64 {
+            return Err(wire::invalid());
+        }
+        let mut list = Self(Vec::with_capacity(n as usize));
+        for _ in 0..n {
+            wire::array(&mut d, 2)?;
+            let peer = PeerId(wire::bytes(&mut d)?);
+            let removed_at = wire::uint(&mut d)?;
+            if list.contains(peer) {
+                return Err(wire::invalid());
+            }
+            list.0.push(RemovedPeer { peer, removed_at });
+        }
+        wire::canonical(input, &list.encode())?;
+        Ok(list)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +283,56 @@ mod tests {
         let intro = PendingIntro { to: InstallationId([1; 32]), nonce: [2; 16], expires_at: 1000, name: None };
         assert!(!intro.ended(1299));
         assert!(intro.ended(1300));
+    }
+    fn p(n: u8) -> PeerId {
+        PeerId([n; 32])
+    }
+    #[test]
+    fn removed_record_moves_to_end_and_evicts_oldest_at_64() {
+        let mut r = RemovedPeers::default();
+        for n in 0..64u8 {
+            r.record(p(n), 100 + u64::from(n));
+        }
+        // Recording one again moves it to the end; the count stays.
+        r.record(p(0), 500);
+        assert_eq!(r.len(), 64);
+        // Full: p(1), now first, is evicted.
+        r.record(p(99), 600);
+        assert!(!r.contains(p(1)) && r.contains(p(0)) && r.contains(p(99)));
+        assert!(r.remove(p(99)) && !r.remove(p(99)));
+    }
+    #[test]
+    fn removed_blocks_only_invites_issued_by_removal_time() {
+        let mut r = RemovedPeers::default();
+        r.record(p(1), 1000);
+        assert!(r.blocks(p(1), 999) && r.blocks(p(1), 1000));
+        assert!(!r.blocks(p(1), 1001));
+        assert!(!r.blocks(p(2), 0));
+    }
+    #[test]
+    fn removed_list_codec_rejects_empty_duplicate_and_65() {
+        let entry = |n: u8, at: u64| RemovedPeer {
+            peer: p(n),
+            removed_at: at,
+        };
+        let one = RemovedPeers(vec![entry(1, 100)]).encode();
+        let mut expected = vec![0x81, 0x82, 0x58, 32];
+        expected.extend([1; 32]);
+        expected.extend([0x18, 100]);
+        assert_eq!(*one, expected);
+        // Reverse peer order: decode keeps the order recorded, it does not sort.
+        let list = RemovedPeers((0..64u8).rev().map(|n| entry(n, u64::from(n))).collect());
+        let bytes = list.encode();
+        let decoded = RemovedPeers::decode(&bytes).unwrap();
+        assert!(decoded == list);
+        assert_eq!(decoded.encode(), bytes);
+        let rejects =
+            |v: Vec<RemovedPeer>| RemovedPeers::decode(&RemovedPeers(v).encode()).is_err();
+        assert!(rejects(vec![]));
+        assert!(rejects(vec![entry(1, 10), entry(1, 20)]));
+        assert!(rejects((0..65).map(|n| entry(n, 10)).collect()));
+        let mut trailing = one.clone();
+        trailing.push(0);
+        assert!(RemovedPeers::decode(&trailing).is_err());
     }
 }

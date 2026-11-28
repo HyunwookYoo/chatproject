@@ -147,6 +147,7 @@ enum Command {
     IntroTestIssued(oneshot::Sender<Result<usize, CoreError>>),
     Contacts(oneshot::Sender<Result<Vec<super::ContactView>, CoreError>>),
     ConfirmSafety(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
+    DeleteContact(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Connect(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Prepare(oneshot::Sender<Result<CandidateInfo, CoreError>>),
     Begin(oneshot::Sender<Result<RecoveryDisplay, CoreError>>),
@@ -247,7 +248,8 @@ impl Command {
             | Self::ResolveRemote(_, _, reply)
             | Self::Resolve(_, reply)
             | Self::RepublishAccepted(_, reply)
-            | Self::ConfirmSafety(_, _, reply) => {
+            | Self::ConfirmSafety(_, _, reply)
+            | Self::DeleteContact(_, reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::Snapshot(reply) => {
@@ -466,6 +468,10 @@ impl AccountHandle {
     pub async fn confirm_safety(&self, peer: PeerId, digest: [u8; 32]) -> Result<(), CoreError> {
         self.send(|reply| Command::ConfirmSafety(peer, digest, reply))
             .await
+    }
+    /// Deletes `peer` as a contact on this device (invite consent spec 13); not a contact: done.
+    pub async fn delete_contact(&self, peer: PeerId) -> Result<(), CoreError> {
+        self.send(|reply| Command::DeleteContact(peer, reply)).await
     }
     pub async fn connect_account(&self, peer: PeerId) -> Result<(), CoreError> {
         self.send(|reply| Command::Connect(peer, reply)).await
@@ -1250,6 +1256,7 @@ impl Manager {
                 origin: Some(origin),
             },
             invites: Default::default(),
+            removed: Default::default(),
         };
         self.commit_pair_state(AccountState::Active(Box::new(local)), request).await?;
         // Authority can expire while the SQL worker commits.
@@ -1359,6 +1366,7 @@ impl Manager {
                         Command::IntroTestIssued(reply) => {let result=self.ready().and_then(|_|self.local()).map(|l|l.invites.len());let _=reply.send(result);}
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
+                        Command::DeleteContact(peer,reply) => {let result=self.delete_contact(peer).await;let _=reply.send(result);}
                         Command::Connect(peer,reply) => {let result=self.connect(peer).await;let _=reply.send(result);}
                         Command::Prepare(reply) => { let result = self.prepare().await; let _ = reply.send(result); }
                         Command::Begin(reply) => { let result = self.begin(); let _ = reply.send(result); }
@@ -3574,7 +3582,8 @@ impl Manager {
         result
     }
     /// The one place a contact is added (spec 10): `StorageFull` at the contact limit, else one
-    /// commit keeping peer order, then `release_contact`.
+    /// commit keeping peer order and taking the account off the removed list, then
+    /// `release_contact`.
     async fn add_contact(
         &mut self,
         contact: super::contacts::Contact,
@@ -3588,9 +3597,37 @@ impl Manager {
         if local.contacts.len() >= super::contacts::MAX_CONTACTS {
             return Err(unavailable(ErrorCode::StorageFull));
         }
-        self.commit_local(request, |l| l.contacts.insert(at, contact))
-            .await?;
+        self.commit_local(request, |l| {
+            l.contacts.insert(at, contact);
+            l.removed.remove(peer);
+        })
+        .await?;
         self.release_contact(peer).await;
+        Ok(())
+    }
+    /// The one place a contact is deleted (spec 13.2). Its texts still waiting are cancelled
+    /// first, then one commit drops the contact (its pending introduction with it) and records
+    /// the account as removed. Stopped in between, the contact stays and deleting again ends the
+    /// same. Not a contact: nothing to do.
+    async fn delete_contact(&mut self, peer: PeerId) -> Result<(), CoreError> {
+        let request = self.ready()?;
+        let local = self.local()?;
+        if !local.contacts.iter().any(|c| c.peer == peer) {
+            return Ok(());
+        }
+        let conversation = crate::message::store::conversation_id(local.keys.peer_id(), peer)?;
+        let cancel =
+            crate::message::store::MessageDbOp::CancelPeer(peer, self.services.clock.wall_ms());
+        self.message_db(cancel, request).await?;
+        let now = self.services.clock.unix_seconds();
+        self.commit_local(request, |l| {
+            l.contacts.retain(|c| c.peer != peer);
+            l.removed.record(peer, now);
+        })
+        .await?;
+        self.intro_forget(peer);
+        // Left going, the setup could make a group with an account that is no contact.
+        self.stop_group_setup(conversation);
         Ok(())
     }
     /// Both accounts have each other now (spec 10): the texts `peer` refused may go again, and
@@ -3637,6 +3674,8 @@ impl Manager {
             if local.contacts[i].intro.as_ref() != Some(&intro) {
                 self.commit_local(request, |l| l.contacts[i].intro = Some(intro))
                     .await?;
+                // The old introduction's tries and silent sends are not the new one's.
+                self.intro_forget(preview.peer_id);
             }
             return Ok(self.contact_view(&self.local()?.contacts[i]));
         }

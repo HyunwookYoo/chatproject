@@ -511,10 +511,11 @@ async fn inviter_other_device_learns_contact_through_own_welcome() {
         .await
         .unwrap();
     let first = send(&a1, &b1, 1, "first").await;
-    settle!(
-        [&a1, &b1, &b2],
-        delivery(&a1, first.key).await == DeliveryState::Delivered
-    );
+    settle!([&a1, &b1, &b2], {
+        let state = delivery(&a1, first.key).await;
+        assert_ne!(state, DeliveryState::Blocked);
+        state == DeliveryState::Delivered
+    });
     settle!(
         [&a1, &b1, &b2],
         b2.account

@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 impl Manager {
     /// A `ContactIntro` from `from`, received over a direct session with it (spec 8). The same
-    /// introduction again is `Known` and changes nothing but releasing held texts.
+    /// introduction again is `Known` and changes nothing but releasing held texts. An account
+    /// deleted here is not added back by an invite issued by then (step 4).
     pub(super) async fn receive_intro(
         &mut self,
         from: Origin,
@@ -28,11 +29,15 @@ impl Manager {
         if from.peer == own {
             return MlsReply::Introduced(IntroResult::Unknown);
         }
-        if let Err(result) = local
+        let invite = match local
             .invites
             .check(&nonce, self.services.clock.unix_seconds())
         {
-            return MlsReply::Introduced(result);
+            Ok(invite) => invite,
+            Err(result) => return MlsReply::Introduced(result),
+        };
+        if local.removed.blocks(from.peer, invite.issued_at) {
+            return MlsReply::Introduced(IntroResult::Unknown);
         }
         if local.contacts.iter().any(|c| c.peer == from.peer) {
             // It added my invite, so it has me now.
@@ -179,7 +184,11 @@ impl Manager {
                 .encode()
                 .to_vec();
                 self.messages.intro.sending.insert(peer);
-                self.launch(&session, body, Task::Intro { peer }, request);
+                let task = Task::Intro {
+                    peer,
+                    nonce: intro.nonce,
+                };
+                self.launch(&session, body, task, request);
                 continue;
             }
             self.messages
@@ -197,15 +206,31 @@ impl Manager {
         }
     }
 
-    /// The answer to `peer`'s introduction (spec 9.2). For a contact with no pending
-    /// introduction any more (it ended, or the contact is gone) it changes nothing.
+    /// The introduction with `nonce` to `peer` is no longer on its way. One replaced meanwhile
+    /// (a newer invite added) leaves the newer one's sending state alone.
+    pub(super) fn intro_sent(&mut self, peer: PeerId, nonce: [u8; 16]) {
+        if self
+            .pending_intro(peer)
+            .is_none_or(|intro| intro.nonce == nonce)
+        {
+            self.messages.intro.sending.remove(&peer);
+        }
+    }
+
+    /// The answer to `peer`'s introduction with `nonce` (spec 9.2). It changes nothing when that
+    /// introduction is not pending any more: it ended, the contact is gone, or a newer invite
+    /// replaced it.
     pub(super) async fn intro_answered(
         &mut self,
         peer: PeerId,
+        nonce: [u8; 16],
         result: Result<MlsReply, ErrorCode>,
         request: Request,
     ) {
-        if self.pending_intro(peer).is_none() {
+        if self
+            .pending_intro(peer)
+            .is_none_or(|intro| intro.nonce != nonce)
+        {
             return;
         }
         if result.is_ok() {
@@ -282,6 +307,12 @@ impl Manager {
         }
     }
 
+    /// Drops every sending state of `peer`'s introduction: the contact is gone, or its
+    /// introduction was replaced.
+    pub(super) fn intro_forget(&mut self, peer: PeerId) {
+        self.messages.intro.forget(peer);
+    }
+
     /// Drops `peer`'s pending introduction in one account commit, and its sending state. False
     /// when the commit failed: the introduction and its next try stay as they were.
     async fn clear_intro(&mut self, peer: PeerId, request: Request) -> bool {
@@ -299,7 +330,7 @@ impl Manager {
         {
             return false;
         }
-        self.messages.intro.forget(peer);
+        self.intro_forget(peer);
         true
     }
 

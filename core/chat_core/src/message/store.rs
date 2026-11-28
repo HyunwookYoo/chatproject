@@ -51,6 +51,9 @@ pub(crate) enum MessageDbOp {
     SettleCompleted(MessageKey),
     Defer(MessageKey, bool, u64),
     Cancel(MessageKey, u64),
+    /// Cancels every text this installation sent to the peer still in the outbox, as `Cancel`
+    /// does one (contact deletion, invite consent spec 13.2): peer, wall ms.
+    CancelPeer(PeerId, u64),
     Retry(MessageKey, u64),
     ReleasePeer(PeerId, u64),
     ResetUnlaunched(MessageKey, PrepareToken),
@@ -250,6 +253,18 @@ fn revision(c: &Connection) -> R<u64> {
     )
     .map_err(sql_error)
 }
+/// Cancels one own text not cancelled yet: no attempt starts again, its outbox job goes, and a
+/// mailbox this device may have handed the ciphertext to stops trying it (Ruling 26).
+fn cancel_row(tx: &Transaction<'_>, key: MessageKey, now: u64) -> R<()> {
+    tx.execute("UPDATE message SET cancel_requested=1 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice()]).map_err(sql_error)?;
+    let queued=tx.execute("DELETE FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice()]).map_err(sql_error)?;
+    if queued>0 {
+        super::mailbox_store::record_note(tx,key.conversation,key.sender,key.installation,&crate::mailbox::wire::EntryBody::HandoffWithdraw{msg_id:key.id},now)?;
+    }
+    let revision=bump(tx)?;
+    tx.execute("UPDATE conversation SET change_revision=?2 WHERE id=?1",params![key.conversation.0.as_slice(),integer(revision)?]).map_err(sql_error)?;
+    Ok(())
+}
 pub(super) fn bump(tx: &Transaction<'_>) -> R<u64> {
     let next = revision(tx)?
         .checked_add(1)
@@ -332,7 +347,9 @@ pub(crate) fn execute(
             let prior = key.map(|k| find(c, k)).transpose()?.flatten().map(|m| (m.state, m.cancel_requested, m.block));
             let cid = match &*op {
                 MessageDbOp::Open(local, peer) => Some(conversation_id(*local, *peer)?),
-                MessageDbOp::ReleasePeer(peer, _) => Some(conversation_id(identity.peer, *peer)?),
+                MessageDbOp::ReleasePeer(peer, _) | MessageDbOp::CancelPeer(peer, _) => {
+                    Some(conversation_id(identity.peer, *peer)?)
+                }
                 MessageDbOp::MarkRead(id, ..) => Some(*id),
                 MessageDbOp::SealPending(id, _) | MessageDbOp::BlockPending(id, _) => Some(*id),
                 // Group operations that span conversations (deliveries, holds) pass a zero id.
@@ -386,19 +403,26 @@ pub(crate) fn execute(
             let view=find(&tx,key)?.ok_or_else(missing)?;
             if !view.outgoing || key.sender!=identity.peer || key.installation!=identity.installation {return Err(invalid());}
             if !view.cancel_requested {
-                tx.execute("UPDATE message SET cancel_requested=1 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice()]).map_err(sql_error)?;
-                let queued=tx.execute("DELETE FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice()]).map_err(sql_error)?;
-                // Ruling 26: a mailbox this device may have handed the ciphertext to stops trying it.
-                if queued>0 {
-                    super::mailbox_store::record_note(&tx,key.conversation,key.sender,key.installation,&crate::mailbox::wire::EntryBody::HandoffWithdraw{msg_id:key.id},now)?;
-                }
-                let revision=bump(&tx)?;
-                tx.execute("UPDATE conversation SET change_revision=?2 WHERE id=?1",params![key.conversation.0.as_slice(),integer(revision)?]).map_err(sql_error)?;
+                cancel_row(&tx,key,now)?;
             }
             let view=find(&tx,key)?.unwrap();
             commit(tx,#[cfg(all(feature="test-hooks",debug_assertions))] fault)?;
             Ok(MessageDbReply::Message(view))
         },
+        MessageDbOp::CancelPeer(peer, now) => {
+            let conversation=conversation_id(identity.peer,peer)?;
+            let tx=c.transaction().map_err(sql_error)?;
+            // Delivered or read rows are left as they are, even with an outbox row.
+            let ids=tx.prepare("SELECT o.msg_id FROM outbox o JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE o.conversation=?1 AND o.sender_peer=?2 AND o.sender_install=?3 AND m.cancel_requested=0 AND m.delivered_at_ms IS NULL AND m.read_at_ms IS NULL")
+                .and_then(|mut s|s.query_map(params![conversation.0.as_slice(),identity.peer.0.as_slice(),identity.installation.0.as_slice()],|r|bytes::<16>(r,0))?.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(sql_error)?;
+            if ids.is_empty() {return Ok(MessageDbReply::Done);}
+            for id in ids {
+                cancel_row(&tx,MessageKey{conversation,sender:identity.peer,installation:identity.installation,id:MessageId(id)},now)?;
+            }
+            commit(tx,#[cfg(all(feature="test-hooks",debug_assertions))] fault)?;
+            Ok(MessageDbReply::Done)
+        }
         MessageDbOp::Due(now, excluded, cursors) => due(c, identity, now, excluded, cursors),
         MessageDbOp::RecoverScheduler(now) => {
             let tx = c.transaction().map_err(sql_error)?;

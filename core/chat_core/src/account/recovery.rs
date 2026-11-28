@@ -38,5 +38,6 @@ pub(super) fn local_account(
         contacts: vec![],
         pairs: Default::default(),
         invites: Default::default(),
+        removed: Default::default(),
     })
 }
