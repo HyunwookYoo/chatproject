@@ -19,7 +19,8 @@ fn ended(expires_at: u64, now: u64) -> bool {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct IssuedInvites(Vec<IssuedInvite>);
 impl IssuedInvites {
-    /// Drops ended entries, then the oldest when full, then appends.
+    /// Drops ended entries and any entry with the same nonce, then the oldest when full, then
+    /// appends.
     pub(crate) fn issue(&mut self, invite: IssuedInvite, now: u64) {
         debug_assert!(invite.issued_at < invite.expires_at);
         self.0

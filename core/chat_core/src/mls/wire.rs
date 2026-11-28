@@ -167,7 +167,7 @@ fn intro_name(d: &mut Decoder<'_>) -> R<Option<String>> {
         return Ok(None);
     }
     let name = d.str().map_err(|_| invalid())?;
-    crate::account::invite::validate_name(name)?;
+    crate::account::invite::validate_name(name).map_err(|_| invalid())?;
     Ok(Some(name.to_owned()))
 }
 

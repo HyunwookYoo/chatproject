@@ -156,6 +156,10 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
             } else {
                 let name = d.str().map_err(|_| wire::invalid())?;
                 validate_name(name)?;
+                // An empty name is stored as `None`.
+                if name.is_empty() {
+                    return Err(wire::invalid());
+                }
                 intro.name = Some(name.into());
             }
         }
@@ -218,6 +222,9 @@ mod tests {
         assert!(decoded[1].view(false).introducing && decoded[2].view(false).introducing);
         named.intro = Some(intro(Some(&"x".repeat(64))));
         assert!(decode(&encode(std::slice::from_ref(&named)), own).is_ok());
+        // The only writer stores an empty name as `None`.
+        named.intro = Some(intro(Some("")));
+        assert!(decode(&encode(std::slice::from_ref(&named)), own).is_err());
         named.intro = Some(intro(Some(&"x".repeat(65))));
         assert!(decode(&encode(&[named]), own).is_err());
     }
