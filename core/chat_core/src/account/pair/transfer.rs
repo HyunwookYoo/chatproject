@@ -131,6 +131,7 @@ impl Payload {
                 verified_digest: digest,
                 known_installation: None,
                 new_device: false,
+                intro: None,
             });
         }
         wire::canonical(
@@ -363,6 +364,7 @@ mod tests {
             )),
             known_installation: None,
             new_device: false,
+            intro: None,
         }];
         (
             device,
@@ -443,6 +445,7 @@ mod tests {
                                 .then(|| crate::account::safety_digest(keys.peer_id(), peer)),
                             known_installation: None,
                             new_device: false,
+                            intro: None,
                         }
                     })
                     .collect();

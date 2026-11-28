@@ -121,6 +121,7 @@ pub fn migration_states() -> Vec<Option<StoredPlaintext>> {
         verified_digest: Some(safety_digest(keys.peer_id(), remote_keys.peer_id())),
         known_installation: Some(other.installation_id()),
         new_device: true,
+        intro: None,
     };
     let mut pairs = crate::account::pair::transaction::PairState::default();
     for (index, stage) in [
@@ -166,6 +167,7 @@ pub fn migration_states() -> Vec<Option<StoredPlaintext>> {
         remote: vec![remote],
         contacts: vec![contact],
         pairs,
+        invites: Default::default(),
     }))
     .encode();
     let states = vec![
@@ -302,6 +304,7 @@ pub fn mls_account(own: (u8, u8), other: (u8, u8)) -> MlsAccount {
         verified_digest: None,
         known_installation: Some(remote_device.installation_id()),
         new_device: false,
+        intro: None,
     };
     let state = AccountState::Active(Box::new(LocalAccount {
         keys,
@@ -313,6 +316,7 @@ pub fn mls_account(own: (u8, u8), other: (u8, u8)) -> MlsAccount {
         remote: vec![remote],
         contacts: vec![contact],
         pairs: crate::account::pair::transaction::PairState::default(),
+        invites: Default::default(),
     }))
     .encode();
     assert!(AccountState::decode(&state).is_ok(), "invalid mls fixture");

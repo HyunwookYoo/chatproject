@@ -38,6 +38,7 @@ pub use manager::{
 pub use crate::mailbox::verdict::{QueueMode, Verdict};
 
 pub(crate) mod invite;
+mod intro;
 mod contacts;
 mod safety;
 pub use invite::parse_invite;

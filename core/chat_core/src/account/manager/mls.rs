@@ -1077,6 +1077,7 @@ impl Manager {
                 verified_digest: None,
                 known_installation: None,
                 new_device: false,
+                intro: None,
             });
             contacts.sort_by_key(|c| c.peer);
             self.commit_contacts(contacts, request).await?;

@@ -51,6 +51,8 @@ enum Action {
     AcceptInvite {
         input: String,
         alias: String,
+        #[serde(default)]
+        my_name: Option<String>,
     },
     Safety {
         local: PeerId,
@@ -144,9 +146,13 @@ pub async fn execute(
             Value::Null
         }
         Action::CreateInvite { name } => json!(handle.create_invite(name.take()).await?),
-        Action::AcceptInvite { input, alias } => json!(
+        Action::AcceptInvite {
+            input,
+            alias,
+            my_name,
+        } => json!(
             handle
-                .accept_invite(std::mem::take(input), std::mem::take(alias))
+                .accept_invite(std::mem::take(input), std::mem::take(alias), my_name.take())
                 .await?
         ),
         Action::Contacts {} => json!(handle.contacts().await?),

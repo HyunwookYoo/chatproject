@@ -270,7 +270,7 @@ pub async fn accept_invite(input: String, alias: String) -> Result<ContactView, 
     let mut input = zeroize::Zeroizing::new(input);
     let account = handle()?;
     account
-        .accept_invite(std::mem::take(&mut *input), alias)
+        .accept_invite(std::mem::take(&mut *input), alias, None)
         .await
         .map(Into::into)
         .map_err(Into::into)

@@ -394,7 +394,7 @@ async fn enqueue(a: &Fixture, b: &Fixture) -> chat_core::storage_fixture::Messag
 async fn contacts(a: &Fixture, b: &Fixture) {
     let invite = b.account.create_invite(None).await.unwrap();
     a.account
-        .accept_invite(invite, "remote".into())
+        .accept_invite(invite, "remote".into(), None)
         .await
         .unwrap();
 }

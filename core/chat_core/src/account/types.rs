@@ -94,6 +94,8 @@ pub struct ContactView {
     pub new_device: bool,
     /// True unless an authorized live B3 grant currently proves this peer.
     pub device_unverified: bool,
+    /// A pending introduction to the inviting installation is stored.
+    pub introducing: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetyDisplay {

@@ -140,8 +140,11 @@ enum Command {
     AcceptInvite(
         String,
         String,
+        Option<String>,
         oneshot::Sender<Result<super::ContactView, CoreError>>,
     ),
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    IntroTestIssued(oneshot::Sender<Result<usize, CoreError>>),
     Contacts(oneshot::Sender<Result<Vec<super::ContactView>, CoreError>>),
     ConfirmSafety(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
     Connect(PeerId, oneshot::Sender<Result<(), CoreError>>),
@@ -219,7 +222,11 @@ impl Command {
             Self::CreateInvite(_, reply) => {
                 let _ = reply.send(Err(error));
             }
-            Self::AcceptInvite(_, _, reply) => {
+            Self::AcceptInvite(_, _, _, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            Self::IntroTestIssued(reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::Contacts(reply) => {
@@ -443,9 +450,15 @@ impl AccountHandle {
         &self,
         input: String,
         alias: String,
+        my_name: Option<String>,
     ) -> Result<super::ContactView, CoreError> {
-        self.send(|reply| Command::AcceptInvite(input, alias, reply))
+        self.send(|reply| Command::AcceptInvite(input, alias, my_name, reply))
             .await
+    }
+    /// Issued invites this installation still recognizes.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub async fn intro_test_issued(&self) -> Result<usize, CoreError> {
+        self.send(Command::IntroTestIssued).await
     }
     pub async fn contacts(&self) -> Result<Vec<super::ContactView>, CoreError> {
         self.send(Command::Contacts).await
@@ -1236,6 +1249,7 @@ impl Manager {
                 existing: vec![],
                 origin: Some(origin),
             },
+            invites: Default::default(),
         };
         self.commit_pair_state(AccountState::Active(Box::new(local)), request).await?;
         // Authority can expire while the SQL worker commits.
@@ -1339,8 +1353,10 @@ impl Manager {
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::PairFixtureReceived(flow,reply)=>{let result=self.pair_session(flow).map(|s|s.received.to_vec());let _=reply.send(result);}
 
-                        Command::CreateInvite(name,reply) => {let result=self.create_invite(name);let _=reply.send(result);}
-                        Command::AcceptInvite(input,alias,reply) => {let result=self.accept_invite(&input,alias).await;let _=reply.send(result);}
+                        Command::CreateInvite(name,reply) => {let result=self.create_invite(name).await;let _=reply.send(result);}
+                        Command::AcceptInvite(input,alias,my_name,reply) => {let result=self.accept_invite(&input,alias,my_name).await;let _=reply.send(result);}
+                        #[cfg(all(feature="test-hooks",debug_assertions))]
+                        Command::IntroTestIssued(reply) => {let result=self.ready().and_then(|_|self.local()).map(|l|l.invites.len());let _=reply.send(result);}
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
                         Command::Connect(peer,reply) => {let result=self.connect(peer).await;let _=reply.send(result);}
@@ -3496,15 +3512,16 @@ impl Manager {
 }
 
 impl Manager {
-    fn create_invite(&self, name: Option<String>) -> Result<String, CoreError> {
-        self.ready()?;
+    /// Returns the invite only once its record is committed, so the
+    /// introduction it later carries is recognized across restarts.
+    async fn create_invite(&mut self, name: Option<String>) -> Result<String, CoreError> {
+        let request = self.ready()?;
         let local = self.local()?;
-        super::invite::create(
-            &local.keys,
-            &local.cert,
-            name,
-            self.services.clock.unix_seconds(),
-        )
+        let now = self.services.clock.unix_seconds();
+        let (text, invite) = super::invite::create(&local.keys, &local.cert, name, now)?;
+        self.commit_local(request, |l| l.invites.issue(invite, now))
+            .await?;
+        Ok(text)
     }
     fn contact_view(&self, c: &super::contacts::Contact) -> super::ContactView {
         let verified = self.auth.registry.0.lock().unwrap().iter().any(|s| {
@@ -3529,6 +3546,14 @@ impl Manager {
         contacts: Vec<super::contacts::Contact>,
         request: Request,
     ) -> Result<(), CoreError> {
+        self.commit_local(request, |l| l.contacts = contacts).await
+    }
+    /// One account commit applying `edit` to a copy of the local account.
+    async fn commit_local(
+        &mut self,
+        request: Request,
+        edit: impl FnOnce(&mut super::storage::schema::LocalAccount),
+    ) -> Result<(), CoreError> {
         self.ensure_ready(request)?;
         let revision = self
             .revision
@@ -3538,7 +3563,7 @@ impl Manager {
         let AccountState::Active(local) = &mut state else {
             unreachable!()
         };
-        local.contacts = contacts;
+        edit(local);
         local.revision = revision;
         let result = self.persist(&state, request).await;
         if result.is_ok() {
@@ -3551,16 +3576,33 @@ impl Manager {
         &mut self,
         input: &str,
         alias: String,
+        my_name: Option<String>,
     ) -> Result<super::ContactView, CoreError> {
         let request = self.ready()?;
-        let preview = super::parse_invite(input, self.services.clock.unix_seconds())?;
+        let (preview, nonce) =
+            super::invite::parse_with_nonce(input, self.services.clock.unix_seconds())?;
         super::invite::validate_name(&alias)?;
+        if let Some(name) = &my_name {
+            super::invite::validate_name(name)?;
+        }
+        let intro = super::intro::PendingIntro {
+            to: preview.issuing_cert.installation_id,
+            nonce,
+            expires_at: preview.expires_at,
+            name: my_name.filter(|name| !name.is_empty()),
+        };
         let local = self.local()?;
         if local.keys.peer_id() == preview.peer_id {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
-        if let Some(c) = local.contacts.iter().find(|c| c.peer == preview.peer_id) {
-            return Ok(self.contact_view(c));
+        // An existing contact keeps its alias and safety state; only the
+        // introduction moves to the newer invite.
+        if let Some(i) = local.contacts.iter().position(|c| c.peer == preview.peer_id) {
+            if local.contacts[i].intro.as_ref() != Some(&intro) {
+                self.commit_local(request, |l| l.contacts[i].intro = Some(intro))
+                    .await?;
+            }
+            return Ok(self.contact_view(&self.local()?.contacts[i]));
         }
         if local.contacts.len() >= 1000 {
             return Err(unavailable(ErrorCode::StorageFull));
@@ -3572,6 +3614,7 @@ impl Manager {
             verified_digest: None,
             known_installation: Some(preview.issuing_cert.installation_id),
             new_device: false,
+            intro: Some(intro),
         };
         contacts.push(contact.clone());
         contacts.sort_by_key(|c| c.peer);

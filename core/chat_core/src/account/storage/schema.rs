@@ -127,6 +127,7 @@ pub(crate) struct LocalAccount {
     pub(crate) remote: Vec<crate::account::connection::RemoteRecord>,
     pub(crate) contacts: Vec<crate::account::contacts::Contact>,
     pub(crate) pairs: crate::account::pair::transaction::PairState,
+    pub(crate) invites: crate::account::intro::IssuedInvites,
 }
 impl AccountState {
     /// Copy already-validated actor state for a proposed update. Durable input
@@ -159,6 +160,7 @@ impl AccountState {
                 remote: local.remote.clone(),
                 contacts: local.contacts.clone(),
                 pairs: local.pairs.copy_for_update(),
+                invites: local.invites.clone(),
             })),
         }
     }
@@ -296,7 +298,8 @@ impl AccountState {
         if stored.payload.first() == Some(&0x88) {
             return Self::decode_pending(stored).map_err(|_| corrupt());
         }
-        if stored.payload.first() == Some(&0x8b) {
+        // Active is 11 fields, or 12 with a non-empty issued-invite list.
+        if let Some(&head @ (0x8b | 0x8c)) = stored.payload.first() {
             use crate::account::{
                 AccountKeys, InstallationCert, PublishIntent, derive_device, verify_cert,
             };
@@ -344,6 +347,12 @@ impl AccountState {
             let remote = crate::account::connection::decode_cache(d.bytes().map_err(|_| corrupt())?, keys.peer_id()).map_err(|_| corrupt())?;
             let contacts = crate::account::contacts::decode(d.bytes().map_err(|_| corrupt())?, keys.peer_id()).map_err(|_| corrupt())?;
             let pairs = crate::account::pair::transaction::PairState::decode(d.bytes().map_err(|_| corrupt())?, keys.peer_id(), &device, records.pending.len()).map_err(|_| corrupt())?;
+            let invites = if head == 0x8c {
+                crate::account::intro::IssuedInvites::decode(d.bytes().map_err(|_| corrupt())?)
+                    .map_err(|_| corrupt())?
+            } else {
+                Default::default()
+            };
             let state = Self::Active(Box::new(LocalAccount {
                 keys,
                 device,
@@ -354,6 +363,7 @@ impl AccountState {
                 remote,
                 contacts,
                 pairs,
+                invites,
             }));
             if state.encode().payload != stored.payload
                 || state.device().installation_id().0 != stored.installation
@@ -384,10 +394,16 @@ impl AccountState {
             let remote = crate::account::connection::encode_cache(&local.remote);
             let contacts = crate::account::contacts::encode(&local.contacts);
             let pairs = local.pairs.encode();
-            let capacity = records.len() + remote.len() + contacts.len() + pairs.len() + 512;
+            let invites = (!local.invites.is_empty()).then(|| local.invites.encode());
+            let capacity = records.len()
+                + remote.len()
+                + contacts.len()
+                + pairs.len()
+                + invites.as_ref().map_or(0, Vec::len)
+                + 512;
             let mut payload = Zeroizing::new(Vec::with_capacity(capacity));
             let mut e = minicbor::Encoder::new(&mut *payload);
-            e.array(11)
+            e.array(if invites.is_some() { 12 } else { 11 })
                 .unwrap()
                 .u8(1)
                 .unwrap()
@@ -410,6 +426,9 @@ impl AccountState {
             e.bytes(&remote).unwrap();
             e.bytes(&contacts).unwrap();
             e.bytes(&pairs).unwrap();
+            if let Some(invites) = &invites {
+                e.bytes(invites).unwrap();
+            }
             return StoredPlaintext {
                 installation: local.device.installation_id().0,
                 payload,
@@ -439,7 +458,11 @@ impl AccountState {
 #[cfg(test)]
 mod account_tests {
     use super::*;
-    use crate::account::{PublishIntent, derive_account, encode_recovery, recovery::local_account};
+    use crate::account::{
+        PublishIntent, derive_account, encode_recovery,
+        intro::{IssuedInvite, IssuedInvites},
+        recovery::local_account,
+    };
 
     #[test]
     fn established_codec_stores_signing_seed_not_recovery_entropy() {
@@ -489,6 +512,7 @@ mod account_tests {
             verified_digest: None,
             known_installation: None,
             new_device: false,
+            intro: None,
         });
         let state = AccountState::Active(Box::new(local));
         let mut stored = state.encode();
@@ -499,6 +523,54 @@ mod account_tests {
         assert_eq!(&stored.payload[len - 4..], &[0x83, 1, 0x80, 0xf6]);
         stored.payload[len - 3] = 2;
         assert!(AccountState::decode(&stored).is_err());
+    }
+
+    fn active(invite: bool) -> AccountState {
+        let mut local = local_account(
+            derive_account(&Secret32::from([0; 32])).unwrap(),
+            PublishIntent::LocalCreate,
+            1,
+        )
+        .unwrap();
+        if invite {
+            local.invites.issue(
+                IssuedInvite { nonce: [3; 16], issued_at: 5, expires_at: 86405 },
+                5,
+            );
+        }
+        AccountState::Active(Box::new(local))
+    }
+
+    #[test]
+    fn active_without_invites_is_11_fields_and_with_invites_12() {
+        for (invite, head) in [(false, 0x8b), (true, 0x8c)] {
+            let stored = active(invite).encode();
+            assert_eq!(stored.payload[0], head);
+            let decoded = AccountState::decode(&stored).unwrap();
+            assert!(decoded.encode().payload == stored.payload);
+            let AccountState::Active(local) = decoded else {
+                panic!()
+            };
+            assert_eq!(local.invites.len(), usize::from(invite));
+            assert_eq!(
+                local.invites.check(&[3; 16], 5).map(|i| i.issued_at).ok(),
+                invite.then_some(5)
+            );
+        }
+    }
+
+    #[test]
+    fn active_12_fields_with_empty_invite_list_is_corrupt() {
+        let append = |list: &[u8]| {
+            let mut stored = active(false).encode();
+            stored.payload[0] = 0x8c;
+            minicbor::Encoder::new(&mut *stored.payload).bytes(list).unwrap();
+            AccountState::decode(&stored)
+        };
+        assert!(append(&[0x80]).is_err());
+        let mut list = IssuedInvites::default();
+        list.issue(IssuedInvite { nonce: [3; 16], issued_at: 5, expires_at: 86405 }, 5);
+        assert!(append(&list.encode()).is_ok());
     }
 
     #[test]

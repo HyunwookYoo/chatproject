@@ -7,6 +7,15 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 const NOW: u64 = 1_800_000_000;
 fn invite(name: Option<&str>, issued: u64, expires: u64, relay: Option<&str>) -> String {
+    invite_with_nonce(name, issued, expires, relay, [9; 16])
+}
+fn invite_with_nonce(
+    name: Option<&str>,
+    issued: u64,
+    expires: u64,
+    relay: Option<&str>,
+    nonce: [u8; 16],
+) -> String {
     let keys = derive_account(&Secret32::from([7; 32])).unwrap();
     let device = derive_device(Secret32::from([8; 32])).unwrap();
     let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
@@ -29,7 +38,7 @@ fn invite(name: Option<&str>, issued: u64, expires: u64, relay: Option<&str>) ->
     } else {
         e.null().unwrap();
     }
-    e.bytes(&[9; 16]).unwrap();
+    e.bytes(&nonce).unwrap();
     if let Some(v) = name {
         e.str(v).unwrap();
     } else {
@@ -305,14 +314,14 @@ mod actor {
         let calls = backend.0.load(Ordering::SeqCst);
         assert!(parse_invite("https://bad/", NOW).is_err());
         assert!(
-            a.accept_invite("https://bad/".into(), "alias".into())
+            a.accept_invite("https://bad/".into(), "alias".into(), None)
                 .await
                 .is_err()
         );
         assert!(a.storage_test_fixture().handle.load_account().await.unwrap().unwrap().payload == before);
         assert_eq!(backend.0.load(Ordering::SeqCst), calls);
         let contact = a
-            .accept_invite(input.clone(), "local alias".into())
+            .accept_invite(input.clone(), "local alias".into(), None)
             .await
             .unwrap();
         assert!(!contact.verified);
@@ -323,7 +332,7 @@ mod actor {
         assert!(a.confirm_safety(contact.peer_id, [0; 32]).await.is_err());
         a.confirm_safety(contact.peer_id, digest).await.unwrap();
         let duplicate = a
-            .accept_invite(input.clone(), "replacement".into())
+            .accept_invite(input.clone(), "replacement".into(), None)
             .await
             .unwrap();
         assert_eq!(duplicate.alias, "local alias");
@@ -331,10 +340,10 @@ mod actor {
         assert_eq!(a.snapshot().await.unwrap().contacts, vec![chat_core::account::ContactView { verified: true, ..contact.clone() }]);
         assert_eq!(a.contacts().await.unwrap(), vec![duplicate.clone()]);
         for alias in ["x".repeat(65), "a\nb".into(), "a\u{0085}b".into()] {
-            assert!(a.accept_invite(input.clone(), alias).await.is_err());
+            assert!(a.accept_invite(input.clone(), alias, None).await.is_err());
         }
         assert!(
-            a.accept_invite(invite(None, NOW - 86400, NOW, None), "invalid".into())
+            a.accept_invite(invite(None, NOW - 86400, NOW, None), "invalid".into(), None)
                 .await
                 .is_err()
         );
@@ -348,7 +357,7 @@ mod actor {
         assert_eq!(preview.peer_id, own);
         assert_eq!(preview.expires_at, NOW + 86400);
         assert!(a.create_invite(Some("a".repeat(65))).await.is_err());
-        assert!(a.accept_invite(own_invite, "self".into()).await.is_err());
+        assert!(a.accept_invite(own_invite, "self".into(), None).await.is_err());
         assert_eq!(a.contacts().await.unwrap().len(), 1);
         let expected = a.contacts().await.unwrap();
         slot.network()
@@ -360,6 +369,72 @@ mod actor {
         drop(slot);
         let (_slot, reopened, _) = open(dir.path()).await;
         assert_eq!(reopened.contacts().await.unwrap(), expected);
+    }
+    async fn payload(a: &AccountHandle) -> Vec<u8> {
+        a.storage_test_fixture().handle.load_account().await.unwrap().unwrap().payload.to_vec()
+    }
+    #[tokio::test]
+    async fn issued_invite_and_pending_intro_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (slot, a, _) = open(dir.path()).await;
+        setup(&a).await;
+        assert_eq!(a.intro_test_issued().await.unwrap(), 0);
+        a.create_invite(None).await.unwrap();
+        a.create_invite(Some("나".into())).await.unwrap();
+        assert_eq!(a.intro_test_issued().await.unwrap(), 2);
+        let contact = a
+            .accept_invite(invite(None, NOW, NOW + 86400, None), "remote".into(), Some("나".into()))
+            .await
+            .unwrap();
+        assert!(contact.introducing);
+        assert!(a.contacts().await.unwrap()[0].introducing);
+        slot.network()
+            .unwrap()
+            .execute(chat_core::NetworkOp::Stop)
+            .await
+            .unwrap();
+        drop(a);
+        drop(slot);
+        let (_slot, reopened, _) = open(dir.path()).await;
+        assert_eq!(reopened.intro_test_issued().await.unwrap(), 2);
+        assert!(reopened.contacts().await.unwrap()[0].introducing);
+    }
+    #[tokio::test]
+    async fn accept_existing_contact_refreshes_intro_keeps_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_slot, a, _) = open(dir.path()).await;
+        setup(&a).await;
+        let x = invite_with_nonce(None, NOW, NOW + 86400, None, [1; 16]);
+        let y = invite_with_nonce(None, NOW, NOW + 86400, None, [2; 16]);
+        let first = a.accept_invite(x.clone(), "first".into(), None).await.unwrap();
+        assert!(first.introducing);
+        let own = a.snapshot().await.unwrap().public_peer_id.unwrap();
+        a.confirm_safety(first.peer_id, safety_digest(own, first.peer_id))
+            .await
+            .unwrap();
+        let after_x = payload(&a).await;
+        a.accept_invite(x, "again".into(), None).await.unwrap();
+        assert_eq!(payload(&a).await, after_x);
+        let second = a.accept_invite(y, "second".into(), None).await.unwrap();
+        assert_eq!(second.alias, "first");
+        assert!(second.verified && second.introducing);
+        assert_eq!(a.contacts().await.unwrap(), vec![second]);
+        assert_ne!(payload(&a).await, after_x);
+    }
+    #[tokio::test]
+    async fn my_name_is_checked_like_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_slot, a, _) = open(dir.path()).await;
+        setup(&a).await;
+        let input = invite(None, NOW, NOW + 86400, None);
+        let before = payload(&a).await;
+        for name in ["x".repeat(65), "a\nb".into()] {
+            assert!(a.accept_invite(input.clone(), "alias".into(), Some(name)).await.is_err());
+        }
+        assert_eq!(payload(&a).await, before);
+        assert!(a.contacts().await.unwrap().is_empty());
+        let contact = a.accept_invite(input, "alias".into(), Some(String::new())).await.unwrap();
+        assert!(contact.introducing);
     }
     #[tokio::test]
     async fn contact_capacity_rejects_without_eviction_or_store_change() {
@@ -417,7 +492,7 @@ mod actor {
         assert_eq!(a.snapshot().await.unwrap().contacts.len(), 1000);
         let before = a.storage_test_fixture().handle.load_account().await.unwrap().unwrap().payload;
         assert_eq!(
-            a.accept_invite(invite(None, NOW, NOW + 86400, None), "new".into())
+            a.accept_invite(invite(None, NOW, NOW + 86400, None), "new".into(), None)
                 .await
                 .unwrap_err()
                 .code,

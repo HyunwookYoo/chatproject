@@ -37,5 +37,6 @@ pub(super) fn local_account(
         remote: vec![],
         contacts: vec![],
         pairs: Default::default(),
+        invites: Default::default(),
     })
 }
