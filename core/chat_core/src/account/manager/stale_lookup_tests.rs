@@ -758,3 +758,6 @@ async fn stale_lookup_exact_ready_pending_keeps_acceptance_path() {
 
 #[path = "retained_republish_tests.rs"]
 mod retained_republish_tests;
+
+#[path = "intro_tests.rs"]
+mod intro_tests;

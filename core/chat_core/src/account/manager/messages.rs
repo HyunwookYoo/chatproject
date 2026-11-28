@@ -84,6 +84,8 @@ pub(super) struct Runtime {
     pub(super) push: super::push::Runtime,
     /// Server queue state (`manager/queue/`).
     pub(super) queue: super::queue::Runtime,
+    /// Pending introductions being sent (`manager/intro.rs`).
+    pub(super) intro: super::intro::IntroRuntime,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     writes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -1273,6 +1275,13 @@ impl Manager {
                     self.speaks_mls(recipient);
                 }
                 AttemptOutcome::PeerUpdateRequired => self.mark_outdated(pending.peer, recipient),
+                // Not added yet while this account's introduction is on its way (invite consent
+                // spec 9.3): tried again later instead of held.
+                AttemptOutcome::Blocked(BlockReason::ContactRequired)
+                    if self.intro_pending(pending.peer) =>
+                {
+                    result.outcome = AttemptOutcome::Transient(ErrorCode::ContactRequired);
+                }
                 AttemptOutcome::NoReply => {
                     if self
                         .peer_speaks_mls(pending.peer, recipient, request)
@@ -1892,6 +1901,9 @@ impl Manager {
         Ok(())
     }
     pub(super) async fn poll_messages(&mut self) {
+        // Pending invite introductions (`manager/intro.rs`): before group upkeep, which waits
+        // for them.
+        self.poll_intro().await;
         // MLS group upkeep and its Commit/Welcome deliveries share this tick.
         self.poll_mls().await;
         self.poll_epoch_waits().await;

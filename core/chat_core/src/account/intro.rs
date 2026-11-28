@@ -6,6 +6,12 @@ use minicbor::{Decoder, Encoder};
 use zeroize::Zeroize;
 pub(crate) const INVITE_SKEW_S: u64 = 300;
 pub(crate) const MAX_ISSUED_INVITES: usize = 32;
+/// The invitee tries a pending introduction (dial, lookup or send) again after this long.
+pub(crate) const INTRO_RETRY_MS: u64 = 30_000;
+/// A group setup the peer refused while an introduction to it is pending waits this long.
+pub(crate) const INTRO_WAIT_MS: u64 = 30_000;
+/// Sends in a row that got no answer end an introduction.
+pub(crate) const INTRO_SILENT_LIMIT: u8 = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IssuedInvite {
     pub nonce: [u8; 16],
@@ -101,7 +107,6 @@ pub(crate) struct PendingIntro {
     pub name: Option<String>,
 }
 impl PendingIntro {
-    #[allow(dead_code)] // Read by the invitee's intro sending (Task 4).
     pub(crate) fn ended(&self, now: u64) -> bool {
         ended(self.expires_at, now)
     }

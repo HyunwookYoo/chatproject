@@ -3252,6 +3252,7 @@ impl Manager {
         super::connection::reader(conn, self.auth.send.clone(), self.auth.cancel.child_token());
         // Either side of a session with another own device pulls the other's log (M6).
         self.mailbox_session_ready(&grant);
+        self.intro_session_up(grant.peer, grant.installation);
         Ok(())
     }
     async fn auth_input(&mut self, input: super::connection::Input) {
@@ -3580,16 +3581,15 @@ impl Manager {
         request: Request,
     ) -> Result<(), CoreError> {
         let local = self.local()?;
+        let peer = contact.peer;
+        let Err(at) = local.contacts.binary_search_by_key(&peer, |c| c.peer) else {
+            return Err(unavailable(ErrorCode::AccountExists));
+        };
         if local.contacts.len() >= super::contacts::MAX_CONTACTS {
             return Err(unavailable(ErrorCode::StorageFull));
         }
-        let peer = contact.peer;
-        self.commit_local(request, |l| {
-            let at = l.contacts.partition_point(|c| c.peer < peer);
-            debug_assert!(l.contacts.get(at).is_none_or(|c| c.peer != peer));
-            l.contacts.insert(at, contact);
-        })
-        .await?;
+        self.commit_local(request, |l| l.contacts.insert(at, contact))
+            .await?;
         self.release_contact(peer).await;
         Ok(())
     }
@@ -3598,6 +3598,10 @@ impl Manager {
     /// the next session's `install_grant` does it.
     async fn release_contact(&mut self, peer: PeerId) {
         let _ = self.release_message_peer(peer).await;
+        self.retry_group_with(peer);
+    }
+    /// The conversation with `peer` stops backing off its group setup.
+    fn retry_group_with(&mut self, peer: PeerId) {
         if let Ok(own) = self.local().map(|l| l.keys.peer_id())
             && let Ok(conversation) = crate::message::store::conversation_id(own, peer)
         {

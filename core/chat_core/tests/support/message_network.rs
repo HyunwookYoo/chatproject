@@ -345,17 +345,21 @@ impl Fixture {
     async fn view(&self) -> AccountView {
         self.account.snapshot().await.unwrap()
     }
-    /// Every account this core announced as added through one of its invites, with the alias
-    /// it got, in order.
+    /// Every account this core announced as added through one of its invites, with the
+    /// conversation and the alias it got, in order.
     #[allow(dead_code)] // Shared harness; only the invite-consent tests count these.
-    fn introduced(&self) -> Vec<(PeerId, String)> {
+    fn introduced(&self) -> Vec<(PeerId, chat_core::ConversationId, String)> {
         self.events
             .0
             .lock()
             .unwrap()
             .iter()
             .filter_map(|event| match event {
-                CoreEvent::ContactIntroduced { peer, alias, .. } => Some((*peer, alias.clone())),
+                CoreEvent::ContactIntroduced {
+                    peer,
+                    conversation,
+                    alias,
+                } => Some((*peer, *conversation, alias.clone())),
                 _ => None,
             })
             .collect()

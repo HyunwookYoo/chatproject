@@ -46,11 +46,31 @@ async fn app_ciphertexts(f: &Fixture) -> Vec<Vec<u8>> {
 
 /// A1 and B1, contacts of each other, with an authenticated session.
 async fn setup(b_devices: &[u8]) -> (Fixture, Fixture, Arc<Backend>, ConversationId) {
+    setup_with(b_devices, false).await
+}
+
+/// As `setup`, but neither device sends its invite introduction, so no kind 17 frame passes
+/// between them before the test's own (as with a released M4 app, which has none).
+async fn setup_without_intros(
+    b_devices: &[u8],
+) -> (Fixture, Fixture, Arc<Backend>, ConversationId) {
+    setup_with(b_devices, true).await
+}
+
+async fn setup_with(
+    b_devices: &[u8],
+    hold_intros: bool,
+) -> (Fixture, Fixture, Arc<Backend>, ConversationId) {
     let (ra, rb) = (record(A, &[A1], 0), record(B, b_devices, 0));
     let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
     let a1 = device(A, A1, &ra, &net).await;
     let b1 = device(B, B1, &rb, &net).await;
     link(&a1, &b1).await;
+    if hold_intros {
+        for d in [&a1, &b1] {
+            d.account.intro_test_hold(true).await.unwrap();
+        }
+    }
     befriend(&a1, &b1).await;
     befriend(&b1, &a1).await;
     a1.account.connect_account(b1.peer).await.unwrap();

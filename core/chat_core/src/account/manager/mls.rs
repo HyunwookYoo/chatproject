@@ -229,7 +229,7 @@ enum WelcomeFrom {
 }
 
 #[derive(Clone, Copy)]
-enum Task {
+pub(super) enum Task {
     Query {
         conversation: ConversationId,
         installation: InstallationId,
@@ -258,6 +258,10 @@ enum Task {
     },
     /// A dial of a delivery recipient that had no session.
     Dial,
+    /// The pending introduction to `peer`'s inviting installation (`manager/intro.rs`).
+    Intro {
+        peer: PeerId,
+    },
 }
 
 /// A dial of another device that authenticated, ready to be installed.
@@ -427,6 +431,7 @@ pub(crate) enum MlsTest {
     Exchange(InstallationId, MlsFrame),
     /// An `Exchange` of the introduction an invite (and a name) makes.
     Intro(String, Option<String>),
+    IntroHold(bool),
     HoldDials(bool),
     Dial(PeerId, InstallationId),
     Sessions,
@@ -581,6 +586,11 @@ impl AccountHandle {
             _ => unreachable!(),
         }
     }
+    /// While true this core neither sends its pending introductions nor waits for them: a text
+    /// to a peer that refused is held as before invite consent. The introductions stay stored.
+    pub async fn intro_test_hold(&self, hold: bool) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::IntroHold(hold)).await.map(|_| ())
+    }
     /// Holds the dials this core spawns (`start_dial`) before they connect, or lets them go.
     pub async fn mls_test_hold_dials(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldDials(hold)).await.map(|_| ())
@@ -670,6 +680,10 @@ impl Manager {
                 let frame = MlsFrame::ContactIntro { nonce, name };
                 self.test_exchange(preview.issuing_cert.installation_id, frame)
                     .await?
+            }
+            MlsTest::IntroHold(hold) => {
+                self.messages.intro.held = hold;
+                MlsTestReply::Done
             }
             MlsTest::Held => MlsTestReply::Count(self.messages.mls.held),
             MlsTest::Rejoined => MlsTestReply::Count(self.messages.mls.rejoined),
@@ -781,13 +795,19 @@ impl Manager {
             .filter(|s| self.grant_authorized(&s.grant) && seen.insert(s.grant.installation))
             .collect()
     }
-    fn mls_session_for(&self, installation: InstallationId) -> Option<Session> {
+    pub(super) fn mls_session_for(&self, installation: InstallationId) -> Option<Session> {
         self.mls_sessions()
             .into_iter()
             .find(|s| s.grant.installation == installation)
     }
 
-    fn launch(&mut self, session: &Session, body: Vec<u8>, task: Task, request: Request) {
+    pub(super) fn launch(
+        &mut self,
+        session: &Session,
+        body: Vec<u8>,
+        task: Task,
+        request: Request,
+    ) {
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             self.messages
@@ -1199,7 +1219,11 @@ impl Manager {
     }
 
     fn idle(&mut self, conversation: ConversationId) {
-        let until = self.schedule_now().saturating_add(RETRY_MS);
+        self.idle_for(conversation, RETRY_MS);
+    }
+
+    fn idle_for(&mut self, conversation: ConversationId, pause: u64) {
+        let until = self.schedule_now().saturating_add(pause);
         self.messages
             .mls
             .phases
@@ -1357,6 +1381,12 @@ impl Manager {
             return Ok(());
         };
         if peer_refused && !peer_answered {
+            // Not added yet while this account's introduction is on its way (invite consent spec
+            // 9.3): the texts wait, and the group setup asks again later or once it is answered.
+            if self.intro_pending(peer) {
+                self.idle_for(conversation, crate::account::intro::INTRO_WAIT_MS);
+                return Ok(());
+            }
             // The peer has not added this account: M4's contact hold (spec 3, 4.4a). Nothing is
             // asked again; the texts waiting for the group stay held until the user's retry.
             match self
@@ -1617,7 +1647,7 @@ impl Manager {
 
     /// Starts a lookup of `peer`'s record in a spawned task (the actor never waits on the
     /// network); the answer comes back as `Task::Lookup`.
-    fn start_lookup(&mut self, peer: PeerId, request: Request) {
+    pub(super) fn start_lookup(&mut self, peer: PeerId, request: Request) {
         let Ok(backend) = self.services.backend() else {
             return;
         };
@@ -1948,7 +1978,10 @@ impl Manager {
 
     /// `peer`'s record as this device holds it, if it is fit to authenticate with: current, not
     /// expired and (another account's) without a conflict pending.
-    fn held_record(&self, peer: PeerId) -> Option<crate::account::publication::SignedRecord> {
+    pub(super) fn held_record(
+        &self,
+        peer: PeerId,
+    ) -> Option<crate::account::publication::SignedRecord> {
         let local = self.local().ok()?;
         let record = if peer == local.keys.peer_id() {
             local.records.accepted.clone()?
@@ -2200,6 +2233,9 @@ impl Manager {
                     .learning
                     .remove(&(conversation, installation));
             }
+            Task::Intro { peer } => {
+                self.messages.intro.sending.remove(&peer);
+            }
             _ => {}
         }
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
@@ -2207,7 +2243,9 @@ impl Manager {
         };
         match (task, answer) {
             (Task::Lookup { peer }, Answer::Lookup(lookup)) => {
-                self.looked_up(peer, lookup, request).await
+                let found = matches!(lookup, Ok(Lookup::Found(_)));
+                self.looked_up(peer, lookup, request).await;
+                self.intro_looked_up(peer, found, request).await;
             }
             (_, Answer::Dial(dialed)) => self.dialed(answered, dialed).await,
             (task, Answer::Reply(result)) => {
@@ -2285,6 +2323,10 @@ impl Manager {
                 let outcome = delivery_outcome(&result);
                 self.delivery_done(conversation, recipient, kind, epoch, outcome, request)
                     .await
+            }
+            Task::Intro { peer } => {
+                self.intro_answered(peer, result, request).await;
+                Ok(())
             }
             Task::Lookup { .. } | Task::Dial => Ok(()),
         }
