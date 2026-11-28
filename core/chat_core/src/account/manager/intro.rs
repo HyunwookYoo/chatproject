@@ -146,8 +146,8 @@ impl Manager {
 
     /// One tick of the invitee's side (spec 9.2 steps 1-3). A pending introduction past its
     /// invite's expiry ends unsent. Otherwise it goes over a ready session with the inviting
-    /// installation, or that installation is dialed (its account looked up when it cannot be),
-    /// at most once per `INTRO_RETRY_MS` per contact.
+    /// installation; without one, that installation is dialed when the record held lists it, and
+    /// the account is looked up when not. Each contact gets one such try per `INTRO_RETRY_MS`.
     pub(super) async fn poll_intro(&mut self) {
         if self.intros_off() {
             return;
@@ -186,8 +186,11 @@ impl Manager {
                 .intro
                 .next_at
                 .insert(peer, now.saturating_add(INTRO_RETRY_MS));
-            // No record to dial under, or it does not list the installation: look it up.
-            if !self.start_dial(peer, intro.to, request) {
+            if self.held_lists(peer, intro.to) == Some(true) {
+                // A dial that cannot start now (this device is not authorized) waits for the
+                // next try like one that fails.
+                self.start_dial(peer, intro.to, request);
+            } else {
                 self.messages.intro.looked_up.insert(peer);
                 self.start_lookup(peer, request);
             }
@@ -210,31 +213,40 @@ impl Manager {
             self.messages.intro.silent.remove(&peer);
         }
         let retry_at = self.schedule_now().saturating_add(INTRO_RETRY_MS);
-        match intro_outcome(&result) {
+        let settled = match intro_outcome(&result) {
             IntroOutcome::Accepted => {
-                if self.clear_intro(peer, request).await {
+                let cleared = self.clear_intro(peer, request).await;
+                if cleared {
                     self.release_contact(peer).await;
                 }
+                cleared
             }
             IntroOutcome::Ended => self.end_intro(peer, request).await,
             IntroOutcome::Retry => {
                 self.messages.intro.next_at.insert(peer, retry_at);
+                true
             }
             IntroOutcome::Silent => {
                 let silent = self.messages.intro.silent.entry(peer).or_default();
                 *silent = silent.saturating_add(1);
                 if *silent >= INTRO_SILENT_LIMIT {
-                    self.end_intro(peer, request).await;
+                    self.end_intro(peer, request).await
                 } else {
                     self.messages.intro.next_at.insert(peer, retry_at);
+                    true
                 }
             }
+        };
+        if !settled {
+            // The commit failed: sent again at the next tick, to get the same answer again.
+            self.messages.intro.next_at.remove(&peer);
         }
     }
 
     /// A lookup of `peer`'s record came back (spec 9.2 step 4). When this introduction asked
     /// for it and the record found no longer lists the inviting installation, the introduction
-    /// ends; when it does, the dial goes at the next tick. Nothing found keeps the back-off.
+    /// ends. When it does, that installation is dialed: the same try as the lookup, so the next
+    /// one still waits `INTRO_RETRY_MS`.
     pub(super) async fn intro_looked_up(&mut self, peer: PeerId, found: bool, request: Request) {
         if !self.messages.intro.looked_up.remove(&peer) || !found {
             return;
@@ -242,19 +254,28 @@ impl Manager {
         let Some(to) = self.pending_intro(peer).map(|intro| intro.to) else {
             return;
         };
-        let Some(record) = self.held_record(peer) else {
-            return;
-        };
-        if record
-            .record
-            .devices
-            .iter()
-            .any(|d| d.installation_id == to)
-        {
-            self.messages.intro.next_at.remove(&peer);
-        } else {
-            self.end_intro(peer, request).await;
+        match self.held_lists(peer, to) {
+            Some(true) => {
+                self.start_dial(peer, to, request);
+            }
+            Some(false) => {
+                self.end_intro(peer, request).await;
+            }
+            None => {}
         }
+    }
+
+    /// Whether the record of `peer` this device holds (fit to authenticate with) lists
+    /// `installation`; `None` without one.
+    fn held_lists(&self, peer: PeerId, installation: InstallationId) -> Option<bool> {
+        let record = self.held_record(peer)?;
+        Some(
+            record
+                .record
+                .devices
+                .iter()
+                .any(|d| d.installation_id == installation),
+        )
     }
 
     /// A session with `peer`'s `installation` came up (spec 9.2 step 5): an introduction
@@ -268,8 +289,8 @@ impl Manager {
         }
     }
 
-    /// Drops `peer`'s pending introduction in one account commit, and its sending state. When
-    /// the commit fails the introduction is due at the next tick, to get the same answer again.
+    /// Drops `peer`'s pending introduction in one account commit, and its sending state. False
+    /// when the commit failed: the introduction and its next try stay as they were.
     async fn clear_intro(&mut self, peer: PeerId, request: Request) -> bool {
         let Some(at) = self
             .local()
@@ -283,7 +304,6 @@ impl Manager {
             .await
             .is_err()
         {
-            self.messages.intro.next_at.remove(&peer);
             return false;
         }
         self.messages.intro.forget(peer);
@@ -291,11 +311,13 @@ impl Manager {
     }
 
     /// Ends `peer`'s introduction unanswered: the conversation's group setup asks again, and a
-    /// refusal then holds its texts as before invite consent.
-    async fn end_intro(&mut self, peer: PeerId, request: Request) {
-        if self.clear_intro(peer, request).await {
+    /// refusal then holds its texts as before invite consent. False when the commit failed.
+    async fn end_intro(&mut self, peer: PeerId, request: Request) -> bool {
+        let cleared = self.clear_intro(peer, request).await;
+        if cleared {
             self.retry_group_with(peer);
         }
+        cleared
     }
 }
 

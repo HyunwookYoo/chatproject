@@ -3,6 +3,7 @@
 use super::super::mls::Origin;
 use super::*;
 use crate::account::contacts::{Contact, MAX_CONTACTS};
+use crate::account::clock::Clock;
 use crate::account::intro::IssuedInvite;
 use crate::mls::wire::{IntroResult, MlsReply};
 
@@ -108,4 +109,57 @@ async fn add_contact_refuses_a_second_entry_for_one_account() {
     assert_eq!(error.code, ErrorCode::AccountExists);
     assert_eq!(h.bytes(), before);
     assert_eq!(h.manager.revision, 1);
+}
+
+/// Answers the record lookups and dials the actor started, as its loop would.
+async fn read_inputs(h: &mut Harness) {
+    while let Ok(Some(input)) =
+        tokio::time::timeout(Duration::from_millis(20), h.manager.auth.input.recv()).await
+    {
+        if let crate::account::connection::Input::Mls(event) = input {
+            h.manager.mls_event(event).await;
+        }
+    }
+}
+
+/// Spec 9.2 step 3: with no session to the inviting device, an introduction gets one try per
+/// `INTRO_RETRY_MS`. Here this device is not authorized (its own record is in conflict), so no
+/// dial can start. The lookup finds the inviter's record listing that device; it is not made
+/// again on the next ticks, nor once the window ends while that record is held.
+#[tokio::test]
+async fn unauthorized_device_looks_up_once_per_retry_window() {
+    let mut local = local_fixture(1);
+    let accepted = local.records.accepted.clone().unwrap();
+    local.records.conflict = Some(signed(&local.keys, &accepted.record, OLD_SEQ));
+    local.records.state = PublicationState::Conflict;
+    let inviter = local_fixture(2);
+    let mut invited = contact(inviter.keys.peer_id());
+    invited.intro = Some(crate::account::intro::PendingIntro {
+        to: inviter.device.installation_id(),
+        nonce: NONCE,
+        expires_at: NOW + 86_400,
+        name: None,
+    });
+    local.contacts = vec![invited];
+    let packet = inviter.records.accepted.as_ref().unwrap().packet.clone();
+    let mut h = Harness::new(local, Some(packet)).await;
+    assert!(!h.manager.local_authorized());
+    let lookups = |h: &Harness| h.backend.lookups.load(Ordering::SeqCst);
+    // Ticks every 100 ms for 29 s, each lookup answered as it comes.
+    for _ in 0..29 {
+        for _ in 0..10 {
+            h.manager.poll_intro().await;
+            read_inputs(&mut h).await;
+        }
+        h.clock.set_unix_seconds(h.clock.unix_seconds() + 1);
+    }
+    assert_eq!(lookups(&h), 1);
+    // Two more windows: the record held lists the device, so each try is a dial (refused).
+    for _ in 0..61 {
+        h.manager.poll_intro().await;
+        read_inputs(&mut h).await;
+        h.clock.set_unix_seconds(h.clock.unix_seconds() + 1);
+    }
+    assert_eq!(lookups(&h), 1);
+    assert!(h.manager.local().unwrap().contacts[0].intro.is_some());
 }
