@@ -285,6 +285,36 @@ async fn intro_alone_adds_contact_before_any_text() {
     settle!([&a1, &b1], !introducing(&a1, b1.peer).await);
 }
 
+/// An invite of B whose issuing device is C's device C1 (B's record lists C1's keys). A1 has a
+/// session with C1, but under C's account: A's introduction to B does not go over it, so C, which
+/// never invited A, is not asked to add it.
+#[tokio::test]
+async fn intro_goes_only_to_the_inviting_account() {
+    let (ra, rb, rc) = (
+        record(A, &[A1], 0),
+        record(B, &[B1, C1], 0),
+        record(C, &[C1], 0),
+    );
+    let net = backend(&[(A, ra.clone()), (B, rb.clone()), (C, rc.clone())]);
+    let invite = {
+        let forged = device(B, C1, &rb, &net).await;
+        forged.account.create_invite(None).await.unwrap()
+    };
+    let a1 = device(A, A1, &ra, &net).await;
+    let c1 = device(C, C1, &rc, &net).await;
+    link(&a1, &c1).await;
+    a1.account.connect_account(c1.peer).await.unwrap();
+    a1.account
+        .accept_invite(invite, "비".into(), None)
+        .await
+        .unwrap();
+    idle(&[&a1, &c1], 5).await;
+    assert_eq!(intros_sent(&a1).await, 0);
+    assert!(introducing(&a1, peer_of(B)).await);
+    assert!(c1.account.contacts().await.unwrap().is_empty());
+    assert!(c1.introduced().is_empty());
+}
+
 /// Spec 9.3: the inviting device B1 cannot be reached and B's other device B2 does not have A.
 /// The text waits (B2's `ContactRequired` means "not yet") and the introduction stays; once B1
 /// can be reached the introduction goes and the text is delivered.

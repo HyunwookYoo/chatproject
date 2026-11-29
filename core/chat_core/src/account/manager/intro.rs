@@ -176,7 +176,13 @@ impl Manager {
             {
                 continue;
             }
-            if let Some(session) = self.mls_session_for(intro.to) {
+            // The session must be with the inviting account too: an invite may name another
+            // account's device, which then would be asked to add this account.
+            if let Some(session) = self
+                .mls_sessions()
+                .into_iter()
+                .find(|s| s.grant.peer == peer && s.grant.installation == intro.to)
+            {
                 let body = MlsFrame::ContactIntro {
                     nonce: intro.nonce,
                     name: intro.name,
