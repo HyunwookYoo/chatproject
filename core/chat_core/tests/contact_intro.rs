@@ -361,6 +361,45 @@ async fn intro_lookup_does_not_dial_beside_a_live_session() {
     assert_eq!(dials(&a1, B1), 0);
 }
 
+/// Spec 9.2 step 3: B1 dials A1 just after A's introduction's lookup came back, as an app does
+/// when it connects right after adding the invite. A1 does not dial B1 across it (two dials that
+/// cross replace each other's sessions): its dial waits `INTRO_DIAL_GRACE_MS`, and by then the
+/// introduction goes over B1's session.
+#[tokio::test]
+async fn intro_lookup_leaves_room_for_the_other_side_to_dial() {
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    link(&a1, &b1).await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    net.lookup_holds
+        .lock()
+        .unwrap()
+        .insert(b1.peer, hold.clone());
+    let invite = b1.account.create_invite(None).await.unwrap();
+    a1.account
+        .accept_invite(invite, "비".into(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !net.lookup_starts.lock().unwrap().contains(&b1.peer) {
+            a1.clock.advance_monotonic_ms(100);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    net.lookup_holds.lock().unwrap().remove(&b1.peer);
+    hold.notify_one();
+    // A1 has taken the lookup's answer (its clock stays, so no tick passes the grace).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    b1.account.connect_account(a1.peer).await.unwrap();
+    settle!([&a1, &b1], !introducing(&a1, b1.peer).await);
+    assert_eq!(added(&b1), vec![(a1.peer, String::new())]);
+    assert_eq!(dials(&a1, B1), 0);
+}
+
 /// Spec 9.2 step 3: another dial to B1 is on its way when A's introduction's lookup comes back.
 /// A1 starts no second dial beside it, which would replace the session the first one makes.
 #[tokio::test]
@@ -394,7 +433,8 @@ async fn intro_lookup_does_not_dial_beside_a_dial_on_its_way() {
     let ib1 = installation(&b1).await;
     assert!(a1.account.mls_test_dial(b1.peer, ib1).await.unwrap());
     hold.notify_one();
-    idle(&[&a1, &b1], 2).await;
+    // Past the dial's grace after the lookup, with the other dial still held.
+    idle(&[&a1, &b1], 5).await;
     a1.account.mls_test_hold_dials(false).await.unwrap();
     settle!([&a1, &b1], !introducing(&a1, b1.peer).await);
     assert_eq!(added(&b1), vec![(a1.peer, String::new())]);
@@ -447,7 +487,8 @@ async fn intro_lookup_does_not_dial_beside_a_text_dial() {
         .unwrap();
     ticking.abort();
     hold.notify_one();
-    idle(&[&a1, &b1], 2).await;
+    // Past the dial's grace after the lookup, with the text's dial still paused.
+    idle(&[&a1, &b1], 5).await;
     pause.release();
     settle!(
         [&a1, &b1],

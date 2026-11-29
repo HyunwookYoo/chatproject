@@ -9,6 +9,11 @@ pub(crate) const INVITE_SKEW_S: u64 = 300;
 pub(crate) const MAX_ISSUED_INVITES: usize = 32;
 /// The invitee tries a pending introduction (dial, lookup or send) again after this long.
 pub(crate) const INTRO_RETRY_MS: u64 = 30_000;
+/// When an introduction's own lookup finds the inviting device, its dial waits this long
+/// instead of the rest of the retry window. A session made meanwhile (the other side dialing
+/// at the same moment) carries the introduction instead: two dials that cross replace each
+/// other's sessions.
+pub(crate) const INTRO_DIAL_GRACE_MS: u64 = 3_000;
 /// A group setup the peer refused while an introduction to it is pending waits this long.
 pub(crate) const INTRO_WAIT_MS: u64 = 30_000;
 /// Sends in a row that got no answer end an introduction.

@@ -6,7 +6,9 @@
 use super::mls::{Origin, Task};
 use super::*;
 use crate::account::contacts::{Contact, MAX_CONTACTS};
-use crate::account::intro::{INTRO_RETRY_MS, INTRO_SILENT_LIMIT, PendingIntro};
+use crate::account::intro::{
+    INTRO_DIAL_GRACE_MS, INTRO_RETRY_MS, INTRO_SILENT_LIMIT, PendingIntro,
+};
 use crate::message::store::conversation_id;
 use crate::mls::wire::{IntroResult, MlsFrame, MlsReply};
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,7 +154,8 @@ impl Manager {
     /// One tick of the invitee's side (spec 9.2 steps 1-3). A pending introduction past its
     /// invite's expiry ends unsent. Otherwise it goes over a ready session with the inviting
     /// installation; without one, that installation is dialed when the record held lists it, and
-    /// the account is looked up when not. Each contact gets one such try per `INTRO_RETRY_MS`.
+    /// the account is looked up when not. Each contact gets one such try per `INTRO_RETRY_MS`,
+    /// apart from the dial a lookup that found the device brings forward (`intro_looked_up`).
     pub(super) async fn poll_intro(&mut self) {
         if self.intros_off() {
             return;
@@ -203,8 +206,14 @@ impl Manager {
                 .insert(peer, now.saturating_add(INTRO_RETRY_MS));
             if self.held_lists(peer, intro.to) == Some(true) {
                 // A dial that cannot start now (this device is not authorized) waits for the
-                // next try like one that fails.
-                self.start_dial(peer, intro.to, request);
+                // next try like one that fails. Nor does one go beside another dial to that
+                // device still on its way (spawned, or a text's proof): the later of two
+                // dials replaces the session the first one makes.
+                if !self.messages.mls.dialing.contains(&intro.to)
+                    && !self.proof_dialing(peer, intro.to)
+                {
+                    self.start_dial(peer, intro.to, request);
+                }
             } else {
                 self.messages.intro.looked_up.insert(peer);
                 self.start_lookup(peer, request);
@@ -277,9 +286,8 @@ impl Manager {
 
     /// A lookup of `peer`'s record came back (spec 9.2 steps 3, 4). When this introduction
     /// asked for it and the record found no longer lists the inviting installation, the
-    /// introduction ends. When it lists it, that installation is dialed now, within this try,
-    /// unless a session with it is up or a dial to it is on its way: a second dial would
-    /// replace the session the first one makes. Later tries wait `INTRO_RETRY_MS` as before.
+    /// introduction ends. When it lists it, the next try (a session made meanwhile, or the
+    /// dial) comes `INTRO_DIAL_GRACE_MS` from now instead of at the end of the retry window.
     pub(super) async fn intro_looked_up(&mut self, peer: PeerId, found: bool, request: Request) {
         if !self.messages.intro.looked_up.remove(&peer) || !found {
             return;
@@ -291,14 +299,12 @@ impl Manager {
             Some(false) => {
                 self.end_intro(peer, request).await;
             }
-            Some(true)
-                if !self.ready_session(peer, to)
-                    && !self.messages.mls.dialing.contains(&to)
-                    && !self.proof_dialing(peer, to) =>
-            {
-                self.start_dial(peer, to, request);
+            Some(true) => {
+                let soon = self.schedule_now().saturating_add(INTRO_DIAL_GRACE_MS);
+                let next = self.messages.intro.next_at.entry(peer).or_insert(soon);
+                *next = (*next).min(soon);
             }
-            _ => {}
+            None => {}
         }
     }
 
