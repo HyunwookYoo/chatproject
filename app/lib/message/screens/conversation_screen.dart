@@ -377,7 +377,8 @@ class _ConversationScreenState extends State<ConversationScreen>
                                       padding: const EdgeInsets.all(16),
                                       child: Column(
                                         children: [
-                                          if (model.messages.isEmpty)
+                                          if (model.messages.isEmpty &&
+                                              (model.busy || contact))
                                             Text(
                                               model.busy
                                                   ? '대화를 불러오는 중'

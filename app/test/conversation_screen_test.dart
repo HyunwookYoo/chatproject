@@ -617,6 +617,24 @@ void main() {
   );
 
   testWidgets(
+    'an empty conversation invites a first message only while the peer is a '
+    'contact',
+    (t) async {
+      await f.open();
+      await show(t);
+      expect(find.text('첫 메시지를 보내 보세요.'), findsOneWidget);
+      f.deleteContacts();
+      f.client.changed(2);
+      await t.pumpAndSettle();
+      expect(find.text('첫 메시지를 보내 보세요.'), findsNothing);
+      expect(
+        find.text('연락처에서 삭제한 상대예요. 다시 연락처에 추가하면 메시지를 보낼 수 있어요.'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
     'a delete cancels queued rows through one conversation-wide change',
     (t) async {
       await f.open();
