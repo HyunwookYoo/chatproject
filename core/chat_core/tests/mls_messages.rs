@@ -227,7 +227,7 @@ async fn recipient_that_never_gets_the_missing_commit_fails_the_message() {
 
 #[tokio::test]
 async fn m4_peer_keeps_message_waiting_not_failed() {
-    let (a1, b1, _net, _conv) = setup(&[B1]).await;
+    let (a1, b1, _net, _conv) = setup_without_intros(&[B1]).await;
     b1.account.message_test_m4_peer(true).await.unwrap();
     let sent = send(&a1, &b1, 1, SENTINEL).await;
     settle!([&a1, &b1], outbox(&a1, sent.key).await.waiting_peer_update);
@@ -253,7 +253,7 @@ async fn m4_peer_keeps_message_waiting_not_failed() {
 
 #[tokio::test]
 async fn m4_peer_text_is_accepted_during_transition() {
-    let (a1, b1, _net, conv) = setup(&[B1]).await;
+    let (a1, b1, _net, conv) = setup_without_intros(&[B1]).await;
     b1.account.message_test_m4_peer(true).await.unwrap();
     b1.account.connect_account(a1.peer).await.unwrap();
     let sent = send(&b1, &a1, 1, "from an M4 app").await;
@@ -271,7 +271,7 @@ async fn m4_peer_text_is_accepted_during_transition() {
 
 #[tokio::test]
 async fn pre_update_m4_receipts_still_apply() {
-    let (a1, b1, _net, conv) = setup(&[B1]).await;
+    let (a1, b1, _net, conv) = setup_without_intros(&[B1]).await;
     // Before the update both apps are M4 and exchange plaintext texts.
     a1.account.message_test_m4_peer(true).await.unwrap();
     b1.account.message_test_m4_peer(true).await.unwrap();
@@ -535,7 +535,7 @@ async fn text_m4_would_refuse_fails_for_good_and_moves_the_ratchet() {
 
 #[tokio::test]
 async fn closing_m4_peer_marks_waiting_without_churn() {
-    let (a1, b1, _net, _conv) = setup(&[B1]).await;
+    let (a1, b1, _net, _conv) = setup_without_intros(&[B1]).await;
     // A released M4 app closes the connection on any kind 17 frame.
     b1.account.message_test_m4_peer_closing(true).await.unwrap();
     let sent = send(&a1, &b1, 1, SENTINEL).await;
@@ -650,7 +650,7 @@ async fn downgrade_guard_survives_rejoin() {
 
 #[tokio::test]
 async fn closing_m4_peer_record_change_requeries_at_most_once() {
-    let (a1, b1, net, _conv) = setup(&[B1]).await;
+    let (a1, b1, net, _conv) = setup_without_intros(&[B1]).await;
     b1.account.message_test_m4_peer_closing(true).await.unwrap();
     let sent = send(&a1, &b1, 1, SENTINEL).await;
     settle!(
@@ -936,7 +936,9 @@ async fn shows(f: &Fixture, key: MessageKey, expected: DeliveryState) -> Message
 /// held `ContactRequired`): a text to an account that has not added this one ends `Blocked`,
 /// not waiting for a group forever, and after it adds this one the user's retry delivers it.
 /// No clock moves, as in the e2e m4 scenario. With `a2` A's second device is asked too and
-/// hands a KeyPackage; an own device's answer does not lift the hold.
+/// hands a KeyPackage; an own device's answer does not lift the hold. Neither device sends its
+/// invite introduction (that path is `contact_intro.rs`): the hold is the one before invite
+/// consent.
 async fn held_until_retry(a2: bool) {
     let own: &[u8] = if a2 { &[A1, A2] } else { &[A1] };
     let (ra, rb) = (record(A, own, 0), record(B, &[B1], 0));
@@ -952,6 +954,9 @@ async fn held_until_retry(a2: bool) {
     } else {
         None
     };
+    for d in [&a1, &b1] {
+        d.account.intro_test_hold(true).await.unwrap();
+    }
     // A has B as a contact; B does not have A.
     befriend(&a1, &b1).await;
     a1.account.connect_account(b1.peer).await.unwrap();
@@ -996,6 +1001,10 @@ async fn retry_restarts_a_group_setup_that_backs_off() {
     let a1 = device(A, A1, &ra, &net).await;
     let b1 = device(B, B1, &rb, &net).await;
     link(&a1, &b1).await;
+    // The hold before invite consent: neither device sends its introduction.
+    for d in [&a1, &b1] {
+        d.account.intro_test_hold(true).await.unwrap();
+    }
     befriend(&a1, &b1).await;
     a1.account.connect_account(b1.peer).await.unwrap();
     let service = a1.account.messages();

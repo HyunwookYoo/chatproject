@@ -13,7 +13,9 @@ class ContactPreviewScreen extends StatefulWidget {
   });
   final InvitePreview preview;
   final bool busy;
-  final Future<void> Function(String) onAdd;
+
+  /// The alias, and the name the inviter sees (null when left empty).
+  final Future<void> Function(String alias, String? myName) onAdd;
   @override
   State<ContactPreviewScreen> createState() => _ContactPreviewScreenState();
 }
@@ -22,11 +24,26 @@ class _ContactPreviewScreenState extends State<ContactPreviewScreen> {
   late final _name = TextEditingController(
     text: widget.preview.displayName ?? '',
   );
+  final _myName = TextEditingController();
   String? _error;
+  String? _myNameError;
   @override
   void dispose() {
     _name.dispose();
+    _myName.dispose();
     super.dispose();
+  }
+
+  void _add() {
+    String? tooLong(String value) =>
+        utf8.encode(value).length > 64 ? '이름은 UTF-8 64바이트까지 입력할 수 있어요.' : null;
+    final error = tooLong(_name.text), myNameError = tooLong(_myName.text);
+    setState(() {
+      _error = error;
+      _myNameError = myNameError;
+    });
+    if (error != null || myNameError != null) return;
+    widget.onAdd(_name.text, _myName.text.isEmpty ? null : _myName.text);
   }
 
   @override
@@ -43,17 +60,17 @@ class _ContactPreviewScreenState extends State<ContactPreviewScreen> {
         textDirection: TextDirection.ltr,
         decoration: InputDecoration(labelText: '내가 부를 이름', errorText: _error),
       ),
+      TextField(
+        controller: _myName,
+        textDirection: TextDirection.ltr,
+        decoration: InputDecoration(
+          labelText: '상대에게 보일 내 이름',
+          helperText: '비워 두면 이름 없이 추가돼요.',
+          errorText: _myNameError,
+        ),
+      ),
       FilledButton(
-        onPressed: widget.busy
-            ? null
-            : () {
-                if (utf8.encode(_name.text).length > 64) {
-                  setState(() => _error = '이름은 UTF-8 64바이트까지 입력할 수 있어요.');
-                  return;
-                }
-                setState(() => _error = null);
-                widget.onAdd(_name.text);
-              },
+        onPressed: widget.busy ? null : _add,
         child: const Text('연락처 추가'),
       ),
     ],

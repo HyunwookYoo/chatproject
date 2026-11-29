@@ -38,10 +38,10 @@ void main() {
     );
     expect(
       safeDetail(
-        TimeoutException('Message scenario deadline: contact_blocked'),
+        TimeoutException('Message scenario deadline: contact_delivered'),
         allowed,
       ),
-      'Message scenario deadline: contact_blocked',
+      'Message scenario deadline: contact_delivered',
     );
     expect(
       safeDetail(const RpcError('ContactRequired', '[redacted]'), allowed),

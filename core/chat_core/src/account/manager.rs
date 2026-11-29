@@ -140,10 +140,16 @@ enum Command {
     AcceptInvite(
         String,
         String,
+        Option<String>,
         oneshot::Sender<Result<super::ContactView, CoreError>>,
     ),
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    IntroTestIssued(oneshot::Sender<Result<usize, CoreError>>),
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    ContactTestAdd(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Contacts(oneshot::Sender<Result<Vec<super::ContactView>, CoreError>>),
     ConfirmSafety(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
+    DeleteContact(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Connect(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Prepare(oneshot::Sender<Result<CandidateInfo, CoreError>>),
     Begin(oneshot::Sender<Result<RecoveryDisplay, CoreError>>),
@@ -219,7 +225,15 @@ impl Command {
             Self::CreateInvite(_, reply) => {
                 let _ = reply.send(Err(error));
             }
-            Self::AcceptInvite(_, _, reply) => {
+            Self::AcceptInvite(_, _, _, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            Self::IntroTestIssued(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            Self::ContactTestAdd(_, reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::Contacts(reply) => {
@@ -240,7 +254,8 @@ impl Command {
             | Self::ResolveRemote(_, _, reply)
             | Self::Resolve(_, reply)
             | Self::RepublishAccepted(_, reply)
-            | Self::ConfirmSafety(_, _, reply) => {
+            | Self::ConfirmSafety(_, _, reply)
+            | Self::DeleteContact(_, reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::Snapshot(reply) => {
@@ -443,9 +458,21 @@ impl AccountHandle {
         &self,
         input: String,
         alias: String,
+        my_name: Option<String>,
     ) -> Result<super::ContactView, CoreError> {
-        self.send(|reply| Command::AcceptInvite(input, alias, reply))
+        self.send(|reply| Command::AcceptInvite(input, alias, my_name, reply))
             .await
+    }
+    /// Issued invites this installation still recognizes.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub async fn intro_test_issued(&self) -> Result<usize, CoreError> {
+        self.send(Command::IntroTestIssued).await
+    }
+    /// Adds `peer` as a contact with no alias, device or introduction, for app tests that have no
+    /// second account to take an invite from.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub async fn contact_test_add(&self, peer: PeerId) -> Result<(), CoreError> {
+        self.send(|reply| Command::ContactTestAdd(peer, reply)).await
     }
     pub async fn contacts(&self) -> Result<Vec<super::ContactView>, CoreError> {
         self.send(Command::Contacts).await
@@ -453,6 +480,10 @@ impl AccountHandle {
     pub async fn confirm_safety(&self, peer: PeerId, digest: [u8; 32]) -> Result<(), CoreError> {
         self.send(|reply| Command::ConfirmSafety(peer, digest, reply))
             .await
+    }
+    /// Deletes `peer` as a contact on this device (invite consent spec 13); not a contact: done.
+    pub async fn delete_contact(&self, peer: PeerId) -> Result<(), CoreError> {
+        self.send(|reply| Command::DeleteContact(peer, reply)).await
     }
     pub async fn connect_account(&self, peer: PeerId) -> Result<(), CoreError> {
         self.send(|reply| Command::Connect(peer, reply)).await
@@ -1236,6 +1267,8 @@ impl Manager {
                 existing: vec![],
                 origin: Some(origin),
             },
+            invites: Default::default(),
+            removed: Default::default(),
         };
         self.commit_pair_state(AccountState::Active(Box::new(local)), request).await?;
         // Authority can expire while the SQL worker commits.
@@ -1339,10 +1372,15 @@ impl Manager {
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::PairFixtureReceived(flow,reply)=>{let result=self.pair_session(flow).map(|s|s.received.to_vec());let _=reply.send(result);}
 
-                        Command::CreateInvite(name,reply) => {let result=self.create_invite(name);let _=reply.send(result);}
-                        Command::AcceptInvite(input,alias,reply) => {let result=self.accept_invite(&input,alias).await;let _=reply.send(result);}
+                        Command::CreateInvite(name,reply) => {let result=self.create_invite(name).await;let _=reply.send(result);}
+                        Command::AcceptInvite(input,alias,my_name,reply) => {let result=self.accept_invite(&input,alias,my_name).await;let _=reply.send(result);}
+                        #[cfg(all(feature="test-hooks",debug_assertions))]
+                        Command::IntroTestIssued(reply) => {let result=self.ready().and_then(|_|self.local()).map(|l|l.invites.len());let _=reply.send(result);}
+                        #[cfg(all(feature="test-hooks",debug_assertions))]
+                        Command::ContactTestAdd(peer,reply) => {let result=self.contact_test_add(peer).await;let _=reply.send(result);}
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
+                        Command::DeleteContact(peer,reply) => {let result=self.delete_contact(peer).await;let _=reply.send(result);}
                         Command::Connect(peer,reply) => {let result=self.connect(peer).await;let _=reply.send(result);}
                         Command::Prepare(reply) => { let result = self.prepare().await; let _ = reply.send(result); }
                         Command::Begin(reply) => { let result = self.begin(); let _ = reply.send(result); }
@@ -3236,6 +3274,7 @@ impl Manager {
         super::connection::reader(conn, self.auth.send.clone(), self.auth.cancel.child_token());
         // Either side of a session with another own device pulls the other's log (M6).
         self.mailbox_session_ready(&grant);
+        self.intro_session_up(grant.peer, grant.installation);
         Ok(())
     }
     async fn auth_input(&mut self, input: super::connection::Input) {
@@ -3496,15 +3535,16 @@ impl Manager {
 }
 
 impl Manager {
-    fn create_invite(&self, name: Option<String>) -> Result<String, CoreError> {
-        self.ready()?;
+    /// Returns the invite only once its record is committed, so the
+    /// introduction it later carries is recognized across restarts.
+    async fn create_invite(&mut self, name: Option<String>) -> Result<String, CoreError> {
+        let request = self.ready()?;
         let local = self.local()?;
-        super::invite::create(
-            &local.keys,
-            &local.cert,
-            name,
-            self.services.clock.unix_seconds(),
-        )
+        let now = self.services.clock.unix_seconds();
+        let (text, invite) = super::invite::create(&local.keys, &local.cert, name, now)?;
+        self.commit_local(request, |l| l.invites.issue(invite, now))
+            .await?;
+        Ok(text)
     }
     fn contact_view(&self, c: &super::contacts::Contact) -> super::ContactView {
         let verified = self.auth.registry.0.lock().unwrap().iter().any(|s| {
@@ -3529,6 +3569,14 @@ impl Manager {
         contacts: Vec<super::contacts::Contact>,
         request: Request,
     ) -> Result<(), CoreError> {
+        self.commit_local(request, |l| l.contacts = contacts).await
+    }
+    /// One account commit applying `edit` to a copy of the local account.
+    async fn commit_local(
+        &mut self,
+        request: Request,
+        edit: impl FnOnce(&mut super::storage::schema::LocalAccount),
+    ) -> Result<(), CoreError> {
         self.ensure_ready(request)?;
         let revision = self
             .revision
@@ -3538,7 +3586,7 @@ impl Manager {
         let AccountState::Active(local) = &mut state else {
             unreachable!()
         };
-        local.contacts = contacts;
+        edit(local);
         local.revision = revision;
         let result = self.persist(&state, request).await;
         if result.is_ok() {
@@ -3547,35 +3595,127 @@ impl Manager {
         }
         result
     }
+    /// The one place a contact is added (spec 10): `StorageFull` at the contact limit, else one
+    /// commit keeping peer order and taking the account off the removed list, then
+    /// `release_contact`.
+    async fn add_contact(
+        &mut self,
+        contact: super::contacts::Contact,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let local = self.local()?;
+        let peer = contact.peer;
+        let Err(at) = local.contacts.binary_search_by_key(&peer, |c| c.peer) else {
+            return Err(unavailable(ErrorCode::AccountExists));
+        };
+        if local.contacts.len() >= super::contacts::MAX_CONTACTS {
+            return Err(unavailable(ErrorCode::StorageFull));
+        }
+        self.commit_local(request, |l| {
+            l.contacts.insert(at, contact);
+            l.removed.remove(peer);
+        })
+        .await?;
+        self.release_contact(peer).await;
+        Ok(())
+    }
+    /// `AccountHandle::contact_test_add`: a bare contact, through the one place contacts are added.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    async fn contact_test_add(&mut self, peer: PeerId) -> Result<(), CoreError> {
+        let request = self.ready()?;
+        let contact = super::contacts::Contact {
+            peer,
+            alias: String::new(),
+            verified_digest: None,
+            known_installation: None,
+            new_device: false,
+            intro: None,
+        };
+        self.add_contact(contact, request).await
+    }
+    /// The one place a contact is deleted (spec 13.2). Its texts still waiting are cancelled
+    /// first, then one commit drops the contact (its pending introduction with it) and records
+    /// the account as removed. Stopped in between, the contact stays and deleting again ends the
+    /// same. Not a contact: nothing to do.
+    async fn delete_contact(&mut self, peer: PeerId) -> Result<(), CoreError> {
+        let request = self.ready()?;
+        let local = self.local()?;
+        if !local.contacts.iter().any(|c| c.peer == peer) {
+            return Ok(());
+        }
+        let conversation = crate::message::store::conversation_id(local.keys.peer_id(), peer)?;
+        let cancel =
+            crate::message::store::MessageDbOp::CancelPeer(peer, self.services.clock.wall_ms());
+        self.message_db(cancel, request).await?;
+        let now = self.services.clock.unix_seconds();
+        self.commit_local(request, |l| {
+            l.contacts.retain(|c| c.peer != peer);
+            l.removed.record(peer, now);
+        })
+        .await?;
+        self.intro_forget(peer);
+        // Left going, the setup could make a group with an account that is no contact.
+        self.stop_group_setup(conversation);
+        Ok(())
+    }
+    /// Both accounts have each other now (spec 10): the texts `peer` refused may go again, and
+    /// the conversation's group back-off ends. Without `peer`'s record the release fails here;
+    /// the next session's `install_grant` does it.
+    async fn release_contact(&mut self, peer: PeerId) {
+        let _ = self.release_message_peer(peer).await;
+        self.retry_group_with(peer);
+    }
+    /// The conversation with `peer` stops backing off its group setup.
+    fn retry_group_with(&mut self, peer: PeerId) {
+        if let Ok(own) = self.local().map(|l| l.keys.peer_id())
+            && let Ok(conversation) = crate::message::store::conversation_id(own, peer)
+        {
+            self.retry_group_now(conversation);
+        }
+    }
     async fn accept_invite(
         &mut self,
         input: &str,
         alias: String,
+        my_name: Option<String>,
     ) -> Result<super::ContactView, CoreError> {
         let request = self.ready()?;
-        let preview = super::parse_invite(input, self.services.clock.unix_seconds())?;
+        let (preview, nonce) =
+            super::invite::parse_with_nonce(input, self.services.clock.unix_seconds())?;
         super::invite::validate_name(&alias)?;
+        if let Some(name) = &my_name {
+            super::invite::validate_name(name)?;
+        }
+        let intro = super::intro::PendingIntro {
+            to: preview.issuing_cert.installation_id,
+            nonce,
+            expires_at: preview.expires_at,
+            name: my_name.filter(|name| !name.is_empty()),
+        };
         let local = self.local()?;
         if local.keys.peer_id() == preview.peer_id {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
-        if let Some(c) = local.contacts.iter().find(|c| c.peer == preview.peer_id) {
-            return Ok(self.contact_view(c));
+        // An existing contact keeps its alias and safety state; only the
+        // introduction moves to the newer invite.
+        if let Some(i) = local.contacts.iter().position(|c| c.peer == preview.peer_id) {
+            if local.contacts[i].intro.as_ref() != Some(&intro) {
+                self.commit_local(request, |l| l.contacts[i].intro = Some(intro))
+                    .await?;
+                // The old introduction's tries and silent sends are not the new one's.
+                self.intro_forget(preview.peer_id);
+            }
+            return Ok(self.contact_view(&self.local()?.contacts[i]));
         }
-        if local.contacts.len() >= 1000 {
-            return Err(unavailable(ErrorCode::StorageFull));
-        }
-        let mut contacts = local.contacts.clone();
         let contact = super::contacts::Contact {
             peer: preview.peer_id,
             alias,
             verified_digest: None,
             known_installation: Some(preview.issuing_cert.installation_id),
             new_device: false,
+            intro: Some(intro),
         };
-        contacts.push(contact.clone());
-        contacts.sort_by_key(|c| c.peer);
-        self.commit_contacts(contacts, request).await?;
+        self.add_contact(contact.clone(), request).await?;
         Ok(self.contact_view(&contact))
     }
     async fn confirm_safety(&mut self, peer: PeerId, digest: [u8; 32]) -> Result<(), CoreError> {
@@ -4073,6 +4213,7 @@ pub(super) mod messages;
 pub use messages::{MessageMutation,MessagePause,MessagePoint};
 pub(super) mod mls;
 pub use mls::GroupState;
+mod intro;
 pub(super) mod mailbox;
 pub(super) mod push;
 pub(super) mod queue;

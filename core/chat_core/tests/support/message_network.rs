@@ -345,6 +345,25 @@ impl Fixture {
     async fn view(&self) -> AccountView {
         self.account.snapshot().await.unwrap()
     }
+    /// Every account this core announced as added through one of its invites, with the
+    /// conversation and the alias it got, in order.
+    #[allow(dead_code)] // Shared harness; only the invite-consent tests count these.
+    fn introduced(&self) -> Vec<(PeerId, chat_core::ConversationId, String)> {
+        self.events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                CoreEvent::ContactIntroduced {
+                    peer,
+                    conversation,
+                    alias,
+                } => Some((*peer, *conversation, alias.clone())),
+                _ => None,
+            })
+            .collect()
+    }
 }
 async fn pair() -> (Fixture, Fixture, Arc<Backend>) {
     let a = packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000);
@@ -394,7 +413,7 @@ async fn enqueue(a: &Fixture, b: &Fixture) -> chat_core::storage_fixture::Messag
 async fn contacts(a: &Fixture, b: &Fixture) {
     let invite = b.account.create_invite(None).await.unwrap();
     a.account
-        .accept_invite(invite, "remote".into())
+        .accept_invite(invite, "remote".into(), None)
         .await
         .unwrap();
 }

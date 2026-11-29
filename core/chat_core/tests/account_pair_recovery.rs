@@ -1,7 +1,7 @@
 #![cfg(all(feature = "test-hooks", debug_assertions))]
 use chat_core::account::{
-    AccountHandle, AccountPhase, AccountServices, FlowId, Lookup, PairDirection, PairTestStop,
-    PeerId, RecordBackend, RecordFuture, Secret32, StoreId, TxId, clock::FakeClock,
+    AccountHandle, AccountPhase, AccountServices, FlowId, Lookup, PairDirection, PairPhase,
+    PairTestStop, PeerId, RecordBackend, RecordFuture, Secret32, StoreId, TxId, clock::FakeClock,
     storage::KeyProtector,
 };
 use chat_core::{CoreConfig, CoreError, CoreSlot, EventBus, NetworkOp, NetworkReply};
@@ -248,8 +248,24 @@ async fn fresh(e: &Fixture, n: &Fixture, tx: Option<TxId>) -> FlowId {
     .unwrap();
     d.flow
 }
+/// Both sides confirm the code, and the existing device has seen the new one's confirmation
+/// (`AwaitingApproval`), which `pair_approve` requires: a fixed sleep alone lost that race on a
+/// loaded runner.
 async fn confirm_wait(e: &Fixture, n: &Fixture, flow: FlowId) {
     confirmations(e, n, flow).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while e
+            .a
+            .pair_view()
+            .await
+            .unwrap()
+            .is_none_or(|v| v.phase != PairPhase::AwaitingApproval)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
 }
 async fn active(n: &Fixture) {

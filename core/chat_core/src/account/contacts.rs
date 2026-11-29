@@ -1,8 +1,12 @@
 //! Canonical durable local contacts. Invite hints do not authorize devices.
-use super::{ContactView, InstallationId, PeerId, invite::validate_name, safety_digest, wire};
+use super::{
+    ContactView, InstallationId, PeerId, intro::PendingIntro, invite::validate_name,
+    safety_digest, wire,
+};
 use crate::CoreError;
 use minicbor::{Decoder, Encoder, data::Type};
 use zeroize::{Zeroize, Zeroizing};
+pub(crate) const MAX_CONTACTS: usize = 1000;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Contact {
     pub peer: PeerId,
@@ -10,6 +14,7 @@ pub(crate) struct Contact {
     pub verified_digest: Option<[u8; 32]>,
     pub known_installation: Option<InstallationId>,
     pub new_device: bool,
+    pub intro: Option<PendingIntro>,
 }
 impl Zeroize for Contact {
     fn zeroize(&mut self) {
@@ -20,6 +25,7 @@ impl Zeroize for Contact {
             id.0.zeroize();
         }
         self.new_device.zeroize();
+        self.intro.zeroize();
     }
 }
 impl Drop for Contact {
@@ -35,6 +41,7 @@ impl Contact {
             verified: self.verified_digest.is_some(),
             new_device: self.new_device,
             device_unverified: !device_verified,
+            introducing: self.intro.is_some(),
         }
     }
 }
@@ -43,7 +50,12 @@ fn encoded_capacity(contacts: &[Contact]) -> usize {
     // fields have fixed maximum widths; reserve before copying private data.
     9 + contacts
         .iter()
-        .map(|c| 1 + 34 + 9 + c.alias.len() + 1 + 34 + 34 + 1)
+        .map(|c| {
+            1 + 34 + 9 + c.alias.len() + 1 + 34 + 34 + 1
+                + c.intro.as_ref().map_or(0, |i| {
+                    1 + 34 + 17 + 9 + 9 + i.name.as_ref().map_or(0, String::len)
+                })
+        })
         .sum::<usize>()
 }
 pub(crate) fn encode(contacts: &[Contact]) -> Zeroizing<Vec<u8>> {
@@ -51,7 +63,7 @@ pub(crate) fn encode(contacts: &[Contact]) -> Zeroizing<Vec<u8>> {
     let mut e = Encoder::new(&mut *bytes);
     e.array(contacts.len() as u64).unwrap();
     for c in contacts {
-        e.array(6)
+        e.array(if c.intro.is_some() { 7 } else { 6 })
             .unwrap()
             .bytes(&c.peer.0)
             .unwrap()
@@ -70,6 +82,21 @@ pub(crate) fn encode(contacts: &[Contact]) -> Zeroizing<Vec<u8>> {
             e.null().unwrap();
         }
         e.u8(u8::from(c.new_device)).unwrap();
+        if let Some(i) = &c.intro {
+            e.array(4)
+                .unwrap()
+                .bytes(&i.to.0)
+                .unwrap()
+                .bytes(&i.nonce)
+                .unwrap()
+                .u64(i.expires_at)
+                .unwrap();
+            if let Some(name) = &i.name {
+                e.str(name).unwrap();
+            } else {
+                e.null().unwrap();
+            }
+        }
     }
     bytes
 }
@@ -79,18 +106,22 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
         .array()
         .map_err(|_| wire::invalid())?
         .ok_or_else(wire::invalid)?;
-    if n > 1000 {
+    if n > MAX_CONTACTS as u64 {
         return Err(wire::invalid());
     }
     let mut contacts = Vec::with_capacity(n as usize);
     for _ in 0..n {
-        wire::array(&mut d, 6)?;
+        let fields = d.array().map_err(|_| wire::invalid())?;
+        if !matches!(fields, Some(6 | 7)) {
+            return Err(wire::invalid());
+        }
         let mut contact = Contact {
             peer: PeerId(wire::bytes(&mut d)?),
             alias: String::new(),
             verified_digest: None,
             known_installation: None,
             new_device: false,
+            intro: None,
         };
         let alias = d.str().map_err(|_| wire::invalid())?;
         validate_name(alias)?;
@@ -113,6 +144,26 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
             1 => true,
             _ => return Err(wire::invalid()),
         };
+        if fields == Some(7) {
+            wire::array(&mut d, 4)?;
+            let intro = contact.intro.insert(PendingIntro {
+                to: InstallationId(wire::bytes(&mut d)?),
+                nonce: wire::bytes(&mut d)?,
+                expires_at: wire::uint(&mut d)?,
+                name: None,
+            });
+            if d.datatype().map_err(|_| wire::invalid())? == Type::Null {
+                d.null().map_err(|_| wire::invalid())?;
+            } else {
+                let name = d.str().map_err(|_| wire::invalid())?;
+                validate_name(name)?;
+                // An empty name is stored as `None`.
+                if name.is_empty() {
+                    return Err(wire::invalid());
+                }
+                intro.name = Some(name.into());
+            }
+        }
         if contact.peer == own
             || contacts
                 .last()
@@ -142,7 +193,41 @@ mod tests {
             verified_digest: None,
             known_installation: None,
             new_device: false,
+            intro: None,
         }
+    }
+    fn intro(name: Option<&str>) -> PendingIntro {
+        PendingIntro {
+            to: InstallationId([4; 32]),
+            nonce: [5; 16],
+            expires_at: u64::MAX,
+            name: name.map(Into::into),
+        }
+    }
+    #[test]
+    fn contact_without_intro_is_6_fields_with_intro_7() {
+        let own = PeerId([255; 32]);
+        let plain = contact(1);
+        let mut named = contact(2);
+        named.intro = Some(intro(Some("나")));
+        let mut unnamed = contact(3);
+        unnamed.intro = Some(intro(None));
+        assert_eq!(encode(std::slice::from_ref(&plain))[1], 0x86);
+        assert_eq!(encode(std::slice::from_ref(&named))[1], 0x87);
+        let all = vec![plain.clone(), named.clone(), unnamed.clone()];
+        let bytes = encode(&all);
+        let decoded = decode(&bytes, own).unwrap();
+        assert!(decoded == all);
+        assert_eq!(*encode(&decoded), *bytes);
+        assert!(!decoded[0].view(false).introducing);
+        assert!(decoded[1].view(false).introducing && decoded[2].view(false).introducing);
+        named.intro = Some(intro(Some(&"x".repeat(64))));
+        assert!(decode(&encode(std::slice::from_ref(&named)), own).is_ok());
+        // The only writer stores an empty name as `None`.
+        named.intro = Some(intro(Some("")));
+        assert!(decode(&encode(std::slice::from_ref(&named)), own).is_err());
+        named.intro = Some(intro(Some(&"x".repeat(65))));
+        assert!(decode(&encode(&[named]), own).is_err());
     }
     #[test]
     fn private_contact_owner_and_complete_encoding_reserve() {
@@ -152,6 +237,7 @@ mod tests {
             c.alias = "x".repeat(64);
             c.verified_digest = Some([7; 32]);
             c.known_installation = Some(InstallationId([8; 32]));
+            c.intro = Some(intro(Some(&"y".repeat(64))));
         }
         let encoded: Zeroizing<Vec<u8>> = encode(&contacts);
         assert_eq!(encoded.capacity(), encoded_capacity(&contacts));
@@ -165,6 +251,7 @@ mod tests {
                 .known_installation
                 .is_none_or(|d| d.0 == [0; 32])
         );
+        assert!(contacts[0].intro.is_none());
         // A valid first entry followed by a malformed entry exercises partial
         // decode: every constructed Contact owns its own zeroizing Drop.
         let mut partial = encode(&[contact(1), contact(2)]);

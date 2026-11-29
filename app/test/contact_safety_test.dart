@@ -5,7 +5,62 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:chat_app/src/rust/api/account.dart' as a;
 import 'account_onboarding_test.dart' show ScreenClient, mountAccount, tapText;
 
+final _alias = find.widgetWithText(TextField, '내가 부를 이름');
+
+a.ContactView _contact(Uint8List peer, {bool introducing = false}) =>
+    a.ContactView(
+      peerId: peer,
+      alias: '친구',
+      verified: false,
+      newDevice: false,
+      deviceUnverified: false,
+      introducing: introducing,
+    );
+
 void main() {
+  testWidgets('introducing contact shows the intro line', (t) async {
+    final peer = Uint8List.fromList(List.filled(32, 1));
+    final c = ScreenClient()
+      ..phase = a.AccountPhase.active
+      ..saved = [_contact(peer, introducing: true)];
+    await mountAccount(t, c);
+    await tapText(t, '\u2068친구\u2069');
+    expect(find.text('상대에게 연락처 추가를 알리는 중이에요.'), findsOneWidget);
+    c.saved = [_contact(peer)];
+    c.emit();
+    await t.pumpAndSettle();
+    expect(find.text('상대에게 연락처 추가를 알리는 중이에요.'), findsNothing);
+  });
+
+  testWidgets('delete contact asks first and returns to the list', (t) async {
+    final peer = Uint8List.fromList(List.filled(32, 1));
+    final c = ScreenClient()
+      ..phase = a.AccountPhase.active
+      ..saved = [_contact(peer)];
+    await mountAccount(t, c);
+    await tapText(t, '\u2068친구\u2069');
+    await tapText(t, '연락처 삭제');
+    expect(find.text('이 연락처를 삭제할까요?'), findsOneWidget);
+    expect(
+      find.text(
+        '대화 기록은 이 기기에 남아요. 아직 보내지 못한 메시지는 전송 취소돼요. '
+        '상대는 전에 받은 내 초대로 다시 추가되지 않아요. 내 다른 기기의 연락처는 그대로예요.',
+      ),
+      findsOneWidget,
+    );
+    await tapText(t, '유지');
+    expect(c.deleted, isEmpty);
+    expect(find.text('이 연락처를 삭제할까요?'), findsNothing);
+    expect(find.text('안전번호 확인'), findsOneWidget);
+
+    await tapText(t, '연락처 삭제');
+    await tapText(t, '연락처 삭제');
+    expect(c.deleted, [peer]);
+    expect(find.text('연락처'), findsOneWidget);
+    expect(find.text('안전번호 확인'), findsNothing);
+    expect(find.text('\u2068친구\u2069'), findsNothing);
+  });
+
   testWidgets(
     'displayed safety consent cannot survive a local identity change',
     (t) async {
@@ -19,6 +74,7 @@ void main() {
             verified: false,
             newDevice: false,
             deviceUnverified: false,
+            introducing: false,
           ),
         ];
       await mountAccount(t, c);
@@ -50,6 +106,7 @@ void main() {
           verified: false,
           newDevice: false,
           deviceUnverified: false,
+          introducing: false,
         ),
         a.ContactView(
           peerId: peerB,
@@ -57,6 +114,7 @@ void main() {
           verified: false,
           newDevice: false,
           deviceUnverified: false,
+          introducing: false,
         ),
       ]
       ..safetyWait = Completer<a.SafetyDisplay>();
@@ -98,6 +156,7 @@ void main() {
           verified: false,
           newDevice: false,
           deviceUnverified: false,
+          introducing: false,
         ),
       ]
       ..safetyWait = Completer<a.SafetyDisplay>();
@@ -127,7 +186,7 @@ void main() {
       await tapText(t, '초대 붙여넣기');
       await t.enterText(find.byType(TextField), 'PUBLIC_INVITE');
       await tapText(t, '초대 확인');
-      await t.enterText(find.byType(TextField), '친구');
+      await t.enterText(_alias, '친구');
       await tapText(t, '연락처 추가');
       await tapText(t, '\u2068친구\u2069');
       final previous = c.saved.single;
@@ -138,6 +197,7 @@ void main() {
           verified: true,
           newDevice: true,
           deviceUnverified: false,
+          introducing: false,
         ),
       ];
       c.emit();
@@ -157,7 +217,7 @@ void main() {
       await tapText(t, '초대 붙여넣기');
       await t.enterText(find.byType(TextField), 'PUBLIC_INVITE');
       await tapText(t, '초대 확인');
-      await t.enterText(find.byType(TextField), '친구');
+      await t.enterText(_alias, '친구');
       await tapText(t, '연락처 추가');
       await tapText(t, '\u2068친구\u2069');
       expect(find.text('연락처'), findsOneWidget);
@@ -177,11 +237,11 @@ void main() {
     await tapText(t, '초대 확인');
     expect(c.accepts, 0);
     expect(find.textContaining('\u2068'), findsWidgets);
-    await t.enterText(find.byType(TextField), '가' * 21 + 'ab');
+    await t.enterText(_alias, '가' * 21 + 'ab');
     await tapText(t, '연락처 추가');
     expect(c.accepts, 0);
     expect(find.text('이름은 UTF-8 64바이트까지 입력할 수 있어요.'), findsOneWidget);
-    await t.enterText(find.byType(TextField), '가' * 21 + 'a');
+    await t.enterText(_alias, '가' * 21 + 'a');
     await tapText(t, '연락처 추가');
     expect(c.accepts, 1);
   });
@@ -192,7 +252,7 @@ void main() {
       await tapText(t, '초대 붙여넣기');
       await t.enterText(find.byType(TextField), 'PUBLIC_INVITE');
       await tapText(t, '초대 확인');
-      await t.enterText(find.byType(TextField), i == 0 ? '내 별칭' : '다른 별칭');
+      await t.enterText(_alias, i == 0 ? '내 별칭' : '다른 별칭');
       await tapText(t, '연락처 추가');
     }
     expect(c.saved.single.alias, '내 별칭');

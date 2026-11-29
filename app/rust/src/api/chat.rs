@@ -166,6 +166,13 @@ pub enum ChatEvent {
     Notify {
         items: Vec<NotifyItem>,
     },
+    /// An account added this one as a contact with an invite of this one (invite consent
+    /// spec 4); `alias` is the name it gave, empty without one.
+    ContactIntroduced {
+        peer: Vec<u8>,
+        conversation: Vec<u8>,
+        alias: String,
+    },
 }
 
 #[flutter_rust_bridge::frb(sync)]

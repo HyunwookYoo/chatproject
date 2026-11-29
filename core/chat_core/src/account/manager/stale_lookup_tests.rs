@@ -30,6 +30,8 @@ impl KeyProtector for Protector {
 
 struct Backend {
     lookup: Mutex<Option<pkarr::SignedPacket>>,
+    /// How many lookups were made.
+    lookups: AtomicUsize,
     published: AtomicUsize,
     published_bytes: Mutex<Vec<Vec<u8>>>,
     publish_error: Mutex<Option<ErrorCode>>,
@@ -42,6 +44,7 @@ struct Backend {
 }
 impl RecordBackend for Backend {
     fn lookup(&self, _: PeerId) -> RecordFuture<'_, Lookup> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {
             tokio::task::yield_now().await;
             if let Some((clock, time)) = self.clock_after_lookup.lock().unwrap().take() {
@@ -197,6 +200,7 @@ impl Harness {
         });
         let backend = Arc::new(Backend {
             lookup: Mutex::new(packet),
+            lookups: AtomicUsize::new(0),
             published: AtomicUsize::new(0),
             published_bytes: Mutex::new(vec![]),
             publish_error: Mutex::new(None),
@@ -758,3 +762,6 @@ async fn stale_lookup_exact_ready_pending_keeps_acceptance_path() {
 
 #[path = "retained_republish_tests.rs"]
 mod retained_republish_tests;
+
+#[path = "intro_tests.rs"]
+mod intro_tests;

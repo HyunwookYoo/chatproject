@@ -1638,7 +1638,7 @@ impl Fixture {
 // Codec fixtures expose the real decoder only in debug test-hook builds.
 pub use crate::message::wire::{decode as decode_message, Frame as MessageFrame};
 pub use crate::account::MessageMutation;
-pub use crate::mls::wire::{MlsFrame, MlsReply};
+pub use crate::mls::wire::{IntroResult, MlsFrame, MlsReply};
 pub use crate::mls::push_ct::{PushCtError, restore_group_id, strip_group_id};
 pub use crate::mls::payload::QueueRefBody;
 pub use crate::message::queue_store::{QueueDeliveryRow, QueueOwnRow, QueuePeerRow, QueueTables};

@@ -141,6 +141,11 @@ impl From<chat_core::CoreEvent> for ChatEvent {
             chat_core::CoreEvent::Notify { items } => {
                 Self::Notify { items: items.into_iter().map(NotifyItem::from).collect() }
             }
+            chat_core::CoreEvent::ContactIntroduced { peer, conversation, alias } => Self::ContactIntroduced {
+                peer: peer.0.to_vec(),
+                conversation: conversation.0.to_vec(),
+                alias,
+            },
         }
     }
 }
@@ -296,6 +301,7 @@ impl From<chat_core::account::ContactView> for crate::api::account::ContactView 
             verified: v.verified,
             new_device: v.new_device,
             device_unverified: v.device_unverified,
+            introducing: v.introducing,
         }
     }
 }
@@ -387,6 +393,29 @@ mod tests {
     fn account_status_and_cache_are_distinct_public_events() {
         assert_eq!(ChatEvent::from(chat_core::CoreEvent::AccountAuthChanged{peer_id:"account".into(),installation_id:"installation".into(),ready:false}),ChatEvent::AccountAuthChanged{peer_id:"account".into(),installation_id:"installation".into(),ready:false});
         assert_eq!(ChatEvent::from(chat_core::CoreEvent::AccountCacheUsed{peer_id:"account".into()}),ChatEvent::AccountCacheUsed{peer_id:"account".into()});
+    }
+    #[test]
+    fn contact_introduced_and_introducing_cross_the_bridge() {
+        use chat_core::account::PeerId;
+        use chat_core::message::ConversationId;
+        let event = chat_core::CoreEvent::ContactIntroduced {
+            peer: PeerId([1; 32]),
+            conversation: ConversationId([2; 32]),
+            alias: "에이".into(),
+        };
+        assert_eq!(
+            ChatEvent::from(event),
+            ChatEvent::ContactIntroduced { peer: vec![1; 32], conversation: vec![2; 32], alias: "에이".into() }
+        );
+        let contact = chat_core::account::ContactView {
+            peer_id: PeerId([3; 32]),
+            alias: "비".into(),
+            verified: false,
+            new_device: false,
+            device_unverified: true,
+            introducing: true,
+        };
+        assert!(crate::api::account::ContactView::from(contact).introducing);
     }
     #[test]
     fn connection_state_keeps_every_field() {

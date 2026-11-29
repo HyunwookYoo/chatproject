@@ -52,9 +52,11 @@ Future<String> createInvite({String? name}) =>
 Future<ContactView> acceptInvite({
   required String input,
   required String alias,
+  String? myName,
 }) => RustLib.instance.api.crateApiAccountAcceptInvite(
   input: input,
   alias: alias,
+  myName: myName,
 );
 
 Future<List<ContactView>> contacts() =>
@@ -67,6 +69,10 @@ Future<void> confirmSafety({
   peer: peer,
   digest: digest,
 );
+
+/// Deletes the contact on this device; history stays (invite consent spec 13).
+Future<void> deleteContact({required List<int> peer}) =>
+    RustLib.instance.api.crateApiAccountDeleteContact(peer: peer);
 
 Future<void> connectAccount({required List<int> peer}) =>
     RustLib.instance.api.crateApiAccountConnectAccount(peer: peer);
@@ -142,6 +148,11 @@ Future<CoreInfo> testStorageStart({
   dataDir: dataDir,
   failure: failure,
 );
+
+/// Stable bridge stub: adds `peer` as a bare contact, for app tests without a second account.
+/// Works only with both debug assertions and test-hooks.
+Future<void> testAddContact({required List<int> peer}) =>
+    RustLib.instance.api.crateApiAccountTestAddContact(peer: peer);
 
 enum AccountPhase {
   unconfigured,
@@ -255,12 +266,16 @@ class ContactView {
   final bool newDevice;
   final bool deviceUnverified;
 
+  /// The introduction to the inviter is still being sent (invite consent spec 4).
+  final bool introducing;
+
   const ContactView({
     required this.peerId,
     required this.alias,
     required this.verified,
     required this.newDevice,
     required this.deviceUnverified,
+    required this.introducing,
   });
 
   @override
@@ -269,7 +284,8 @@ class ContactView {
       alias.hashCode ^
       verified.hashCode ^
       newDevice.hashCode ^
-      deviceUnverified.hashCode;
+      deviceUnverified.hashCode ^
+      introducing.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -280,7 +296,8 @@ class ContactView {
           alias == other.alias &&
           verified == other.verified &&
           newDevice == other.newDevice &&
-          deviceUnverified == other.deviceUnverified;
+          deviceUnverified == other.deviceUnverified &&
+          introducing == other.introducing;
 }
 
 enum DeviceKind { desktop, mobile }

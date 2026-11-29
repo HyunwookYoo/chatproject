@@ -816,7 +816,7 @@ async fn explicit_remote_review_recovers_membership_and_generation_without_old_d
     for generation in [2, 9] {
         let (a, b, backend) = pair().await;
         let invite = b.account.create_invite(Some("peer".into())).await.unwrap();
-        a.account.accept_invite(invite, "peer".into()).await.unwrap();
+        a.account.accept_invite(invite, "peer".into(), None).await.unwrap();
         a.account.confirm_safety(b.peer, chat_core::account::safety_digest(a.peer, b.peer)).await.unwrap();
         a.account.connect_account(b.peer).await.unwrap();
         let old = backend.packets.lock().unwrap().get(&b.peer).unwrap().clone();
@@ -1570,9 +1570,12 @@ async fn contact_device_status_requires_live_fresh_proof_and_preserves_safety() 
         .create_invite(Some("untrusted claim".into()))
         .await
         .unwrap();
+    // The introduction to the stale device would end once B's record is looked up, and adding
+    // the invite again would renew it: the views compared below would differ by `introducing`.
+    a.account.intro_test_hold(true).await.unwrap();
     let contact = a
         .account
-        .accept_invite(invite.clone(), "local".into())
+        .accept_invite(invite.clone(), "local".into(), None)
         .await
         .unwrap();
     assert!(contact.device_unverified);
@@ -1589,7 +1592,7 @@ async fn contact_device_status_requires_live_fresh_proof_and_preserves_safety() 
     assert_eq!(contact.alias, "local");
     let duplicate = a
         .account
-        .accept_invite(invite, "overwrite".into())
+        .accept_invite(invite, "overwrite".into(), None)
         .await
         .unwrap();
     assert_eq!(duplicate, contact);
@@ -1609,7 +1612,7 @@ async fn contact_device_status_requires_live_fresh_proof_and_preserves_safety() 
     let c = Fixture::new(3, 14, &c_packet, backend).await;
     let different = a
         .account
-        .accept_invite(c.account.create_invite(None).await.unwrap(), "other".into())
+        .accept_invite(c.account.create_invite(None).await.unwrap(), "other".into(), None)
         .await
         .unwrap();
     assert!(!different.verified);
@@ -1621,7 +1624,7 @@ async fn contact_device_status_requires_live_fresh_proof_and_preserves_safety() 
 async fn invited_current_installation_proof_does_not_report_new_device() {
     let (a, b, _) = pair().await;
     a.account
-        .accept_invite(b.account.create_invite(None).await.unwrap(), "b".into())
+        .accept_invite(b.account.create_invite(None).await.unwrap(), "b".into(), None)
         .await
         .unwrap();
     a.account.connect_account(b.peer).await.unwrap();

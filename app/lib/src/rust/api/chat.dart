@@ -101,6 +101,14 @@ sealed class ChatEvent with _$ChatEvent {
   /// New messages to notify about, grouped by conversation.
   const factory ChatEvent.notify({required List<NotifyItem> items}) =
       ChatEvent_Notify;
+
+  /// An account added this one as a contact with an invite of this one (invite consent
+  /// spec 4); `alias` is the name it gave, empty without one.
+  const factory ChatEvent.contactIntroduced({
+    required Uint8List peer,
+    required Uint8List conversation,
+    required String alias,
+  }) = ChatEvent_ContactIntroduced;
 }
 
 class CoreError implements FrbException {

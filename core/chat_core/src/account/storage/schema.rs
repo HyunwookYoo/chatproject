@@ -127,6 +127,9 @@ pub(crate) struct LocalAccount {
     pub(crate) remote: Vec<crate::account::connection::RemoteRecord>,
     pub(crate) contacts: Vec<crate::account::contacts::Contact>,
     pub(crate) pairs: crate::account::pair::transaction::PairState,
+    pub(crate) invites: crate::account::intro::IssuedInvites,
+    /// Never holds a contact or this account (the decoder refuses both).
+    pub(crate) removed: crate::account::intro::RemovedPeers,
 }
 impl AccountState {
     /// Copy already-validated actor state for a proposed update. Durable input
@@ -159,6 +162,8 @@ impl AccountState {
                 remote: local.remote.clone(),
                 contacts: local.contacts.clone(),
                 pairs: local.pairs.copy_for_update(),
+                invites: local.invites.clone(),
+                removed: local.removed.clone(),
             })),
         }
     }
@@ -296,7 +301,9 @@ impl AccountState {
         if stored.payload.first() == Some(&0x88) {
             return Self::decode_pending(stored).map_err(|_| corrupt());
         }
-        if stored.payload.first() == Some(&0x8b) {
+        // Active is 11 fields; 12 with a non-empty issued-invite list; 13 with a non-empty
+        // removed list, the 12th field then the invites or null (spec 7.4).
+        if let Some(&head @ (0x8b..=0x8d)) = stored.payload.first() {
             use crate::account::{
                 AccountKeys, InstallationCert, PublishIntent, derive_device, verify_cert,
             };
@@ -344,6 +351,27 @@ impl AccountState {
             let remote = crate::account::connection::decode_cache(d.bytes().map_err(|_| corrupt())?, keys.peer_id()).map_err(|_| corrupt())?;
             let contacts = crate::account::contacts::decode(d.bytes().map_err(|_| corrupt())?, keys.peer_id()).map_err(|_| corrupt())?;
             let pairs = crate::account::pair::transaction::PairState::decode(d.bytes().map_err(|_| corrupt())?, keys.peer_id(), &device, records.pending.len()).map_err(|_| corrupt())?;
+            let no_invites =
+                head == 0x8d && d.datatype().map_err(|_| corrupt())? == minicbor::data::Type::Null;
+            if no_invites {
+                d.null().map_err(|_| corrupt())?;
+            }
+            let invites = if head == 0x8b || no_invites {
+                Default::default()
+            } else {
+                crate::account::intro::IssuedInvites::decode(d.bytes().map_err(|_| corrupt())?)
+                    .map_err(|_| corrupt())?
+            };
+            let removed = if head == 0x8d {
+                crate::account::intro::RemovedPeers::decode(d.bytes().map_err(|_| corrupt())?)
+                    .map_err(|_| corrupt())?
+            } else {
+                Default::default()
+            };
+            if removed.contains(keys.peer_id()) || contacts.iter().any(|c| removed.contains(c.peer))
+            {
+                return Err(corrupt());
+            }
             let state = Self::Active(Box::new(LocalAccount {
                 keys,
                 device,
@@ -354,6 +382,8 @@ impl AccountState {
                 remote,
                 contacts,
                 pairs,
+                invites,
+                removed,
             }));
             if state.encode().payload != stored.payload
                 || state.device().installation_id().0 != stored.installation
@@ -384,10 +414,23 @@ impl AccountState {
             let remote = crate::account::connection::encode_cache(&local.remote);
             let contacts = crate::account::contacts::encode(&local.contacts);
             let pairs = local.pairs.encode();
-            let capacity = records.len() + remote.len() + contacts.len() + pairs.len() + 512;
+            let invites = (!local.invites.is_empty()).then(|| local.invites.encode());
+            let removed = (!local.removed.is_empty()).then(|| local.removed.encode());
+            let capacity = records.len()
+                + remote.len()
+                + contacts.len()
+                + pairs.len()
+                + invites.as_ref().map_or(0, Vec::len)
+                + removed.as_ref().map_or(0, |r| r.len())
+                + 512;
             let mut payload = Zeroizing::new(Vec::with_capacity(capacity));
             let mut e = minicbor::Encoder::new(&mut *payload);
-            e.array(11)
+            let fields = match (&invites, &removed) {
+                (_, Some(_)) => 13,
+                (Some(_), None) => 12,
+                (None, None) => 11,
+            };
+            e.array(fields)
                 .unwrap()
                 .u8(1)
                 .unwrap()
@@ -410,6 +453,18 @@ impl AccountState {
             e.bytes(&remote).unwrap();
             e.bytes(&contacts).unwrap();
             e.bytes(&pairs).unwrap();
+            match &invites {
+                Some(invites) => {
+                    e.bytes(invites).unwrap();
+                }
+                None if removed.is_some() => {
+                    e.null().unwrap();
+                }
+                None => {}
+            }
+            if let Some(removed) = &removed {
+                e.bytes(removed).unwrap();
+            }
             return StoredPlaintext {
                 installation: local.device.installation_id().0,
                 payload,
@@ -439,7 +494,11 @@ impl AccountState {
 #[cfg(test)]
 mod account_tests {
     use super::*;
-    use crate::account::{PublishIntent, derive_account, encode_recovery, recovery::local_account};
+    use crate::account::{
+        PublishIntent, derive_account, encode_recovery,
+        intro::{IssuedInvite, IssuedInvites, RemovedPeers},
+        recovery::local_account,
+    };
 
     #[test]
     fn established_codec_stores_signing_seed_not_recovery_entropy() {
@@ -489,6 +548,7 @@ mod account_tests {
             verified_digest: None,
             known_installation: None,
             new_device: false,
+            intro: None,
         });
         let state = AccountState::Active(Box::new(local));
         let mut stored = state.encode();
@@ -499,6 +559,123 @@ mod account_tests {
         assert_eq!(&stored.payload[len - 4..], &[0x83, 1, 0x80, 0xf6]);
         stored.payload[len - 3] = 2;
         assert!(AccountState::decode(&stored).is_err());
+    }
+
+    fn active(invite: bool) -> AccountState {
+        let mut local = local_account(
+            derive_account(&Secret32::from([0; 32])).unwrap(),
+            PublishIntent::LocalCreate,
+            1,
+        )
+        .unwrap();
+        if invite {
+            local.invites.issue(
+                IssuedInvite { nonce: [3; 16], issued_at: 5, expires_at: 86405 },
+                5,
+            );
+        }
+        AccountState::Active(Box::new(local))
+    }
+
+    #[test]
+    fn active_without_invites_is_11_fields_and_with_invites_12() {
+        for (invite, head) in [(false, 0x8b), (true, 0x8c)] {
+            let stored = active(invite).encode();
+            assert_eq!(stored.payload[0], head);
+            let decoded = AccountState::decode(&stored).unwrap();
+            assert!(decoded.encode().payload == stored.payload);
+            let AccountState::Active(local) = decoded else {
+                panic!()
+            };
+            assert_eq!(local.invites.len(), usize::from(invite));
+            assert_eq!(
+                local.invites.check(&[3; 16], 5).map(|i| i.issued_at).ok(),
+                invite.then_some(5)
+            );
+        }
+    }
+
+    #[test]
+    fn active_12_fields_with_empty_invite_list_is_corrupt() {
+        let append = |list: &[u8]| {
+            let mut stored = active(false).encode();
+            stored.payload[0] = 0x8c;
+            minicbor::Encoder::new(&mut *stored.payload).bytes(list).unwrap();
+            AccountState::decode(&stored)
+        };
+        assert!(append(&[0x80]).is_err());
+        let mut list = IssuedInvites::default();
+        list.issue(IssuedInvite { nonce: [3; 16], issued_at: 5, expires_at: 86405 }, 5);
+        assert!(append(&list.encode()).is_ok());
+    }
+
+    fn removed_one(invite: bool) -> AccountState {
+        let AccountState::Active(mut local) = active(invite) else {
+            panic!()
+        };
+        local.removed.record(crate::account::PeerId([6; 32]), 9);
+        AccountState::Active(local)
+    }
+
+    #[test]
+    fn active_13th_field_holds_removed_peers() {
+        // Removed only: 13 fields, the 12th null. Both lists: 13 fields, the 12th the invites.
+        for (invite, twelfth) in [(false, 0xf6), (true, 0x58)] {
+            let stored = removed_one(invite).encode();
+            assert_eq!(stored.payload[0], 0x8d);
+            let mut d = minicbor::Decoder::new(&stored.payload);
+            d.array().unwrap();
+            for _ in 0..11 {
+                d.skip().unwrap();
+            }
+            assert_eq!(stored.payload[d.position()], twelfth);
+            let decoded = AccountState::decode(&stored).unwrap();
+            assert!(decoded.encode().payload == stored.payload);
+            let AccountState::Active(local) = decoded else {
+                panic!()
+            };
+            assert_eq!(local.invites.len(), usize::from(invite));
+            assert_eq!(local.removed.len(), 1);
+            assert!(local.removed.blocks(crate::account::PeerId([6; 32]), 9));
+        }
+    }
+
+    #[test]
+    fn active_13_fields_corrupt_cases() {
+        // The 11 fields of a state with no lists, a null 12th, then `removed` if any.
+        let with = |head: u8, removed: Option<&[u8]>| {
+            let mut stored = active(false).encode();
+            stored.payload[0] = head;
+            let mut e = minicbor::Encoder::new(&mut *stored.payload);
+            e.null().unwrap();
+            if let Some(removed) = removed {
+                e.bytes(removed).unwrap();
+            }
+            AccountState::decode(&stored)
+        };
+        let mut removed = RemovedPeers::default();
+        removed.record(crate::account::PeerId([6; 32]), 9);
+        assert!(with(0x8d, Some(&removed.encode())).is_ok());
+        assert!(with(0x8d, Some(&[0x80])).is_err());
+        assert!(with(0x8c, None).is_err());
+        // A removed account that is a contact too, or this account itself.
+        let AccountState::Active(mut local) = removed_one(false) else {
+            panic!()
+        };
+        local.contacts.push(crate::account::contacts::Contact {
+            peer: crate::account::PeerId([6; 32]),
+            alias: String::new(),
+            verified_digest: None,
+            known_installation: None,
+            new_device: false,
+            intro: None,
+        });
+        assert!(AccountState::decode(&AccountState::Active(local).encode()).is_err());
+        let AccountState::Active(mut local) = active(false) else {
+            panic!()
+        };
+        local.removed.record(local.keys.peer_id(), 9);
+        assert!(AccountState::decode(&AccountState::Active(local).encode()).is_err());
     }
 
     #[test]

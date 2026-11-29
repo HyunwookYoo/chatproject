@@ -75,6 +75,9 @@ void main() {
         expect(await accounts.confirmCreate(display.flow, answers), true);
         answers.clear();
         display = null;
+        // A conversation with a non-contact has no composer (invite consent
+        // spec 13.1); the account commit keeps the contact for the read phase.
+        await account.testAddContact(peer: peer);
         for (var i = 0; i < 55; i++) {
           final watch = Stopwatch()..start();
           final saved = await client.sendText(

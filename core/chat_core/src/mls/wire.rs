@@ -2,7 +2,7 @@
 //!
 //! Every inner body is canonical CBOR `[1, op, ...]` and at most 61,434 B, so the complete
 //! account envelope `auth::envelope(17, inner)` stays within the 61,440 B frame limit. Requests
-//! use ops 0-5; replies use ops 8-14 so a request can never be read as a reply. Decoding follows
+//! use ops 0-6; replies use ops 8-15 so a request can never be read as a reply. Decoding follows
 //! `message::wire::decode`: the size is checked before anything is parsed, byte strings are
 //! borrowed (never allocated from a length claim) until their length is checked, and the result
 //! must re-encode to exactly the input bytes.
@@ -30,6 +30,7 @@ const OP_KEY_PACKAGE_REQUEST: u64 = 2;
 const OP_JOIN_REQUEST: u64 = 3;
 const OP_COMMIT: u64 = 4;
 const OP_WELCOME: u64 = 5;
+const OP_CONTACT_INTRO: u64 = 6;
 const OP_ACK: u64 = 8;
 const OP_DECRYPT_FAILED: u64 = 9;
 const OP_GROUP_INFO: u64 = 10;
@@ -37,6 +38,7 @@ const OP_KEY_PACKAGE: u64 = 11;
 const OP_ACCEPTED: u64 = 12;
 const OP_BUSY: u64 = 13;
 const OP_CONTACT_REQUIRED: u64 = 14;
+const OP_INTRODUCED: u64 = 15;
 
 /// A request sent to another device.
 #[derive(Clone, PartialEq, Eq)]
@@ -64,6 +66,34 @@ pub enum MlsFrame {
         welcome: Vec<u8>,
         sender_install: InstallationId,
     },
+    /// An invitee's device presents the inviter's invite nonce and the name it chose to show.
+    ContactIntro {
+        nonce: [u8; 16],
+        name: Option<String>,
+    },
+}
+
+/// The inviter's answer to a [`MlsFrame::ContactIntro`]; the wire code is the discriminant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntroResult {
+    Added = 0,
+    Known = 1,
+    Expired = 2,
+    Unknown = 3,
+    Full = 4,
+}
+
+impl IntroResult {
+    fn from_code(code: u64) -> R<Self> {
+        Ok(match code {
+            0 => Self::Added,
+            1 => Self::Known,
+            2 => Self::Expired,
+            3 => Self::Unknown,
+            4 => Self::Full,
+            _ => return Err(invalid()),
+        })
+    }
 }
 
 /// The answer to an [`MlsFrame`].
@@ -88,6 +118,7 @@ pub enum MlsReply {
     Accepted,
     Busy,
     ContactRequired,
+    Introduced(IntroResult),
 }
 
 fn invalid() -> CoreError {
@@ -127,6 +158,17 @@ fn blob(d: &mut Decoder<'_>, max: usize) -> R<Vec<u8>> {
 }
 fn conversation(d: &mut Decoder<'_>) -> R<ConversationId> {
     Ok(ConversationId(fixed(d)?))
+}
+/// `null`, or a text string that passes the invite name rules. The borrowed string is checked
+/// before it is copied.
+fn intro_name(d: &mut Decoder<'_>) -> R<Option<String>> {
+    if d.datatype().map_err(|_| invalid())? == minicbor::data::Type::Null {
+        d.null().map_err(|_| invalid())?;
+        return Ok(None);
+    }
+    let name = d.str().map_err(|_| invalid())?;
+    crate::account::invite::validate_name(name).map_err(|_| invalid())?;
+    Ok(Some(name.to_owned()))
 }
 
 /// Starts an encoder at `[1, op, ...]` with `fields` array items in total.
@@ -212,6 +254,14 @@ impl MlsFrame {
                     .bytes(&sender_install.0)
                     .unwrap();
             }
+            Self::ContactIntro { nonce, name } => {
+                e = start(4, OP_CONTACT_INTRO);
+                e.bytes(nonce).unwrap();
+                match name {
+                    Some(name) => e.str(name).unwrap(),
+                    None => e.null().unwrap(),
+                };
+            }
         }
         finish(e)
     }
@@ -243,6 +293,10 @@ impl MlsFrame {
                 conversation: conversation(&mut d)?,
                 welcome: blob(&mut d, MAX_INNER)?,
                 sender_install: InstallationId(fixed(&mut d)?),
+            },
+            (OP_CONTACT_INTRO, 4) => Self::ContactIntro {
+                nonce: fixed(&mut d)?,
+                name: intro_name(&mut d)?,
             },
             _ => return Err(invalid()),
         };
@@ -290,6 +344,10 @@ impl MlsReply {
             Self::Accepted => e = start(2, OP_ACCEPTED),
             Self::Busy => e = start(2, OP_BUSY),
             Self::ContactRequired => e = start(2, OP_CONTACT_REQUIRED),
+            Self::Introduced(result) => {
+                e = start(3, OP_INTRODUCED);
+                e.u8(*result as u8).unwrap();
+            }
         }
         finish(e)
     }
@@ -337,6 +395,7 @@ impl MlsReply {
             (OP_ACCEPTED, 2) => Self::Accepted,
             (OP_BUSY, 2) => Self::Busy,
             (OP_CONTACT_REQUIRED, 2) => Self::ContactRequired,
+            (OP_INTRODUCED, 3) => Self::Introduced(IntroResult::from_code(uint(&mut d)?)?),
             _ => return Err(invalid()),
         };
         if d.position() != inner.len() || *reply.inner() != *inner {
@@ -437,6 +496,74 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 29);
+    }
+
+    /// `[1, 6, nonce, name|null]` written by hand, so a bad nonce or name reaches the decoder.
+    fn intro_bytes(nonce: &[u8], name: Option<&str>) -> Vec<u8> {
+        let mut e = Encoder::new(Vec::new());
+        e.array(4).unwrap().u64(1).unwrap().u64(6).unwrap();
+        e.bytes(nonce).unwrap();
+        match name {
+            Some(n) => e.str(n).unwrap(),
+            None => e.null().unwrap(),
+        };
+        e.into_writer()
+    }
+
+    #[test]
+    fn contact_intro_round_trips_and_is_bounded() {
+        for name in [None, Some("가".repeat(21)), Some("a".repeat(64))] {
+            let f = MlsFrame::ContactIntro {
+                nonce: [7; 16],
+                name: name.clone(),
+            };
+            assert!(MlsFrame::decode(&f.inner()).unwrap() == f);
+            assert!(*f.inner() == intro_bytes(&[7; 16], name.as_deref()));
+        }
+        // Field counts 3 and 5 around a valid nonce.
+        let mut three = Encoder::new(Vec::new());
+        three.array(3).unwrap().u64(1).unwrap().u64(6).unwrap();
+        three.bytes(&[7; 16]).unwrap();
+        let mut five = intro_bytes(&[7; 16], None);
+        five[0] = 0x85;
+        five.push(0xf6);
+        for bad in [
+            intro_bytes(&[7; 15], None),
+            intro_bytes(&[7; 17], None),
+            intro_bytes(&[7; 16], Some(&"a".repeat(65))),
+            intro_bytes(&[7; 16], Some("a\nb")),
+            intro_bytes(&[7; 16], Some("a\u{2028}b")),
+            three.into_writer(),
+            five,
+        ] {
+            assert!(MlsFrame::decode(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn introduced_codes_round_trip_and_5_is_rejected() {
+        for (code, r) in [
+            (0, IntroResult::Added),
+            (1, IntroResult::Known),
+            (2, IntroResult::Expired),
+            (3, IntroResult::Unknown),
+            (4, IntroResult::Full),
+        ] {
+            let reply = MlsReply::Introduced(r);
+            assert_eq!(*reply.inner(), [0x83, 1, 15, code]);
+            assert!(MlsReply::decode(&reply.inner()).unwrap() == reply);
+        }
+        assert!(MlsReply::decode(&[0x83, 1, 15, 5]).is_err());
+    }
+
+    #[test]
+    fn ops_6_and_15_are_not_read_as_the_other_side() {
+        let intro = MlsFrame::ContactIntro {
+            nonce: [1; 16],
+            name: None,
+        };
+        assert!(MlsReply::decode(&intro.inner()).is_err());
+        assert!(MlsFrame::decode(&MlsReply::Introduced(IntroResult::Added).inner()).is_err());
     }
 
     /// `MlsMessageOut` TLS length of a sealed `MAX_BUCKET` (60,416 B plaintext) message, measured

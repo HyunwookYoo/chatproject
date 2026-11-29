@@ -38,7 +38,8 @@ Future<List<int>?> conversationPeer(MessageClient messages, int id) async {
 
 /// One notification per conversation from `ChatEvent.notify` (M6 spec 4):
 /// the contact's alias, and the core's preview or else the unread count
-/// (M7). Not on Android, where Kotlin posts them (M7 spec 5.5).
+/// (M7); and one for an account added through my invite (invite consent
+/// spec 4). Not on Android, where Kotlin posts them (M7 spec 5.5).
 class Notifier {
   Notifier({
     required Stream<rust.ChatEvent> events,
@@ -49,7 +50,17 @@ class Notifier {
   }) : _lifecycle =
            lifecycle ?? (() => WidgetsBinding.instance.lifecycleState) {
     _subscription = events.listen((event) {
-      if (event case rust.ChatEvent_Notify(:final items)) items.forEach(_item);
+      switch (event) {
+        case rust.ChatEvent_Notify(:final items):
+          items.forEach(_item);
+        case rust.ChatEvent_ContactIntroduced(
+          :final peer,
+          :final conversation,
+          :final alias,
+        ):
+          _introduced(peer, conversation, alias);
+        default:
+      }
     });
   }
 
@@ -95,6 +106,23 @@ class Notifier {
         title: alias == null ? '새 메시지' : isolatedName(alias),
         body: item.preview ?? '새 메시지 ${item.unread}개',
         update: item.newMessages == 0,
+      ),
+    );
+  }
+
+  /// Shown also for the conversation on screen: it says who was added. The
+  /// first message from them replaces it (same id).
+  void _introduced(List<int> peer, List<int> conversation, String alias) {
+    final id = notificationId(conversation);
+    _shown[id] = List.of(peer);
+    unawaited(
+      platform.notify(
+        id: id,
+        title: '새 연락처',
+        body: alias.isEmpty
+            ? '내 초대로 새 연락처가 추가됐어요'
+            : '${isolatedName(alias)}님이 내 초대로 연락처에 추가됐어요',
+        update: false,
       ),
     );
   }

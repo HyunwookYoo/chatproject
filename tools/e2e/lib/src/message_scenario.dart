@@ -114,6 +114,8 @@ Future<void> runMessageScenario(
     return until(() => snapshot(p), (v) => v['phase'] == 'Active', 'created');
   }
 
+  // The alias each side gives the other, and the name the recipient sends.
+  const name = 'private fixture';
   Future<void> contact(Participant owner, Participant recipient) async {
     Object? invite = await call(owner, 'account_local_create_invite', {
       'name': null,
@@ -121,7 +123,8 @@ Future<void> runMessageScenario(
     try {
       await call(recipient, 'account_local_accept_invite', {
         'input': invite,
-        'alias': 'private fixture',
+        'alias': name,
+        'my_name': name,
       });
     } finally {
       invite = null;
@@ -180,33 +183,59 @@ Future<void> runMessageScenario(
       bv = await create(b, 'initial_account');
   var aPeer = av['public_peer_id'], bPeer = bv['public_peer_id'];
   require(!same(aPeer, bPeer), 'distinct_accounts');
+  // Only A adds B's invite. A's introduction makes B add A, so the text is
+  // never held for a contact B lacks and needs no retry.
   await contact(b, a);
   await routes();
   await call(a, 'account_local_connect_account', {'peer': bPeer});
-  final blocked = object(
+  final introSent = object(
     await call(a, 'message_local_send_text', {
       'peer': bPeer,
       'id': List.filled(16, 1),
       'body': 'M4_PRIVATE_CONTACT_BODY_SENTINEL',
     }),
   );
-  final blockedKey = object(blocked['key']);
-  await state(a, blockedKey, {'Blocked'}, 'contact_blocked');
-  await contact(a, b);
-  await call(a, 'message_local_retry_send', {'key': blockedKey});
-  await state(a, blockedKey, {'Delivered'}, 'contact_delivered');
-  final contactRows =
-      (await page(b, blockedKey['conversation']))['items'] as List;
+  final introKey = object(introSent['key']);
+  final reached = await state(a, introKey, {
+    'Delivered',
+    'Blocked',
+  }, 'contact_delivered');
   require(
-    contactRows
-            .where((item) => same((item as Map)['key'], blockedKey))
-            .length ==
-        1,
-    'contact_retry_one_receiver',
+    introSent['state'] != 'Blocked' && reached['state'] == 'Delivered',
+    'contact_never_blocked',
   );
-  evidence?.call('contact_block_then_explicit_retry', {
-    'key': blockedKey,
+  bool introducedA(Map<String, Object?> e) =>
+      e['kind'] == 'contact_introduced' && same(e['peer'], aPeer);
+  final introduced = await b.expectEvent(introducedA, timeout: timeout);
+  var introducedEvents = 1;
+  try {
+    // B added A before it took A's text, so any second event would already be
+    // buffered.
+    await b.expectEvent(introducedA, timeout: Duration.zero);
+    introducedEvents++;
+  } on TimeoutException {
+    // The one event expected.
+  }
+  final bContacts = (await call(b, 'account_local_contacts')) as List;
+  require(
+    introducedEvents == 1 &&
+        introduced['alias'] == name &&
+        bContacts.any(
+          (c) => same((c as Map)['peer_id'], aPeer) && c['alias'] == name,
+        ),
+    'contact_introduced_once',
+  );
+  final contactRows =
+      (await page(b, introKey['conversation']))['items'] as List;
+  require(
+    contactRows.where((item) => same((item as Map)['key'], introKey)).length ==
+        1,
+    'contact_intro_one_receiver',
+  );
+  evidence?.call('contact_intro_then_delivered', {
+    'key': introKey,
     'receiver_rows': contactRows.length,
+    'introduced_events': introducedEvents,
   });
 
   // Separate the completed contact case from the ACK-loss case. Old stores

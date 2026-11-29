@@ -1,6 +1,7 @@
 //! Identity-only invite codec. Parsing never performs network or storage IO.
 use super::{
-    AccountKeys, EndpointHint, InstallationCert, InvitePreview, PeerId, verify_cert, wire,
+    AccountKeys, EndpointHint, InstallationCert, InvitePreview, PeerId, intro::IssuedInvite,
+    verify_cert, wire,
 };
 use crate::CoreError;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -95,6 +96,13 @@ fn optional_text(d: &mut Decoder<'_>) -> Result<Option<String>, CoreError> {
     }
 }
 pub fn parse_invite(input: &str, now: u64) -> Result<InvitePreview, CoreError> {
+    parse_with_nonce(input, now).map(|(preview, _)| preview)
+}
+/// The nonce stays out of the public `InvitePreview`.
+pub(crate) fn parse_with_nonce(
+    input: &str,
+    now: u64,
+) -> Result<(InvitePreview, [u8; 16]), CoreError> {
     parse_validated(input, now).map_err(|error| {
         if error.code == crate::ErrorCode::InviteExpired {
             error
@@ -103,7 +111,7 @@ pub fn parse_invite(input: &str, now: u64) -> Result<InvitePreview, CoreError> {
         }
     })
 }
-fn parse_validated(input: &str, now: u64) -> Result<InvitePreview, CoreError> {
+fn parse_validated(input: &str, now: u64) -> Result<(InvitePreview, [u8; 16]), CoreError> {
     let payload = input.strip_prefix(SCHEME).ok_or_else(wire::invalid)?;
     if payload.len() > (LIMIT * 4).div_ceil(3) {
         return Err(wire::invalid());
@@ -168,14 +176,14 @@ fn parse_validated(input: &str, now: u64) -> Result<InvitePreview, CoreError> {
     if expires_at <= now {
         return Err(CoreError::new(crate::ErrorCode::InviteExpired, "Identity invitation expired"));
     }
-    Ok(invite.preview)
+    Ok((invite.preview, invite.nonce))
 }
 pub(crate) fn create(
     keys: &AccountKeys,
     cert: &InstallationCert,
     name: Option<String>,
     now: u64,
-) -> Result<String, CoreError> {
+) -> Result<(String, IssuedInvite), CoreError> {
     if let Some(name) = &name {
         validate_name(name)?;
     }
@@ -199,8 +207,16 @@ pub(crate) fn create(
     invite.sig = SigningKey::from_bytes(keys.identity().as_bytes())
         .sign(&invite.message())
         .to_bytes();
-    Ok(format!(
-        "{SCHEME}{}",
-        data_encoding::BASE64URL_NOPAD.encode(&invite.encode(true))
+    let issued = IssuedInvite {
+        nonce,
+        issued_at: invite.preview.issued_at,
+        expires_at: invite.preview.expires_at,
+    };
+    Ok((
+        format!(
+            "{SCHEME}{}",
+            data_encoding::BASE64URL_NOPAD.encode(&invite.encode(true))
+        ),
+        issued,
     ))
 }

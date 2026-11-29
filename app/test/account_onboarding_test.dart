@@ -7,6 +7,7 @@ import 'package:chat_app/account/screens/recover_screen.dart';
 import 'package:chat_app/push/push_model.dart';
 import 'package:chat_app/src/rust/api/account.dart' as a;
 import 'package:chat_app/src/rust/api/chat.dart' as r;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
@@ -42,6 +43,7 @@ class ScreenClient implements AccountClient {
             verified: c.verified,
             newDevice: c.newDevice,
             deviceUnverified: false,
+            introducing: false,
           ),
         )
         .toList();
@@ -169,9 +171,15 @@ class ScreenClient implements AccountClient {
     );
   }
 
+  final myNames = <String?>[];
   @override
-  Future<a.ContactView> acceptInvite(String input, String alias) async {
+  Future<a.ContactView> acceptInvite(
+    String input,
+    String alias,
+    String? myName,
+  ) async {
     accepts++;
+    myNames.add(myName);
     check();
     final contact = saved.isEmpty
         ? a.ContactView(
@@ -180,11 +188,21 @@ class ScreenClient implements AccountClient {
             verified: false,
             newDevice: false,
             deviceUnverified: false,
+            introducing: false,
           )
         : saved.first;
     saved = [contact];
     emit();
     return contact;
+  }
+
+  final deleted = <List<int>>[];
+  @override
+  Future<void> deleteContact(List<int> peer) async {
+    deleted.add(List.of(peer));
+    check();
+    saved = saved.where((c) => !listEquals(c.peerId, peer)).toList();
+    emit();
   }
 
   @override
@@ -221,6 +239,7 @@ class ScreenClient implements AccountClient {
         verified: true,
         newDevice: false,
         deviceUnverified: false,
+        introducing: false,
       ),
     ];
     emit();
@@ -289,6 +308,33 @@ Future<void> completeSensitiveRaster(WidgetTester t) async {
 }
 
 void main() {
+  testWidgets('preview sends my name and checks 64 bytes', (t) async {
+    final c = ScreenClient()..phase = a.AccountPhase.active;
+    await mountAccount(t, c);
+    Future<void> preview() async {
+      await tapText(t, '초대 붙여넣기');
+      await t.enterText(find.byType(TextField), 'PUBLIC_INVITE');
+      await tapText(t, '초대 확인');
+    }
+
+    final myName = find.widgetWithText(TextField, '상대에게 보일 내 이름');
+    await preview();
+    expect(myName, findsOneWidget);
+    expect(find.text('비워 두면 이름 없이 추가돼요.'), findsOneWidget);
+    expect(t.widget<TextField>(myName).textDirection, TextDirection.ltr);
+    await t.enterText(myName, '가' * 21 + 'ab');
+    await tapText(t, '연락처 추가');
+    expect(c.accepts, 0);
+    expect(find.text('이름은 UTF-8 64바이트까지 입력할 수 있어요.'), findsOneWidget);
+    await t.enterText(myName, '가' * 21 + 'a');
+    await tapText(t, '연락처 추가');
+    expect(c.myNames, ['가' * 21 + 'a']);
+
+    await preview();
+    await tapText(t, '연락처 추가');
+    expect(c.myNames.last, isNull, reason: 'empty: added without a name');
+  });
+
   testWidgets(
     'contact conflict consent pins selected peer and displayed hash',
     (t) async {
@@ -302,6 +348,7 @@ void main() {
           verified: true,
           newDevice: false,
           deviceUnverified: true,
+          introducing: false,
         ),
       ];
       c.remoteRecords = [
@@ -351,6 +398,7 @@ void main() {
             verified: true,
             newDevice: false,
             deviceUnverified: unverified,
+            introducing: false,
           );
       c.saved = [contact(aPeer, '상대 A', true), contact(bPeer, '상대 B', true)];
       await mountAccount(t, c);
@@ -409,6 +457,7 @@ void main() {
             verified: true,
             newDevice: false,
             deviceUnverified: true,
+            introducing: false,
           ),
         ];
         await mountAccount(t, c);

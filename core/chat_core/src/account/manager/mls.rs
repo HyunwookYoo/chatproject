@@ -103,6 +103,8 @@ enum Phase {
         peer_devices: BTreeSet<InstallationId>,
         peer_answered: bool,
         peer_refused: bool,
+        /// An introduction to the peer was pending when the requests went out.
+        introducing: bool,
     },
     Joining {
         since: u64,
@@ -140,6 +142,8 @@ pub(crate) struct Runtime {
     /// When each recipient of a queued delivery without a session was last dialed (or found not
     /// to be dialed), within `DIAL_RETRY_MS`.
     dials: BTreeMap<InstallationId, u64>,
+    /// The devices each spawned dial (`start_dial`) is on its way to, once per dial.
+    pub(super) dialing: Vec<InstallationId>,
     /// Scheduler time from which `dial_unreachable` may read the queue again.
     dial_check_at: u64,
     /// `(rejoin_count, rejoin_after_ms)` of a conversation that left its group to rejoin, for
@@ -229,7 +233,7 @@ enum WelcomeFrom {
 }
 
 #[derive(Clone, Copy)]
-enum Task {
+pub(super) enum Task {
     Query {
         conversation: ConversationId,
         installation: InstallationId,
@@ -256,8 +260,16 @@ enum Task {
     Lookup {
         peer: PeerId,
     },
-    /// A dial of a delivery recipient that had no session.
-    Dial,
+    /// A spawned dial of `installation` (`start_dial`).
+    Dial {
+        installation: InstallationId,
+    },
+    /// The pending introduction to `peer`'s inviting installation (`manager/intro.rs`), with
+    /// its nonce: the answer is for that introduction only.
+    Intro {
+        peer: PeerId,
+        nonce: [u8; 16],
+    },
 }
 
 /// A dial of another device that authenticated, ready to be installed.
@@ -404,6 +416,7 @@ fn label(body: &[u8]) -> String {
         MlsFrame::JoinRequest { .. } => "join_request".into(),
         MlsFrame::Commit { commit, .. } => format!("commit:{}", content_kind(&commit)),
         MlsFrame::Welcome { .. } => "welcome".into(),
+        MlsFrame::ContactIntro { .. } => "contact_intro".into(),
     }
 }
 
@@ -424,6 +437,9 @@ pub(crate) enum MlsTest {
     M4Close(bool),
     Frames,
     Exchange(InstallationId, MlsFrame),
+    /// An `Exchange` of the introduction an invite (and a name) makes.
+    Intro(String, Option<String>),
+    IntroHold(bool),
     HoldDials(bool),
     Dial(PeerId, InstallationId),
     Sessions,
@@ -566,6 +582,23 @@ impl AccountHandle {
             _ => unreachable!(),
         }
     }
+    /// Sends the introduction `invite` makes (its nonce, and `name`) to the installation that
+    /// issued it, over the ready session with it, and returns the answer.
+    pub async fn intro_test_send(
+        &self,
+        invite: String,
+        name: Option<String>,
+    ) -> Result<MlsReply, CoreError> {
+        match self.mls_test(MlsTest::Intro(invite, name)).await? {
+            MlsTestReply::Reply(reply) => Ok(reply),
+            _ => unreachable!(),
+        }
+    }
+    /// While true this core neither sends its pending introductions nor waits for them: a text
+    /// to a peer that refused is held as before invite consent. The introductions stay stored.
+    pub async fn intro_test_hold(&self, hold: bool) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::IntroHold(hold)).await.map(|_| ())
+    }
     /// Holds the dials this core spawns (`start_dial`) before they connect, or lets them go.
     pub async fn mls_test_hold_dials(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldDials(hold)).await.map(|_| ())
@@ -648,17 +681,17 @@ impl Manager {
             MlsTest::Frames => {
                 MlsTestReply::Frames(self.messages.mls.frames.lock().unwrap().clone())
             }
-            MlsTest::Exchange(installation, frame) => {
-                // Test only: this actor waits on the answer.
-                let session = self
-                    .mls_sessions()
-                    .into_iter()
-                    .find(|s| s.grant.installation == installation)
-                    .ok_or_else(|| unavailable(ErrorCode::PeerNotConnected))?;
-                let reply = exchange(&session, &frame.encode())
-                    .await
-                    .map_err(unavailable)?;
-                MlsTestReply::Reply(reply)
+            MlsTest::Exchange(installation, frame) => self.test_exchange(installation, frame).await?,
+            MlsTest::Intro(invite, name) => {
+                let now = self.services.clock.unix_seconds();
+                let (preview, nonce) = crate::account::invite::parse_with_nonce(&invite, now)?;
+                let frame = MlsFrame::ContactIntro { nonce, name };
+                self.test_exchange(preview.issuing_cert.installation_id, frame)
+                    .await?
+            }
+            MlsTest::IntroHold(hold) => {
+                self.messages.intro.held = hold;
+                MlsTestReply::Done
             }
             MlsTest::Held => MlsTestReply::Count(self.messages.mls.held),
             MlsTest::Rejoined => MlsTestReply::Count(self.messages.mls.rejoined),
@@ -715,6 +748,24 @@ impl Manager {
         })
     }
 
+    /// Test only: this actor waits on the answer.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    async fn test_exchange(
+        &self,
+        installation: InstallationId,
+        frame: MlsFrame,
+    ) -> Result<MlsTestReply, CoreError> {
+        let session = self
+            .mls_sessions()
+            .into_iter()
+            .find(|s| s.grant.installation == installation)
+            .ok_or_else(|| unavailable(ErrorCode::PeerNotConnected))?;
+        let reply = exchange(&session, &frame.encode())
+            .await
+            .map_err(unavailable)?;
+        Ok(MlsTestReply::Reply(reply))
+    }
+
     async fn group_db(
         &mut self,
         conversation: ConversationId,
@@ -752,13 +803,19 @@ impl Manager {
             .filter(|s| self.grant_authorized(&s.grant) && seen.insert(s.grant.installation))
             .collect()
     }
-    fn mls_session_for(&self, installation: InstallationId) -> Option<Session> {
+    pub(super) fn mls_session_for(&self, installation: InstallationId) -> Option<Session> {
         self.mls_sessions()
             .into_iter()
             .find(|s| s.grant.installation == installation)
     }
 
-    fn launch(&mut self, session: &Session, body: Vec<u8>, task: Task, request: Request) {
+    pub(super) fn launch(
+        &mut self,
+        session: &Session,
+        body: Vec<u8>,
+        task: Task,
+        request: Request,
+    ) {
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             self.messages
@@ -1066,19 +1123,21 @@ impl Manager {
         };
         let local = self.local()?;
         if !local.contacts.iter().any(|c| c.peer == peer) {
-            if local.contacts.len() >= 1000 {
+            // Deleted on this device: only adding it by hand brings it back (spec 13.3).
+            if local.removed.contains(peer)
+                || local.contacts.len() >= crate::account::contacts::MAX_CONTACTS
+            {
                 return Ok(Err(MlsReply::ContactRequired));
             }
-            let mut contacts = local.contacts.clone();
-            contacts.push(crate::account::contacts::Contact {
+            let contact = crate::account::contacts::Contact {
                 peer,
                 alias: String::new(),
                 verified_digest: None,
                 known_installation: None,
                 new_device: false,
-            });
-            contacts.sort_by_key(|c| c.peer);
-            self.commit_contacts(contacts, request).await?;
+                intro: None,
+            };
+            self.add_contact(contact, request).await?;
         }
         Ok(Ok(peer))
     }
@@ -1159,6 +1218,13 @@ impl Manager {
         Ok(GroupState::WaitingForPeer)
     }
 
+    /// The conversation stops getting a group: it is not driven again, and answers to the
+    /// requests still out find no setup to continue.
+    pub(super) fn stop_group_setup(&mut self, conversation: ConversationId) {
+        self.messages.mls.wanted.remove(&conversation);
+        self.messages.mls.phases.remove(&conversation);
+    }
+
     /// The user retried a text of the conversation: a group setup that is backing off asks
     /// again at the text's next attempt instead of after the back-off.
     pub(super) fn retry_group_now(&mut self, conversation: ConversationId) {
@@ -1171,7 +1237,11 @@ impl Manager {
     }
 
     fn idle(&mut self, conversation: ConversationId) {
-        let until = self.schedule_now().saturating_add(RETRY_MS);
+        self.idle_for(conversation, RETRY_MS);
+    }
+
+    fn idle_for(&mut self, conversation: ConversationId, pause: u64) {
+        let until = self.schedule_now().saturating_add(pause);
         self.messages
             .mls
             .phases
@@ -1260,6 +1330,7 @@ impl Manager {
             self.idle(conversation);
             return Ok(());
         }
+        let introducing = self.intro_pending(peer);
         self.messages.mls.phases.insert(
             conversation,
             Phase::Collecting {
@@ -1273,6 +1344,7 @@ impl Manager {
                     .collect(),
                 peer_answered: false,
                 peer_refused: false,
+                introducing,
             },
         );
         let body = MlsFrame::KeyPackageRequest.encode().to_vec();
@@ -1323,12 +1395,24 @@ impl Manager {
             key_packages,
             peer_answered,
             peer_refused,
+            introducing,
             ..
         }) = self.messages.mls.phases.remove(&conversation)
         else {
             return Ok(());
         };
         if peer_refused && !peer_answered {
+            // Not added yet while this account's introduction is on its way (invite consent spec
+            // 9.3): the texts wait for it. One answered while these requests were out may have
+            // reached the peer after them: the setup asks again soon.
+            if self.intro_pending(peer) {
+                self.idle_for(conversation, crate::account::intro::INTRO_WAIT_MS);
+                return Ok(());
+            }
+            if introducing {
+                self.idle(conversation);
+                return Ok(());
+            }
             // The peer has not added this account: M4's contact hold (spec 3, 4.4a). Nothing is
             // asked again; the texts waiting for the group stay held until the user's retry.
             match self
@@ -1589,7 +1673,7 @@ impl Manager {
 
     /// Starts a lookup of `peer`'s record in a spawned task (the actor never waits on the
     /// network); the answer comes back as `Task::Lookup`.
-    fn start_lookup(&mut self, peer: PeerId, request: Request) {
+    pub(super) fn start_lookup(&mut self, peer: PeerId, request: Request) {
         let Ok(backend) = self.services.backend() else {
             return;
         };
@@ -1910,17 +1994,21 @@ impl Manager {
                     ticket,
                     peer,
                     installation: None,
-                    task: Task::Dial,
+                    task: Task::Dial { installation },
                     answer: Answer::Dial(result),
                 }))
                 .await;
         });
+        self.messages.mls.dialing.push(installation);
         true
     }
 
     /// `peer`'s record as this device holds it, if it is fit to authenticate with: current, not
     /// expired and (another account's) without a conflict pending.
-    fn held_record(&self, peer: PeerId) -> Option<crate::account::publication::SignedRecord> {
+    pub(super) fn held_record(
+        &self,
+        peer: PeerId,
+    ) -> Option<crate::account::publication::SignedRecord> {
         let local = self.local().ok()?;
         let record = if peer == local.keys.peer_id() {
             local.records.accepted.clone()?
@@ -2172,6 +2260,13 @@ impl Manager {
                     .learning
                     .remove(&(conversation, installation));
             }
+            Task::Intro { peer, nonce } => self.intro_sent(peer, nonce),
+            Task::Dial { installation } => {
+                let dialing = &mut self.messages.mls.dialing;
+                if let Some(at) = dialing.iter().position(|d| *d == installation) {
+                    dialing.swap_remove(at);
+                }
+            }
             _ => {}
         }
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
@@ -2179,7 +2274,9 @@ impl Manager {
         };
         match (task, answer) {
             (Task::Lookup { peer }, Answer::Lookup(lookup)) => {
-                self.looked_up(peer, lookup, request).await
+                let found = matches!(lookup, Ok(Lookup::Found(_)));
+                self.looked_up(peer, lookup, request).await;
+                self.intro_looked_up(peer, found, request).await;
             }
             (_, Answer::Dial(dialed)) => self.dialed(answered, dialed).await,
             (task, Answer::Reply(result)) => {
@@ -2258,7 +2355,11 @@ impl Manager {
                 self.delivery_done(conversation, recipient, kind, epoch, outcome, request)
                     .await
             }
-            Task::Lookup { .. } | Task::Dial => Ok(()),
+            Task::Intro { peer, nonce } => {
+                self.intro_answered(peer, nonce, result, request).await;
+                Ok(())
+            }
+            Task::Lookup { .. } | Task::Dial { .. } => Ok(()),
         }
     }
 
@@ -2314,6 +2415,10 @@ impl Manager {
                 }
                 Err(_) => MlsReply::Busy,
             },
+            // Only here: the session proves who introduces itself (`mls_request` refuses others).
+            Ok(MlsFrame::ContactIntro { nonce, name }) => {
+                self.receive_intro(from, nonce, name, request).await
+            }
             Ok(frame) => match self.mls_request(from, frame, &via, request).await {
                 Ok(reply) => reply,
                 Err(error)
@@ -2609,6 +2714,8 @@ impl Manager {
             }
             // Answered by `receive_app`.
             MlsFrame::App { .. } => MlsReply::Busy,
+            // Only a direct session proves who introduces itself; any other path changes nothing.
+            MlsFrame::ContactIntro { .. } => MlsReply::Busy,
         })
     }
 

@@ -56,6 +56,11 @@ async fn accounts_with(
         a.push(device(A, *seed, &ra, &net).await);
     }
     let b1 = device(B, B1, &rb, &net).await;
+    // The dials below go one at a time; invite introductions would dial on their own. They go
+    // at the end, over the sessions there are then.
+    for x in a.iter().chain([&b1]) {
+        x.account.intro_test_hold(true).await.unwrap();
+    }
     for (i, x) in a.iter().enumerate() {
         link(x, &b1).await;
         for y in &a[i + 1..] {
@@ -99,6 +104,24 @@ async fn accounts_with(
                 ok = ok
                     && (std::ptr::eq(x, y) || (own_session(x, y).await && caught_up(x, y).await));
             }
+        }
+        ok
+    });
+    // The contacts are mutual: every introduction is `Known`, and none is left for a restart.
+    for x in &all {
+        x.account.intro_test_hold(false).await.unwrap();
+    }
+    settle!(all.iter().copied(), {
+        let mut ok = true;
+        for x in &all {
+            ok = ok
+                && !x
+                    .account
+                    .contacts()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.introducing);
         }
         ok
     });

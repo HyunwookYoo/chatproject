@@ -136,6 +136,40 @@ void main() {
     ]);
   });
 
+  test('contact introduced posts one notification and a tap opens that '
+      'peer', () async {
+    final opened = <List<int>>[];
+    notifier.onOpen = opened.add;
+    // Shown also while that conversation is open: it says who was added.
+    notifier.openPeer = _bytes(7);
+    bus.add(
+      r.ChatEvent.contactIntroduced(
+        peer: _bytes(7),
+        conversation: _bytes(1),
+        alias: '에이',
+      ),
+    );
+    expect(platform.notifications, [
+      (
+        id: _id1,
+        title: '새 연락처',
+        body: '\u2068에이\u2069님이 내 초대로 연락처에 추가됐어요',
+        update: false,
+      ),
+    ]);
+    bus.add(
+      r.ChatEvent.contactIntroduced(
+        peer: _bytes(8),
+        conversation: _bytes(2),
+        alias: '',
+      ),
+    );
+    expect(platform.notifications.last.body, '내 초대로 새 연락처가 추가됐어요');
+    await notifier.open(_id1);
+    expect(opened, [_bytes(7)]);
+    expect(lookups, isEmpty);
+  });
+
   test('the channel sends update with every notify', () async {
     final sent = <Object?>[];
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -226,6 +260,7 @@ void main() {
           verified: false,
           newDevice: false,
           deviceUnverified: false,
+          introducing: false,
         ),
       ]),
     );

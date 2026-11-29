@@ -24,6 +24,10 @@ async fn three_with(
     let b1 = device(B, B1, &rb, &net).await;
     link(&a1, &b1).await;
     link(&a2, &b1).await;
+    if !a2_member {
+        // A2 stays without a session with B1: its invite introduction would dial B1.
+        a2.account.intro_test_hold(true).await.unwrap();
+    }
     befriend(&a1, &b1).await;
     befriend(&a2, &b1).await;
     befriend(&b1, &a1).await;

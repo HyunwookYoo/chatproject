@@ -43,6 +43,14 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   MessageModel get model => widget.model;
 
+  /// False after the contact was deleted: the history stays, nothing can be
+  /// sent (invite consent spec 13.1).
+  bool get _contact =>
+      model.account.snapshot?.contacts.any(
+        (contact) => listEquals(contact.peerId, widget.peer),
+      ) ??
+      false;
+
   @override
   void initState() {
     super.initState();
@@ -244,7 +252,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     _scheduleRead();
   }
 
-  Widget _message(MessageView row) {
+  Widget _message(MessageView row, {required bool contact}) {
     final id = messageIdentity(row.key);
     final canCancel =
         !row.cancelRequested &&
@@ -299,7 +307,8 @@ class _ConversationScreenState extends State<ConversationScreen>
                         onPressed: model.busy ? null : () => _cancel(row.key),
                         child: const Text('전송 취소'),
                       ),
-                    if (row.state == DeliveryState.blocked &&
+                    if (contact &&
+                        row.state == DeliveryState.blocked &&
                         !row.cancelRequested)
                       TextButton(
                         onPressed: model.busy
@@ -307,7 +316,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                             : () => model.retry(row.key),
                         child: const Text('다시 시도'),
                       ),
-                    if (row.state == DeliveryState.cancelled)
+                    if (contact && row.state == DeliveryState.cancelled)
                       TextButton(
                         onPressed: model.busy
                             ? null
@@ -327,6 +336,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   @override
   Widget build(BuildContext context) {
     _scheduleRead();
+    final contact = _contact;
     return Scaffold(
       appBar: AppBar(title: Text(peerLabel(model, widget.peer))),
       body: SafeArea(
@@ -358,13 +368,17 @@ class _ConversationScreenState extends State<ConversationScreen>
                                   itemCount: model.messages.length + 1,
                                   itemBuilder: (context, index) {
                                     if (index < model.messages.length) {
-                                      return _message(model.messages[index]);
+                                      return _message(
+                                        model.messages[index],
+                                        contact: contact,
+                                      );
                                     }
                                     return Padding(
                                       padding: const EdgeInsets.all(16),
                                       child: Column(
                                         children: [
-                                          if (model.messages.isEmpty)
+                                          if (model.messages.isEmpty &&
+                                              (model.busy || contact))
                                             Text(
                                               model.busy
                                                   ? '대화를 불러오는 중'
@@ -407,57 +421,65 @@ class _ConversationScreenState extends State<ConversationScreen>
                         ),
                       if (model.saving)
                         Semantics(liveRegion: true, child: const Text('저장 중')),
-                      Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Shortcuts(
-                          shortcuts: const {
-                            SingleActivator(
-                              LogicalKeyboardKey.enter,
-                              control: true,
-                            ): _SendIntent(),
-                            SingleActivator(
-                              LogicalKeyboardKey.enter,
-                              meta: true,
-                            ): _SendIntent(),
-                          },
-                          child: Actions(
-                            actions: {
-                              _SendIntent: CallbackAction<_SendIntent>(
-                                onInvoke: (_) {
-                                  unawaited(_send());
-                                  return null;
-                                },
-                              ),
+                      if (!contact)
+                        const Padding(
+                          padding: EdgeInsets.all(12),
+                          child: Text(
+                            '연락처에서 삭제한 상대예요. 다시 연락처에 추가하면 메시지를 보낼 수 있어요.',
+                          ),
+                        )
+                      else
+                        Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Shortcuts(
+                            shortcuts: const {
+                              SingleActivator(
+                                LogicalKeyboardKey.enter,
+                                control: true,
+                              ): _SendIntent(),
+                              SingleActivator(
+                                LogicalKeyboardKey.enter,
+                                meta: true,
+                              ): _SendIntent(),
                             },
-                            child: Column(
-                              children: [
-                                TextField(
-                                  controller: _composer,
-                                  minLines: 1,
-                                  maxLines: 4,
-                                  keyboardType: TextInputType.multiline,
-                                  textInputAction: TextInputAction.newline,
-                                  decoration: const InputDecoration(
-                                    labelText: '메시지 입력',
-                                    border: OutlineInputBorder(),
-                                  ),
+                            child: Actions(
+                              actions: {
+                                _SendIntent: CallbackAction<_SendIntent>(
+                                  onInvoke: (_) {
+                                    unawaited(_send());
+                                    return null;
+                                  },
                                 ),
-                                Align(
-                                  alignment: Alignment.centerRight,
-                                  child: FilledButton(
-                                    onPressed:
-                                        model.saving ||
-                                            model.currentConversation == null
-                                        ? null
-                                        : _send,
-                                    child: const Text('보내기'),
+                              },
+                              child: Column(
+                                children: [
+                                  TextField(
+                                    controller: _composer,
+                                    minLines: 1,
+                                    maxLines: 4,
+                                    keyboardType: TextInputType.multiline,
+                                    textInputAction: TextInputAction.newline,
+                                    decoration: const InputDecoration(
+                                      labelText: '메시지 입력',
+                                      border: OutlineInputBorder(),
+                                    ),
                                   ),
-                                ),
-                              ],
+                                  Align(
+                                    alignment: Alignment.centerRight,
+                                    child: FilledButton(
+                                      onPressed:
+                                          model.saving ||
+                                              model.currentConversation == null
+                                          ? null
+                                          : _send,
+                                      child: const Text('보내기'),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ),
-                      ),
                     ],
                   ),
           ),

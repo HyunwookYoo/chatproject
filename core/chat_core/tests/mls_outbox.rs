@@ -227,6 +227,10 @@ async fn delayed_connection_acquisition_lifecycle_sends_zero_payload() {
     let a = device(A, A1, &ra, &net).await;
     let b = device(B, B1, &rb, &net).await;
     link(&a, &b).await;
+    // No invite introductions: they would dial and send before the message path does.
+    for f in [&a, &b] {
+        f.account.intro_test_hold(true).await.unwrap();
+    }
     befriend(&a, &b).await;
     befriend(&b, &a).await;
     // No session yet: the message path acquires one (and is stopped on the way).

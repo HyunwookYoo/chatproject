@@ -100,6 +100,8 @@ pub struct ContactView {
     pub verified: bool,
     pub new_device: bool,
     pub device_unverified: bool,
+    /// The introduction to the inviter is still being sent (invite consent spec 4).
+    pub introducing: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairRole { Existing, New }
@@ -266,11 +268,15 @@ pub async fn recover(words: String, confirm_replacement: bool) -> Result<(), Cor
 pub async fn create_invite(name: Option<String>) -> Result<String, CoreError> {
     handle()?.create_invite(name).await.map_err(Into::into)
 }
-pub async fn accept_invite(input: String, alias: String) -> Result<ContactView, CoreError> {
+pub async fn accept_invite(
+    input: String,
+    alias: String,
+    my_name: Option<String>,
+) -> Result<ContactView, CoreError> {
     let mut input = zeroize::Zeroizing::new(input);
     let account = handle()?;
     account
-        .accept_invite(std::mem::take(&mut *input), alias)
+        .accept_invite(std::mem::take(&mut *input), alias, my_name)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -285,6 +291,13 @@ pub async fn contacts() -> Result<Vec<ContactView>, CoreError> {
 pub async fn confirm_safety(peer: Vec<u8>, digest: Vec<u8>) -> Result<(), CoreError> {
     handle()?
         .confirm_safety(chat_core::account::PeerId(id(peer)?), id(digest)?)
+        .await
+        .map_err(Into::into)
+}
+/// Deletes the contact on this device; history stays (invite consent spec 13).
+pub async fn delete_contact(peer: Vec<u8>) -> Result<(), CoreError> {
+    handle()?
+        .delete_contact(chat_core::account::PeerId(id(peer)?))
         .await
         .map_err(Into::into)
 }
@@ -420,6 +433,26 @@ pub async fn test_storage_start(
         })
     }
 }
+/// Stable bridge stub: adds `peer` as a bare contact, for app tests without a second account.
+/// Works only with both debug assertions and test-hooks.
+pub async fn test_add_contact(peer: Vec<u8>) -> Result<(), CoreError> {
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    {
+        handle()?
+            .contact_test_add(chat_core::account::PeerId(id(peer)?))
+            .await
+            .map_err(Into::into)
+    }
+    #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
+    {
+        let _ = peer;
+        Err(CoreError {
+            code: super::chat::ErrorCode::NotAvailable,
+            detail: "Test configuration unavailable".into(),
+        })
+    }
+}
+
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 mod storage_fixture {
     use super::*;
@@ -517,6 +550,18 @@ mod release_tests {
             })
         ));
         assert!(crate::global::CORE.info().is_none());
+    }
+
+    #[tokio::test]
+    async fn release_contact_hook_is_unavailable() {
+        let result = super::test_add_contact(vec![5; 32]).await;
+        assert!(matches!(
+            result,
+            Err(super::CoreError {
+                code: super::super::chat::ErrorCode::NotAvailable,
+                ..
+            })
+        ));
     }
 }
 

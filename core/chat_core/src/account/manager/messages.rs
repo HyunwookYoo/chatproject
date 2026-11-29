@@ -64,6 +64,8 @@ pub(super) struct Reach {
 }
 struct Pending {
     peer: PeerId,
+    /// An introduction to `peer` was pending when the attempt went out.
+    introducing: bool,
     lease: SessionLease,
     receipt: Option<ReceiptFrame>,
     reply: Option<oneshot::Sender<Result<(), CoreError>>>,
@@ -84,6 +86,8 @@ pub(super) struct Runtime {
     pub(super) push: super::push::Runtime,
     /// Server queue state (`manager/queue/`).
     pub(super) queue: super::queue::Runtime,
+    /// Pending introductions being sent (`manager/intro.rs`).
+    pub(super) intro: super::intro::IntroRuntime,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     writes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -1163,10 +1167,12 @@ impl Manager {
                 let _ = reply.send(Err(e));
             }
             Ok((peer, receipt, job, lease, attempt)) => {
+                let introducing = self.intro_pending(peer);
                 self.messages.pending.insert(
                     key,
                     Pending {
                         peer,
+                        introducing,
                         lease: lease.clone(),
                         receipt,
                         reply: Some(reply),
@@ -1273,6 +1279,13 @@ impl Manager {
                     self.speaks_mls(recipient);
                 }
                 AttemptOutcome::PeerUpdateRequired => self.mark_outdated(pending.peer, recipient),
+                // Not added yet while this account's introduction is on its way, or was when the
+                // attempt went out (invite consent spec 9.3): tried again later instead of held.
+                AttemptOutcome::Blocked(BlockReason::ContactRequired)
+                    if pending.introducing || self.intro_pending(pending.peer) =>
+                {
+                    result.outcome = AttemptOutcome::Transient(ErrorCode::ContactRequired);
+                }
                 AttemptOutcome::NoReply => {
                     if self
                         .peer_speaks_mls(pending.peer, recipient, request)
@@ -1788,6 +1801,13 @@ impl Manager {
             }
         }
     }
+    /// Whether a text's acquisition is dialing `peer`'s `installation` for its proof.
+    pub(super) fn proof_dialing(&self, peer: PeerId, installation: InstallationId) -> bool {
+        self.messages
+            .acquiring
+            .values()
+            .any(|a| a.peer == peer && a.phase == AcquisitionPhase::Proof(installation))
+    }
     // A completed task still owns its exact reservation until the actor consumes it.
     // A valid newer record requires a fresh proof, not an indefinitely blocked job.
     pub(super) fn check_message_proof(
@@ -1892,6 +1912,9 @@ impl Manager {
         Ok(())
     }
     pub(super) async fn poll_messages(&mut self) {
+        // Pending invite introductions (`manager/intro.rs`): before group upkeep, which waits
+        // for them.
+        self.poll_intro().await;
         // MLS group upkeep and its Commit/Welcome deliveries share this tick.
         self.poll_mls().await;
         self.poll_epoch_waits().await;
