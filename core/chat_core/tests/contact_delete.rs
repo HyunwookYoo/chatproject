@@ -373,6 +373,31 @@ async fn delete_before_any_group_sends_no_group_frames() {
     assert_eq!(listed(&a1, b1.peer).await, None);
 }
 
+/// Spec 13.2 step 3: B1 asked A1 for the conversation's group, and the answers are still on
+/// their way when B1 deletes A. They find no setup to continue: B1 makes no group with A and
+/// sends it no group frames.
+#[tokio::test]
+async fn delete_while_group_setup_is_out_makes_no_group() {
+    let (a1, b1, _net) = strangers().await;
+    befriended(&a1, &b1).await;
+    let conv = conversation(&b1, &a1).await;
+    let ia1 = installation(&a1).await;
+    assert_eq!(ensure(&b1, a1.peer).await, GroupState::WaitingForPeer);
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    let before = b1.account.mls_test_sent_frames_to(ia1).await.unwrap().len();
+    idle(&[&a1, &b1], 30).await;
+    assert_eq!(state(&b1, conv).await.group_epoch, None);
+    let sent = b1.account.mls_test_sent_frames_to(ia1).await.unwrap();
+    assert!(
+        !sent[before..].iter().any(|l| l == "group_query"
+            || l == "key_package_request"
+            || l == "welcome"
+            || l.starts_with("commit:")),
+        "{:?}",
+        &sent[before..]
+    );
+}
+
 /// Spec 13.2: the cancel and the commit are two steps. A failed commit leaves the contact with
 /// its text cancelled; deleting again ends the same, across restarts.
 #[tokio::test]
