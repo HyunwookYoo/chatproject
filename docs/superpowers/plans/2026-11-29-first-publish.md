@@ -117,7 +117,7 @@ impl PkarrBackend {
 pub(super) const FAST_DELAYS_S: [u64; 5] = [3, 5, 10, 20, 40];
 pub(super) const STEADY_DELAY_S: u64 = 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Attempt { Failed, Published, Observed }
+pub(super) enum Attempt { Unanswered, Blocked, Published, Observed }
 #[derive(Default)]
 pub(super) struct PublishRetry { /* streak: Option<{since, attempts, step}>, done: u32 */ }
 impl PublishRetry {
@@ -136,7 +136,7 @@ impl NetworkHandle {
 }
 ```
 
-`PublishRetry`의 규칙: `start`는 열린 구간이 없을 때만 `since = now`, `attempts = 0`, `step = Trying`으로 연다. `finish(Observed)`는 구간을 닫고 `done = 0`, 60초를 돌려준다. `finish(Failed | Published)`는 `attempts += 1`, `done += 1`, `step`을 `NoAnswer` 또는 `Checking`으로 두고, `done <= 5`면 `FAST_DELAYS_S[done - 1]`초, 아니면 60초를 돌려준다. `reset`은 `done = 0`만 한다(`since`와 `attempts`는 그대로). `attempt_of`: 상태가 `Observed`이고 pending이 0이면 `Observed`, 결과가 `Ok`이고 pending이 있으면 `Published`, 그 밖은 `Failed`.
+`PublishRetry`의 규칙: `start`는 열린 구간이 없을 때만 `since = now`, `attempts = 0`, `step = Trying`으로 연다. `finish(Observed | Blocked)`는 구간을 닫고 `done = 0`, 60초를 돌려준다(그래서 `progress`는 `None`). `finish(Unanswered | Published)`는 열린 구간이 없으면 `now`로 열고, `attempts += 1`, `done += 1`, `step`을 `NoAnswer` 또는 `Checking`으로 두고, `done <= 5`면 `FAST_DELAYS_S[done - 1]`초, 아니면 60초를 돌려준다. `reset`은 `done = 0`만 한다(`since`와 `attempts`는 그대로). `attempt_of`(위에서부터 처음 맞는 것): 상태가 `Observed`이고 pending이 0이면 `Observed`; 상태가 `Conflict`면 `Blocked`; 결과가 `Ok`이고 pending이 있으면 `Published`; 오류가 `RecordUnavailable`이나 `NetworkTimeout`이면 `Unanswered`; 그 밖(시계·구성원 제한 `AccountRestricted` 등)은 `Blocked`. spec 4.3:139-140이 근거다.
 
 ## 4. Tasks
 

@@ -97,7 +97,7 @@ pub enum PublishStep {
     Trying,
     /// The last attempt stored the packet; the confirming lookup is next.
     Checking,
-    /// The last attempt did not reach the record network.
+    /// The last attempt ended `RecordUnavailable` or `NetworkTimeout`.
     NoAnswer,
 }
 /// How the unobserved streak of my own record is going. Runtime only, never stored.
