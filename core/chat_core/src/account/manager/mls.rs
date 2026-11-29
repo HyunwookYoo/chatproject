@@ -142,6 +142,8 @@ pub(crate) struct Runtime {
     /// When each recipient of a queued delivery without a session was last dialed (or found not
     /// to be dialed), within `DIAL_RETRY_MS`.
     dials: BTreeMap<InstallationId, u64>,
+    /// The devices each spawned dial (`start_dial`) is on its way to, once per dial.
+    pub(super) dialing: Vec<InstallationId>,
     /// Scheduler time from which `dial_unreachable` may read the queue again.
     dial_check_at: u64,
     /// `(rejoin_count, rejoin_after_ms)` of a conversation that left its group to rejoin, for
@@ -258,8 +260,10 @@ pub(super) enum Task {
     Lookup {
         peer: PeerId,
     },
-    /// A dial of a delivery recipient that had no session.
-    Dial,
+    /// A spawned dial of `installation` (`start_dial`).
+    Dial {
+        installation: InstallationId,
+    },
     /// The pending introduction to `peer`'s inviting installation (`manager/intro.rs`), with
     /// its nonce: the answer is for that introduction only.
     Intro {
@@ -1990,11 +1994,12 @@ impl Manager {
                     ticket,
                     peer,
                     installation: None,
-                    task: Task::Dial,
+                    task: Task::Dial { installation },
                     answer: Answer::Dial(result),
                 }))
                 .await;
         });
+        self.messages.mls.dialing.push(installation);
         true
     }
 
@@ -2256,6 +2261,12 @@ impl Manager {
                     .remove(&(conversation, installation));
             }
             Task::Intro { peer, nonce } => self.intro_sent(peer, nonce),
+            Task::Dial { installation } => {
+                let dialing = &mut self.messages.mls.dialing;
+                if let Some(at) = dialing.iter().position(|d| *d == installation) {
+                    dialing.swap_remove(at);
+                }
+            }
             _ => {}
         }
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
@@ -2348,7 +2359,7 @@ impl Manager {
                 self.intro_answered(peer, nonce, result, request).await;
                 Ok(())
             }
-            Task::Lookup { .. } | Task::Dial => Ok(()),
+            Task::Lookup { .. } | Task::Dial { .. } => Ok(()),
         }
     }
 

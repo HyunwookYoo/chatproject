@@ -1801,6 +1801,13 @@ impl Manager {
             }
         }
     }
+    /// Whether a text's acquisition is dialing `peer`'s `installation` for its proof.
+    pub(super) fn proof_dialing(&self, peer: PeerId, installation: InstallationId) -> bool {
+        self.messages
+            .acquiring
+            .values()
+            .any(|a| a.peer == peer && a.phase == AcquisitionPhase::Proof(installation))
+    }
     // A completed task still owns its exact reservation until the actor consumes it.
     // A valid newer record requires a fresh proof, not an indefinitely blocked job.
     pub(super) fn check_message_proof(

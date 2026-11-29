@@ -285,6 +285,177 @@ async fn intro_alone_adds_contact_before_any_text() {
     settle!([&a1, &b1], !introducing(&a1, b1.peer).await);
 }
 
+/// Spec 9.2 step 3: A adds B's invite with no session to B1, no record of B held, and no text.
+/// The introduction's own lookup finds B1 and dials it at once, so B adds A within seconds, not
+/// one retry window (30 s) later.
+#[tokio::test]
+async fn intro_without_session_dials_after_its_own_lookup() {
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    link(&a1, &b1).await;
+    let invite = b1.account.create_invite(None).await.unwrap();
+    a1.account
+        .accept_invite(invite, "비".into(), Some("에이".into()))
+        .await
+        .unwrap();
+    // 100 ms on both clocks a round, for at most 10 s.
+    let mut rounds = 0;
+    while b1.account.contacts().await.unwrap().is_empty() {
+        rounds += 1;
+        assert!(rounds <= 100, "B had not added A after 10 s");
+        for d in [&a1, &b1] {
+            d.clock.advance_monotonic_ms(100);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(added(&b1), vec![(a1.peer, "에이".to_string())]);
+}
+
+/// How many account dials `from` asked for to the installation derived from `seed`.
+fn dials(from: &Fixture, seed: u8) -> usize {
+    let transport = derive_device(Secret32::from([seed; 32]))
+        .unwrap()
+        .transport_public_key();
+    from.slot
+        .network()
+        .unwrap()
+        .account_dials_for_test(transport)
+}
+
+/// Spec 9.2 step 3: B1 dials A1 while A's introduction looks B up, so a session with B1 is up
+/// when the lookup comes back. A1 does not dial B1 then: a second dial would replace that
+/// session. The introduction goes over it.
+#[tokio::test]
+async fn intro_lookup_does_not_dial_beside_a_live_session() {
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    link(&a1, &b1).await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    net.lookup_holds
+        .lock()
+        .unwrap()
+        .insert(b1.peer, hold.clone());
+    let invite = b1.account.create_invite(None).await.unwrap();
+    a1.account
+        .accept_invite(invite, "비".into(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !net.lookup_starts.lock().unwrap().contains(&b1.peer) {
+            a1.clock.advance_monotonic_ms(100);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Only the introduction's lookup waits: A1 looks B up again to take B1's dial.
+    net.lookup_holds.lock().unwrap().remove(&b1.peer);
+    b1.account.connect_account(a1.peer).await.unwrap();
+    hold.notify_one();
+    settle!([&a1, &b1], !introducing(&a1, b1.peer).await);
+    assert_eq!(added(&b1), vec![(a1.peer, String::new())]);
+    assert_eq!(dials(&a1, B1), 0);
+}
+
+/// Spec 9.2 step 3: another dial to B1 is on its way when A's introduction's lookup comes back.
+/// A1 starts no second dial beside it, which would replace the session the first one makes.
+#[tokio::test]
+async fn intro_lookup_does_not_dial_beside_a_dial_on_its_way() {
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    link(&a1, &b1).await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    net.lookup_holds
+        .lock()
+        .unwrap()
+        .insert(b1.peer, hold.clone());
+    let invite = b1.account.create_invite(None).await.unwrap();
+    a1.account
+        .accept_invite(invite, "비".into(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !net.lookup_starts.lock().unwrap().contains(&b1.peer) {
+            a1.clock.advance_monotonic_ms(100);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    net.lookup_holds.lock().unwrap().remove(&b1.peer);
+    a1.account.refresh_record(b1.peer).await.unwrap();
+    a1.account.mls_test_hold_dials(true).await.unwrap();
+    let ib1 = installation(&b1).await;
+    assert!(a1.account.mls_test_dial(b1.peer, ib1).await.unwrap());
+    hold.notify_one();
+    idle(&[&a1, &b1], 2).await;
+    a1.account.mls_test_hold_dials(false).await.unwrap();
+    settle!([&a1, &b1], !introducing(&a1, b1.peer).await);
+    assert_eq!(added(&b1), vec![(a1.peer, String::new())]);
+    assert_eq!(dials(&a1, B1), 1);
+}
+
+/// Spec 9.2 step 3: A texts B at once, and the text's own dial to B1 is on its way when the
+/// introduction's lookup comes back. A1 starts no second dial beside it.
+#[tokio::test]
+async fn intro_lookup_does_not_dial_beside_a_text_dial() {
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    link(&a1, &b1).await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    net.lookup_holds
+        .lock()
+        .unwrap()
+        .insert(b1.peer, hold.clone());
+    let invite = b1.account.create_invite(None).await.unwrap();
+    a1.account
+        .accept_invite(invite, "비".into(), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !net.lookup_starts.lock().unwrap().contains(&b1.peer) {
+            a1.clock.advance_monotonic_ms(100);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    net.lookup_holds.lock().unwrap().remove(&b1.peer);
+    let mut pause = a1
+        .account
+        .message_test_pause(chat_core::account::MessagePoint::Proof)
+        .await
+        .unwrap();
+    let sent = send(&a1, &b1, 1, "first text").await;
+    let clock = a1.clock.clone();
+    let ticking = tokio::spawn(async move {
+        loop {
+            clock.advance_monotonic_ms(100);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), pause.wait_entered())
+        .await
+        .unwrap();
+    ticking.abort();
+    hold.notify_one();
+    idle(&[&a1, &b1], 2).await;
+    pause.release();
+    settle!(
+        [&a1, &b1],
+        delivery(&a1, sent.key).await == DeliveryState::Delivered
+    );
+    assert_eq!(dials(&a1, B1), 1);
+}
+
 /// An invite of B whose issuing device is C's device C1 (B's record lists C1's keys). A1 has a
 /// session with C1, but under C's account: A's introduction to B does not go over it, so C, which
 /// never invited A, is not asked to add it.
