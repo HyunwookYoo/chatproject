@@ -1,12 +1,23 @@
-use std::{future::Future, io::Write, pin::Pin};
+use std::{
+    collections::HashSet,
+    future::Future,
+    io::Write,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use pkarr::{
-    Client, PublicKey, ResolvePolicy, SignedPacket,
+    Client, ClientBuilder, PublicKey, ResolvePolicy, SignedPacket,
     errors::{PublishError, ResolveError},
 };
 
-use super::{PeerId, record::check_packet_size};
+use super::{PeerId, clock::Clock, record::check_packet_size};
 use crate::{CoreError, ErrorCode};
+
+/// A publish acknowledged by fewer nodes is not findable by a lookup of the closest nodes.
+pub const MIN_STORED_NODES: u32 = 5;
+/// The shortest time between two client builds; one bootstrap took 2.4 s on the device.
+pub const RENEW_MIN_INTERVAL_MS: u64 = 30_000;
 
 pub type RecordFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CoreError>> + Send + 'a>>;
 
@@ -22,19 +33,132 @@ pub trait RecordBackend: Send + Sync {
     fn publish<'a>(&'a self, packet: &'a SignedPacket) -> RecordFuture<'a, ()>;
 }
 
+type Build = Box<dyn Fn() -> Result<Client, CoreError> + Send + Sync>;
+
+/// A DHT-only pkarr client that counts a publish only when enough nodes stored it, and
+/// replaces a client whose last call failed (a small routing table never repairs itself).
 pub struct PkarrBackend {
+    build: Build,
+    clock: Arc<dyn Clock>,
+    state: Mutex<DhtState>,
+}
+
+struct DhtState {
     client: Client,
+    /// The last call on `client` ended well. A call clears it when it starts, so a dropped call
+    /// counts as a failed one.
+    healthy: bool,
+    built_at_ms: u64,
+    /// Which client a call used; a call on a replaced client does not set `healthy`.
+    builds: u32,
+    /// Signatures of packets published on fewer than `MIN_STORED_NODES`. Finding one again is
+    /// not an observation.
+    weak: HashSet<[u8; 64]>,
 }
 
 impl PkarrBackend {
     /// Starts a DHT-only client. Construction may open a UDP socket.
-    pub fn new() -> Result<Self, CoreError> {
-        let client = Client::builder()
-            .no_relays()
-            .cache_size(0)
-            .build()
-            .map_err(|_| CoreError::new(ErrorCode::RecordUnavailable, "account DHT unavailable"))?;
-        Ok(Self { client })
+    pub fn new(clock: Arc<dyn Clock>) -> Result<Self, CoreError> {
+        Self::build_with(
+            Box::new(|| dht_client(Client::builder().no_relays().cache_size(0))),
+            clock,
+        )
+    }
+
+    /// Every build reads `bootstrap` again, so a test can move the device to another network.
+    #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
+    pub fn with_bootstrap(
+        bootstrap: Arc<Mutex<Vec<String>>>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, CoreError> {
+        Self::build_with(
+            Box::new(move || {
+                let nodes = bootstrap
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .filter_map(|node| node.parse().ok())
+                    .collect();
+                dht_client(
+                    Client::builder()
+                        .no_default_network()
+                        .cache_size(0)
+                        .dht(|config| {
+                            config.bootstrap = Some(nodes);
+                            config.bind_address = Some(std::net::Ipv4Addr::LOCALHOST);
+                            config.port = Some(0);
+                            config
+                        }),
+                )
+            }),
+            clock,
+        )
+    }
+
+    fn build_with(build: Build, clock: Arc<dyn Clock>) -> Result<Self, CoreError> {
+        let state = DhtState {
+            client: build()?,
+            healthy: false,
+            built_at_ms: clock.monotonic_ms(),
+            builds: 1,
+            weak: HashSet::new(),
+        };
+        Ok(Self {
+            build,
+            clock,
+            state: Mutex::new(state),
+        })
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the record relay routing reads it")
+    )]
+    pub(crate) fn healthy(&self) -> bool {
+        self.state().healthy
+    }
+
+    /// The packet is now stored strongly elsewhere (a relay accepted it).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the record relay routing calls it")
+    )]
+    pub(crate) fn forget_weak(&self, packet: &SignedPacket) {
+        self.state().weak.remove(&packet.signature().to_bytes());
+    }
+
+    #[cfg(test)]
+    fn builds(&self) -> u32 {
+        self.state().builds
+    }
+
+    fn state(&self) -> MutexGuard<'_, DhtState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces an unhealthy client at most once per `RENEW_MIN_INTERVAL_MS`, then marks the
+    /// call in flight. Returns the client and its build for `end`.
+    fn begin(&self) -> (Client, u32) {
+        let mut state = self.state();
+        let now = self.clock.monotonic_ms();
+        if !state.healthy && now.saturating_sub(state.built_at_ms) >= RENEW_MIN_INTERVAL_MS {
+            // A failed build keeps the old client and waits a full interval again.
+            state.built_at_ms = now;
+            if let Ok(client) = (self.build)() {
+                state.client = client;
+                state.builds += 1;
+                let _ = writeln!(std::io::stderr().lock(), "account_dht client renewed");
+            }
+        }
+        state.healthy = false;
+        (state.client.clone(), state.builds)
+    }
+
+    fn end(&self, build: u32, healthy: bool) {
+        let mut state = self.state();
+        if state.builds == build {
+            state.healthy = healthy;
+        }
     }
 }
 
@@ -43,20 +167,66 @@ impl RecordBackend for PkarrBackend {
         Box::pin(async move {
             let key = PublicKey::try_from(&peer.0)
                 .map_err(|_| CoreError::new(ErrorCode::AuthFailed, "invalid account public key"))?;
+            let (client, build) = self.begin();
             let _ = writeln!(std::io::stderr().lock(), "account_dht lookup started");
-            resolve_result(self.client.resolve(&key, ResolvePolicy::NetworkOnly).await)
+            let result =
+                match resolve_result(client.resolve(&key, ResolvePolicy::NetworkOnly).await) {
+                    Ok(Lookup::Found(packet))
+                        if self.state().weak.contains(&packet.signature().to_bytes()) =>
+                    {
+                        Err(CoreError::new(
+                            ErrorCode::RecordUnavailable,
+                            "account DHT lookup found a weak publication",
+                        ))
+                    }
+                    result => result,
+                };
+            self.end(build, result.is_ok());
+            result
         })
     }
 
     fn publish<'a>(&'a self, packet: &'a SignedPacket) -> RecordFuture<'a, ()> {
         Box::pin(async move {
             check_packet_size(packet)?;
+            let (client, build) = self.begin();
             let _ = writeln!(std::io::stderr().lock(), "account_dht publish started");
-            let result = self.client.publish(packet).await;
-            log_publish(&result, &mut std::io::stderr().lock());
-            result.map(|_| ()).map_err(publish_error)
+            let stored = client.publish(packet).await;
+            log_publish(&stored, &mut std::io::stderr().lock());
+            let result = match stored {
+                Ok(count) => {
+                    let strength = publish_strength(count);
+                    let signature = packet.signature().to_bytes();
+                    let mut state = self.state();
+                    if strength.is_ok() {
+                        state.weak.remove(&signature);
+                    } else {
+                        state.weak.insert(signature);
+                    }
+                    strength
+                }
+                Err(error) => Err(publish_error(error)),
+            };
+            self.end(build, result.is_ok());
+            result
         })
     }
+}
+
+fn dht_client(builder: &mut ClientBuilder) -> Result<Client, CoreError> {
+    builder
+        .build()
+        .map_err(|_| CoreError::new(ErrorCode::RecordUnavailable, "account DHT unavailable"))
+}
+
+fn publish_strength(count: pkarr::StoredNodeCount) -> Result<(), CoreError> {
+    if count < MIN_STORED_NODES {
+        return Err(CoreError::new(
+            ErrorCode::RecordUnavailable,
+            "account DHT publication reached too few nodes",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_result(result: Result<SignedPacket, ResolveError>) -> Result<Lookup, CoreError> {
@@ -82,9 +252,14 @@ fn publish_error(error: PublishError) -> CoreError {
 fn log_publish(result: &Result<pkarr::StoredNodeCount, PublishError>, output: &mut impl Write) {
     let outcome = match result {
         Ok(count) => {
+            let strength = if *count < MIN_STORED_NODES {
+                "weak"
+            } else {
+                "stored"
+            };
             let _ = writeln!(
                 output,
-                "account_dht publish outcome=stored stored_nodes={count}"
+                "account_dht publish outcome={strength} stored_nodes={count}"
             );
             return;
         }
@@ -113,16 +288,23 @@ fn log_lookup(result: &Result<SignedPacket, ResolveError>, output: &mut impl Wri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::clock::FakeClock;
     use pkarr::errors::{PublishError, ResolveError};
 
     #[test]
     fn backend_diagnostics_preserve_store_count_and_redact_publish_errors() {
-        for count in [0, 1, 20] {
+        for (count, outcome) in [
+            (0, "weak"),
+            (1, "weak"),
+            (4, "weak"),
+            (5, "stored"),
+            (20, "stored"),
+        ] {
             let mut output = Vec::new();
             log_publish(&Ok(count), &mut output);
             assert_eq!(
                 String::from_utf8(output).unwrap(),
-                format!("account_dht publish outcome=stored stored_nodes={count}\n")
+                format!("account_dht publish outcome={outcome} stored_nodes={count}\n")
             );
         }
         for (error, expected) in [
@@ -299,7 +481,9 @@ mod tests {
                 .cache(cache)
                 .build()
                 .unwrap();
-            let backend = PkarrBackend { client };
+            let backend =
+                PkarrBackend::build_with(Box::new(move || Ok(client.clone())), fake_clock())
+                    .unwrap();
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 backend.lookup(PeerId(kp.public_key().to_bytes())),
@@ -308,5 +492,187 @@ mod tests {
             .unwrap();
             assert_eq!(result.unwrap_err().code, ErrorCode::RecordUnavailable);
         }
+    }
+
+    fn fake_clock() -> Arc<FakeClock> {
+        Arc::new(FakeClock::new(1_700_000_000, 0))
+    }
+
+    fn packet(seed: u8) -> SignedPacket {
+        SignedPacket::builder()
+            .txt(
+                "_account".try_into().unwrap(),
+                "first-publish".try_into().unwrap(),
+                30,
+            )
+            .sign(&pkarr::Keypair::from_secret_key(&[seed; 32]))
+            .unwrap()
+    }
+
+    fn owner(packet: &SignedPacket) -> PeerId {
+        PeerId(packet.public_key().to_bytes())
+    }
+
+    /// A bound socket that never answers: the router net that gave `responders=0` on the device.
+    fn silent() -> (std::net::UdpSocket, Vec<String>) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        (socket, vec![address])
+    }
+
+    fn tiny() -> mainline::Testnet {
+        mainline::Testnet::builder(1).seeded(false).build().unwrap()
+    }
+
+    fn healthy_net() -> mainline::Testnet {
+        mainline::Testnet::builder(30).build().unwrap()
+    }
+
+    fn on(bootstrap: &[String]) -> (PkarrBackend, Arc<Mutex<Vec<String>>>, Arc<FakeClock>) {
+        let list = Arc::new(Mutex::new(bootstrap.to_vec()));
+        let clock = fake_clock();
+        let backend = PkarrBackend::with_bootstrap(list.clone(), clock.clone()).unwrap();
+        (backend, list, clock)
+    }
+
+    async fn within<T>(call: impl Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(30), call)
+            .await
+            .expect("DHT call did not end")
+    }
+
+    #[test]
+    fn stored_count_below_five_is_unavailable() {
+        for n in [0, 1, 4] {
+            assert_eq!(
+                publish_strength(n).unwrap_err().code,
+                ErrorCode::RecordUnavailable
+            );
+        }
+        for n in [5, 20] {
+            assert!(publish_strength(n).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn tiny_testnet_publish_is_weak_and_its_packet_is_not_found() {
+        let net = tiny();
+        let (backend, _, _) = on(&net.bootstrap);
+        let packet = packet(11);
+        let published = within(backend.publish(&packet)).await;
+        assert_eq!(published.unwrap_err().code, ErrorCode::RecordUnavailable);
+        let found = within(backend.lookup(owner(&packet))).await;
+        assert_eq!(found.unwrap_err().code, ErrorCode::RecordUnavailable);
+        assert!(!backend.healthy());
+        // The node does hold it: once forgotten (a relay accepted it), the same answer is Found.
+        backend.forget_weak(&packet);
+        let Lookup::Found(found) = within(backend.lookup(owner(&packet))).await.unwrap() else {
+            panic!("the forgotten packet was not found");
+        };
+        assert_eq!(found.as_bytes(), packet.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn healthy_testnet_publish_is_strong_and_found() {
+        let net = healthy_net();
+        let (backend, _, _) = on(&net.bootstrap);
+        assert!(!backend.healthy(), "an untried client is not healthy");
+        let packet = packet(12);
+        within(backend.publish(&packet)).await.unwrap();
+        let Lookup::Found(found) = within(backend.lookup(owner(&packet))).await.unwrap() else {
+            panic!("strong publish not found");
+        };
+        assert_eq!(found.as_bytes(), packet.as_bytes());
+        assert!(backend.healthy());
+        assert_eq!(backend.builds(), 1);
+    }
+
+    const RENEW_CHILD: &str = "CHAT_CORE_PKARR_RENEW_CHILD";
+
+    #[test]
+    fn unhealthy_call_renews_client_once_per_interval() {
+        if std::env::var_os(RENEW_CHILD).is_some() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (_socket, bootstrap) = silent();
+                    let (backend, _, clock) = on(&bootstrap);
+                    let peer = owner(&packet(13));
+                    let lookup = within(backend.lookup(peer)).await;
+                    assert_eq!(lookup.unwrap_err().code, ErrorCode::RecordUnavailable);
+                    assert_eq!(backend.builds(), 1, "the first client is 0 s old");
+                    clock.advance_monotonic_ms(RENEW_MIN_INTERVAL_MS);
+                    assert!(within(backend.lookup(peer)).await.is_err());
+                    assert_eq!(backend.builds(), 2);
+                    assert!(within(backend.lookup(peer)).await.is_err());
+                    assert_eq!(backend.builds(), 2, "renewed 0 s ago");
+                    clock.advance_monotonic_ms(RENEW_MIN_INTERVAL_MS);
+                    assert!(within(backend.lookup(peer)).await.is_err());
+                    assert_eq!(backend.builds(), 3);
+                });
+            return;
+        }
+        let output = crate::account::storage::ownership::child::output(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "account::pkarr_backend::tests::unhealthy_call_renews_client_once_per_interval",
+                    "--nocapture",
+                ])
+                .env(RENEW_CHILD, "1"),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+        assert!(output.status.success(), "child failed: {stderr}");
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| *line == "account_dht client renewed")
+                .count(),
+            2,
+            "{stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_counts_as_unhealthy() {
+        let net = healthy_net();
+        let (backend, list, clock) = on(&net.bootstrap);
+        let peer = owner(&packet(14));
+        assert!(matches!(
+            within(backend.lookup(peer)).await,
+            Ok(Lookup::CompletedAbsent)
+        ));
+        assert!(backend.healthy());
+        let (_socket, dead) = silent();
+        *list.lock().unwrap() = dead;
+        let mut call = backend.lookup(peer);
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(pending);
+        drop(call);
+        assert!(!backend.healthy());
+        clock.advance_monotonic_ms(RENEW_MIN_INTERVAL_MS);
+        assert!(within(backend.lookup(peer)).await.is_err());
+        assert_eq!(backend.builds(), 2);
+    }
+
+    #[tokio::test]
+    async fn strong_publish_clears_weak_memory() {
+        let small = tiny();
+        let (backend, list, clock) = on(&small.bootstrap);
+        let packet = packet(15);
+        assert!(within(backend.publish(&packet)).await.is_err());
+        let net = healthy_net();
+        *list.lock().unwrap() = net.bootstrap.clone();
+        clock.advance_monotonic_ms(RENEW_MIN_INTERVAL_MS);
+        within(backend.publish(&packet)).await.unwrap();
+        assert_eq!(backend.builds(), 2);
+        let Lookup::Found(found) = within(backend.lookup(owner(&packet))).await.unwrap() else {
+            panic!("strong publish not found");
+        };
+        assert_eq!(found.as_bytes(), packet.as_bytes());
     }
 }

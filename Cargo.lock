@@ -689,6 +689,7 @@ dependencies = [
  "iroh-tickets",
  "libc",
  "libsqlite3-sys",
+ "mainline",
  "minicbor",
  "openmls",
  "openmls_basic_credential",

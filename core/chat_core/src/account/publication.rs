@@ -78,7 +78,7 @@ impl AccountServices {
     }
     pub(crate) fn backend(&mut self) -> Result<Arc<dyn RecordBackend>, CoreError> {
         if self.backend.is_none() {
-            self.backend = Some(Arc::new(PkarrBackend::new()?));
+            self.backend = Some(Arc::new(PkarrBackend::new(self.clock.clone())?));
         }
         Ok(self.backend.as_ref().unwrap().clone())
     }
