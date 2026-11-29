@@ -164,6 +164,49 @@ async fn unauthorized_device_looks_up_once_per_retry_window() {
     assert!(h.manager.local().unwrap().contacts[0].intro.is_some());
 }
 
+/// Spec 9.2: an answer whose commit fails leaves the introduction pending. The failed account
+/// commit locks the account until it is opened again, so no tick tries the introduction
+/// meanwhile: there is no try per tick while commits fail.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+#[tokio::test]
+async fn failed_intro_commit_makes_no_more_tries_while_locked() {
+    let inviter = local_fixture(2);
+    let peer = inviter.keys.peer_id();
+    let mut local = local_fixture(1);
+    let mut invited = contact(peer);
+    invited.intro = Some(PendingIntro {
+        to: inviter.device.installation_id(),
+        nonce: NONCE,
+        expires_at: NOW + 86_400,
+        name: None,
+    });
+    local.contacts = vec![invited];
+    let mut h = Harness::new(local, None).await;
+    let request = h.manager.ready().unwrap();
+    crate::storage_fixture::Fixture::from_handle(h.manager.store.clone())
+        .fault(crate::storage_fixture::CommitFault::BeforeCommit)
+        .await;
+    h.manager
+        .intro_answered(
+            peer,
+            NONCE,
+            Ok(MlsReply::Introduced(IntroResult::Added)),
+            request,
+        )
+        .await;
+    assert!(h.manager.local().unwrap().contacts[0].intro.is_some());
+    assert!(h.manager.ready().is_err());
+    // Ticks every 100 ms for 61 s, two retry windows.
+    for _ in 0..61 {
+        for _ in 0..10 {
+            h.manager.poll_intro().await;
+            read_inputs(&mut h).await;
+        }
+        h.clock.set_unix_seconds(h.clock.unix_seconds() + 1);
+    }
+    assert_eq!(h.backend.lookups.load(Ordering::SeqCst), 0);
+}
+
 /// Spec 9.1: adding a contact's newer invite replaces its introduction. What the old one left
 /// does not end the new one: neither an answer to the old nonce still on its way, nor the old
 /// one's sends that got no answer.

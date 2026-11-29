@@ -269,7 +269,8 @@ impl Manager {
             }
         };
         if !settled {
-            // The commit failed: sent again at the next tick, to get the same answer again.
+            // The commit failed, which locks the account: once it is open again, the next tick
+            // sends this introduction again to get the same answer.
             self.messages.intro.next_at.remove(&peer);
         }
     }
