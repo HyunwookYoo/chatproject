@@ -14,7 +14,7 @@ mod types;
 mod wire;
 pub use devices::{RevocationNotifier, RevokeIntent};
 pub use pkarr_backend::{Lookup, PkarrBackend, RecordBackend, RecordFuture};
-pub use publication::{AccountServices, PublicationState, PublicationView};
+pub use publication::{AccountServices, PublicationState, PublicationView, PublishProgress, PublishStep};
 
 pub use certificate::{InstallationCert, sign_cert, verify_cert};
 pub use record::{
