@@ -132,6 +132,7 @@ sealed class WireRecord {
           'messages_changed',
           'message_state_changed',
           'notify',
+          'contact_introduced',
         }.contains(event['kind'])) {
           throw StateError('invalid protocol event kind');
         }

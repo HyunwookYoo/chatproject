@@ -150,7 +150,7 @@ class SummaryTests(unittest.TestCase):
         cases = [('android', {'scenario': s, 'detail': None, 'android_crash': None}, True)
                  for s in ('m2', 'm3', 'm3-auth', 'm4', 'm6', 'm7', 'm7-fcm')]
         cases += [('android', {'scenario': 'm4', 'detail': d, 'android_crash': None}, True)
-                  for d in ('Message scenario deadline: contact_blocked', 'Android owned activity exited',
+                  for d in ('Message scenario deadline: contact_delivered', 'Android owned activity exited',
                             'participant disconnected', 'Account scenario: SAS mismatch',
                             'RPC failed: ContactRequired', 'Future not completed')]
         cases += [('android', {'scenario': 'm3', 'detail': None, 'android_crash': c}, True)

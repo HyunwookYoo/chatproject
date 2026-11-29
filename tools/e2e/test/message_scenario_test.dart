@@ -145,7 +145,7 @@ void main() {
                     stage != 'recovery_privacy_pass',
               ),
               [
-                'contact_block_then_explicit_retry',
+                'contact_intro_then_delivered',
                 'fresh_owned_stores_for_lost_ack',
                 'restart_same_store_keeps_queued_message',
                 'lost_ack_before_owned_kill',
@@ -158,6 +158,7 @@ void main() {
             ).readAsString();
             expect(log, isNot(contains('M4_PRIVATE')));
             expect(log, isNot(contains(privateMarker)));
+            expect(log, isNot(contains('private fixture')));
           }
         } finally {
           await fixture.close();
@@ -202,6 +203,64 @@ void main() {
       },
     );
   }
+  test('a one-way invite add that leaves the text Blocked fails', () async {
+    final fixture = MessageFixture(introduce: false);
+    await fixture.start();
+    try {
+      await expectLater(
+        runMessageScenario(
+          fixture.controller,
+          fixture.participants.values.toList(),
+          restart: (old, {bool freshStore = false}) async => old,
+          timeout: const Duration(milliseconds: 350),
+        ),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'fixed error',
+            'Message scenario: contact_never_blocked',
+          ),
+        ),
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+  test(
+    'contact_introduced events are admitted and kept out of diagnostics',
+    () async {
+      final logs = await Directory.systemTemp.createTemp('m4-introduced-');
+      final controller = await Controller.start(port: 0, logDir: logs);
+      final peer = await MockParticipant.connect(controller);
+      try {
+        await peer.next();
+        final participant = await controller.waitParticipant('node');
+        peer.send({
+          'type': 'event',
+          'seq': 1,
+          'instance': 'one',
+          'event': {
+            'kind': 'contact_introduced',
+            'peer': List.filled(32, 2),
+            'conversation': List.filled(32, 5),
+            'alias': privateMarker,
+          },
+        });
+        final event = await participant.expectEvent(
+          (e) => e['kind'] == 'contact_introduced',
+        );
+        expect(event['alias'], privateMarker);
+        await controller.close();
+        final retained = await File('${logs.path}/wire.jsonl').readAsString();
+        expect(retained, contains(r'\"event\":\"[redacted]\"'));
+        expect(retained, isNot(contains(privateMarker)));
+      } finally {
+        await peer.close();
+        await controller.close();
+        await logs.delete(recursive: true);
+      }
+    },
+  );
   for (final op in [
     'open_dm',
     'list_conversations',
@@ -298,8 +357,16 @@ void main() {
 
 // Orchestration fixture only: no native SQL, cryptography or network-ACK claim.
 class MessageFixture {
-  MessageFixture({this.loseStore = false, this.mls = false});
+  MessageFixture({
+    this.loseStore = false,
+    this.mls = false,
+    this.introduce = true,
+  });
   final bool loseStore;
+
+  /// Accepting an invite also adds the recipient to the inviter's contacts
+  /// under the sent name, with a `contact_introduced` event, as the core does.
+  final bool introduce;
 
   /// MLS cores: the held `Ack` is the only acknowledgement (no receipt job),
   /// and the receiver answers the sender's group setup meanwhile.
@@ -313,6 +380,9 @@ class MessageFixture {
   final networkStarted = {'a': false, 'b': false};
   final active = {'a': false, 'b': false};
   final contacts = {'a': false, 'b': false};
+  final aliases = <String, Object?>{};
+  final live = <String, (WebSocket, String)>{};
+  final eventSeq = <String, int>{};
   final rows = <Map<String, Object?>>[];
   var serial = 0;
   var restarts = 0;
@@ -345,6 +415,7 @@ class MessageFixture {
     networkStarted[name] = false;
     final socket = await WebSocket.connect('ws://127.0.0.1:${controller.port}');
     sockets.add(socket);
+    live[name] = (socket, '${serial + 1}');
     socket.listen((raw) {
       final request = jsonDecode(raw as String) as Map;
       if (request['type'] != 'cmd') return;
@@ -386,10 +457,37 @@ class MessageFixture {
         case 'account_local_refresh_record':
           break;
         case 'account_local_create_invite':
-          result = privateMarker;
+          result = '$privateMarker:$name';
         case 'account_local_accept_invite':
           contacts[name] = true;
+          final owner = (args['input'] as String).split(':').last;
+          if (introduce && !contacts[owner]!) {
+            contacts[owner] = true;
+            aliases[owner] = args['my_name'];
+            final (ownerSocket, instance) = live[owner]!;
+            ownerSocket.add(
+              jsonEncode({
+                'type': 'event',
+                'seq': eventSeq[instance] = (eventSeq[instance] ?? 0) + 1,
+                'instance': instance,
+                'event': {
+                  'kind': 'contact_introduced',
+                  'peer': peer(name),
+                  'conversation': List.filled(32, 5),
+                  'alias': args['my_name'],
+                },
+              }),
+            );
+          }
           result = {'verified': false};
+        case 'account_local_contacts':
+          result = [
+            if (contacts[name]!)
+              {
+                'peer_id': peer(name == 'a' ? 'b' : 'a'),
+                'alias': aliases[name],
+              },
+          ];
         case 'network_start':
           networkStarted[name] = true;
         case 'network_info':
@@ -488,10 +586,6 @@ class MessageFixture {
                 .toList(),
             'next': null,
           };
-        case 'message_local_retry_send':
-          expect(contacts['b'], isTrue);
-          rows.first['state'] = 'Delivered';
-          result = rows.first;
         case 'message_local_mark_read':
           expect((args['keys'] as List).length, 1);
           rows.last['state'] = 'Read';
