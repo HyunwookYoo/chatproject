@@ -1,0 +1,208 @@
+# 첫 게시 — 새 계정이 휴대전화에서 빨리, 보이게 Active가 되는 설계
+
+- 날짜: 2026-11-29
+- 상태: 초안. 사용자 결정 U1–U4(8절)를 기다린다. 결정 전에도 4절 (a)의 DHT 보강, (b), (c)는 진행할 수 있다.
+- 상위 문서: [M3 설계](2026-10-18-m3-account-devices-design.md) 5·5.1절(게시와 조회 규칙), [M4 공개망 결과](../results/2026-10-25-m4-public-network.md)(게시 진단), [M8 설계](2026-11-22-m8-queue-design.md)(VM과 Caddy), [초대 동의 설계](2026-11-28-invite-consent-design.md) 9절(소개가 Active를 기다림).
+- 증거: 2026-11-29 기기 시험의 logcat(SM-F971N, main `7d69c35`로 만든 APK, 새 계정, 집 Wi-Fi. PC는 같은 Wi-Fi에서 `공개 목록 반영 확인` 상태). 계정 DHT는 tid 23707의 `mainline::` 로그(pkarr 8.1.0 → mainline 8.0.1), iroh 주소 조회 DHT는 `n0_mainline::` 로그다.
+- 표기: 근거마다 **read-in-code**(코드를 읽음), **measured-in-log**(logcat에서 셈), **inferred**(추정)를 붙인다. **사용자 결정**은 사용자가 정할 것, **설계자 판단**은 설계자가 정했고 검토 중 바꿀 수 있는 것이다.
+
+## 1. 의도와 목표
+
+새 계정을 만든 휴대전화가 몇 분 동안 `공개 목록 반영을 기다리고 있어요.`에 머물렀다. 그동안 초대한 PC에 소개가 가지 않았다. 사용자가 Wi-Fi를 껐다 켠 뒤에야 Active가 되었고, 그 뒤 소개와 첫 텍스트가 갔다.
+
+**목표**
+
+1. 새 계정은 사용자가 아무것도 하지 않아도 Active가 된다. 기준은 U3(8절)이다.
+2. 앱이 전경으로 돌아오거나 네트워크가 바뀌면 바로 다시 시도한다.
+3. 기다리는 동안 화면이 지금 무엇을 하는지, 얼마나 지났는지, 사용자가 무엇을 할 수 있는지 쉬운 한국어로 보여 준다.
+4. Active가 되면 기다리던 소개가 바로 간다(30초 재시도 창을 기다리지 않는다).
+
+**비목표**: 계정 확인 버튼이 첫 게시를 기다리는 문제(P12의 앞부분, 6절), Data Saver 감지 화면, iOS 네트워크 변화 감지, 라우팅 표를 디스크에 저장하기.
+
+**실패 조건**
+
+- 5개 미만의 노드에만 저장된 게시를 성공으로 센다. 또는 그런 게시를 다시 찾았다고 Active가 된다.
+- 네트워크 오류를 `이 기기에서 차단됨`으로 보여 준다.
+- 실패한 DHT 클라이언트를 계속 쓴다.
+- 기다리는 동안 앱을 켜 두어도 다음 시도까지 60초를 기다린다.
+
+## 2. 기기 시험 타임라인 (measured-in-log)
+
+| 시각 | 계정 DHT (`mainline::`) | 같은 시각 iroh DHT (`n0_mainline::`) |
+|---|---|---|
+| 20:47:02.153 | 포트 44264에서 시작, 내 노드 ID로 FindNode(bootstrap) | 20:47:02.139 포트 6881에서 시작 |
+| 20:47:02.4–02.6 | 라우터 넷만 답함. 212.129.33.59는 같은 노드 8개, 87.98.162.88은 같은 노드 8개, 185.157.221.247(libtorrent)은 노드 3개. 그 5개 노드는 아무도 답하지 않음 | libtorrent가 노드 16개를 줌, 2차 노드들이 답함 |
+| 20:47:04.5 | bootstrap `closest=2 visited=7 responders=0`, `table_size=4` | 20:47:05.1 `closest=224 visited=118`, `table_size=53` |
+| 20:47:04.6 | 내 레코드(f5b9) 조회 `responders=1`(167.86.102.121만 `NoValues`) → 없음으로 끝남 | |
+| 20:47:05.1 | 첫 게시 `stored_at=1` | |
+| 20:47:34–20:52:01 | 내 레코드 조회 2번, PC 레코드(bb9f) 조회 4번. 모두 `visited=5 responders=0`. 받은 것은 라우터의 Ping 응답 3개뿐 | |
+| 20:48:41, 20:50:33, 20:54:51 | `Error sending request message ... PermissionDenied` 10, 10, 40번. 그 사이 `Interrupted system call` 24번 | 20:54:57, 20:55:01 iroh 스레드에도 EPERM |
+| 20:48:53–20:52:43 | 내 레코드 조회가 없음. 60초 tick이면 세 번 있어야 함 | |
+| 20:52:43 | libtorrent가 다시 노드를 줌 | 20:52:4x iroh도 다시 게시 |
+| 20:52:52 | PC 레코드 조회 `closest=430 visited=133 responders=101`. 응답이 본 내 주소가 `118.235.31.152`(이전 `118.216.157.190`) | |
+| 20:53:47–20:53:52 | 내 레코드 조회 `responders=86`, 게시 `stored_at=14`. 주소가 다시 `118.216.157.190` | |
+| 20:54:51–20:54:53 | 확인 조회 `responders=0`, EPERM 40번 | |
+| 20:55:06 | logcat 끝. 사용자 보고로는 약 1분 뒤 Active, 소개 도착, 첫 텍스트 전달 | |
+
+## 3. 근본 원인
+
+### 3.1 문제 1: 새 계정의 DHT가 라우터 넷만 가진 채 멈췄다
+
+**R1. bootstrap이 라우터 넷에서 끝났다.** 라우터가 준 2차 노드 5개가 아무도 답하지 않았다. 표에는 라우터 넷만 남았다(`table_size=4`) (measured-in-log). 같은 휴대전화의 iroh DHT는 같은 1초 안에 노드 53개를 얻었다(measured-in-log). 두 crate의 bootstrap 목록과 갱신 규칙은 같다(`mainline-8.0.1/src/rpc.rs:43-51`, `n0-mainline-0.7.1/src/actor/config.rs:3-8`, `core.rs:31`) (read-in-code). 그래서 차이는 알고리즘이 아니라 운이다. 계정 DHT가 받은 2차 노드가 죽은 노드였다 (inferred). 집 공인 IP 하나 뒤에 DHT 클라이언트 넷(휴대전화 둘, PC 둘)이 같은 라우터를 부르므로 라우터가 이 IP를 제한했을 수도 있다 (inferred).
+
+**R2. mainline 8.0.1은 작은 표를 스스로 고치지 않는다.** 표가 비었거나 15분이 지났을 때만 bootstrap을 다시 한다(`rpc.rs:772-790`의 `should_populate = routing_table.is_empty() || refresh_is_due`) (read-in-code). 라우터 넷이 든 표는 비어 있지 않다. 조회마다 표가 모자라면 같은 라우터 넷을 다시 부른다(`rpc.rs:396`) (read-in-code). 20:47:34부터 20:52:01까지 여섯 번의 조회가 모두 `responders=0`이었다 (measured-in-log). 고친 것은 네트워크 전환이었다. 응답이 본 내 주소가 바뀐 직후(20:52:52, `118.235.31.152`) 같은 라우터가 다시 노드를 주었고 표가 커졌다 (measured-in-log). 새 공인 IP에서 라우터가 다시 답했다는 것은 R1의 IP 제한 추정과 맞는다 (inferred).
+
+**R3. 노드 하나에 저장한 게시를 성공으로 셌다.** mainline은 `stored_at >= 1`이면 성공이다(`rpc/put_query.rs:136-155`). pkarr는 10 미만이면 경고 로그만 남긴다(`pkarr-8.1.0/src/dht/report_policy.rs:30-37`, `client/backend/dht.rs:24-31`). `PkarrBackend::publish`는 그 수를 버리고 `Ok(())`로 바꾼다(`core/chat_core/src/account/pkarr_backend.rs:51-58`) (read-in-code). 20:47:05의 게시는 167.86.102.121 하나에 저장되었다(`stored_at=1`). 그 노드는 첫 조회에서 유일하게 답한 노드이고, 내 키에 가까운 노드가 아니다 (measured-in-log). 그래서 PC든 휴대전화든 가까운 노드를 묻는 조회로는 찾을 수 없었다. 같은 규칙이 반대쪽에도 있다. 그 노드가 표에 남아 있다가 답했다면, 휴대전화는 자기 레코드를 찾고 Active가 되었을 것이다. PC는 여전히 못 찾는다 (inferred, 이번 로그에서는 일어나지 않음).
+
+**R4. 게시 뒤 확인이 60초 tick에만 있다.** Active는 나중 조회가 정확히 그 packet을 찾을 때만 된다(`publication.rs:633-648`, `manager.rs:1900`의 "A publish ACK is deliberately not an observation") (read-in-code). 다음 조회는 60초 `refresh` tick에서만 온다(`manager.rs:1301`, `1319`) (read-in-code). 조회가 실패하면 상태를 `LocalBlocked`로 저장하고 게시하지 않는다(`manager.rs:1811-1815`, `1843`) (read-in-code). 그래서 네트워크가 좋아도 Active까지 약 60초가 걸린다. 20:53:52 게시와 20:54:51 확인 조회 사이가 59초였다 (measured-in-log).
+
+### 3.2 문제 2: 화면 밖에서 보낸 UDP가 EPERM으로 막혔고, 돌아와도 바로 다시 시도하지 않았다
+
+EPERM은 세 번에 몰렸다(20:48:41, 20:50:33, 20:54:51). 20:54:57부터는 iroh 스레드에도 왔다 (measured-in-log). 20:48:53부터 20:52:43까지 60초 tick의 조회가 한 번도 없었고 EINTR이 흩어져 있다 (measured-in-log). 앱이 화면 밖에서 얼었다가 풀렸고, 화면 밖의 UDP 송신을 Android가 막았다 (inferred). 원인 후보는 Data Saver, 앱 대기 버킷, Samsung의 앱 절전이다. 6절의 기기 확인이 어느 쪽인지 기록한다.
+
+앱이 전경으로 돌아와도 코어는 모른다. `cp_account_suspend`·`cp_account_resume`은 iOS `SceneDelegate.swift:30,47`에서만 부른다. Android `MainActivity.onResume`은 알림과 메일박스만 다룬다(`MainActivity.kt:64-74`). 네트워크 변화를 계정 DHT에 알리는 곳도 없다 (read-in-code). 그래서 돌아온 뒤 다음 tick까지 최대 60초를 기다린다.
+
+### 3.3 문제 3: 네트워크가 나아진 뒤에도 Active까지 3분이 더 걸렸다
+
+20:52:52에 표가 커졌다. 다음 내 레코드 조회는 55초 뒤인 20:53:47이었다. 그 게시를 확인하는 조회는 다시 60초 뒤인 20:54:51이었고 EPERM에 걸렸다. Active는 그다음 tick이다 (measured-in-log, 마지막은 사용자 보고). 원인은 R4와 문제 2다. 나아진 뒤의 모든 시간이 60초 tick을 기다리는 데 들었다.
+
+### 3.4 문제 4: 화면이 이유도, 진행도, 할 일도 보여 주지 않는다
+
+홈은 `LocalReady`와 `PublishPending`에 문장 하나만 보인다(`app/lib/account/account_routes.dart:490-492`). 내 기기 화면은 저장된 상태를 그대로 보여 준다(`devices_screen.dart:151-156`). 조회가 네트워크 때문에 실패해도 상태가 `LocalBlocked`가 되므로 `이 기기에서 차단됨`이 뜬다 (read-in-code). `AccountView`와 `PublicationView`에는 시도 횟수, 마지막 결과, 시각이 없다(`manager.rs:43-59`, `publication.rs:94-109`) (read-in-code). 내 레코드를 다시 시도하는 버튼은 내 기기 화면의 `목록 다시 확인` 하나뿐이다(`devices_screen.dart:242-248`).
+
+## 4. 설계
+
+### 4.1 (a) 첫 게시와 관측을 믿을 수 있게
+
+먼저 세 가지를 비교했다(Exhaust the Design Space).
+
+| 안 | 내용 | 첫 Active까지 (기대) | 개인정보 | 비용·운영 |
+|---|---|---|---|---|
+| A. DHT 보강 | 약한 게시는 실패, 실패한 클라이언트는 새로 만듦, 빠른 재시도 | 표가 정상이면 약 5초. 라우터가 이 IP에 답하지 않으면 네트워크가 바뀔 때까지 | 바뀌지 않음 | 서버 없음 |
+| B. A + 외부 pkarr 릴레이(`pkarr.pubky.app`, `pkarr.pubky.org`) | DHT가 아플 때 HTTP로도 게시·조회 | 릴레이가 살아 있으면 수 초 | 외부 운영자가 내 IP와 내가 찾는 계정 키를 본다 | 무료, 가용성은 남의 손 |
+| C. A + 우리 VM의 릴레이 | 같은 일을 `chatproject-push.duckdns.org/pkarr/`에서 | 수 초 | VM이 DHT가 아플 때의 게시·조회 IP와 계정 키를 본다. VM은 이미 푸시·큐로 IP를 본다 | 작은 서버 crate 하나, systemd 하나, Caddy 경로 하나, UDP 6881 |
+
+버린 안:
+- iroh의 따뜻한 DHT를 같이 쓰기. `iroh-mainline-address-lookup` 0.6.0은 `Dht`를 감춘다(`lib.rs:85-100`). 그 DHT는 `n0_mainline`이고 pkarr는 `mainline`이다. fork 없이는 안 된다 (read-in-code).
+- 라우팅 표를 저장했다가 다음 시작에 쓰기. pkarr `DhtClient`가 안쪽 `AsyncDht`를 감춘다(`pkarr-8.1.0/src/dht/client.rs:16-19`). 새 설치에는 저장할 표도 없다.
+- mainline의 15분 규칙 고치기. fork가 필요하다.
+
+**A는 어느 결정에서도 한다(설계자 판단).** R3과 R4는 코드의 잘못이고 서버와 무관하다. **릴레이는 사용자 결정 U1이다.** 추천은 C다. 로그에서 확인한 것은 한 IP에서 라우터가 5분 동안 답하지 않았다는 것이다(R2). A의 "새로 만들기"가 그 경우를 고친다는 근거는 추정뿐이다. 릴레이는 VM의 따뜻한 표로 DHT에 대신 게시하므로 그 경우에도 된다.
+
+**A1. 약한 게시는 실패다.** `PkarrBackend::publish`는 `stored_nodes < MIN_STORED_NODES`(5)이면 `RecordUnavailable`을 돌려주고 `account_dht publish outcome=weak stored_nodes=<n>`을 남긴다. 같은 packet을 다시 보내는 것은 같은 seq라 안전하다(M3 5.1의 "같은 서명 packet 재시도만 같은 seq").
+
+**A2. 약하게 게시한 packet을 다시 찾은 것은 관측이 아니다.** backend는 약하게 게시한 packet의 서명을 기억한다. 그 packet이 조회로 돌아오면 `RecordUnavailable`을 돌려준다. 같은 packet을 강하게(5개 이상, 또는 릴레이가 받음) 게시하면 기억에서 지운다. 이 규칙은 backend 경계 안에 있고, `reconcile`과 저장 상태는 바뀌지 않는다. 앱을 다시 켜면 기억이 사라진다. 그때 다시 찾은 packet은 지금처럼 관측이다(설계자 판단, 한계로 9절에 적음).
+
+**A3. 실패한 클라이언트는 새로 만든다.** backend는 호출마다 "건강함"을 기록한다. 조회가 `Found`나 `NotFound`로 끝나거나 게시가 강하면 건강하다. 그 밖의 결과(응답 없음, 노드 없음, 약한 게시, 그리고 `service()`의 10초 제한에 끊긴 호출)는 건강하지 않다. 다음 호출을 시작할 때 직전 호출이 건강하지 않았고 마지막으로 만든 지 `RENEW_MIN_INTERVAL`(30초)이 지났으면, pkarr `Client`를 새로 만든다. 새 소켓, 새 포트, 새 노드 ID로 bootstrap을 다시 한다. 끊긴 호출을 잡으려고 호출 시작에 "건강하지 않음"으로 두고 끝에 고친다.
+
+**C. 릴레이 (U1이 C일 때).** 새 서버 crate `server/record_relay`가 VM에서 서버 모드 DHT 노드(UDP 6881)를 돌린다. HTTP 계약은 pkarr 릴레이와 같다. `PUT /{z32 키}` 본문은 `SignedPacket::to_relay_payload()`이고, 서버는 `from_relay_payload`로 서명을 검사한 뒤 DHT에 게시한다. 저장 노드가 1개 이상이면 `200`, 아니면 `502`다. `GET /{z32 키}`는 DHT에서 찾아 `200`(같은 payload), `404`(없음), `502`(오류)다. Caddy가 `/pkarr/*`를 접두사를 떼고 넘긴다. 클라이언트 주소는 이 빌드의 큐 서버 주소(`CHATPROJECT_QUEUE_URL`) 뒤에 `/pkarr`를 붙인 것이다(설계자 판단: 같은 VM, 같은 인증서, 새 빌드 변수 없음). 큐 주소가 없는 빌드는 릴레이도 없다.
+
+클라이언트의 production backend는 DHT와 릴레이를 묶는다(U2 추천안).
+- DHT가 건강하면 DHT만 쓴다. 조회나 게시가 건강하지 않게 끝나면 같은 호출 안에서 릴레이로 한 번 더 한다.
+- DHT가 건강하지 않으면(새 설치의 첫 호출 포함) 두 길을 동시에 쓴다. 조회는 어느 쪽이든 `Found`가 이긴다. 둘 다 찾으면 seq가 큰 쪽이다. 아무도 못 찾았고 한쪽이라도 끝까지 갔으면 `CompletedAbsent`다. 게시는 DHT가 강하거나 릴레이가 `200`이면 성공이다.
+- 릴레이는 DHT 노드 하나보다 믿지 않는다. 서명은 코드가 다시 검사하고, 낮은 seq와 같은 seq 다른 값은 지금처럼 보류된다(`publication.rs`의 `hold`, `stale_lookup`). 릴레이가 숨기면 `CompletedAbsent`가 되고, M3 5.1 표가 이미 그 경우를 다룬다 (read-in-code).
+
+U2의 다른 안은 "내 레코드만 릴레이로"다. 그러면 VM이 남의 계정 키를 보지 않는다. 대신 소개가 기다리는 PC 레코드 조회(bb9f)도 같은 작은 표에서 네 번 실패했는데(measured-in-log), 그 조회는 고쳐지지 않는다.
+
+### 4.2 (b) 전경 복귀와 네트워크 변화에 바로 다시 시도
+
+**재시도 일정(설계자 판단).** 60초 `interval`을 마감 시각 하나로 바꾼다. 관측되지 않은 동안의 지연은 이번 연속 구간에서 끝난 시도 수 n에 따라 `FAST_DELAYS_S = [3, 5, 10, 20, 40]`초, 그다음 60초다. 관측되면 지금처럼 60초다. 게시 직후의 첫 지연 3초가 확인 조회다. R4가 이것으로 없어진다.
+
+**바로 다시 시도하는 신호.** 셋 모두 n을 0으로 돌리고 마감을 지금으로 당긴다.
+1. 내 레코드의 `Refresh` 명령. 홈의 새 `지금 다시 시도`와 내 기기 화면의 `목록 다시 확인`이 이것을 부른다. 새 FFI는 없다.
+2. 전경 복귀. Dart `AccountRoutes.didChangeAppLifecycleState(resumed)`에서 계정이 `LocalReady`나 `PublishPending`이면 내 레코드 `Refresh`를 부른다. Android와 iOS 모두. iOS는 지금도 `cp_account_resume`이 `lifecycle` → `auto_refresh`를 부르고, 그 경로도 n을 0으로 돌린다.
+3. 네트워크 변화. 전송 manager가 iroh `Endpoint::watch_addr` 변화(`Note::OwnAddress`, `transport/manager.rs:950-958`)를 받을 때 `Gate`의 `tokio::sync::Notify`를 깨운다. 계정 actor가 그것을 기다리다 관측되지 않은 상태면 바로 시도한다. 플랫폼 코드가 필요 없다. Wi-Fi와 LTE를 오가면 직접 주소가 바뀌므로 신호가 온다 (inferred, 6절 기기 확인에서 본다).
+
+신호가 와도 A3의 30초 제한은 그대로다. 그래서 신호가 잦아도 클라이언트를 1분에 두 번보다 자주 만들지 않는다.
+
+**Active가 되면 소개를 당긴다(설계자 판단).** 지금은 소개가 기다린 뒤 30초(`INTRO_RETRY_MS`)마다 다시 본다(`manager/intro.rs:203-221`). 처음 관측한 commit(`commit_records`에서 수용 hash가 새로 생김)에서 `IntroRuntime.next_at`을 비운다. 다음 tick에 소개가 바로 다이얼한다.
+
+### 4.3 (c) 기다리는 동안 화면
+
+**데이터(설계자 판단).** 코어가 런타임 진행 상태를 view에 싣는다. 저장 상태(`RecordState`)와 그 인코딩은 바꾸지 않는다.
+
+```rust
+pub enum PublishStep { Trying, Checking, NoAnswer }
+pub struct PublishProgress {
+	pub step: PublishStep,
+	/// 이번 연속 구간의 첫 시도 시각(유닉스 초, 이 프로세스).
+	pub since: u64,
+	pub attempts: u32,
+	/// 다음 자동 시도 시각(유닉스 초).
+	pub next_at: u64,
+}
+// PublicationView에 `pub progress: Option<PublishProgress>`
+```
+
+- `Trying`: 이번 구간에 끝난 시도가 아직 없다.
+- `Checking`: 마지막 시도가 packet을 강하게 게시했고 확인 조회를 기다린다.
+- `NoAnswer`: 마지막 시도가 `RecordUnavailable`이나 `NetworkTimeout`으로 끝났다.
+- 관측되면, 또는 상태가 `Conflict`면 `None`이다.
+
+**문구(설계자 판단, 사용자가 바꿀 수 있음).** 홈의 연락처 위와 내 기기 화면의 상태 줄이 같은 위젯 `PublishStatus`를 쓴다. `progress`가 없으면 지금 문구를 그대로 둔다.
+
+| 조건 | 첫 줄 |
+|---|---|
+| `Trying` | `내 계정을 공개 목록에 올리고 있어요.` |
+| `Checking` | `공개 목록에 올렸어요. 다른 사람이 찾을 수 있는지 확인하고 있어요.` |
+| `NoAnswer` | `공개 목록이 아직 응답하지 않아요. 자동으로 다시 시도하고 있어요.` |
+
+- 둘째 줄: 지난 시간 `<n>초 지났어요` 또는 `<m>분 <s>초 지났어요`. 1초마다 바뀐다.
+- 셋째 줄(항상): `반영되면 연락처 추가와 메시지가 자동으로 이어져요.`
+- `NoAnswer`이고 60초가 지났으면 넷째 줄: `Wi-Fi를 끄거나 다른 네트워크에 연결하면 빨라질 수 있어요.`
+- 버튼 `지금 다시 시도`. 누르면 내 레코드 `Refresh`를 부른다. `model.busy` 동안 꺼진다.
+- 내 기기 화면은 `progress`가 있으면 `이 기기에서 차단됨`·`공개 목록 갱신 대기` 대신 `PublishStatus`를 보인다.
+
+## 5. 값과 근거
+
+- `MIN_STORED_NODES = 5`: 측정한 실패는 1(이번 로그), 측정한 성공은 14(이번 로그), 21과 12(M4 결과 문서 96행 아래). 5는 양쪽에서 여유가 있다. 표준 K는 20이고 pkarr의 경고선은 10이다. 10으로 두면 12짜리 건강한 게시와 너무 가깝고, 잘못 약하다고 보면 좋은 클라이언트를 버린다.
+- `RENEW_MIN_INTERVAL = 30 s`: 새 클라이언트의 bootstrap은 2.4초 걸렸다(20:47:02.153 → 04.563, measured-in-log). 30초면 1분에 두 번 넘게 만들지 않는다.
+- `FAST_DELAYS_S = [3, 5, 10, 20, 40]`: 합이 78초라 처음 1분 남짓은 자주, 그 뒤는 지금과 같은 60초다. 시도 한 번은 UDP 10–40개다. 20:47:34 조회는 GetValue 5개와 Ping 5개를 보냈다. mainline은 보내는 메시지마다 trace를 두 번 찍으므로 로그 줄은 20개다(measured-in-log).
+- 릴레이 HTTP 제한: 클라이언트는 `service()`의 10초 안에서 8초. 서버 본문 상한 1,104 B(서명 64 + seq 8 + DNS 1,000, M3의 1000 B 한도).
+- 릴레이 서버 요청 제한: 클라이언트 IP마다 분당 30, burst 10. 빠른 일정의 처음 78초에 계정 하나가 내는 요청은 조회와 게시를 합쳐 10개 남짓이다. 집 NAT 하나 뒤의 기기 몇 대가 함께 시작해도 들어간다.
+
+## 6. 시험
+
+**결정적 재현(자동).** chat_core에 `mainline = "=8.0.1"`을 dev-dependency로 둔다(이미 `Cargo.lock`에 있는 버전). mainline의 `Testnet`은 127.0.0.1에서 노드를 띄운다(`dht.rs:696-812`). 세 가지 네트워크를 만든다.
+- `dead`: bootstrap이 아무도 듣지 않는 127.0.0.1 포트. 조회는 노드 없음으로 끝난다. 2절의 `responders=0`을 흉내 낸다.
+- `tiny`: `Testnet::new_unseeded(1)`의 노드 하나. 게시는 `stored_at=1`, 조회는 그 노드 하나에서 찾는다. R3과 A2를 흉내 낸다.
+- `healthy`: seeded 노드 30개.
+production backend의 builder가 공유 bootstrap 목록을 읽게 한다(test-hooks). 시험은 목록을 `dead`나 `tiny`에서 `healthy`로 바꾸고 네트워크 변화 신호를 보낸다. 이것이 휴대전화가 새 IP를 얻은 순간이다. 계정은 명령 없이 Active가 되어야 한다.
+
+릴레이는 chat_core 시험이 `record_relay` router를 메모리에서 돌린다(`push_proxy`·`queue_server`와 같은 방식). 그 router의 DHT는 `healthy` testnet을 쓴다.
+
+**기기 확인(사용자, 결과 문서에 기록).**
+1. SM-F971N에서 앱 데이터를 지우고, 집 Wi-Fi에서 PC를 켠 채 계정을 만든다. `계정 만들기` 확인부터 `공개 목록 반영 확인`까지 시간을 잰다. 세 번 한다.
+2. 진행 중에 홈 화면의 문구와 지난 시간이 바뀌는지 본다.
+3. 한 번은 게시 중에 앱을 화면 밖으로 보냈다가 30초 뒤 돌아온다. 돌아온 뒤 2초 안에 `account_dht lookup started`가 찍혀야 한다.
+4. 한 번은 Wi-Fi를 끄고 LTE로 바꾼다. 바뀐 뒤 2초 안에 시도가 찍혀야 한다.
+5. PC 초대를 스캔해 두고, Active 뒤 PC가 연락처를 추가할 때까지 시간을 잰다.
+6. EPERM이 다시 보이면 그때 `adb shell cmd netpolicy get restrict-background`와 `adb shell dumpsys deviceidle`을 기록한다(3.2절의 원인 확정).
+7. logcat에서 `account_dht publish outcome=`, `account_relay` 줄을 모은다.
+
+## 7. 바꾸지 않는 것
+
+- 저장 상태 형식, `reconcile` 규칙, 오류 코드, M3 5.1 표.
+- `establish`가 첫 시도를 기다리는 것(P12 앞부분). 표가 작으면 조회가 2초 안에 실패하므로 지금 문제의 원인이 아니다(measured-in-log). 바꾸면 확인 직후 게시를 기대는 시험이 많이 흔들린다.
+- E2E 시나리오의 레코드 서버(`puppet/records.rs`). E2E는 DHT를 쓰지 않는다.
+- mainline, pkarr, iroh 버전. 새 crate는 없다.
+
+## 8. 결정
+
+**사용자 결정**
+
+| | 질문 | 선택지 | 추천 |
+|---|---|---|---|
+| U1 | DHT가 아플 때 HTTP 릴레이를 쓸까 | A만 / A + 외부 pubky 릴레이 / A + 우리 VM 릴레이 | **A + 우리 VM 릴레이.** R2는 측정됐고 A로 고친다는 근거는 추정뿐이다. VM은 이미 신뢰 경계 안이다. 외부 릴레이는 누가 누구를 찾는지를 남에게 준다 |
+| U2 | 릴레이에 무엇을 보낼까 (U1이 VM일 때) | 내 레코드만 / DHT가 아플 때의 모든 조회와 게시 | **DHT가 아플 때의 모든 것.** 소개가 기다리는 PC 레코드 조회도 같은 이유로 실패했다. 건강한 DHT에서는 VM이 아무것도 보지 않는다 |
+| U3 | 기기 확인의 합격선 | 숫자 | **3번 모두 30초 안에 `공개 목록 반영 확인`**(U1이 VM일 때). A만이면 90초 |
+| U4 | VM 배포 시점 | 기기 확인 전 / 나중 | **기기 확인 전.** 배포는 사용자가 말할 때만 하는 별도 Task다 |
+
+**설계자 판단**: 4.1의 A1–A3, 릴레이 HTTP 계약과 주소, 동시 사용 규칙, 4.2의 일정과 세 신호, 소개 당기기, 4.3의 데이터와 문구, 5절의 값, 7절의 범위.
+
+## 9. 한계
+
+- A2의 기억은 프로세스 안에만 있다. 약하게 게시하고 앱을 다시 켠 뒤 그 packet을 찾으면 관측이 된다.
+- R1의 원인(죽은 2차 노드인지, IP 제한인지)은 추정이다. U1이 A만이면 그 경우의 회복은 네트워크 변화에 기댄다.
+- `watch_addr` 신호가 Wi-Fi와 LTE 전환에서 온다는 것은 추정이다. 오지 않으면 전경 복귀와 일정이 남는다.
+- 화면 밖의 EPERM은 고치지 않는다. 돌아오면 바로 다시 시도할 뿐이다.
