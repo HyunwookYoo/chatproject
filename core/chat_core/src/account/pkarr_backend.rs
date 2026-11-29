@@ -45,8 +45,7 @@ pub struct PkarrBackend {
 
 struct DhtState {
     client: Client,
-    /// The last call on `client` ended well. A call clears it when it starts, so a dropped call
-    /// counts as a failed one.
+    /// The last call on `client` that ended (or was dropped) ended well.
     healthy: bool,
     built_at_ms: u64,
     /// Which client a call used; a call on a replaced client does not set `healthy`.
@@ -136,9 +135,9 @@ impl PkarrBackend {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Replaces an unhealthy client at most once per `RENEW_MIN_INTERVAL_MS`, then marks the
-    /// call in flight. Returns the client and its build for `end`.
-    fn begin(&self) -> (Client, u32) {
+    /// Replaces an unhealthy client at most once per `RENEW_MIN_INTERVAL_MS`. Returns the client
+    /// and the call that reports its result.
+    fn begin(&self) -> (Client, Call<'_>) {
         let mut state = self.state();
         let now = self.clock.monotonic_ms();
         if !state.healthy && now.saturating_sub(state.built_at_ms) >= RENEW_MIN_INTERVAL_MS {
@@ -150,14 +149,34 @@ impl PkarrBackend {
                 let _ = writeln!(std::io::stderr().lock(), "account_dht client renewed");
             }
         }
-        state.healthy = false;
-        (state.client.clone(), state.builds)
+        let call = Call {
+            backend: self,
+            build: state.builds,
+            healthy: false,
+        };
+        (state.client.clone(), call)
     }
+}
 
-    fn end(&self, build: u32, healthy: bool) {
-        let mut state = self.state();
-        if state.builds == build {
-            state.healthy = healthy;
+/// One call on one client. It sets `healthy` when it ends, as unhealthy unless `finish` said
+/// otherwise, so a call dropped before it ends counts as a failed one.
+struct Call<'a> {
+    backend: &'a PkarrBackend,
+    build: u32,
+    healthy: bool,
+}
+
+impl Call<'_> {
+    fn finish(mut self, healthy: bool) {
+        self.healthy = healthy;
+    }
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        let mut state = self.backend.state();
+        if state.builds == self.build {
+            state.healthy = self.healthy;
         }
     }
 }
@@ -167,7 +186,7 @@ impl RecordBackend for PkarrBackend {
         Box::pin(async move {
             let key = PublicKey::try_from(&peer.0)
                 .map_err(|_| CoreError::new(ErrorCode::AuthFailed, "invalid account public key"))?;
-            let (client, build) = self.begin();
+            let (client, call) = self.begin();
             let _ = writeln!(std::io::stderr().lock(), "account_dht lookup started");
             let result =
                 match resolve_result(client.resolve(&key, ResolvePolicy::NetworkOnly).await) {
@@ -181,7 +200,7 @@ impl RecordBackend for PkarrBackend {
                     }
                     result => result,
                 };
-            self.end(build, result.is_ok());
+            call.finish(result.is_ok());
             result
         })
     }
@@ -189,7 +208,7 @@ impl RecordBackend for PkarrBackend {
     fn publish<'a>(&'a self, packet: &'a SignedPacket) -> RecordFuture<'a, ()> {
         Box::pin(async move {
             check_packet_size(packet)?;
-            let (client, build) = self.begin();
+            let (client, call) = self.begin();
             let _ = writeln!(std::io::stderr().lock(), "account_dht publish started");
             let stored = client.publish(packet).await;
             log_publish(&stored, &mut std::io::stderr().lock());
@@ -207,7 +226,7 @@ impl RecordBackend for PkarrBackend {
                 }
                 Err(error) => Err(publish_error(error)),
             };
-            self.end(build, result.is_ok());
+            call.finish(result.is_ok());
             result
         })
     }
@@ -657,6 +676,28 @@ mod tests {
         clock.advance_monotonic_ms(RENEW_MIN_INTERVAL_MS);
         assert!(within(backend.lookup(peer)).await.is_err());
         assert_eq!(backend.builds(), 2);
+    }
+
+    #[tokio::test]
+    async fn overlapping_calls_keep_a_healthy_client() {
+        let net = healthy_net();
+        let (backend, _, clock) = on(&net.bootstrap);
+        let peer = owner(&packet(16));
+        assert!(within(backend.lookup(peer)).await.is_ok());
+        assert!(backend.healthy());
+        clock.advance_monotonic_ms(RENEW_MIN_INTERVAL_MS);
+        let mut first = backend.lookup(peer);
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(first.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(pending);
+        assert!(backend.healthy(), "a running call is not a failed one");
+        assert!(within(backend.lookup(peer)).await.is_ok());
+        assert!(backend.healthy());
+        assert_eq!(backend.builds(), 1, "a healthy client is never replaced");
+        assert!(within(first).await.is_ok());
+        assert!(backend.healthy());
+        assert_eq!(backend.builds(), 1);
     }
 
     #[tokio::test]
