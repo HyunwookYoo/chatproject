@@ -174,7 +174,7 @@ impl RemovedPeers {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    #[allow(dead_code)] // Read only by tests.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
