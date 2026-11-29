@@ -209,7 +209,8 @@ Future<void> runMessageScenario(
   final introduced = await b.expectEvent(introducedA, timeout: timeout);
   var introducedEvents = 1;
   try {
-    // B added A before it took A's text, so a second event is buffered now.
+    // B added A before it took A's text, so any second event would already be
+    // buffered.
     await b.expectEvent(introducedA, timeout: Duration.zero);
     introducedEvents++;
   } on TimeoutException {

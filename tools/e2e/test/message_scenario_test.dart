@@ -226,6 +226,37 @@ void main() {
       await fixture.close();
     }
   });
+  for (final (what, introductions, alias) in [
+    ('a second contact_introduced event', 2, null),
+    ('a contact_introduced alias other than the sent name', 1, 'other'),
+  ]) {
+    test('$what fails the scenario', () async {
+      final fixture = MessageFixture(
+        introductions: introductions,
+        introducedAlias: alias,
+      );
+      await fixture.start();
+      try {
+        await expectLater(
+          runMessageScenario(
+            fixture.controller,
+            fixture.participants.values.toList(),
+            restart: (old, {bool freshStore = false}) async => old,
+            timeout: const Duration(milliseconds: 350),
+          ),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'fixed error',
+              'Message scenario: contact_introduced_once',
+            ),
+          ),
+        );
+      } finally {
+        await fixture.close();
+      }
+    });
+  }
   test(
     'contact_introduced events are admitted and kept out of diagnostics',
     () async {
@@ -361,12 +392,20 @@ class MessageFixture {
     this.loseStore = false,
     this.mls = false,
     this.introduce = true,
+    this.introductions = 1,
+    this.introducedAlias,
   });
   final bool loseStore;
 
   /// Accepting an invite also adds the recipient to the inviter's contacts
   /// under the sent name, with a `contact_introduced` event, as the core does.
   final bool introduce;
+
+  /// How many `contact_introduced` events the inviter gets for one accept.
+  final int introductions;
+
+  /// The alias those events carry instead of the sent name, if set.
+  final String? introducedAlias;
 
   /// MLS cores: the held `Ack` is the only acknowledgement (no receipt job),
   /// and the receiver answers the sender's group setup meanwhile.
@@ -465,19 +504,21 @@ class MessageFixture {
             contacts[owner] = true;
             aliases[owner] = args['my_name'];
             final (ownerSocket, instance) = live[owner]!;
-            ownerSocket.add(
-              jsonEncode({
-                'type': 'event',
-                'seq': eventSeq[instance] = (eventSeq[instance] ?? 0) + 1,
-                'instance': instance,
-                'event': {
-                  'kind': 'contact_introduced',
-                  'peer': peer(name),
-                  'conversation': List.filled(32, 5),
-                  'alias': args['my_name'],
-                },
-              }),
-            );
+            for (var i = 0; i < introductions; i++) {
+              ownerSocket.add(
+                jsonEncode({
+                  'type': 'event',
+                  'seq': eventSeq[instance] = (eventSeq[instance] ?? 0) + 1,
+                  'instance': instance,
+                  'event': {
+                    'kind': 'contact_introduced',
+                    'peer': peer(name),
+                    'conversation': List.filled(32, 5),
+                    'alias': introducedAlias ?? args['my_name'],
+                  },
+                }),
+              );
+            }
           }
           result = {'verified': false};
         case 'account_local_contacts':
