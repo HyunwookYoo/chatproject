@@ -145,6 +145,8 @@ enum Command {
     ),
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     IntroTestIssued(oneshot::Sender<Result<usize, CoreError>>),
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    ContactTestAdd(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Contacts(oneshot::Sender<Result<Vec<super::ContactView>, CoreError>>),
     ConfirmSafety(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
     DeleteContact(PeerId, oneshot::Sender<Result<(), CoreError>>),
@@ -228,6 +230,10 @@ impl Command {
             }
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::IntroTestIssued(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            Self::ContactTestAdd(_, reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::Contacts(reply) => {
@@ -461,6 +467,12 @@ impl AccountHandle {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub async fn intro_test_issued(&self) -> Result<usize, CoreError> {
         self.send(Command::IntroTestIssued).await
+    }
+    /// Adds `peer` as a contact with no alias, device or introduction, for app tests that have no
+    /// second account to take an invite from.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub async fn contact_test_add(&self, peer: PeerId) -> Result<(), CoreError> {
+        self.send(|reply| Command::ContactTestAdd(peer, reply)).await
     }
     pub async fn contacts(&self) -> Result<Vec<super::ContactView>, CoreError> {
         self.send(Command::Contacts).await
@@ -1364,6 +1376,8 @@ impl Manager {
                         Command::AcceptInvite(input,alias,my_name,reply) => {let result=self.accept_invite(&input,alias,my_name).await;let _=reply.send(result);}
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::IntroTestIssued(reply) => {let result=self.ready().and_then(|_|self.local()).map(|l|l.invites.len());let _=reply.send(result);}
+                        #[cfg(all(feature="test-hooks",debug_assertions))]
+                        Command::ContactTestAdd(peer,reply) => {let result=self.contact_test_add(peer).await;let _=reply.send(result);}
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
                         Command::DeleteContact(peer,reply) => {let result=self.delete_contact(peer).await;let _=reply.send(result);}
@@ -3604,6 +3618,20 @@ impl Manager {
         .await?;
         self.release_contact(peer).await;
         Ok(())
+    }
+    /// `AccountHandle::contact_test_add`: a bare contact, through the one place contacts are added.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    async fn contact_test_add(&mut self, peer: PeerId) -> Result<(), CoreError> {
+        let request = self.ready()?;
+        let contact = super::contacts::Contact {
+            peer,
+            alias: String::new(),
+            verified_digest: None,
+            known_installation: None,
+            new_device: false,
+            intro: None,
+        };
+        self.add_contact(contact, request).await
     }
     /// The one place a contact is deleted (spec 13.2). Its texts still waiting are cancelled
     /// first, then one commit drops the contact (its pending introduction with it) and records

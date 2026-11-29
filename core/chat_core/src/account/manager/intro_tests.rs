@@ -219,3 +219,20 @@ async fn replaced_intro_ignores_the_old_answer_and_silent_count() {
         .await;
     assert_eq!(pending(&h), Some(issued.nonce));
 }
+
+/// The app's message probe needs a contact without a second account. The test hook adds one
+/// through `add_contact`: it takes the account off the removed list and refuses a second entry.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+#[tokio::test]
+async fn contact_test_add_goes_through_add_contact() {
+    let mut local = local_fixture(1);
+    let peer = PeerId([5; 32]);
+    local.removed.record(peer, NOW);
+    let mut h = Harness::new(local, None).await;
+    h.manager.contact_test_add(peer).await.unwrap();
+    let local = h.manager.local().unwrap();
+    assert_eq!(local.contacts.iter().map(|c| c.peer).collect::<Vec<_>>(), vec![peer]);
+    assert!(!local.removed.contains(peer));
+    let error = h.manager.contact_test_add(peer).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::AccountExists);
+}

@@ -75,6 +75,9 @@ void main() {
         expect(await accounts.confirmCreate(display.flow, answers), true);
         answers.clear();
         display = null;
+        // A conversation with a non-contact has no composer (invite consent
+        // spec 13.1); the account commit keeps the contact for the read phase.
+        await account.testAddContact(peer: peer);
         for (var i = 0; i < 55; i++) {
           final watch = Stopwatch()..start();
           final saved = await client.sendText(
@@ -140,21 +143,10 @@ void main() {
       );
 
       final model = MessageModel(client, account: accounts);
-      final probe = TextEditingController();
-      // The fixture peer is not a contact, so the room has no composer
-      // (invite consent spec 13.1): the input probe types into a field below
-      // the rendered room instead.
       await tester.pumpWidget(
         MaterialApp(
           theme: buildAppTheme(),
-          home: Column(
-            children: [
-              Expanded(
-                child: ConversationScreen(model: model, peer: peer),
-              ),
-              Material(child: TextField(controller: probe)),
-            ],
-          ),
+          home: ConversationScreen(model: model, peer: peer),
         ),
       );
       final openingDeadline = DateTime.now().add(const Duration(seconds: 10));
@@ -190,7 +182,11 @@ void main() {
       tester.testTextInput.enterText('Public input probe');
       await tester.pump();
       final inputToFrameUs = await rendered.future;
-      expect(probe.text == 'Public input probe', true);
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text ==
+            'Public input probe',
+        true,
+      );
       await tester.pumpAndSettle();
       WidgetsBinding.instance.removeTimingsCallback(timings);
       if (phase == 'write') {
@@ -200,7 +196,7 @@ void main() {
       final metrics = <String, Object?>{
         'phase': phase,
         'scope':
-            'native debug; automation input to framework frame (a field below a room without a composer); checked sendText durable return; frame build/raster',
+            'native debug; automation input to framework frame; checked sendText durable return; frame build/raster',
         'input_to_frame_us': inputToFrameUs,
         'input_target_16ms_met': inputToFrameUs <= 16000,
         'durable_commit_us': commitMicros,
@@ -222,7 +218,6 @@ void main() {
       binding.reportData = metrics;
       await tester.pumpWidget(const SizedBox());
       model.dispose();
-      probe.dispose();
       await accounts.close();
       accounts.dispose();
       await subscription.cancel();

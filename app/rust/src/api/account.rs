@@ -433,6 +433,26 @@ pub async fn test_storage_start(
         })
     }
 }
+/// Stable bridge stub: adds `peer` as a bare contact, for app tests without a second account.
+/// Works only with both debug assertions and test-hooks.
+pub async fn test_add_contact(peer: Vec<u8>) -> Result<(), CoreError> {
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    {
+        handle()?
+            .contact_test_add(chat_core::account::PeerId(id(peer)?))
+            .await
+            .map_err(Into::into)
+    }
+    #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
+    {
+        let _ = peer;
+        Err(CoreError {
+            code: super::chat::ErrorCode::NotAvailable,
+            detail: "Test configuration unavailable".into(),
+        })
+    }
+}
+
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 mod storage_fixture {
     use super::*;
@@ -530,6 +550,18 @@ mod release_tests {
             })
         ));
         assert!(crate::global::CORE.info().is_none());
+    }
+
+    #[tokio::test]
+    async fn release_contact_hook_is_unavailable() {
+        let result = super::test_add_contact(vec![5; 32]).await;
+        assert!(matches!(
+            result,
+            Err(super::CoreError {
+                code: super::super::chat::ErrorCode::NotAvailable,
+                ..
+            })
+        ));
     }
 }
 

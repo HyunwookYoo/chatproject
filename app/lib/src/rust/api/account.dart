@@ -149,6 +149,11 @@ Future<CoreInfo> testStorageStart({
   failure: failure,
 );
 
+/// Stable bridge stub: adds `peer` as a bare contact, for app tests without a second account.
+/// Works only with both debug assertions and test-hooks.
+Future<void> testAddContact({required List<int> peer}) =>
+    RustLib.instance.api.crateApiAccountTestAddContact(peer: peer);
+
 enum AccountPhase {
   unconfigured,
   candidate,
