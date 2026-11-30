@@ -677,11 +677,12 @@ async fn connect_fails_when_another_device_shows_a_conflicting_record() {
     let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
     let a1 = device(A, A1, &ra, &net).await;
     let b1 = device(B, B1, &rb, &net).await;
-    // A2 runs under a newer record of A's that lists only A2; it starts while the records are
-    // unreachable, so it never sees the published one and keeps presenting its own.
-    net.offline.store(true, Ordering::SeqCst);
-    let a2 = device(A, A2, &record(A, &[A2], 1), &net).await;
-    net.offline.store(false, Ordering::SeqCst);
+    // A2 runs under a newer record of A's that lists only A2, on a record network that does not
+    // have the published one (a partition), so it never sees it and keeps presenting its own. It
+    // looks its record up again within seconds (first-publish spec 4.2), so being offline only at
+    // start would not keep it apart.
+    let partition = backend(&[(B, rb.clone())]);
+    let a2 = device(A, A2, &record(A, &[A2], 1), &partition).await;
     link(&a1, &b1).await;
     link(&a2, &b1).await;
     befriend(&a1, &b1).await;
