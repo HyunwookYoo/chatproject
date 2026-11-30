@@ -1,0 +1,217 @@
+#![cfg(all(feature = "test-hooks", debug_assertions))]
+//! First publish (spec 2026-11-29 4.2, 4.3, 6): a new account on a record network that does not
+//! answer says so and tries again within seconds, on its own, on its own `Refresh` and when the
+//! network changes. Once observed it looks its record up once a minute, as before.
+use chat_core::account::{
+    AccountHandle, AccountPhase, AccountServices, AccountView, Lookup, PeerId, PkarrBackend,
+    PublishStep, RecordBackend, RecordFuture, Secret32, StoreId, clock::FakeClock,
+    storage::KeyProtector,
+};
+use chat_core::{CoreConfig, CoreError, CoreSlot, ErrorCode, EventBus};
+use std::{
+    net::UdpSocket,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+const NOW: u64 = 1_800_000_000;
+
+struct Protector;
+impl KeyProtector for Protector {
+    fn protect(&self, _: StoreId, s: &Secret32) -> Result<Vec<u8>, CoreError> {
+        Ok(s.as_bytes().to_vec())
+    }
+    fn unprotect(&self, _: StoreId, b: &[u8]) -> Result<Secret32, CoreError> {
+        Ok(Secret32::from(<[u8; 32]>::try_from(b).unwrap()))
+    }
+    fn delete(&self, _: StoreId) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+/// A bound socket that never answers: the router net that gave `responders=0` on the device.
+fn dead() -> (UdpSocket, Vec<String>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    (socket, vec![address])
+}
+
+/// One node: a publish is stored on fewer than `MIN_STORED_NODES`.
+fn tiny() -> mainline::Testnet {
+    mainline::Testnet::builder(1).seeded(false).build().unwrap()
+}
+
+fn healthy() -> mainline::Testnet {
+    mainline::Testnet::builder(30).build().unwrap()
+}
+
+/// Counts the lookups the account makes.
+struct Counting {
+    inner: PkarrBackend,
+    lookups: AtomicUsize,
+}
+impl RecordBackend for Counting {
+    fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        self.inner.lookup(peer)
+    }
+    fn publish<'a>(&'a self, packet: &'a pkarr::SignedPacket) -> RecordFuture<'a, ()> {
+        self.inner.publish(packet)
+    }
+}
+
+struct Device {
+    _dir: tempfile::TempDir,
+    slot: CoreSlot,
+    account: AccountHandle,
+    clock: Arc<FakeClock>,
+    /// The DHT nodes the production backend bootstraps from at its next client build.
+    bootstrap: Arc<Mutex<Vec<String>>>,
+    counting: Arc<Counting>,
+}
+
+/// A device that has just created an account on the DHT `bootstrap` names.
+async fn created(bootstrap: Vec<String>) -> Device {
+    let dir = tempfile::tempdir().unwrap();
+    let slot = CoreSlot::new();
+    slot.start(
+        CoreConfig {
+            data_dir: dir.path().into(),
+        },
+        &EventBus::new(),
+    )
+    .unwrap();
+    slot.network().unwrap().configure_local(None).await.unwrap();
+    let clock = Arc::new(FakeClock::new(NOW, 0));
+    let bootstrap = Arc::new(Mutex::new(bootstrap));
+    let counting = Arc::new(Counting {
+        inner: PkarrBackend::with_bootstrap(bootstrap.clone(), clock.clone()).unwrap(),
+        lookups: AtomicUsize::new(0),
+    });
+    let account = slot
+        .open_account_with_services(
+            Arc::new(Protector),
+            AccountServices::new(counting.clone(), clock.clone()),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while account.lifecycle_status() == 1 {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    let d = account.begin_create().await.unwrap();
+    let answers = d.positions.map(|p| d.words[usize::from(p - 1)].clone());
+    account.confirm_create(d.flow, answers).await.unwrap();
+    Device {
+        _dir: dir,
+        slot,
+        account,
+        clock,
+        bootstrap,
+        counting,
+    }
+}
+
+/// The first snapshot within `seconds` that `until` accepts.
+async fn within(
+    seconds: u64,
+    account: &AccountHandle,
+    until: impl Fn(&AccountView) -> bool,
+) -> AccountView {
+    tokio::time::timeout(Duration::from_secs(seconds), async {
+        loop {
+            let view = account.snapshot().await.unwrap();
+            if until(&view) {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the account did not get there in time")
+}
+
+fn no_answer(view: &AccountView) -> bool {
+    view.publication
+        .progress
+        .is_some_and(|p| p.step == PublishStep::NoAnswer)
+}
+
+fn attempts(view: &AccountView) -> u32 {
+    view.publication.progress.unwrap().attempts
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_account_on_a_dead_dht_says_no_answer_then_heals_on_address_change() {
+    let net = healthy();
+    let (_socket, dead) = dead();
+    let d = created(dead).await;
+    let view = within(10, &d.account, no_answer).await;
+    assert_eq!(view.phase, AccountPhase::LocalReady);
+    assert!(attempts(&view) >= 1);
+
+    // The phone joins a network that reaches the DHT.
+    *d.bootstrap.lock().unwrap() = net.bootstrap.clone();
+    d.clock.advance_monotonic_ms(30_000);
+    d.slot.network().unwrap().simulate_address_change();
+    let view = within(10, &d.account, |v| v.phase == AccountPhase::Active).await;
+    assert_eq!(view.publication.progress, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tiny_dht_never_makes_the_account_active() {
+    let net = tiny();
+    let d = created(net.bootstrap.clone()).await;
+    for _ in 0..120 {
+        let view = d.account.snapshot().await.unwrap();
+        assert_ne!(view.phase, AccountPhase::Active);
+        let step = view.publication.progress.expect("progress while unobserved").step;
+        assert!(
+            matches!(step, PublishStep::NoAnswer | PublishStep::Checking),
+            "{step:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_refresh_tries_now() {
+    let (_socket, dead) = dead();
+    let d = created(dead).await;
+    let k = attempts(&within(10, &d.account, no_answer).await);
+    let peer = d.account.snapshot().await.unwrap().public_peer_id.unwrap();
+    let refreshed = tokio::time::timeout(Duration::from_secs(5), d.account.refresh_record(peer))
+        .await
+        .expect("own refresh did not try now");
+    assert_eq!(refreshed.unwrap_err().code, ErrorCode::RecordUnavailable);
+    assert_eq!(attempts(&d.account.snapshot().await.unwrap()), k + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn address_change_burst_runs_one_attempt() {
+    let (_socket, dead) = dead();
+    let d = created(dead).await;
+    let k = attempts(&within(10, &d.account, no_answer).await);
+    let network = d.slot.network().unwrap();
+    for _ in 0..10 {
+        network.simulate_address_change();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(attempts(&d.account.snapshot().await.unwrap()), k + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn observed_account_still_looks_up_once_a_minute() {
+    let net = healthy();
+    let d = created(net.bootstrap.clone()).await;
+    within(15, &d.account, |v| v.phase == AccountPhase::Active).await;
+    let before = d.counting.lookups.load(Ordering::SeqCst);
+    d.slot.network().unwrap().simulate_address_change();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(d.counting.lookups.load(Ordering::SeqCst), before);
+}

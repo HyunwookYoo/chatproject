@@ -1,9 +1,5 @@
 //! When my own record is next published or looked up, and the progress the screen shows.
 //! Pure: the account actor passes the time in and applies the result.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the account actor's publish loop drives it")
-)]
 use super::super::{PublicationState, PublishProgress, PublishStep};
 use crate::{CoreError, ErrorCode};
 use std::time::Duration;

@@ -375,6 +375,9 @@ impl AccountHandle {
                 lock_error: None,
                 shared: shared.clone(),
                 services,
+                publish_retry: Default::default(),
+                next_publish: tokio::time::Instant::now(),
+                next_publish_at: 0,
             }
             .run(input, received),
         );
@@ -590,6 +593,11 @@ struct Manager {
     lock_error: Option<ErrorCode>,
     shared: Arc<Shared>,
     services: AccountServices,
+    publish_retry: publish_retry::PublishRetry,
+    /// When my record is next published or looked up.
+    next_publish: tokio::time::Instant,
+    /// `next_publish` in unix seconds, as the view shows it.
+    next_publish_at: u64,
 }
 impl Manager {
     fn copy_state(&self) -> Option<AccountState> {
@@ -1294,13 +1302,12 @@ impl Manager {
         let initial = *requests.borrow_and_update();
         let result = self.lifecycle(initial).await;
         self.complete(initial, result);
-        self.auto_refresh().await;
+        let _ = self.publish_attempt().await;
         self.publish_view();
         let mut expiry = tokio::time::interval(Duration::from_millis(100));
         let mut import_poll = tokio::time::interval(Duration::from_secs(1));
-        let mut refresh = tokio::time::interval(Duration::from_secs(60));
-        refresh.tick().await;
         let message_wake = self.services.clock.wake().unwrap_or_default();
+        let network = self.shared.network.clone();
         loop {
             tokio::select! { biased;
                 changed = requests.changed() => {
@@ -1308,7 +1315,8 @@ impl Manager {
                     let request = *requests.borrow_and_update();
                     let result = self.lifecycle(request).await;
                     self.complete(request, result);
-                    self.auto_refresh().await;
+                    self.publish_retry.reset();
+                    let _ = self.publish_attempt().await;
                 }
                 // Coalesce overdue maintenance: a slow SQL turn must leave commands a ready window.
                 _ = expiry.tick() => { self.restrict_grants(); self.expire_pair(); self.poll_messages().await; expiry.reset(); }
@@ -1316,7 +1324,14 @@ impl Manager {
                 _ = import_poll.tick(), if self.pair.current.is_some() && matches!(self.state,Some(AccountState::PendingImport(_))) => {let _=self.refresh_import().await;}
                 Some(input)=self.pair.input.recv()=>{self.pair_input(input).await;}
                 Some(input) = self.auth.input.recv() => { self.auth_input(input).await; }
-                _ = refresh.tick() => { self.auto_refresh().await; }
+                _ = tokio::time::sleep_until(self.next_publish) => { let _ = self.publish_attempt().await; }
+                // A new address may reach the record network that the old one did not.
+                _ = network.address_changed() => {
+                    if !self.local().is_ok_and(|l| l.records.state == PublicationState::Observed && l.records.pending.is_empty()) {
+                        self.publish_retry.reset();
+                        self.schedule_publish(Duration::ZERO);
+                    }
+                }
                 command = commands.recv() => {
                     let Some(queued) = command else { break; };
                     if !matches!(queued.command, Command::Snapshot(_)) && queued.ticket != self.shared.requests.borrow().ticket {
@@ -1392,7 +1407,8 @@ impl Manager {
                             let result = if matches!(&self.state,Some(AccountState::PendingImport(p)) if p.pin.peer==peer) {
                                 self.refresh_import().await
                             } else if self.local().is_ok_and(|local| local.keys.peer_id() == peer) {
-                                self.publication(Action::Refresh).await
+                                self.publish_retry.reset();
+                                self.publish_attempt().await
                             } else { self.remote_record(peer).await.map(|_|()) };
                             let _ = reply.send(result);
                         }
@@ -1611,7 +1627,7 @@ impl Manager {
             .install_key(iroh::SecretKey::from_bytes(device.transport().as_bytes()), true, self.shared.network.block())
             .await?;
         self.ensure_ready(request)?;
-        self.auto_refresh().await;
+        let _ = self.publish_attempt().await;
         Ok(())
     }
     async fn persist(&mut self, state: &AccountState, request: Request) -> Result<(), CoreError> {
@@ -1643,10 +1659,32 @@ impl Manager {
             _ => Err(unavailable(ErrorCode::AccountRestricted)),
         }
     }
-    async fn auto_refresh(&mut self) {
-        if self.ready().is_ok() && self.local().is_ok() {
-            let _ = self.publication(Action::Refresh).await;
+    /// Publishes or looks up my record once, and sets when the next attempt runs from how this
+    /// one ended (`PublishRetry`). Without an open account the next look is a steady delay away.
+    async fn publish_attempt(&mut self) -> Result<(), CoreError> {
+        if let Err(error) = self.ready().and_then(|_| self.local().map(|_| ())) {
+            self.schedule_publish(Duration::from_secs(publish_retry::STEADY_DELAY_S));
+            return Err(error);
         }
+        self.publish_retry.start(self.services.clock.unix_seconds());
+        let result = self.publication(Action::Refresh).await;
+        let (state, pending) = self.local().map_or((PublicationState::LocalBlocked, 0), |l| {
+            (l.records.state, l.records.pending.len())
+        });
+        let attempt = publish_retry::attempt_of(&result, state, pending);
+        let delay = self
+            .publish_retry
+            .finish(attempt, self.services.clock.unix_seconds());
+        self.schedule_publish(delay);
+        result
+    }
+    fn schedule_publish(&mut self, delay: Duration) {
+        self.next_publish = tokio::time::Instant::now() + delay;
+        self.next_publish_at = self
+            .services
+            .clock
+            .unix_seconds()
+            .saturating_add(delay.as_secs());
     }
     async fn service<T>(
         &self,
@@ -1998,6 +2036,9 @@ impl Manager {
                     PublicationState::Pending => view.phase = AccountPhase::PublishPending,
                     PublicationState::LocalBlocked => {}
                 }
+                if matches!(view.phase, AccountPhase::LocalReady | AccountPhase::PublishPending) {
+                    view.publication.progress = self.publish_retry.progress(self.next_publish_at);
+                }
             }
             None if self.creation.is_some() => view.phase = AccountPhase::Candidate,
             None => {}
@@ -2177,6 +2218,9 @@ mod tests {
             lock_error: None,
             shared,
             services: offline_services(),
+            publish_retry: Default::default(),
+            next_publish: tokio::time::Instant::now(),
+            next_publish_at: 0,
         };
         // Exercise exactly the private path used by Command::Snapshot.
         let snapshots = [manager.snapshot_view(), manager.snapshot_view(), manager.snapshot_view()];
@@ -2330,6 +2374,9 @@ mod tests {
             lock_error: None,
             shared,
             services: AccountServices::new(backend.clone(), Arc::new(FakeClock::new(1000, 0))),
+            publish_retry: Default::default(),
+            next_publish: tokio::time::Instant::now(),
+            next_publish_at: 0,
         };
         let restored = manager.lifecycle(request).await;
         manager.complete(request, restored);
@@ -2425,6 +2472,9 @@ mod tests {
                     queue: Default::default(),
                 }),
                 services: offline_services(),
+                publish_retry: Default::default(),
+                next_publish: tokio::time::Instant::now(),
+                next_publish_at: 0,
             };
             let result = manager.lifecycle(request).await;
             manager.complete(request, result);
@@ -2572,6 +2622,9 @@ mod tests {
             lock_error: None,
             shared,
             services: offline_services(),
+            publish_retry: Default::default(),
+            next_publish: tokio::time::Instant::now(),
+            next_publish_at: 0,
         };
         let restored = manager.lifecycle(request).await;
         manager.complete(request, restored);
@@ -2672,6 +2725,9 @@ mod tests {
             lock_error: None,
             shared,
             services: offline_services(),
+            publish_retry: Default::default(),
+            next_publish: tokio::time::Instant::now(),
+            next_publish_at: 0,
         };
         let restored = manager.lifecycle(request).await;
         manager.complete(request, restored);
