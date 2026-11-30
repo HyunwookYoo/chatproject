@@ -247,14 +247,19 @@ mod actor {
         clock::FakeClock,
     };
     use chat_core::{CoreConfig, CoreSlot, ErrorCode, EventBus};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    struct Backend(AtomicUsize);
+    use std::sync::{Arc, Mutex};
+    /// Every peer looked up, in order.
+    struct Backend(Mutex<Vec<PeerId>>);
+    impl Backend {
+        /// Lookups of accounts other than `own`: the account's own record is retried on its
+        /// own schedule (first-publish spec 4.2).
+        fn others(&self, own: PeerId) -> usize {
+            self.0.lock().unwrap().iter().filter(|p| **p != own).count()
+        }
+    }
     impl RecordBackend for Backend {
-        fn lookup(&self, _: PeerId) -> RecordFuture<'_, Lookup> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
+            self.0.lock().unwrap().push(peer);
             Box::pin(async {
                 Err(chat_core::CoreError::new(
                     ErrorCode::RecordUnavailable,
@@ -276,7 +281,7 @@ mod actor {
         )
         .unwrap();
         slot.network().unwrap().configure_local(None).await.unwrap();
-        let backend = Arc::new(Backend(AtomicUsize::new(0)));
+        let backend = Arc::new(Backend(Mutex::default()));
         let account = slot
             .open_account_with_services(
                 support::protector(),
@@ -311,7 +316,8 @@ mod actor {
         setup(&a).await;
         let input = invite(Some("remote name"), NOW, NOW + 86400, None);
         let before = a.storage_test_fixture().handle.load_account().await.unwrap().unwrap().payload;
-        let calls = backend.0.load(Ordering::SeqCst);
+        let own = a.snapshot().await.unwrap().public_peer_id.unwrap();
+        let calls = backend.others(own);
         assert!(parse_invite("https://bad/", NOW).is_err());
         assert!(
             a.accept_invite("https://bad/".into(), "alias".into(), None)
@@ -319,7 +325,7 @@ mod actor {
                 .is_err()
         );
         assert!(a.storage_test_fixture().handle.load_account().await.unwrap().unwrap().payload == before);
-        assert_eq!(backend.0.load(Ordering::SeqCst), calls);
+        assert_eq!(backend.others(own), calls);
         let contact = a
             .accept_invite(input.clone(), "local alias".into(), None)
             .await
@@ -327,7 +333,6 @@ mod actor {
         assert!(!contact.verified);
         assert!(contact.device_unverified);
         assert!(!contact.new_device);
-        let own = a.snapshot().await.unwrap().public_peer_id.unwrap();
         let digest = safety_digest(own, contact.peer_id);
         assert!(a.confirm_safety(contact.peer_id, [0; 32]).await.is_err());
         a.confirm_safety(contact.peer_id, digest).await.unwrap();
