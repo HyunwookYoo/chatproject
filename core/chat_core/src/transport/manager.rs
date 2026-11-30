@@ -67,6 +67,9 @@ pub(crate) struct Gate {
     /// Starts asked for (`NetworkOp::Start`, a key installed with start): a received push that
     /// started the network stops it only if nobody else asked for a start since (M7).
     starts: AtomicU64,
+    /// This device's own address changed in the current epoch (`Note::OwnAddress`). One stored
+    /// wake covers a burst; the account actor tries an unobserved record again on it.
+    address_changed: tokio::sync::Notify,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     fail_bind: std::sync::atomic::AtomicBool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -138,6 +141,11 @@ impl NetworkHandle {
     /// How many starts were asked for so far.
     pub(crate) fn starts(&self) -> u64 { self.gate.starts.load(Ordering::Acquire) }
     pub(crate) fn lifecycle_gate(&self, suspend: bool) { self.gate.lifecycle(suspend); }
+    /// Returns after this device's own address changed (a network change, spec 4.2).
+    pub(crate) async fn address_changed(&self) { self.gate.address_changed.notified().await }
+    /// The phone got a new address, as `Note::OwnAddress` reports it.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub fn simulate_address_change(&self) { self.gate.address_changed.notify_one(); }
     pub(crate) fn release(&self, ticket: u64) {
         let _ = self.gate.revision.compare_exchange(ticket, ticket + 1, Ordering::AcqRel, Ordering::Acquire);
     }
@@ -1002,6 +1010,7 @@ impl Manager {
             Note::OwnAddress { epoch }
                 if epoch == self.epoch && self.info.state == NetworkState::Online =>
             {
+                self.gate.address_changed.notify_one();
                 if let Some(endpoint) = &self.endpoint {
                     // Resample so queued notifications cannot restore an older address.
                     let ticket = endpoint_ticket(endpoint, &self.profile);
@@ -1539,6 +1548,22 @@ mod tests {
         assert!(parse_target(manager.info.ticket.as_ref().unwrap()).unwrap() == replacement.addr());
         tokio::time::timeout(Duration::from_secs(2), manager.stop()).await.unwrap();
         assert!(manager.tasks.is_empty());
+    }
+    #[tokio::test]
+    async fn own_address_in_the_current_epoch_wakes_the_account_once() {
+        let mut manager = Manager::new(NetworkProfile::Local { relay: None }, EventBus::new());
+        let endpoint = bind_endpoint(&manager.profile, manager.key.clone()).await.unwrap();
+        manager.note(Note::Bound { epoch: 0, result: Ok(endpoint.clone()) }).await;
+        let woken = |gate: Arc<Gate>| async move {
+            tokio::time::timeout(Duration::from_millis(50), gate.address_changed.notified()).await.is_ok()
+        };
+        manager.note(Note::OwnAddress { epoch: 0 }).await;
+        manager.note(Note::OwnAddress { epoch: 0 }).await;
+        assert!(woken(manager.gate.clone()).await);
+        assert!(!woken(manager.gate.clone()).await, "a burst is one wake");
+        manager.note(Note::OwnAddress { epoch: 7 }).await;
+        assert!(!woken(manager.gate.clone()).await, "an obsolete epoch does not wake");
+        tokio::time::timeout(Duration::from_secs(2), manager.stop()).await.unwrap();
     }
     #[tokio::test]
     async fn own_address_watch_stop_joins_while_pending_or_note_queue_full() {
