@@ -562,6 +562,94 @@ async fn issuing_device_offline_waits_then_delivers() {
     assert!(b2.introduced().is_empty());
 }
 
+/// A device of an account it has just created on `backend` (account `A`'s place, any keys).
+async fn created(backend: &Arc<Backend>) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let slot = CoreSlot::new();
+    let bus = EventBus::new();
+    let events = Arc::new(Events::default());
+    bus.subscribe(events.clone());
+    slot.start(
+        CoreConfig {
+            data_dir: dir.path().into(),
+        },
+        &bus,
+    )
+    .unwrap();
+    let network = slot.network().unwrap();
+    network.configure_local(None).await.unwrap();
+    let clock = Arc::new(FakeClock::new(NOW, 0));
+    let account = slot
+        .open_account_with_services(support::protector(), services(backend.clone(), clock.clone()))
+        .unwrap();
+    lifecycle_idle_handle(&account).await;
+    let d = account.begin_create().await.unwrap();
+    let answers = d.positions.map(|p| d.words[usize::from(p - 1)].clone());
+    account.confirm_create(d.flow, answers).await.unwrap();
+    // Creating the account started the network.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            network.execute(NetworkOp::Info).await.unwrap(),
+            NetworkReply::Info(info) if info.state == NetworkState::Online
+        ) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let peer = account.snapshot().await.unwrap().public_peer_id.unwrap();
+    Fixture {
+        _sql: sql_store::Store::from_fixture(account.storage_test_fixture()),
+        _dir: dir,
+        slot,
+        bus,
+        events,
+        account,
+        peer,
+        clock,
+    }
+}
+
+/// First-publish spec 4.2: a new account cannot dial the inviting device before its own record
+/// is observed, so its introduction waits a retry window (`INTRO_RETRY_MS`, 30 s). The commit
+/// that first observes the record lets the introduction go at once.
+#[tokio::test]
+async fn intro_goes_right_after_first_observation() {
+    use chat_core::account::AccountPhase;
+    let rb = record(B, &[B1], 0);
+    let net = backend(&[(B, rb.clone())]);
+    let b1 = device(B, B1, &rb, &net).await;
+    // The record network takes no publish: the new account's record is not observed.
+    *net.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
+    let a = created(&net).await;
+    link(&a, &b1).await;
+    let invite = b1.account.create_invite(None).await.unwrap();
+    a.account
+        .accept_invite(invite, "비".into(), None)
+        .await
+        .unwrap();
+    // The introduction's lookup, its dial grace, then a dial this device may not make yet.
+    idle(&[&a, &b1], 5).await;
+    assert!(b1.account.contacts().await.unwrap().is_empty());
+    assert_ne!(a.view().await.phase, AccountPhase::Active);
+
+    *net.publish_error.lock().unwrap() = None;
+    a.account.refresh_record(a.peer).await.unwrap();
+    a.account.refresh_record(a.peer).await.unwrap();
+    assert_eq!(a.view().await.phase, AccountPhase::Active);
+    // 2 s on both clocks, 50 ms a round.
+    let mut rounds = 0;
+    while b1.account.contacts().await.unwrap().is_empty() {
+        rounds += 1;
+        assert!(rounds <= 40, "B had not added A 2 s after A's record was observed");
+        for d in [&a, &b1] {
+            d.clock.advance_monotonic_ms(50);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(added(&b1), vec![(a.peer, String::new())]);
+}
+
 /// A1 added B1's invite with its introduction held, then its clock passed the invite's expiry
 /// plus the skew. Records last a week so the session outlives the step.
 async fn expired_unsent() -> (Fixture, Fixture, Arc<Backend>) {

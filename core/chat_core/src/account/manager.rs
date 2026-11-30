@@ -1728,6 +1728,11 @@ impl Manager {
             self.revision = revision;
         }
         self.restrict_grants();
+        if result.is_ok() && old_accepted.is_none() && self.local()?.records.accepted.is_some() {
+            // My record's first observation: introductions waiting to dial go now.
+            let now = self.schedule_now();
+            self.messages.intro.due_all(now);
+        }
         if result.is_ok()
             && self.local()?.records.conflict.is_none()
             && self.local()?.records.state != PublicationState::Conflict
