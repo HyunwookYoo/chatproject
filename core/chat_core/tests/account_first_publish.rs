@@ -142,6 +142,12 @@ fn no_answer(view: &AccountView) -> bool {
         .is_some_and(|p| p.step == PublishStep::NoAnswer)
 }
 
+/// NoAnswer with the second fast delay or a later one ahead: the attempts the new endpoint's
+/// first address notes start have run, so only the test's own signals start more.
+fn settled(view: &AccountView) -> bool {
+    no_answer(view) && view.publication.progress.unwrap().next_at >= NOW + 5
+}
+
 fn attempts(view: &AccountView) -> u32 {
     view.publication.progress.unwrap().attempts
 }
@@ -183,20 +189,22 @@ async fn tiny_dht_never_makes_the_account_active() {
 async fn own_refresh_tries_now() {
     let (_socket, dead) = dead();
     let d = created(dead).await;
-    let k = attempts(&within(10, &d.account, no_answer).await);
+    let k = attempts(&within(20, &d.account, settled).await);
     let peer = d.account.snapshot().await.unwrap().public_peer_id.unwrap();
     let refreshed = tokio::time::timeout(Duration::from_secs(5), d.account.refresh_record(peer))
         .await
         .expect("own refresh did not try now");
     assert_eq!(refreshed.unwrap_err().code, ErrorCode::RecordUnavailable);
-    assert_eq!(attempts(&d.account.snapshot().await.unwrap()), k + 1);
+    let progress = d.account.snapshot().await.unwrap().publication.progress.unwrap();
+    assert_eq!(progress.attempts, k + 1);
+    assert_eq!(progress.next_at, NOW + 3, "the fast delays start again");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn address_change_burst_runs_one_attempt() {
     let (_socket, dead) = dead();
     let d = created(dead).await;
-    let k = attempts(&within(10, &d.account, no_answer).await);
+    let k = attempts(&within(20, &d.account, settled).await);
     let network = d.slot.network().unwrap();
     for _ in 0..10 {
         network.simulate_address_change();
