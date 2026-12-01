@@ -1010,13 +1010,13 @@ impl Manager {
             Note::OwnAddress { epoch }
                 if epoch == self.epoch && self.info.state == NetworkState::Online =>
             {
-                self.gate.address_changed.notify_one();
                 if let Some(endpoint) = &self.endpoint {
                     // Resample so queued notifications cannot restore an older address.
                     let ticket = endpoint_ticket(endpoint, &self.profile);
                     if self.info.ticket.as_ref() != Some(&ticket) {
                         self.info.ticket = Some(ticket);
                         self.publish(None);
+                        self.gate.address_changed.notify_one();
                     }
                 }
             }
@@ -1551,16 +1551,21 @@ mod tests {
     }
     #[tokio::test]
     async fn own_address_in_the_current_epoch_wakes_the_account_once() {
-        let mut manager = Manager::new(NetworkProfile::Local { relay: None }, EventBus::new());
-        let endpoint = bind_endpoint(&manager.profile, manager.key.clone()).await.unwrap();
+        // Public serialization puts advertised addresses in the ticket; the endpoint stays Local.
+        let mut manager = Manager::new(NetworkProfile::Public, EventBus::new());
+        let endpoint = bind_endpoint(&NetworkProfile::Local { relay: None }, manager.key.clone()).await.unwrap();
         manager.note(Note::Bound { epoch: 0, result: Ok(endpoint.clone()) }).await;
         let woken = |gate: Arc<Gate>| async move {
             tokio::time::timeout(Duration::from_millis(50), gate.address_changed.notified()).await.is_ok()
         };
         manager.note(Note::OwnAddress { epoch: 0 }).await;
+        assert!(!woken(manager.gate.clone()).await, "a resample of the same address does not wake");
+        advertise(&endpoint, "127.0.0.1:42005".parse().unwrap()).await;
+        manager.note(Note::OwnAddress { epoch: 0 }).await;
         manager.note(Note::OwnAddress { epoch: 0 }).await;
         assert!(woken(manager.gate.clone()).await);
         assert!(!woken(manager.gate.clone()).await, "a burst is one wake");
+        advertise(&endpoint, "127.0.0.1:42006".parse().unwrap()).await;
         manager.note(Note::OwnAddress { epoch: 7 }).await;
         assert!(!woken(manager.gate.clone()).await, "an obsolete epoch does not wake");
         tokio::time::timeout(Duration::from_secs(2), manager.stop()).await.unwrap();

@@ -1325,13 +1325,6 @@ impl Manager {
                 Some(input)=self.pair.input.recv()=>{self.pair_input(input).await;}
                 Some(input) = self.auth.input.recv() => { self.auth_input(input).await; }
                 _ = tokio::time::sleep_until(self.next_publish) => { let _ = self.publish_attempt().await; }
-                // A new address may reach the record network that the old one did not.
-                _ = network.address_changed() => {
-                    if !self.local().is_ok_and(|l| l.records.state == PublicationState::Observed && l.records.pending.is_empty()) {
-                        self.publish_retry.reset();
-                        self.schedule_publish(Duration::ZERO);
-                    }
-                }
                 command = commands.recv() => {
                     let Some(queued) = command else { break; };
                     if !matches!(queued.command, Command::Snapshot(_)) && queued.ticket != self.shared.requests.borrow().ticket {
@@ -1416,6 +1409,13 @@ impl Manager {
                         Command::ResolveRemote(peer, hash, reply) => { let result = self.confirm_remote(peer, hash).await; let _ = reply.send(result); }
                         Command::RepublishAccepted(hash, reply) => { let result = self.republish_accepted_record(hash).await; let _ = reply.send(result); }
                         Command::Resolve(hash, reply) => { let result = self.publication(Action::Confirm(hash)).await; let _ = reply.send(result); }
+                    }
+                }
+                // Below commands, so a stream of address changes cannot starve them. A new address may reach the record network that the old one did not.
+                _ = network.address_changed() => {
+                    if !self.local().is_ok_and(|l| l.records.state == PublicationState::Observed && l.records.pending.is_empty()) {
+                        self.publish_retry.reset();
+                        self.schedule_publish(Duration::ZERO);
                     }
                 }
             }
