@@ -234,10 +234,32 @@ class AccountModel extends ChangeNotifier {
       _command(() => client.refreshRecord(peer));
 
   /// Looks up and republishes my own record now instead of at its scheduled time.
+  /// No answer from the public list is not an error here: the progress view already says so.
   Future<bool> refreshMyRecord() async => switch (snapshot?.publicPeerId) {
-    final List<int> peer => refreshRecord(peer),
+    final List<int> peer => _command(() async {
+      try {
+        await client.refreshRecord(peer);
+      } on rust.CoreError catch (error) {
+        if (!_noAnswer(error)) rethrow;
+      }
+    }),
     null => false,
   };
+
+  /// The resume nudge: no busy, no error. The core reports its outcome in the progress view.
+  Future<void> nudgeMyRecord() async {
+    final peer = snapshot?.publicPeerId;
+    if (_closed || peer == null) return;
+    try {
+      await client.refreshRecord(peer);
+    } catch (_) {
+      // Unanswered: the next view's progress shows it. Anything else surfaces on the next command.
+    }
+  }
+
+  static bool _noAnswer(rust.CoreError error) =>
+      error.code == rust.ErrorCode.recordUnavailable ||
+      error.code == rust.ErrorCode.networkTimeout;
   Future<bool> revokeDevice(List<int> target) =>
       _command(() => client.revokeDevice(target));
   Future<bool> confirmRemoteRecord(List<int> peer, List<int> hash) =>

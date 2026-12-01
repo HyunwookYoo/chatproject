@@ -105,7 +105,7 @@ class _AccountRoutesState extends State<AccountRoutes>
     if (state == AppLifecycleState.resumed &&
         (phase == a.AccountPhase.localReady ||
             phase == a.AccountPhase.publishPending)) {
-      unawaited(model.refreshMyRecord());
+      unawaited(model.nudgeMyRecord());
     }
   }
 

@@ -74,9 +74,11 @@ class ScreenClient implements AccountClient {
   Uint8List? nextFlow;
   a.PublishProgress? progress;
   final refreshed = <List<int>>[];
+  Completer<void>? refreshWait;
   @override
   Future<void> refreshRecord(List<int> peer) async {
     refreshed.add(List.of(peer));
+    await refreshWait?.future;
     check();
   }
 
@@ -993,6 +995,49 @@ void main() {
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pumpAndSettle();
     expect(c.refreshed, [List.filled(32, 4)]);
+  });
+  const unavailable = '기기 목록을 확인할 수 없어요. 연결 상태를 확인해 주세요.';
+  ScreenClient waiting() => ScreenClient()
+    ..phase = a.AccountPhase.localReady
+    ..localPeer = Uint8List.fromList(List.filled(32, 4))
+    ..failure = r.ErrorCode.recordUnavailable
+    ..progress = a.PublishProgress(
+      step: a.PublishStep.noAnswer,
+      since: BigInt.zero,
+      attempts: 2,
+      nextAt: BigInt.zero,
+    );
+  TextButton retry(WidgetTester t) =>
+      t.widget<TextButton>(find.widgetWithText(TextButton, '지금 다시 시도'));
+  testWidgets('a failing resume refresh stays quiet and keeps buttons on', (
+    t,
+  ) async {
+    final c = waiting()..refreshWait = Completer<void>();
+    await mountAccount(t, c);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await t.pumpAndSettle();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pump();
+    expect(c.refreshed, hasLength(1));
+    expect(retry(t).onPressed, isNotNull, reason: 'resume holds no busy');
+    c.refreshWait!.complete();
+    await t.pumpAndSettle();
+    expect(find.text(unavailable), findsNothing);
+    expect(retry(t).onPressed, isNotNull);
+  });
+  testWidgets('retry that gets no answer shows no error', (t) async {
+    final c = waiting();
+    await mountAccount(t, c);
+    await tapText(t, '지금 다시 시도');
+    expect(c.refreshed, hasLength(1));
+    expect(find.text(unavailable), findsNothing);
+    c.failure = r.ErrorCode.recordConflict;
+    await tapText(t, '지금 다시 시도');
+    expect(
+      find.text('다른 기기에서 목록이 바뀌었어요. 현재 목록을 확인해 주세요.'),
+      findsOneWidget,
+      reason: 'other failures still show',
+    );
   });
   testWidgets('resume_when_active_does_not_refresh', (t) async {
     final c = ScreenClient()..phase = a.AccountPhase.active;
