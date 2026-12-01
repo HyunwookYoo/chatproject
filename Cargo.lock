@@ -4542,6 +4542,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "record_relay"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "http_guard",
+ "mainline",
+ "pkarr",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

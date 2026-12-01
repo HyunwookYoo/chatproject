@@ -1,0 +1,17 @@
+[package]
+name = "record_relay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+http_guard = { path = "../http_guard" }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "=1.53.2", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+pkarr = { version = "=8.1.0", default-features = false, features = ["dht"] }
+
+[dev-dependencies]
+# `Testnet` runs local DHT nodes (the version pkarr already uses).
+mainline = "=8.0.1"
+tower = { version = "=0.5.3", features = ["util"] }
+http-body-util = "=0.1.5"
