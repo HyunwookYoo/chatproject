@@ -8,7 +8,7 @@ mod config;
 mod limit;
 mod log;
 
-pub use app::{Clock, MAX_RELAY_BODY, Relay, router};
+pub use app::{Clock, MAX_DHT_CALLS, MAX_RELAY_BODY, Relay, router};
 pub use config::{Config, ConfigError};
 pub use limit::Limits;
 pub use log::{LogSink, stderr_sink};

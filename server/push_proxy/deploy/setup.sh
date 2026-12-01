@@ -277,8 +277,15 @@ if [ -n "$down" ]; then
   echo "not active: $(printf '%s\n' $down | sort -u | xargs)"
   exit 1
 fi
-echo "HTTPS status from this server (any 4xx means TLS and the server answer; /q/recv is the queue server,"
-echo "/pkarr/check the record relay, 400 for a key that is not one):"
-for path in handle q/recv pkarr/check; do
+echo "HTTPS status from this server (any 4xx means TLS and the server answer; /q/recv is the queue server):"
+for path in handle q/recv; do
   curl -sS -o /dev/null -w "/$path %{http_code}\n" --max-time 60 "https://$DOMAIN/$path" || echo "no answer yet: Caddy may still be getting the certificate (journalctl -u caddy)"
 done
+# Only the record relay answers 400 for a key that is not one: any other status means Caddy does
+# not route /pkarr/* to it, and phones would get nothing from the relay.
+relay=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 60 "https://$DOMAIN/pkarr/check" || true)
+echo "/pkarr/check ${relay:-no answer}"
+if [ "$relay" != "400" ]; then
+  echo "/pkarr/check must be 400 (the record relay behind Caddy): check the Caddyfile and journalctl -u caddy -u record_relay"
+  exit 1
+fi

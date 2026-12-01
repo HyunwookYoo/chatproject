@@ -33,7 +33,9 @@ below, the `/pkarr/*` route in the Caddyfile (in the
 [queue server README](../queue_server/README.md#caddy)) and UDP 6881 in the VM
 firewall. The Oracle Cloud security list (the VCN's ingress rules, outside the
 VM) must also allow UDP 6881 from anywhere; the script cannot do that. Change
-the unit here and in the script together.
+the unit here and in the script together. The script's last check fails
+unless `https://<domain>/pkarr/check` answers `400`: only the relay answers a
+key that is not one with `400`, so that proves Caddy routes `/pkarr/*` here.
 
 Configuration is environment variables only. Errors name the variable, never
 its value.
@@ -98,8 +100,8 @@ z-base-32, exactly 52 characters.
 
 | Request | Answers |
 |---|---|
-| `PUT /<z32>`, body `SignedPacket::to_relay_payload()` (signature, seq, DNS packet) | `200` stored on at least one DHT node; `400` key, signature or format wrong (the packet must be signed by the key in the path); `413` body over 1104 B; `429`; `502` the DHT did not store it (no node, an older seq than the DHT holds, or 8 s passed) |
-| `GET /<z32>` | `200` with the most recent packet's payload; `400` key wrong; `404` the nodes that answered hold none; `429`; `502` the DHT did not answer (or 8 s passed) |
+| `PUT /<z32>`, body `SignedPacket::to_relay_payload()` (signature, seq, DNS packet) | `200` stored on at least one DHT node; `400` key, signature or format wrong (the packet must be signed by the key in the path); `413` body over 1104 B; `429`; `502` the DHT did not store it (no node, an older seq than the DHT holds, 7 s passed, or 64 DHT calls were already running) |
+| `GET /<z32>` | `200` with the most recent packet's payload; `400` key wrong; `404` the nodes that answered hold none; `429`; `502` the DHT did not answer within 7 s, or 64 DHT calls were already running |
 
 The same packet put again is `200` again and changes nothing. The client
 trusts the relay no more than one DHT node: it checks every packet's
@@ -110,7 +112,10 @@ signature and seq itself.
 - 30 requests a minute, burst 10, per client (an IPv4 address or an IPv6 /64),
   `PUT` and `GET` together, taken before the body is read. Buckets are in
   memory and start full after a restart.
-- Each DHT call ends within 8 s, the client's own limit.
+- Each request ends within 7 s, before the client's own 8 s limit. A `GET`
+  whose full query is still running at 7 s answers the first packet it found.
+- At most 64 DHT calls at once across all clients (`MAX_DHT_CALLS`); one more
+  is `502` at once.
 - At most 1,024 open connections (`http_guard`'s default); one more is closed
   at once.
 

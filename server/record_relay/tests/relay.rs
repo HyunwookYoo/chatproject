@@ -193,6 +193,50 @@ async fn dht_without_answering_nodes_is_502() {
     assert_eq!(get(&app, &key).await.0, StatusCode::BAD_GATEWAY);
 }
 
+#[tokio::test]
+async fn a_full_relay_answers_502_at_once() {
+    // One DHT call at a time, and the first never ends early: its only node never answers.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut relay = Relay::new(dht_on(&[silent.local_addr().unwrap().to_string()]));
+    relay.max_dht_calls = 1;
+    let app = relay.router();
+    let path = format!("/{}", packet(11).public_key().to_z32());
+    let first = tokio::spawn({
+        let app = app.clone();
+        let path = path.clone();
+        async move { call_from(&app, PEER, "GET", &path, Body::empty()).await.0 }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Another client: the cap is across clients, not per client.
+    let started = std::time::Instant::now();
+    let (status, _) = call_from(&app, [192, 0, 2, 11], "GET", &path, Body::empty()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    // A call that reached the silent node would wait at least its 2 s request timeout.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(first.await.unwrap(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn one_dht_call_at_a_time_serves_calls_in_turn() {
+    let net = healthy();
+    let mut relay = Relay::new(dht_on(&net.bootstrap));
+    relay.max_dht_calls = 1;
+    let app = relay.router();
+    let packet = packet(12);
+    let key = packet.public_key().to_z32();
+    assert_eq!(
+        put(&app, &key, packet.to_relay_payload()).await,
+        StatusCode::OK
+    );
+    for _ in 0..2 {
+        assert_eq!(get(&app, &key).await.0, StatusCode::OK);
+    }
+}
+
 fn fake_clock(relay: &mut Relay) -> Arc<AtomicU64> {
     let now = Arc::new(AtomicU64::new(1_800_000_000_000));
     let read = now.clone();
