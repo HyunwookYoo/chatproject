@@ -353,7 +353,19 @@ impl From<chat_core::account::PublicationView> for crate::api::account::Publicat
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            progress: v.progress.map(Into::into),
         }
+    }
+}
+impl From<chat_core::account::PublishProgress> for crate::api::account::PublishProgress {
+    fn from(v: chat_core::account::PublishProgress) -> Self {
+        use chat_core::account::PublishStep as S;
+        let step = match v.step {
+            S::Trying => crate::api::account::PublishStep::Trying,
+            S::Checking => crate::api::account::PublishStep::Checking,
+            S::NoAnswer => crate::api::account::PublishStep::NoAnswer,
+        };
+        Self { step, since: v.since, attempts: v.attempts, next_at: v.next_at }
     }
 }
 
@@ -389,6 +401,25 @@ mod tests {
         assert_eq!(absent.sas, None);
     }
 
+    #[test]
+    fn publish_progress_crosses_the_bridge() {
+        use chat_core::account as c;
+        use crate::api::account as f;
+        let core = c::PublicationView {
+            progress: Some(c::PublishProgress { step: c::PublishStep::NoAnswer, since: 1000, attempts: 3, next_at: 1010 }),
+            ..Default::default()
+        };
+        assert_eq!(
+            f::PublicationView::from(core.clone()).progress,
+            Some(f::PublishProgress { step: f::PublishStep::NoAnswer, since: 1000, attempts: 3, next_at: 1010 })
+        );
+        for (step, expected) in [(c::PublishStep::Trying, f::PublishStep::Trying), (c::PublishStep::Checking, f::PublishStep::Checking)] {
+            let progress = Some(c::PublishProgress { step, since: 1, attempts: 0, next_at: 2 });
+            let converted = f::PublicationView::from(c::PublicationView { progress, ..core.clone() });
+            assert_eq!(converted.progress.map(|p| p.step), Some(expected));
+        }
+        assert_eq!(f::PublicationView::from(c::PublicationView { progress: None, ..core }).progress, None);
+    }
     #[test]
     fn account_status_and_cache_are_distinct_public_events() {
         assert_eq!(ChatEvent::from(chat_core::CoreEvent::AccountAuthChanged{peer_id:"account".into(),installation_id:"installation".into(),ready:false}),ChatEvent::AccountAuthChanged{peer_id:"account".into(),installation_id:"installation".into(),ready:false});

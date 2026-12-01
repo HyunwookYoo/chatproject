@@ -84,6 +84,23 @@ pub struct PublicationView {
     pub tombstones: Vec<RevocationView>,
     pub pending_count: u32,
     pub pending_notifications: Vec<RevocationView>,
+    /// Set while my record is not yet observed (first-publish spec 4.3).
+    pub progress: Option<PublishProgress>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishStep {
+    Trying,
+    Checking,
+    NoAnswer,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishProgress {
+    pub step: PublishStep,
+    /// Unix seconds.
+    pub since: u64,
+    pub attempts: u32,
+    /// Unix seconds.
+    pub next_at: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRecordView {

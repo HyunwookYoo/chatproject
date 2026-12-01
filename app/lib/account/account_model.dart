@@ -232,6 +232,12 @@ class AccountModel extends ChangeNotifier {
       _command(() => client.connectAccount(peer));
   Future<bool> refreshRecord(List<int> peer) =>
       _command(() => client.refreshRecord(peer));
+
+  /// Looks up and republishes my own record now instead of at its scheduled time.
+  Future<bool> refreshMyRecord() async => switch (snapshot?.publicPeerId) {
+    final List<int> peer => refreshRecord(peer),
+    null => false,
+  };
   Future<bool> revokeDevice(List<int> target) =>
       _command(() => client.revokeDevice(target));
   Future<bool> confirmRemoteRecord(List<int> peer, List<int> hash) =>

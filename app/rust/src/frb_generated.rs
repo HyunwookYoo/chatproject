@@ -3136,6 +3136,19 @@ impl SseDecode for Option<crate::api::account::PairView> {
     }
 }
 
+impl SseDecode for Option<crate::api::account::PublishProgress> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::account::PublishProgress>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::push::PushPlatform> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3355,6 +3368,8 @@ impl SseDecode for crate::api::account::PublicationView {
         let mut var_pendingCount = <u32>::sse_decode(deserializer);
         let mut var_pendingNotifications =
             <Vec<crate::api::account::RevocationView>>::sse_decode(deserializer);
+        let mut var_progress =
+            <Option<crate::api::account::PublishProgress>>::sse_decode(deserializer);
         return crate::api::account::PublicationView {
             can_republish_accepted: var_canRepublishAccepted,
             state: var_state,
@@ -3368,6 +3383,7 @@ impl SseDecode for crate::api::account::PublicationView {
             tombstones: var_tombstones,
             pending_count: var_pendingCount,
             pending_notifications: var_pendingNotifications,
+            progress: var_progress,
         };
     }
 }
@@ -3380,6 +3396,35 @@ impl SseDecode for crate::api::account::PublishIntent {
             0 => crate::api::account::PublishIntent::LocalCreate,
             1 => crate::api::account::PublishIntent::Replacement,
             _ => unreachable!("Invalid variant for PublishIntent: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::account::PublishProgress {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_step = <crate::api::account::PublishStep>::sse_decode(deserializer);
+        let mut var_since = <u64>::sse_decode(deserializer);
+        let mut var_attempts = <u32>::sse_decode(deserializer);
+        let mut var_nextAt = <u64>::sse_decode(deserializer);
+        return crate::api::account::PublishProgress {
+            step: var_step,
+            since: var_since,
+            attempts: var_attempts,
+            next_at: var_nextAt,
+        };
+    }
+}
+
+impl SseDecode for crate::api::account::PublishStep {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::account::PublishStep::Trying,
+            1 => crate::api::account::PublishStep::Checking,
+            2 => crate::api::account::PublishStep::NoAnswer,
+            _ => unreachable!("Invalid variant for PublishStep: {}", inner),
         };
     }
 }
@@ -4567,6 +4612,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::account::PublicationView {
             self.tombstones.into_into_dart().into_dart(),
             self.pending_count.into_into_dart().into_dart(),
             self.pending_notifications.into_into_dart().into_dart(),
+            self.progress.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -4600,6 +4646,51 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::account::PublishIntent>
     for crate::api::account::PublishIntent
 {
     fn into_into_dart(self) -> crate::api::account::PublishIntent {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::account::PublishProgress {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.step.into_into_dart().into_dart(),
+            self.since.into_into_dart().into_dart(),
+            self.attempts.into_into_dart().into_dart(),
+            self.next_at.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::account::PublishProgress
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::account::PublishProgress>
+    for crate::api::account::PublishProgress
+{
+    fn into_into_dart(self) -> crate::api::account::PublishProgress {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::account::PublishStep {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Trying => 0.into_dart(),
+            Self::Checking => 1.into_dart(),
+            Self::NoAnswer => 2.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::account::PublishStep
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::account::PublishStep>
+    for crate::api::account::PublishStep
+{
+    fn into_into_dart(self) -> crate::api::account::PublishStep {
         self
     }
 }
@@ -5505,6 +5596,16 @@ impl SseEncode for Option<crate::api::account::PairView> {
     }
 }
 
+impl SseEncode for Option<crate::api::account::PublishProgress> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::account::PublishProgress>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::api::push::PushPlatform> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -5716,6 +5817,7 @@ impl SseEncode for crate::api::account::PublicationView {
             self.pending_notifications,
             serializer,
         );
+        <Option<crate::api::account::PublishProgress>>::sse_encode(self.progress, serializer);
     }
 }
 
@@ -5726,6 +5828,33 @@ impl SseEncode for crate::api::account::PublishIntent {
             match self {
                 crate::api::account::PublishIntent::LocalCreate => 0,
                 crate::api::account::PublishIntent::Replacement => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::account::PublishProgress {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::api::account::PublishStep>::sse_encode(self.step, serializer);
+        <u64>::sse_encode(self.since, serializer);
+        <u32>::sse_encode(self.attempts, serializer);
+        <u64>::sse_encode(self.next_at, serializer);
+    }
+}
+
+impl SseEncode for crate::api::account::PublishStep {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::account::PublishStep::Trying => 0,
+                crate::api::account::PublishStep::Checking => 1,
+                crate::api::account::PublishStep::NoAnswer => 2,
                 _ => {
                     unimplemented!("");
                 }

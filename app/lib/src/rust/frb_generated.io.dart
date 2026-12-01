@@ -78,6 +78,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PeerInfo dco_decode_box_autoadd_peer_info(dynamic raw);
 
   @protected
+  PublishProgress dco_decode_box_autoadd_publish_progress(dynamic raw);
+
+  @protected
   PushPlatform dco_decode_box_autoadd_push_platform(dynamic raw);
 
   @protected
@@ -224,6 +227,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PairView? dco_decode_opt_box_autoadd_pair_view(dynamic raw);
 
   @protected
+  PublishProgress? dco_decode_opt_box_autoadd_publish_progress(dynamic raw);
+
+  @protected
   PushPlatform? dco_decode_opt_box_autoadd_push_platform(dynamic raw);
 
   @protected
@@ -270,6 +276,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PublishIntent dco_decode_publish_intent(dynamic raw);
+
+  @protected
+  PublishProgress dco_decode_publish_progress(dynamic raw);
+
+  @protected
+  PublishStep dco_decode_publish_step(dynamic raw);
 
   @protected
   PushPlatform dco_decode_push_platform(dynamic raw);
@@ -372,6 +384,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PeerInfo sse_decode_box_autoadd_peer_info(SseDeserializer deserializer);
+
+  @protected
+  PublishProgress sse_decode_box_autoadd_publish_progress(
+    SseDeserializer deserializer,
+  );
 
   @protected
   PushPlatform sse_decode_box_autoadd_push_platform(
@@ -546,6 +563,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PairView? sse_decode_opt_box_autoadd_pair_view(SseDeserializer deserializer);
 
   @protected
+  PublishProgress? sse_decode_opt_box_autoadd_publish_progress(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PushPlatform? sse_decode_opt_box_autoadd_push_platform(
     SseDeserializer deserializer,
   );
@@ -596,6 +618,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PublishIntent sse_decode_publish_intent(SseDeserializer deserializer);
+
+  @protected
+  PublishProgress sse_decode_publish_progress(SseDeserializer deserializer);
+
+  @protected
+  PublishStep sse_decode_publish_step(SseDeserializer deserializer);
 
   @protected
   PushPlatform sse_decode_push_platform(SseDeserializer deserializer);
@@ -726,6 +754,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_peer_info(
     PeerInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_publish_progress(
+    PublishProgress self,
     SseSerializer serializer,
   );
 
@@ -949,6 +983,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_publish_progress(
+    PublishProgress? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_push_platform(
     PushPlatform? self,
     SseSerializer serializer,
@@ -1013,6 +1053,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_publish_intent(PublishIntent self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_publish_progress(
+    PublishProgress self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_publish_step(PublishStep self, SseSerializer serializer);
 
   @protected
   void sse_encode_push_platform(PushPlatform self, SseSerializer serializer);

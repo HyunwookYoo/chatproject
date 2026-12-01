@@ -8,7 +8,7 @@ import 'chat.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `handle`, `id`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 Future<void> openAccount() => RustLib.instance.api.crateApiAccountOpenAccount();
 
@@ -493,6 +493,9 @@ class PublicationView {
   final int pendingCount;
   final List<RevocationView> pendingNotifications;
 
+  /// Set while my record is not yet observed (first-publish spec 4.3).
+  final PublishProgress? progress;
+
   const PublicationView({
     required this.canRepublishAccepted,
     required this.state,
@@ -506,6 +509,7 @@ class PublicationView {
     required this.tombstones,
     required this.pendingCount,
     required this.pendingNotifications,
+    this.progress,
   });
 
   @override
@@ -521,7 +525,8 @@ class PublicationView {
       conflict.hashCode ^
       tombstones.hashCode ^
       pendingCount.hashCode ^
-      pendingNotifications.hashCode;
+      pendingNotifications.hashCode ^
+      progress.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -539,10 +544,45 @@ class PublicationView {
           conflict == other.conflict &&
           tombstones == other.tombstones &&
           pendingCount == other.pendingCount &&
-          pendingNotifications == other.pendingNotifications;
+          pendingNotifications == other.pendingNotifications &&
+          progress == other.progress;
 }
 
 enum PublishIntent { localCreate, replacement }
+
+class PublishProgress {
+  final PublishStep step;
+
+  /// Unix seconds.
+  final BigInt since;
+  final int attempts;
+
+  /// Unix seconds.
+  final BigInt nextAt;
+
+  const PublishProgress({
+    required this.step,
+    required this.since,
+    required this.attempts,
+    required this.nextAt,
+  });
+
+  @override
+  int get hashCode =>
+      step.hashCode ^ since.hashCode ^ attempts.hashCode ^ nextAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PublishProgress &&
+          runtimeType == other.runtimeType &&
+          step == other.step &&
+          since == other.since &&
+          attempts == other.attempts &&
+          nextAt == other.nextAt;
+}
+
+enum PublishStep { trying, checking, noAnswer }
 
 class RecordView {
   final Uint8List generation;

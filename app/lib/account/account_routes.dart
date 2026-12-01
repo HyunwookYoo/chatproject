@@ -10,6 +10,7 @@ import '../push/notification_settings_screen.dart';
 import '../push/push_model.dart';
 import '../src/rust/api/account.dart' as a;
 import 'account_model.dart';
+import 'publish_status.dart';
 import 'sensitive_screen.dart';
 import 'invite_links.dart';
 import 'screens/welcome_screen.dart';
@@ -98,6 +99,13 @@ class _AccountRoutesState extends State<AccountRoutes>
     // Before a display exists there is no SensitiveScreen observer yet.
     if (state != AppLifecycleState.resumed && _page == _Page.home && _working) {
       unawaited(_cancel());
+    }
+    // A backgrounded phone may have missed the scheduled attempt; look again now.
+    final phase = model.snapshot?.phase;
+    if (state == AppLifecycleState.resumed &&
+        (phase == a.AccountPhase.localReady ||
+            phase == a.AccountPhase.publishPending)) {
+      unawaited(model.refreshMyRecord());
     }
   }
 
@@ -487,7 +495,12 @@ class _AccountRoutesState extends State<AccountRoutes>
         ),
       Text('연락처', style: Theme.of(context).textTheme.headlineMedium),
       const SizedBox(height: 16),
-      if (view.phase == a.AccountPhase.publishPending ||
+      if (view.publication.progress case final a.PublishProgress progress)
+        PublishStatus(
+          progress: progress,
+          onRetry: model.busy ? null : () => unawaited(model.refreshMyRecord()),
+        )
+      else if (view.phase == a.AccountPhase.publishPending ||
           view.phase == a.AccountPhase.localReady)
         const Text('공개 목록 반영을 기다리고 있어요.'),
       if (view.phase == a.AccountPhase.conflict)

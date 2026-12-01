@@ -1411,4 +1411,31 @@ void expandedTests() {
       await c.controller.close();
     },
   );
+  testWidgets('devices screen shows publish status instead of blocked', (
+    t,
+  ) async {
+    final c = UiPairClient()
+      ..phase = a.AccountPhase.localReady
+      ..localPeer = Uint8List.fromList(List.filled(32, 6))
+      ..publication = a.PublicationView(
+        canRepublishAccepted: false,
+        state: a.PublicationState.localBlocked,
+        observedSeq: BigInt.zero,
+        allocatedSeq: BigInt.one,
+        tombstones: [],
+        pendingCount: 1,
+        pendingNotifications: [],
+        progress: a.PublishProgress(
+          step: a.PublishStep.noAnswer,
+          since: BigInt.zero,
+          attempts: 1,
+          nextAt: BigInt.zero,
+        ),
+      );
+    await mountPair(t, c, devices: true);
+    expect(find.text('이 기기에서 차단됨'), findsNothing);
+    expect(find.text('공개 목록이 아직 응답하지 않아요. 자동으로 다시 시도하고 있어요.'), findsOneWidget);
+    await hit(t, '지금 다시 시도');
+    expect(c.refreshes, 1);
+  });
 }
