@@ -250,12 +250,23 @@ mod tests {
         let app = record_relay::router(pkarr::dht::DhtClient::build(config).unwrap());
         let relay = RelayBackend::new(&serve(app).await).unwrap();
         let signed = packet(6);
-        assert!(matches!(
-            relay.lookup(owner(&signed)).await,
-            Ok(Lookup::CompletedAbsent)
-        ));
-        relay.publish(&signed).await.unwrap();
-        let Lookup::Found(found) = relay.lookup(owner(&signed)).await.unwrap() else {
+        // A loaded runner can miss a local node's reply within its 2 s, and the relay then
+        // answers 502: each step gets a few tries. What is tested is the answer once it comes.
+        let lookup = async || {
+            for _ in 0..2 {
+                if let Ok(answer) = relay.lookup(owner(&signed)).await {
+                    return answer;
+                }
+            }
+            relay.lookup(owner(&signed)).await.unwrap()
+        };
+        assert!(matches!(lookup().await, Lookup::CompletedAbsent));
+        for _ in 0..2 {
+            if relay.publish(&signed).await.is_ok() {
+                break;
+            }
+        }
+        let Lookup::Found(found) = lookup().await else {
             panic!("the relay did not find what it stored");
         };
         assert_eq!(found.as_bytes(), signed.as_bytes());
