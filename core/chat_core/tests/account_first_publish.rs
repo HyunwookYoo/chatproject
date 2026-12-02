@@ -270,15 +270,15 @@ async fn fresh_account_on_a_dead_dht_becomes_active_through_the_relay() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn relay_sees_nothing_once_the_dht_is_healthy() {
+async fn relay_sees_nothing_while_the_dht_answers() {
     let net = healthy();
     let (relay, requests) = relay_on(&net).await;
+    // A fresh process: from its very first record call on.
     let d = created(net.bootstrap.clone(), Some(relay)).await;
     let view = within(15, &d.account, |v| v.phase == AccountPhase::Active).await;
-    let before = requests.load(Ordering::SeqCst);
     let own = view.public_peer_id.unwrap();
     for _ in 0..2 {
         d.account.refresh_record(own).await.unwrap();
     }
-    assert_eq!(requests.load(Ordering::SeqCst), before);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
 }

@@ -1,5 +1,5 @@
 //! The production record backend (first-publish spec 4.1 C, U2): the DHT, and the record relay
-//! only while the DHT is unhealthy.
+//! only after a DHT call failed, in that same call.
 use std::sync::Arc;
 
 use pkarr::SignedPacket;
@@ -39,72 +39,30 @@ impl RecordRoutes {
         };
         Ok(Self { dht, relay })
     }
-
-    /// `call` on the DHT, and on the relay too: at once while the DHT is unhealthy, after it
-    /// when the DHT call fails. The relay's result is `None` when it was not asked.
-    async fn route<'a, T>(
-        &'a self,
-        call: impl Fn(&'a dyn RecordBackend) -> RecordFuture<'a, T>,
-    ) -> (Result<T, CoreError>, Option<Result<T, CoreError>>) {
-        let Some(relay) = self.relay.as_deref() else {
-            return (call(&self.dht).await, None);
-        };
-        if !self.dht.healthy() {
-            let (dht, relayed) = tokio::join!(call(&self.dht), call(relay));
-            return (dht, Some(relayed));
-        }
-        let dht = call(&self.dht).await;
-        if dht.is_ok() {
-            return (dht, None);
-        }
-        (dht, Some(call(relay).await))
-    }
 }
 
 impl RecordBackend for RecordRoutes {
     fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
         Box::pin(async move {
-            match self.route(|backend| backend.lookup(peer)).await {
-                (dht, None) => dht,
-                (dht, Some(relay)) => either_lookup(dht, relay),
+            match (self.dht.lookup(peer).await, self.relay.as_deref()) {
+                (Err(error), Some(relay)) => relay.lookup(peer).await.or(Err(error)),
+                (dht, _) => dht,
             }
         })
     }
 
     fn publish<'a>(&'a self, packet: &'a SignedPacket) -> RecordFuture<'a, ()> {
         Box::pin(async move {
-            let (dht, relay) = self.route(|backend| backend.publish(packet)).await;
-            if let Some(Ok(())) = relay {
-                // Stored strongly elsewhere: the DHT finding it again is an observation (A2).
-                self.dht.forget_weak(packet);
-                return Ok(());
+            match (self.dht.publish(packet).await, self.relay.as_deref()) {
+                (Err(error), Some(relay)) => {
+                    relay.publish(packet).await.map_err(|_| error)?;
+                    // Stored strongly elsewhere: the DHT finding it again is an observation (A2).
+                    self.dht.forget_weak(packet);
+                    Ok(())
+                }
+                (dht, _) => dht,
             }
-            dht
         })
-    }
-}
-
-/// `Found` wins, the higher seq when both found; then `CompletedAbsent` when either side
-/// completed; else the DHT's error.
-fn either_lookup(
-    dht: Result<Lookup, CoreError>,
-    relay: Result<Lookup, CoreError>,
-) -> Result<Lookup, CoreError> {
-    match (dht, relay) {
-        (Ok(Lookup::Found(a)), Ok(Lookup::Found(b))) => {
-            Ok(Lookup::Found(if b.timestamp() > a.timestamp() {
-                b
-            } else {
-                a
-            }))
-        }
-        (Ok(Lookup::Found(packet)), _) | (_, Ok(Lookup::Found(packet))) => {
-            Ok(Lookup::Found(packet))
-        }
-        (Ok(Lookup::CompletedAbsent), _) | (_, Ok(Lookup::CompletedAbsent)) => {
-            Ok(Lookup::CompletedAbsent)
-        }
-        (Err(error), Err(_)) => Err(error),
     }
 }
 
@@ -235,79 +193,46 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn healthy_dht_sends_nothing_to_the_relay() {
-        let net = healthy();
-        let relay = FakeRelay::new(None, true);
-        let routes = routes(dht(&net.bootstrap), &relay);
-        let packet = packet_at(SEED, 1_000);
-        // Before any DHT call has ended well, both paths run.
-        within(routes.publish(&packet)).await.unwrap();
-        assert_eq!(relay.requests(), 1);
-        for _ in 0..2 {
-            assert_eq!(
-                found(within(routes.lookup(owner(&packet))).await).as_bytes(),
-                packet.as_bytes()
-            );
-            within(routes.publish(&packet)).await.unwrap();
-        }
-        assert_eq!(
-            relay.requests(),
-            1,
-            "the relay saw a call after the DHT was healthy"
-        );
+    /// Starts `call` and checks the DHT has not answered it yet: the relay's requests by then.
+    async fn seen_while_the_dht_runs<T>(
+        call: &mut RecordFuture<'_, T>,
+        relay: &FakeRelay,
+    ) -> usize {
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(pending, "the DHT answered at once");
+        relay.requests()
     }
 
     #[tokio::test]
-    async fn a_failed_call_on_a_healthy_dht_asks_the_relay_after_it() {
-        // One node: a lookup completes (healthy), a publish is always weak (a failed call).
-        let tiny = mainline::Testnet::builder(1).seeded(false).build().unwrap();
+    async fn a_dht_call_that_succeeds_sends_nothing_to_the_relay() {
+        let net = healthy();
         let relay = FakeRelay::new(None, true);
-        let routes = routes(dht(&tiny.bootstrap), &relay);
-        let packet = packet_at(SEED + 1, 1_000);
+        // A fresh process: its first call has no earlier DHT answer behind it.
+        let routes = routes(dht(&net.bootstrap), &relay);
+        let packet = packet_at(SEED, 1_000);
         assert!(matches!(
             within(routes.lookup(owner(&packet))).await,
             Ok(Lookup::CompletedAbsent)
         ));
-        assert!(routes.dht.healthy());
-        let before = relay.requests();
         within(routes.publish(&packet)).await.unwrap();
-        assert_eq!(relay.requests(), before + 1);
+        assert_eq!(
+            found(within(routes.lookup(owner(&packet))).await).as_bytes(),
+            packet.as_bytes()
+        );
+        assert_eq!(relay.requests(), 0, "the relay saw a call the DHT answered");
     }
 
     #[tokio::test]
-    async fn unhealthy_dht_asks_both_and_found_wins() {
+    async fn a_failed_dht_lookup_asks_the_relay_after_it_and_takes_its_found() {
         let (_socket, dead) = dead();
-        let held = packet_at(SEED + 2, 1_000);
+        let held = packet_at(SEED + 1, 1_000);
         let relay = FakeRelay::new(Some(held.clone()), true);
-        let dead_dht = routes(dht(&dead), &relay);
-        assert_eq!(
-            found(within(dead_dht.lookup(owner(&held))).await).as_bytes(),
-            held.as_bytes()
-        );
-
-        // Both find a packet: the higher seq wins, whichever side has it.
-        let net = healthy();
-        let older = packet_at(SEED + 3, 1_000);
-        let newer = packet_at(SEED + 3, 2_000);
-        within(dht(&net.bootstrap).publish(&older)).await.unwrap();
-        let relay = FakeRelay::new(Some(newer.clone()), true);
-        let both = routes(dht(&net.bootstrap), &relay);
-        assert_eq!(
-            found(within(both.lookup(owner(&older))).await).as_bytes(),
-            newer.as_bytes()
-        );
-        assert_eq!(relay.requests(), 1);
-
-        let older = packet_at(SEED + 4, 1_000);
-        let newer = packet_at(SEED + 4, 2_000);
-        within(dht(&net.bootstrap).publish(&newer)).await.unwrap();
-        let relay = FakeRelay::new(Some(older), true);
-        let both = routes(dht(&net.bootstrap), &relay);
-        assert_eq!(
-            found(within(both.lookup(owner(&newer))).await).as_bytes(),
-            newer.as_bytes()
-        );
+        let routes = routes(dht(&dead), &relay);
+        let mut lookup = routes.lookup(owner(&held));
+        assert_eq!(seen_while_the_dht_runs(&mut lookup, &relay).await, 0);
+        assert_eq!(found(within(lookup).await).as_bytes(), held.as_bytes());
         assert_eq!(relay.requests(), 1);
     }
 
@@ -332,7 +257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_publish_clears_weak_memory() {
+    async fn a_weak_publish_goes_to_the_relay_after_it_and_clears_weak_memory() {
         // The relay refuses: the weak publish fails and its packet found again is no observation.
         let tiny = mainline::Testnet::builder(1).seeded(false).build().unwrap();
         let refused = packet_at(SEED + 6, 1_000);
@@ -356,8 +281,12 @@ mod tests {
         // packet still remembered as weak is never Found.
         let tiny = mainline::Testnet::builder(1).seeded(false).build().unwrap();
         let stored = packet_at(SEED + 7, 1_000);
-        let routes_stored = routes(dht(&tiny.bootstrap), &FakeRelay::new(None, true));
-        within(routes_stored.publish(&stored)).await.unwrap();
+        let relay = FakeRelay::new(None, true);
+        let routes_stored = routes(dht(&tiny.bootstrap), &relay);
+        let mut publish = routes_stored.publish(&stored);
+        assert_eq!(seen_while_the_dht_runs(&mut publish, &relay).await, 0);
+        within(publish).await.unwrap();
+        assert_eq!(relay.requests(), 1);
         let mut answer = Err(CoreError::new(ErrorCode::RecordUnavailable, "not asked"));
         for _ in 0..3 {
             answer = within(routes_stored.dht.lookup(owner(&stored))).await;

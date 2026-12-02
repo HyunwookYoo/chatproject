@@ -109,10 +109,6 @@ impl PkarrBackend {
         })
     }
 
-    pub(crate) fn healthy(&self) -> bool {
-        self.state().healthy
-    }
-
     /// The packet is now stored strongly elsewhere (a relay accepted it).
     pub(crate) fn forget_weak(&self, packet: &SignedPacket) {
         self.state().weak.remove(&packet.signature().to_bytes());
@@ -121,6 +117,11 @@ impl PkarrBackend {
     #[cfg(test)]
     fn builds(&self) -> u32 {
         self.state().builds
+    }
+
+    #[cfg(test)]
+    fn healthy(&self) -> bool {
+        self.state().healthy
     }
 
     fn state(&self) -> MutexGuard<'_, DhtState> {
