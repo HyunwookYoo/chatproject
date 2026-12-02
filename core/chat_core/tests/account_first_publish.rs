@@ -4,7 +4,7 @@
 //! network changes. Once observed it looks its record up once a minute, as before.
 use chat_core::account::{
     AccountHandle, AccountPhase, AccountServices, AccountView, Lookup, PeerId, PkarrBackend,
-    PublishStep, RecordBackend, RecordFuture, Secret32, StoreId, clock::FakeClock,
+    PublishStep, RecordBackend, RecordFuture, RecordRoutes, Secret32, StoreId, clock::FakeClock,
     storage::KeyProtector,
 };
 use chat_core::{CoreConfig, CoreError, CoreSlot, ErrorCode, EventBus};
@@ -50,7 +50,7 @@ fn healthy() -> mainline::Testnet {
 
 /// Counts the lookups the account makes.
 struct Counting {
-    inner: PkarrBackend,
+    inner: RecordRoutes,
     lookups: AtomicUsize,
 }
 impl RecordBackend for Counting {
@@ -73,8 +73,9 @@ struct Device {
     counting: Arc<Counting>,
 }
 
-/// A device that has just created an account on the DHT `bootstrap` names.
-async fn created(bootstrap: Vec<String>) -> Device {
+/// A device that has just created an account on the DHT `bootstrap` names, with the record relay at
+/// `relay` (an `http://` base) or none.
+async fn created(bootstrap: Vec<String>, relay: Option<String>) -> Device {
     let dir = tempfile::tempdir().unwrap();
     let slot = CoreSlot::new();
     slot.start(
@@ -88,7 +89,11 @@ async fn created(bootstrap: Vec<String>) -> Device {
     let clock = Arc::new(FakeClock::new(NOW, 0));
     let bootstrap = Arc::new(Mutex::new(bootstrap));
     let counting = Arc::new(Counting {
-        inner: PkarrBackend::with_bootstrap(bootstrap.clone(), clock.clone()).unwrap(),
+        inner: RecordRoutes::for_test(
+            PkarrBackend::with_bootstrap(bootstrap.clone(), clock.clone()).unwrap(),
+            relay,
+        )
+        .unwrap(),
         lookups: AtomicUsize::new(0),
     });
     let account = slot
@@ -115,6 +120,31 @@ async fn created(bootstrap: Vec<String>) -> Device {
         bootstrap,
         counting,
     }
+}
+
+/// The record relay router on 127.0.0.1, its DHT on `net`: its base address and the number of
+/// requests it has received.
+async fn relay_on(net: &mainline::Testnet) -> (String, Arc<AtomicUsize>) {
+    let mut config = pkarr::dht::DhtConfig::default();
+    config.bootstrap = Some(net.bootstrap.iter().map(|a| a.parse().unwrap()).collect());
+    let mut relay = record_relay::Relay::new(pkarr::dht::DhtClient::build(config).unwrap());
+    // Every test client is 127.0.0.1: one bucket, so no request limit here.
+    relay.limits = record_relay::Limits {
+        per_minute: 1_000_000,
+        burst: 1_000_000,
+    };
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    let app = relay.router().layer(axum::middleware::from_fn(
+        move |request, next: axum::middleware::Next| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            next.run(request)
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, requests)
 }
 
 /// The first snapshot within `seconds` that `until` accepts.
@@ -156,7 +186,7 @@ fn attempts(view: &AccountView) -> u32 {
 async fn fresh_account_on_a_dead_dht_says_no_answer_then_heals_on_address_change() {
     let net = healthy();
     let (_socket, dead) = dead();
-    let d = created(dead).await;
+    let d = created(dead, None).await;
     let view = within(10, &d.account, no_answer).await;
     assert_eq!(view.phase, AccountPhase::LocalReady);
     assert!(attempts(&view) >= 1);
@@ -172,7 +202,7 @@ async fn fresh_account_on_a_dead_dht_says_no_answer_then_heals_on_address_change
 #[tokio::test(flavor = "multi_thread")]
 async fn tiny_dht_never_makes_the_account_active() {
     let net = tiny();
-    let d = created(net.bootstrap.clone()).await;
+    let d = created(net.bootstrap.clone(), None).await;
     for _ in 0..120 {
         let view = d.account.snapshot().await.unwrap();
         assert_ne!(view.phase, AccountPhase::Active);
@@ -188,7 +218,7 @@ async fn tiny_dht_never_makes_the_account_active() {
 #[tokio::test(flavor = "multi_thread")]
 async fn own_refresh_tries_now() {
     let (_socket, dead) = dead();
-    let d = created(dead).await;
+    let d = created(dead, None).await;
     let k = attempts(&within(20, &d.account, settled).await);
     let peer = d.account.snapshot().await.unwrap().public_peer_id.unwrap();
     let refreshed = tokio::time::timeout(Duration::from_secs(5), d.account.refresh_record(peer))
@@ -203,7 +233,7 @@ async fn own_refresh_tries_now() {
 #[tokio::test(flavor = "multi_thread")]
 async fn address_change_burst_runs_one_attempt() {
     let (_socket, dead) = dead();
-    let d = created(dead).await;
+    let d = created(dead, None).await;
     let k = attempts(&within(20, &d.account, settled).await);
     let network = d.slot.network().unwrap();
     for _ in 0..10 {
@@ -216,10 +246,39 @@ async fn address_change_burst_runs_one_attempt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn observed_account_still_looks_up_once_a_minute() {
     let net = healthy();
-    let d = created(net.bootstrap.clone()).await;
+    let d = created(net.bootstrap.clone(), None).await;
     within(15, &d.account, |v| v.phase == AccountPhase::Active).await;
     let before = d.counting.lookups.load(Ordering::SeqCst);
     d.slot.network().unwrap().simulate_address_change();
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(d.counting.lookups.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_account_on_a_dead_dht_becomes_active_through_the_relay() {
+    let net = healthy();
+    let (relay, requests) = relay_on(&net).await;
+    let (_socket, dead) = dead();
+    let d = created(dead, Some(relay)).await;
+    // No refresh and no address change: the relay alone gets it there.
+    let view = within(10, &d.account, |v| v.phase == AccountPhase::Active).await;
+    assert_eq!(view.publication.progress, None);
+    assert!(
+        requests.load(Ordering::SeqCst) >= 2,
+        "a publish and a lookup"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_sees_nothing_once_the_dht_is_healthy() {
+    let net = healthy();
+    let (relay, requests) = relay_on(&net).await;
+    let d = created(net.bootstrap.clone(), Some(relay)).await;
+    let view = within(15, &d.account, |v| v.phase == AccountPhase::Active).await;
+    let before = requests.load(Ordering::SeqCst);
+    let own = view.public_peer_id.unwrap();
+    for _ in 0..2 {
+        d.account.refresh_record(own).await.unwrap();
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), before);
 }

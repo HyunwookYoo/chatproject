@@ -701,6 +701,7 @@ dependencies = [
  "push_wire",
  "queue_server",
  "queue_wire",
+ "record_relay",
  "reqwest",
  "rmp-serde",
  "rusqlite",

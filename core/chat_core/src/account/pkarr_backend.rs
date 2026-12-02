@@ -109,19 +109,11 @@ impl PkarrBackend {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the record relay routing reads it")
-    )]
     pub(crate) fn healthy(&self) -> bool {
         self.state().healthy
     }
 
     /// The packet is now stored strongly elsewhere (a relay accepted it).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the record relay routing calls it")
-    )]
     pub(crate) fn forget_weak(&self, packet: &SignedPacket) {
         self.state().weak.remove(&packet.signature().to_bytes());
     }

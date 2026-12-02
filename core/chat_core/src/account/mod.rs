@@ -8,12 +8,16 @@ mod keys;
 mod pkarr_backend;
 mod publication;
 mod record;
+mod record_routes;
+#[cfg(feature = "push-http")]
+mod relay_backend;
 mod recovery;
 pub mod storage;
 mod types;
 mod wire;
 pub use devices::{RevocationNotifier, RevokeIntent};
 pub use pkarr_backend::{Lookup, PkarrBackend, RecordBackend, RecordFuture};
+pub use record_routes::RecordRoutes;
 pub use publication::{AccountServices, PublicationState, PublicationView, PublishProgress, PublishStep};
 
 pub use certificate::{InstallationCert, sign_cert, verify_cert};

@@ -65,7 +65,7 @@ pub trait QueueServer: Send + Sync {
 }
 
 /// This build's queue server (`CHATPROJECT_QUEUE_URL` when it was built).
-const BUILD_URL: Option<&str> = option_env!("CHATPROJECT_QUEUE_URL");
+pub(crate) const BUILD_URL: Option<&str> = option_env!("CHATPROJECT_QUEUE_URL");
 
 /// The queue server address this device uses, from the app's `given` one (spec 7.2, Global
 /// Constraints): release builds take only this build's address, and only `https://`; debug

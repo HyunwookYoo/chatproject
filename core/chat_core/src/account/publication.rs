@@ -1,7 +1,7 @@
 //! Durable publication policy. All effects are committed by the account actor.
 use super::{
-    Generation, IdentityRecord, InstallationId, Lookup, PeerId, PkarrBackend, PublishIntent,
-    RecordBackend, RecordDevice, RevocationNotifier, RevokeIntent,
+    Generation, IdentityRecord, InstallationId, Lookup, PeerId, PublishIntent, RecordBackend,
+    RecordRoutes,RecordDevice, RevocationNotifier, RevokeIntent,
     clock::{Clock, SystemClock},
     record::parse_stored_record,
     record_hash, record_packet,
@@ -78,7 +78,7 @@ impl AccountServices {
     }
     pub(crate) fn backend(&mut self) -> Result<Arc<dyn RecordBackend>, CoreError> {
         if self.backend.is_none() {
-            self.backend = Some(Arc::new(PkarrBackend::new(self.clock.clone())?));
+            self.backend = Some(Arc::new(RecordRoutes::new(self.clock.clone())?));
         }
         Ok(self.backend.as_ref().unwrap().clone())
     }
