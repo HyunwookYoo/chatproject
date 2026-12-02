@@ -261,11 +261,14 @@ mod tests {
             relay.lookup(owner(&signed)).await.unwrap()
         };
         assert!(matches!(lookup().await, Lookup::CompletedAbsent));
+        let mut published = relay.publish(&signed).await;
         for _ in 0..2 {
-            if relay.publish(&signed).await.is_ok() {
+            if published.is_ok() {
                 break;
             }
+            published = relay.publish(&signed).await;
         }
+        published.unwrap();
         let Lookup::Found(found) = lookup().await else {
             panic!("the relay did not find what it stored");
         };

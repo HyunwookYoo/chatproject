@@ -1,7 +1,7 @@
 //! Durable publication policy. All effects are committed by the account actor.
 use super::{
     Generation, IdentityRecord, InstallationId, Lookup, PeerId, PublishIntent, RecordBackend,
-    RecordRoutes,RecordDevice, RevocationNotifier, RevokeIntent,
+    RecordDevice, RecordRoutes, RevocationNotifier, RevokeIntent,
     clock::{Clock, SystemClock},
     record::parse_stored_record,
     record_hash, record_packet,

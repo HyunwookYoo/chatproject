@@ -286,6 +286,6 @@ done
 relay=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 60 "https://$DOMAIN/pkarr/check" || true)
 echo "/pkarr/check ${relay:-no answer}"
 if [ "$relay" != "400" ]; then
-  echo "/pkarr/check must be 400 (the record relay behind Caddy): check the Caddyfile and journalctl -u caddy -u record_relay"
+  echo "/pkarr/check must be 400 (the record relay behind Caddy). No answer: the certificate may not be ready yet, rerun this script in a minute. Any other status: check the Caddyfile and journalctl -u caddy -u record_relay"
   exit 1
 fi

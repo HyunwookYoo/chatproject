@@ -100,8 +100,8 @@ z-base-32, exactly 52 characters.
 
 | Request | Answers |
 |---|---|
-| `PUT /<z32>`, body `SignedPacket::to_relay_payload()` (signature, seq, DNS packet) | `200` stored on at least one DHT node; `400` key, signature or format wrong (the packet must be signed by the key in the path); `413` body over 1104 B; `429`; `502` the DHT did not store it (no node, an older seq than the DHT holds, 7 s passed, or 64 DHT calls were already running) |
-| `GET /<z32>` | `200` with the most recent packet's payload; `400` key wrong; `404` the nodes that answered hold none; `429`; `502` the DHT did not answer within 7 s, or 64 DHT calls were already running |
+| `PUT /<z32>`, body `SignedPacket::to_relay_payload()` (signature, seq, DNS packet) | `200` stored on at least one DHT node; `400` key, signature or format wrong (the packet must be signed by the key in the path); `413` body over 1104 B; `429`; `502` the DHT did not store it (no node, an older seq than the DHT holds, 7 s passed, or 64 requests were already waiting on the DHT) |
+| `GET /<z32>` | `200` with the most recent packet's payload; `400` key wrong; `404` the nodes that answered hold none; `429`; `502` the DHT did not answer within 7 s, or 64 requests were already waiting on the DHT |
 
 The same packet put again is `200` again and changes nothing. The client
 trusts the relay no more than one DHT node: it checks every packet's
@@ -114,8 +114,8 @@ signature and seq itself.
   memory and start full after a restart.
 - Each request ends within 7 s, before the client's own 8 s limit. A `GET`
   whose full query is still running at 7 s answers the first packet it found.
-- At most 64 DHT calls at once across all clients (`MAX_DHT_CALLS`); one more
-  is `502` at once.
+- At most 64 requests waiting on the DHT at once across all clients
+  (`MAX_DHT_CALLS`); one more is `502` at once.
 - At most 1,024 open connections (`http_guard`'s default); one more is closed
   at once.
 
