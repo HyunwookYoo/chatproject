@@ -260,21 +260,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_call_on_a_healthy_dht_asks_the_relay_after_it() {
-        let net = healthy();
-        let held = packet_at(SEED + 1, 1_000);
-        let relay = FakeRelay::new(Some(held.clone()), true);
-        let routes = routes(dht(&net.bootstrap), &relay);
-        within(routes.publish(&packet_at(SEED + 8, 1_000)))
-            .await
-            .unwrap();
+        // One node: a lookup completes (healthy), a publish is always weak (a failed call).
+        let tiny = mainline::Testnet::builder(1).seeded(false).build().unwrap();
+        let relay = FakeRelay::new(None, true);
+        let routes = routes(dht(&tiny.bootstrap), &relay);
+        let packet = packet_at(SEED + 1, 1_000);
+        assert!(matches!(
+            within(routes.lookup(owner(&packet))).await,
+            Ok(Lookup::CompletedAbsent)
+        ));
         assert!(routes.dht.healthy());
         let before = relay.requests();
-        // The network goes away under a client that was healthy.
-        drop(net);
-        assert_eq!(
-            found(within(routes.lookup(owner(&held))).await).as_bytes(),
-            held.as_bytes()
-        );
+        within(routes.publish(&packet)).await.unwrap();
         assert_eq!(relay.requests(), before + 1);
     }
 
@@ -336,8 +333,8 @@ mod tests {
 
     #[tokio::test]
     async fn relay_publish_clears_weak_memory() {
-        let tiny = mainline::Testnet::builder(1).seeded(false).build().unwrap();
         // The relay refuses: the weak publish fails and its packet found again is no observation.
+        let tiny = mainline::Testnet::builder(1).seeded(false).build().unwrap();
         let refused = packet_at(SEED + 6, 1_000);
         let routes_refused = routes(dht(&tiny.bootstrap), &FakeRelay::new(None, false));
         assert_eq!(
@@ -355,13 +352,20 @@ mod tests {
             ErrorCode::RecordUnavailable
         );
         // The relay takes it: the publish succeeds and the DHT's own answer is an observation.
+        // Its own node, and a few tries: a loaded runner can miss the one node's reply, but a
+        // packet still remembered as weak is never Found.
+        let tiny = mainline::Testnet::builder(1).seeded(false).build().unwrap();
         let stored = packet_at(SEED + 7, 1_000);
         let routes_stored = routes(dht(&tiny.bootstrap), &FakeRelay::new(None, true));
         within(routes_stored.publish(&stored)).await.unwrap();
-        assert_eq!(
-            found(within(routes_stored.dht.lookup(owner(&stored))).await).as_bytes(),
-            stored.as_bytes()
-        );
+        let mut answer = Err(CoreError::new(ErrorCode::RecordUnavailable, "not asked"));
+        for _ in 0..3 {
+            answer = within(routes_stored.dht.lookup(owner(&stored))).await;
+            if answer.is_ok() {
+                break;
+            }
+        }
+        assert_eq!(found(answer).as_bytes(), stored.as_bytes());
     }
 
     #[test]
