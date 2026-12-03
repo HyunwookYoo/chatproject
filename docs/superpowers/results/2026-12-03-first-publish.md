@@ -17,7 +17,8 @@
 | Network E2E (merge 관문) | `5915d5c`에서 47110657099, 47118648339 두 번 연속 모두 GREEN(`m3`, `m4` 포함, 측정). 그 앞의 47105451657은 android 빌드 단계 실패로 시나리오가 돌지 않았다(원인 미확인, 아래) |
 | 기기 확인 (U3) | SM-F971N, 집 Wi-Fi, 새 설치 2번. Active까지 DHT 시작 기준 9.2 s, 8.2 s(측정). 사용자가 2번으로 U3 합격을 받아들였다(2026-12-03) |
 | 기기에서 보지 못한 것 | 게시 중 전경 복귀(spec 6-3), Wi-Fi→LTE(6-4, 사용자가 건너뜀), 소개까지 초(6-5, 사용자가 건너뜀), 릴레이 경로(DHT가 건강해서 쓰이지 않음) |
-| 열린 질문 | 게시 뒤 확인 조회가 3 s가 아니라 약 0.1 s 뒤에 돌았다(두 run 모두, 측정). 아래 "확인 조회가 3 s를 기다리지 않았다" |
+| 확인 조회 시점 | 게시 뒤 확인 조회가 3 s가 아니라 0.104 s 뒤에 돌았다(두 run 모두, 측정). 그대로 둔다(spec 4.2, 2026-12-03 설계자 판단). 아래 "확인 조회가 3 s를 기다리지 않았다" |
+| 릴레이 smoke | 배포한 VM에 새 키로 PUT 200, GET 200(같은 packet), 모르는 키 GET 404. 2번 모두 통과(2026-12-04, 측정). 아래 "VM 배포" |
 
 ## 사용자에게 달라진 것
 
@@ -99,6 +100,15 @@ Task마다의 실패 이력은 각 보고서에 있다. 아래는 각 Task의 �
 | 릴레이 조회 | 아무 계정도 아닌 유효한 키의 GET이 약 3.2 s에 404 |
 | 로그 | `record_relay` journal은 요청마다 `method`, `status`, `ms`만 남긴다. 키, 경로, IP는 없다 |
 
+**릴레이 smoke (2026-12-04 00:00 KST, 측정).** 저장소 밖의 일회용 프로그램(pkarr `=8.1.0`, reqwest `=0.13.5`, 저장소의 TLS 설정과 같은 `ring`과 web roots)으로 `https://chatproject-push.duckdns.org/pkarr/<z32>`를 불렀다. run마다 새 무작위 키로 TXT 하나짜리 `SignedPacket`을 서명해 `to_relay_payload()`를 PUT하고, 같은 URL을 GET하고, 또 다른 새 키를 GET했다. 키는 출력하지 않았다. run마다 요청 3개라 릴레이의 분당 30개 제한 안이다. 시간은 클라이언트에서 잰 요청 시작부터 본문 수신까지다.
+
+| run | PUT | GET (같은 키) | GET (모르는 키) |
+| --- | --- | --- | --- |
+| 1 (00:00:09) | 200, 3906 ms | 200, 2555 ms, 본문 167 B | 404, 2771 ms |
+| 2 (00:00:23) | 200, 3285 ms | 200, 2441 ms, 본문 167 B | 404, 3016 ms |
+
+두 run 모두 GET 본문을 `SignedPacket::from_relay_payload`가 그 키로 받아들였고, timestamp와 bytes가 PUT한 packet과 같았다. 릴레이는 packet을 저장하지 않는다. PUT은 VM이 DHT에 게시하고, GET은 VM이 DHT에서 조회한다(`server/record_relay/src/app.rs` `publish`, `lookup`, read-in-code). 그래서 GET 200은 VM의 DHT 왕복이 실제로 된다는 뜻이다. 시간은 모두 `DHT_BUDGET` 7 s 안이고, 대부분이 DHT 질의다(추론). PUT에는 연결의 첫 TLS 핸드셰이크도 들어 있다(추론). 같은 시각의 VM journal은 컨트롤러가 본다.
+
 ## 기기 확인 (spec 6절, 2026-12-03)
 
 **조건.** SM-F971N, 집 Wi-Fi. PC는 같은 Wi-Fi에서 `공개 목록 반영 확인` 상태로 켜 두었다. APK는 android-apk 47105489790(`5915d5c`). run마다 `pm clear --user 0`으로 앱 데이터를 지우고 `adb logcat -v time`으로 받았다.
@@ -140,21 +150,22 @@ U3의 기준은 "새 설치 3번 모두 30 s 안에 `공개 목록 반영 확인
 | 5. Active 뒤 PC가 연락처를 더할 때까지 초 | **사용자가 건너뜀.** 소개 당기기는 자동 시험 `intro_goes_right_after_first_observation`만 본다 |
 | 6. EPERM이 보이면 `netpolicy`, `deviceidle` 기록 | run 2에서 iroh에만 2줄. 그때의 `netpolicy`, `deviceidle` 기록은 없다. spec 3.2의 원인(Data Saver, 대기 버킷, Samsung 절전)은 여전히 정하지 못했다 |
 | 7. `account_dht publish outcome=`, `account_relay` 줄 | stderr라 logcat에 없다. mainline 줄로 대신했다(위) |
-| 릴레이 경로 | **기기에서 한 번도 쓰이지 않았다.** DHT가 두 run 모두 건강했다. VM 릴레이의 실제 게시와 조회는 배포 확인의 404 GET 하나와 자동 시험만 본다 |
+| 릴레이 경로 | **기기에서 한 번도 쓰이지 않았다.** DHT가 두 run 모두 건강했다. VM 릴레이의 실제 게시와 조회는 배포 뒤 smoke(PUT 200, GET 200, 위 "VM 배포")와 자동 시험만 본다. 앱이 릴레이로 가는 경로는 기기에서 보지 못했다 |
 
-## 확인 조회가 3 s를 기다리지 않았다 (열린 질문)
+## 확인 조회가 3 s를 기다리지 않았다 (결정됨)
 
 **본 것(측정).** spec 4.2는 게시 직후의 확인 조회를 3 s(`FAST_DELAYS_S[0]`) 뒤에 하도록 정했다. 두 run 모두 확인 조회의 `New Query … GetValue`가 `PutQuery Done` 0.104 s 뒤에 시작했다(run 1은 17.351 → 17.455, run 2는 49.135 → 49.239). run 1은 그 앞에서도 같은 간격이 한 번 더 있었다. 첫 조회가 12.827에 끝나고 다음 조회가 12.931에 시작했다. 두 run 모두 이른 확인 조회가 packet을 찾았고 Active가 되었다. 그래서 이번에는 Active가 설계보다 약 3 s 빨랐다.
 
-**추론한 원인(코드를 읽음, 기기에서 증명하지 않음).** 주소 변화 신호다.
+**원인(코드를 읽음, 기기에서 증명하지 않음).** 시도 중에 온 주소 변화 신호다.
 
-1. 전송 manager는 내 ticket이 실제로 바뀔 때 `Gate.address_changed`(`tokio::sync::Notify`)의 `notify_one()`을 부른다(`core/chat_core/src/transport/manager.rs`, `f017764`). `notify_one()`은 기다리는 쪽이 없으면 permit 하나를 남긴다.
+1. 첫 ticket은 깨우지 않는다. 전송 manager는 `Note::Bound`에서 ticket을 저장만 하고 `notify_one()`을 부르지 않는다(`core/chat_core/src/transport/manager.rs` 956행). 그 뒤 `watch_addr`의 `Note::OwnAddress`마다 ticket을 다시 만들어, 저장한 것과 다를 때만 `Gate.address_changed`(`tokio::sync::Notify`)의 `notify_one()`을 부른다(1016–1019행, `f017764`). bind 직후의 첫 표본은 같은 ticket이라 깨우지 않는다. `notify_one()`은 기다리는 쪽이 없으면 permit 하나를 남긴다.
 2. 계정 actor는 `publish_attempt()`를 `select!` 가지 안에서 끝까지 await한다(`core/chat_core/src/account/manager.rs` 1305–1327행). 그동안 `network.address_changed()` 가지는 polling되지 않는다. 시도가 끝나면 다음 turn에서 남은 permit을 받는다. 그 가지는 계정이 관측 전이면 `publish_retry.reset()`과 `schedule_publish(Duration::ZERO)`를 한다(1415–1420행). 그러면 바로 다음 turn에 `sleep_until(next_publish)`가 끝나 새 시도가 돈다.
-3. 새 설치에서는 iroh 주소가 처음 몇 초 동안 바뀐다. run 1은 23:33:13.744에 QAD로 공인 주소를 얻고 13.747에 home relay가 정해졌다. run 2는 23:35:46.600–46.601에 같은 일이 있었다(`iroh::socket`, `iroh_mainline_address_lookup` 줄, 측정). 두 시각 모두 게시로 끝난 시도(run 1은 12.931–17.351, run 2는 43.655–49.135) 안이다. run 1의 앞쪽 간격도 같은 모양이다. 처음 주소(23:33:10.653)는 `establish`가 첫 시도를 하는 동안 permit으로 남았다(추론).
+3. permit은 그 뒤의 진짜 주소 변화가 남긴다. 새 설치에서는 처음 몇 초 동안 iroh의 로컬 주소, QAD로 얻은 공인 주소, home relay가 차례로 ticket에 들어온다. run 1은 23:33:13.744에 QAD 공인 주소를 얻고 13.747에 home relay가 정해졌다. run 2는 23:35:46.600–46.601에 같은 일이 있었다(`iroh::socket`, `iroh_mainline_address_lookup` 줄, 측정). 두 시각 모두 게시로 끝난 시도(run 1은 12.931–17.351, run 2는 43.655–49.135) 안이다. run 1의 앞쪽 간격(12.827 → 12.931)은 첫 시도 중에 iroh가 로컬 주소를 더한 변화가 남긴 permit으로 본다(추론, 그 시각의 줄을 따로 짝짓지 않았다).
+4. 0.104 s는 우리 쪽 대기가 0이라는 뜻이다. mainline 8.0.1의 actor는 소켓을 `READ_TIMEOUT` 50 ms로 읽으며 돈다(`mainline-8.0.1/src/rpc/socket.rs` 20행). 연달아 낸 두 질의 사이의 약 0.1 s는 그 actor가 앞 질의의 끝과 새 질의의 시작을 처리하는 바닥값이다(read-in-code, 추론).
 
-Task 3 보고서도 이 동작을 적었다. "새 endpoint의 bind가 처음 `Note::OwnAddress`를 내므로, 게시 뒤의 시도가 3 s 뒤가 아니라 바로 온다." `f017764`는 같은 주소의 재표본만 막았다. 새 설치 직후의 진짜 주소 변화는 여전히 확인 조회를 당긴다.
+Task 3 보고서는 "새 endpoint의 bind가 처음 `Note::OwnAddress`를 내므로 게시 뒤의 시도가 바로 온다"고 적었다. 그것은 `f017764` 전의 동작이다. `f017764` 뒤로는 같은 ticket의 재표본이 깨우지 않으므로, 기기에서 본 이른 확인 조회는 새 설치 직후의 진짜 주소 변화에서 왔다.
 
-**열린 질문.** 이것을 그대로 둘지 정해야 한다. 이른 확인 조회는 이번에 packet을 찾았다. 그러나 3 s 지연은 게시가 퍼질 시간을 주려고 둔 것이다. 이른 조회가 packet을 못 찾으면 그 시도는 다시 게시하거나 `NoAnswer`로 끝나고 빠른 일정을 따른다(추론). 확인하려면 주소 변화 가지가 "게시 직후의 확인 대기 중"에는 일정을 당기지 않게 하는 시험을 쓰면 된다. 이번 브랜치에서는 코드를 바꾸지 않았다.
+**결정(2026-12-03 설계자 판단, spec 4.2 "시도 중에 온 신호").** 그대로 둔다. Active가 약 3 s 빨라진다. 부하는 묶여 있다. `Notify`는 permit을 하나만 남기고, 시도는 한 번에 하나씩 돌고, 관측된 계정은 신호를 무시하고, 클라이언트 새로 만들기는 30 s에 한 번까지다. 이른 조회가 packet을 못 찾으면 그 시도는 다시 게시하거나 `NoAnswer`로 끝나고 빠른 일정을 따른다(추론). 시도 중에 신호가 오는 경우를 직접 보는 시험은 없다(아래 "후속 작업").
 
 ## U2 결정의 이력과 그 한계
 
@@ -211,7 +222,7 @@ Task 3 보고서도 이 동작을 적었다. "새 endpoint의 bind가 처음 `No
 | `join!`의 DHT 쪽이 `service()` 10 s를 넘으면 릴레이 `Found`가 버려질 수 있음 | Task 6 | 모양이 바뀌어 남음. 이제 순차 호출이라 spec 9절의 "마감 시각 없음" 한계다. 기기에서는 릴레이를 쓰지 않아 보지 못했다 |
 | `publication.rs:4` import 순서, 진짜 릴레이 시험의 게시 결과 미확인, `setup.sh` probe 문구, README 문구 | Task 6 | 고침(`83b61e3`) |
 | spec 96행의 낡은 A3 괄호 | Task 6b | 고침(`5915d5c`) |
-| 게시 충돌(`NotMostRecent` → `RecordConflict`)도 릴레이로 감 | Task 6b | 남음. 릴레이가 `200`이면 게시 성공으로 친다 |
+| 게시 충돌(`NotMostRecent` → `RecordConflict`)도 릴레이로 감 | Task 6b | 남음. 릴레이가 `200`이면 게시 성공으로 친다. 아래 "후속 작업" 1 |
 | DHT와 릴레이가 둘 다 실패할 때 어느 오류를 돌려주는지 시험이 없음 | Task 6b | 남음 |
 
 **flake 후보(이 브랜치의 코드가 닿지 않는 시험).**
@@ -219,3 +230,15 @@ Task 3 보고서도 이 동작을 적었다. "새 endpoint의 bind가 처음 `No
 - `message_service` `reply_sent_before_storage_failure_cannot_restore_locked_body`: CI 46269753560(`eb282e3`) 첫 시도에서 `message_service.rs:593` `poll!(&mut query).is_pending()` 실패. 시험은 자기 메모리 backend를 쓰고 `PkarrBackend`를 만들지 않는다. `03b1ac1`에서 통과했고 시도 2에서 통과했다(측정). actor가 첫 poll 안에 답하면 깨지는 시험 쪽 경합으로 본다(추론).
 - `mls_messages` `revoked_or_foreign_leaf_via_mailbox_is_rejected`: CI 46644070959(`5a7de92`)에서 `:864` left `PeerNotConnected`, right `InvalidMessage`(A1–B1 세션이 hand-over 전에 사라짐). `4f7b9e9`(46430978766)와 Task 4를 포함한 `11983d6`(46648961396)에서 통과했다(측정). 회귀가 아니라 flake 후보로 본다(추론). 의심은 `f017764`의 주소 신호 변경이나 타이밍이다.
 - 같은 무렵 `message_service` `read_transaction_rollback_and_uncertain_commit_recover_from_db`도 CI 46427868392(`5990924`)에서 한 번 실패했다(`message_service.rs:515`). 로컬 5번과 다음 CI에서 통과했다(측정, `task-3-report.md`).
+
+## 후속 작업
+
+마지막 브랜치 전체 리뷰(2026-12-03, "Ready to merge: Yes")가 미룬 것이다. 이 브랜치에서는 고치지 않았다.
+
+1. **게시 충돌이 릴레이로 간다.** DHT 게시가 `NotMostRecent`로 `RecordConflict`가 되어도 같은 호출 안에서 릴레이에 보내고, 릴레이가 `200`이면 성공으로 친다. 고칠 것은 `RecordUnavailable`일 때만 릴레이로 넘기는 것이다(`core/chat_core/src/account/record_routes.rs`).
+2. **관측 전에는 actor가 더 오래 막힌다.** 빠른 일정 때문에 관측 전의 계정 actor는 DHT 시도를 더 자주 await하고, 그동안 다른 `select!` 가지가 기다린다(추론). 기기 로그에서 명령 응답이 늦어지는지 본다.
+3. **iOS의 복귀가 시도를 두 번 연달아 돈다.** `cp_account_resume`의 `lifecycle` → `auto_refresh`와 Dart `didChangeAppLifecycleState(resumed)`의 내 레코드 `Refresh`가 둘 다 일정을 처음으로 돌린다(spec 4.2 신호 2).
+4. **`PublishRetry`가 `Refresh` 명령의 빈도를 묶지 않는다.** 데스크톱에서 창 포커스가 자주 바뀌면 그때마다 바로 시도할 수 있다.
+5. **낡은 주석.** `core/chat_core/src/account/relay_backend.rs` 2행이 "push proxy's pooled client"라고 적는다.
+6. **Android에서 진단 줄이 보이지 않는다.** `account_dht …`, `account_relay …`는 stderr로 가고, Android 앱은 stderr를 logcat에 넘기지 않는다(위 "기기 확인").
+7. **시도 중에 신호가 오는 경우의 시험이 없다.** spec 4.2 "시도 중에 온 신호"가 정한 동작(시도가 끝난 뒤 바로 다음 시도)을 직접 보는 시험을 더한다.
