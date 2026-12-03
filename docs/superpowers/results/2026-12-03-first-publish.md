@@ -1,0 +1,221 @@
+# 첫 게시(first-publish) 결과
+
+검증일: 2026-11-29–12-03 KST. 기준 소스는 브랜치 `HyunwookYoo/first-publish`의 `5915d5c`다. 마지막 제품 커밋은 `83b61e3`(Task 6b)이고, `5915d5c`는 spec만 고친 문서 커밋이다. 기기 확인의 APK도 `5915d5c`로 만들었다. 설계는 `docs/superpowers/specs/2026-11-29-first-publish-design.md`, 계획은 `docs/superpowers/plans/2026-11-29-first-publish.md`다. 로컬 명령은 네이티브 Windows 11에서 Rust 1.92.0(`-j 2`, 한 번에 한 시험 파일)과 Flutter로 실행했다. 창을 띄우는 시험(앱 실행, 에뮬레이터, e2e 시나리오)은 GitHub CI에서만 돈다. 상세 보고는 `.superpowers/sdd/2026-11-29-first-publish/`의 `task-0-report.md`–`task-6b-report.md`, `task-8a-report.md`, `device-check.md`에, 판정과 사용자 결정은 같은 폴더의 `progress.md`에 있다.
+
+수 표기: **측정**은 보고서, CI, logcat에 실행 결과가 있는 수다. **추론**은 측정한 수나 코드에서 계산하거나 읽은 것이다.
+
+## 요약
+
+| 항목 | 결과 |
+| --- | --- |
+| 목표 | 새 계정이 사용자 조작 없이 빨리 Active가 된다. 기다리는 동안 화면이 무엇을 하는지, 얼마나 지났는지, 무엇을 할 수 있는지 보여 준다. Active가 되면 기다리던 소개가 바로 간다 |
+| DHT 보강 (Task 1) | 5개 미만 노드에 저장한 게시는 실패다. 약하게 게시한 packet을 다시 찾아도 관측이 아니다. 건강하지 않은 pkarr `Client`는 30 s에 한 번까지 새로 만든다 |
+| 재시도 일정과 신호 (Task 2, 3) | 60 s tick 대신 관측 전에는 3·5·10·20·40 s, 그다음 60 s. 내 레코드 `Refresh`, 전경 복귀, 주소 변화가 일정을 처음으로 돌리고 바로 시도한다. 처음 관측되면 기다리던 소개를 바로 보낸다 |
+| 화면 (Task 4) | 홈과 내 기기 화면에 `PublishStatus`. 단계 문구, 1초마다 바뀌는 지난 시간, `지금 다시 시도` |
+| 릴레이 (Task 5, 6, 6b, 7) | VM의 `record_relay`. DHT 호출이 실패한 때만 같은 호출 안에서 그 뒤에 릴레이에 묻는다(U2, 2026-12-03 사용자 결정). 2026-12-03에 배포했다 |
+| CI | `5915d5c`의 CI 47105439663 모두 GREEN(측정). 마지막 제품 커밋 `83b61e3`의 46913371586도 모두 GREEN(측정) |
+| Network E2E (merge 관문) | `5915d5c`에서 47110657099, 47118648339 두 번 연속 모두 GREEN(`m3`, `m4` 포함, 측정). 그 앞의 47105451657은 android 빌드 단계 실패로 시나리오가 돌지 않았다(원인 미확인, 아래) |
+| 기기 확인 (U3) | SM-F971N, 집 Wi-Fi, 새 설치 2번. Active까지 DHT 시작 기준 9.2 s, 8.2 s(측정). 사용자가 2번으로 U3 합격을 받아들였다(2026-12-03) |
+| 기기에서 보지 못한 것 | 게시 중 전경 복귀(spec 6-3), Wi-Fi→LTE(6-4, 사용자가 건너뜀), 소개까지 초(6-5, 사용자가 건너뜀), 릴레이 경로(DHT가 건강해서 쓰이지 않음) |
+| 열린 질문 | 게시 뒤 확인 조회가 3 s가 아니라 약 0.1 s 뒤에 돌았다(두 run 모두, 측정). 아래 "확인 조회가 3 s를 기다리지 않았다" |
+
+## 사용자에게 달라진 것
+
+- **새 계정이 몇 초 안에 Active가 된다.** 전에는 `공개 목록 반영을 기다리고 있어요.`에서 몇 분 머물렀고, Wi-Fi를 껐다 켜야 풀렸다(spec 2절, 2026-11-29 기기 로그). 지금은 집 Wi-Fi의 새 설치 2번이 DHT 시작 뒤 9.2 s, 8.2 s에 Active가 되었다(측정).
+- **기다리는 동안 화면이 진행을 보여 준다.** 홈의 연락처 위와 내 기기 화면에 세 단계 문구 중 하나가 보인다. `내 계정을 공개 목록에 올리고 있어요.`, `공개 목록에 올렸어요. 다른 사람이 찾을 수 있는지 확인하고 있어요.`, `공개 목록이 아직 응답하지 않아요. 자동으로 다시 시도하고 있어요.` 그 아래에 `<n>초 지났어요`가 1초마다 바뀌고, `지금 다시 시도` 버튼이 있다. 응답이 없는 채로 60 s가 지나면 `Wi-Fi를 끄거나 다른 네트워크에 연결하면 빨라질 수 있어요.`가 붙는다. 사용자가 기기에서 문구와 지난 시간이 1초마다 바뀌는 것을 확인했다(2026-12-03).
+- **네트워크 문제를 `이 기기에서 차단됨`으로 보이지 않는다.** 진행 상태가 있으면 내 기기 화면은 저장 상태 대신 `PublishStatus`를 보인다.
+- **앱에 돌아오면 바로 다시 시도한다.** 계정이 `LocalReady`나 `PublishPending`일 때만 그렇다. 실패해도 오류 문구를 띄우지 않고 버튼을 잠그지 않는다(Task 4 수정 `83008e5`).
+- **DHT가 아프면 VM 릴레이가 대신 게시하고 조회한다.** DHT 호출이 실패한 때만 그렇다. 건강한 DHT에서는 VM이 키를 하나도 보지 않는다(U2).
+
+## 근본 원인과 고친 곳
+
+spec 3절의 원인 넷(R1–R4), 문제 2와 4, 목표 4(소개)다. 문제 3(나아진 뒤에도 3분)은 R4와 문제 2를 고쳐 함께 없어진다.
+
+| 원인 | 고친 것 | 커밋 |
+| --- | --- | --- |
+| R1. bootstrap이 라우터 넷에서 끝났다(`table_size=4`). 라우터가 준 2차 노드가 답하지 않았다 | 원인 자체(죽은 노드나 IP 제한)는 고칠 수 없다(추론). 두 길로 피한다. 실패한 호출 뒤 30 s가 지나면 `PkarrBackend`가 새 소켓, 새 포트, 새 노드 ID로 `Client`를 다시 만든다(A3). 그래도 DHT 호출이 실패하면 VM 릴레이에 묻는다(C, U1) | `03b1ac1`, `eb282e3`, `cfc8837`, `afac2ea` |
+| R2. mainline 8.0.1은 라우터 넷만 든 작은 표를 15분 동안 다시 채우지 않는다 | mainline은 고치지 않았다(fork가 필요). 위의 클라이언트 새로 만들기가 bootstrap을 다시 하게 한다. 주소 변화 신호가 일정을 처음으로 돌린다 | `03b1ac1`, `890ce08`, `2297a66` |
+| R3. 노드 하나에 저장한 게시(`stored_at=1`)를 성공으로 셌다 | `MIN_STORED_NODES = 5` 미만은 `RecordUnavailable`이다(A1). 약하게 게시한 packet의 서명을 기억하고, 그 packet을 조회로 다시 찾아도 관측으로 치지 않는다(A2). 강한 게시나 릴레이의 `200`이 기억을 지운다 | `03b1ac1`, `cfc8837` |
+| R4. 게시 뒤 확인 조회가 60 s tick에만 있었다 | `PublishRetry`가 관측 전 `FAST_DELAYS_S = [3, 5, 10, 20, 40]`, 그다음 `STEADY_DELAY_S = 60`을 정한다. 게시 직후 첫 지연 3 s가 확인 조회다. 조회 실패는 `NoAnswer`(빠른 일정), 그 밖의 막힘은 `Blocked`(60 s, 진행 표시 없음)다 | `86b47f1`, `e00d654`, `2297a66` |
+| 문제 2. 화면 밖에서 UDP가 EPERM으로 막혔고, 돌아와도 바로 다시 시도하지 않았다 | EPERM은 고치지 않는다(spec 9절). 돌아오면 Dart `didChangeAppLifecycleState(resumed)`가 `nudgeMyRecord()`로 내 레코드 `Refresh`를 부른다. iroh 주소가 바뀌면 전송 manager가 계정 actor를 깨운다. 같은 주소의 재표본은 깨우지 않는다(`f017764`) | `890ce08`, `2297a66`, `f017764`, `5a7de92`, `83008e5` |
+| 목표 4. 소개가 Active 뒤에도 30 s 재시도 창(`INTRO_RETRY_MS`)을 기다렸다 | 처음 관측한 commit에서 `IntroRuntime::due_all`이 재시도 대기를 비운다. 다음 tick에 소개가 간다 | `ecbd283` |
+| 문제 4. 화면이 이유, 진행, 할 일을 보여 주지 않았다 | 코어 `PublicationView.progress`(`PublishStep`, `since`, `attempts`, `next_at`), FFI, Flutter `PublishStatus` | `86b47f1`, `2297a66`, `5a7de92` |
+
+## 자동 시험
+
+수는 각 Task 보고서의 로컬 실행이다. 모든 Rust 시험은 CI `rust`에서도 돈다.
+
+| Task·영역 | 시험 | 결과와 CI run |
+| --- | --- | --- |
+| 0 CI 설정 | `ci.yml` `rust` job 제한 30 → 45분. `tools/ci/check_workflows.py` "workflows ok", `test_check_workflows.py` 64개 통과 | 로컬 통과. 커밋 `8775197`, `0ac40b8`. CI 46264436594는 취소됨 |
+| 1 `PkarrBackend` | `account::pkarr_backend::tests` `backend_diagnostics_preserve_store_count_and_redact_publish_errors`(0, 1, 4는 weak, 5, 20은 stored), `stored_count_below_five_is_unavailable`, `tiny_testnet_publish_is_weak_and_its_packet_is_not_found`, `healthy_testnet_publish_is_strong_and_found`, `unhealthy_call_renews_client_once_per_interval`(자식 프로세스에서 `account_dht client renewed` 정확히 2줄), `a_dropped_call_counts_as_unhealthy`, `strong_publish_clears_weak_memory`, 수정 뒤 `overlapping_calls_keep_a_healthy_client`. 13개 통과 | CI 46266550717 `rust` GREEN(`03b1ac1`). 수정 뒤 46269753560(`eb282e3`) 첫 시도 `rust`가 `message_service` flake 후보(아래)로 실패, 시도 2 모두 GREEN |
+| 2 `PublishRetry` | `account::manager::publish_retry` `fast_delays_then_steady`, `published_waits_three_seconds_then_observed_ends_the_streak`, `reset_restarts_fast_delays_and_keeps_since`, `a_new_streak_after_observed_starts_at_trying`, `start_during_a_streak_keeps_it`, `attempt_of_table`, 수정 뒤 `blocked_ends_the_streak_until_the_next_start`. `account::publication` `record_state_view_has_no_progress` | CI 46277237412(`86b47f1`), 수정 뒤 46283126729(`e00d654`) 모두 GREEN |
+| 3 actor와 신호 | `transport::manager` `own_address_in_the_current_epoch_wakes_the_account_once`. 새 `tests/account_first_publish.rs` `fresh_account_on_a_dead_dht_says_no_answer_then_heals_on_address_change`, `tiny_dht_never_makes_the_account_active`, `own_refresh_tries_now`, `address_change_burst_runs_one_attempt`(신호 10번에 시도 1번), `observed_account_still_looks_up_once_a_minute`(Active 뒤 30 s에 조회 0번). `contact_intro` `intro_goes_right_after_first_observation`(관측 뒤 2 s 안에 B가 A를 더함). `due_all_ends_retry_waits_and_keeps_the_dial_grace`. 60 s tick에 기대던 기존 시험 3개를 고침(아래 계획 6절) | CI 46430978766(`4f7b9e9`) 모두 GREEN. `ios`는 runner가 없어 한 번 다시 돌림 |
+| 4 FFI와 화면 | 코어 `f017764`: 같은 주소 재표본은 깨우지 않음(위 transport 시험 강화), `established_restart_reconstructs_signing_seed_and_endpoint`가 재시작 뒤 진행 상태를 확인. `chat_ffi` `convert::tests::publish_progress_crosses_the_bridge`. `publish_status_test.dart` 5개(1초 tick, 60 s 힌트, 꺼진 버튼). `account_onboarding_test.dart` `home shows publish status and retries my record`, `resume refreshes my record while waiting`, `resume_when_active_does_not_refresh`, 수정 뒤 `a failing resume refresh stays quiet and keeps buttons on`, `retry that gets no answer shows no error`. `pair_devices_test.dart` `devices screen shows publish status instead of blocked` | CI 46644070959(`5a7de92`)는 `mls_messages` flake 후보(아래)로 `rust` 실패 뒤 취소. 수정 `83008e5`의 46647057478은 Task 5 push로 취소. Task 4를 포함한 46648961396(`11983d6`)에서 `rust`, `flutter`, `android`, `windows` GREEN |
+| 5 `record_relay` | `server/record_relay/tests/relay.rs` 11개: `put_then_get_returns_the_same_payload`, `put_with_a_bad_signature_is_400_and_stores_nothing`, `get_unknown_key_is_404`, `oversize_body_is_413`, `malformed_key_is_400`, `thirty_first_request_in_a_minute_is_429`, `put_under_another_key_is_400`, `the_same_packet_put_again_is_200_and_still_found`, `dht_without_answering_nodes_is_502`, `behind_the_proxy_the_limit_is_per_forwarded_client`, `log_lines_hold_method_status_and_time_only`. `config` 단위 3개 | CI 46648961396(`11983d6`) `ios`만 취소(runner 없음), 나머지 GREEN |
+| 6 릴레이 클라이언트 | 서버(`bdd2e32`): `a_slow_full_query_still_answers_the_first_packet_in_time`, `the_full_query_wins_when_it_ends_in_time`, `nothing_found_in_time_is_no_answer`, `a_full_relay_answers_502_at_once`, `one_dht_call_at_a_time_serves_calls_in_turn`. 클라이언트 `account::relay_backend` `relay_payload_for_another_key_is_unavailable`, `relay_404_is_completed_absent_and_5xx_is_unavailable`, `an_oversize_answer_is_unavailable`, `a_relay_that_never_answers_is_unavailable_within_its_limit`, `the_real_relay_stores_and_finds_a_packet`, `answers_are_read_up_to_the_relay_body_limit`. `account::record_routes` `relay_publish_clears_weak_memory`, `relay_url_follows_the_queue_url`. `account_first_publish` `fresh_account_on_a_dead_dht_becomes_active_through_the_relay` | CI 46883495239(`cfc8837`)와 46889763880(`2d0bd89`)에서 새 시험이 runner 부하로 실패, 시험만 고침(`2d0bd89`, `6399862`). 46897221993(`6399862`) 코드 job 모두 GREEN, macOS job 둘(`bindings (macos-26)`, `ios-release`)은 runner가 없어 취소 |
+| 6b U2 변경 | `account::record_routes` `a_dht_call_that_succeeds_sends_nothing_to_the_relay`, `a_failed_dht_lookup_asks_the_relay_after_it_and_takes_its_found`(DHT 호출 중에는 릴레이 요청 0), `a_weak_publish_goes_to_the_relay_after_it_and_clears_weak_memory`. `account_first_publish` `relay_sees_nothing_while_the_dht_answers`(첫 호출부터 릴레이 0). 옛 동시 경로를 적은 시험 4개는 지움. 죽은 DHT에서 Active까지 5.26–7.40 s(9 run, 측정, 시험 제한 10 s) | CI 46913371586(`83b61e3`) 모두 GREEN |
+
+## CI
+
+Task마다의 실패 이력은 각 보고서에 있다. 아래는 각 Task의 마지막 run과 관문 run이다.
+
+| run | 커밋 | 결과 |
+| --- | --- | --- |
+| CI 46266550717 | `03b1ac1` | `rust` GREEN(Task 1). `android`, `windows`, `ios`는 취소 |
+| CI 46269753560 | `eb282e3` | 시도 2 모두 GREEN(Task 1 수정) |
+| CI 46283126729 | `e00d654` | 모두 GREEN(Task 2) |
+| CI 46430978766 | `4f7b9e9` | 모두 GREEN(Task 3, 시도 2) |
+| CI 46648961396 | `11983d6` | `ios` 취소, 나머지 GREEN(Task 4, 5) |
+| CI 46897221993 | `6399862` | 코드 job 모두 GREEN, macOS job 둘 취소(Task 6) |
+| CI 46913371586 | `83b61e3` | 모두 GREEN(Task 6b, 마지막 제품 커밋) |
+| CI 47105439663 | `5915d5c` | 모두 GREEN(관문) |
+| android-apk 47105489790 | `5915d5c` | GREEN. 기기 확인의 APK, sha256 `bd26a94c61c13d404f0183f05b8354476d96b05d9e22b83104197bebcb161996` |
+
+## Network E2E (merge 관문)
+
+**기준.** 마지막 커밋에서 Network E2E의 `m3`와 `m4`가 두 번 연속 GREEN이어야 한다(계획 Global Constraints). E2E는 DHT를 쓰지 않는다(`puppet/records.rs`, spec 7절). 그래서 E2E는 이 브랜치가 다른 단계를 깨지 않았다는 것만 보여 준다.
+
+| run (`5915d5c`) | 결과 |
+| --- | --- |
+| 47105451657 | 실패. android job만. android의 모든 시나리오(`m2`, `m3`, `m3-auth`, `m4`, `m6`, `m7`, `m8`)가 `build_android` 단계에서 `command_exit` 1로 끝났다. 시나리오는 하나도 돌지 않았다. windows는 GREEN(측정) |
+| 47110657099 | 모두 GREEN. android `m2`, `m3`, `m3-auth`, `m4`, `m6`, `m7`, `m8`, windows(측정) |
+| 47118648339 | 모두 GREEN. `android-fcm`도 모든 단계가 돌았다(측정) |
+
+**첫 run의 빌드 실패는 추적하지 못했다.** `flutter build apk --debug --target-platform android-x64`의 출력은 runner 안의 `e2e-private.log`에만 있고 workflow가 올리지 않는다. 같은 커밋의 같은 빌드가 CI 47105439663과 E2E 두 번째 run에서 통과했다(측정). rust-cache가 main nightly의 부분 일치(`full match: false`)를 받았다(측정). 원인은 인프라나 캐시로 본다(추론). 이 실패는 기존 flake 목록(`m2` `timeout_network_stop`, `m4` android-1 `retransmit_delivered`, `m6` `node_delivered_2`)에 없는 새 실패다.
+
+**판정(컨트롤러, 2026-12-03).** 첫 run은 설명되지 않은 인프라 실패로 받아들이고, 이어서 돈 두 번째와 세 번째 run으로 관문을 채운다. 두 run은 같은 커밋의 새 dispatch이고 다시 돌린 run이 아니다. 틀렸을 때의 비용은 드문 android 빌드 실패 하나를 추적하지 않은 것이다.
+
+## VM 배포 (Task 7, 2026-12-03)
+
+사용자가 "지금 배포"라고 말했고, 배포 직전에 Oracle 콘솔에서 UDP 6881 ingress를 열었다. 아래는 `progress.md`의 기록이다(측정, 컨트롤러가 VM에서 확인).
+
+| 확인 | 결과 |
+| --- | --- |
+| 배포한 것 | CI 46913371586(`83b61e3`)의 `record_relay-x86_64-linux`(sha256 `7f6e612a…`)와 `server/push_proxy/deploy/setup.sh` |
+| 서비스 | `record_relay`, `push_proxy`, `queue_server`, `caddy` 모두 active. `record_relay` RSS 약 5 MB |
+| DHT 포트 | UDP `0.0.0.0:6881`에 bind |
+| HTTP 경로 | `/handle` 405, `/q/recv` 405, `/pkarr/check` 400(배포 probe 기준값) |
+| 릴레이 조회 | 아무 계정도 아닌 유효한 키의 GET이 약 3.2 s에 404 |
+| 로그 | `record_relay` journal은 요청마다 `method`, `status`, `ms`만 남긴다. 키, 경로, IP는 없다 |
+
+## 기기 확인 (spec 6절, 2026-12-03)
+
+**조건.** SM-F971N, 집 Wi-Fi. PC는 같은 Wi-Fi에서 `공개 목록 반영 확인` 상태로 켜 두었다. APK는 android-apk 47105489790(`5915d5c`). run마다 `pm clear --user 0`으로 앱 데이터를 지우고 `adb logcat -v time`으로 받았다.
+
+**진단 줄은 대신할 줄로 읽었다.** spec 6절이 말하는 `account_dht …`, `account_relay …` 줄은 Rust가 stderr에 쓰고, Android 앱은 stderr를 logcat으로 넘기지 않는다(read-in-code, `task-8a-report.md`). 그래서 mainline의 `tracing` 줄을 대신 읽었다. 계정 DHT는 태그 `/mainline::`, iroh 주소 DHT는 `n0_mainline::`이다. 대응표는 `device-check.md`에 있다. 릴레이 사용에는 logcat 줄이 없다. VM의 `record_relay` journal로 판단한다.
+
+**시각의 기준.** 아래 초는 `mainline::dht: Mainline DHT listening`(계정 DHT 시작)에서 잰다. `계정 만들기` 확인을 누른 순간은 logcat에 따로 없다. DHT 시작 바로 앞의 마지막 터치(run 1은 0.17 s 앞, run 2는 0.11 s 앞)가 그 확인이라고 보면 사용자 기준 시간은 0.1–0.2 s 길다(추론). "관측"은 확인 조회가 끝난 시각이다. run 1은 pkarr의 `DHT resolve completed with warnings`(+9.16 s)까지, run 2는 mainline `Done query`(+8.24 s)까지다.
+
+| | run 1 | run 2 |
+| --- | --- | --- |
+| 조건 | 앱을 화면에 둠 | +2.0 s에 홈으로 나감, +64.6 s에 돌아옴 |
+| DHT 시작 | 23:33:10.753 | 23:35:43.605 |
+| `Mainline DHT listening` 횟수 | 1(클라이언트를 새로 만들지 않음) | 1 |
+| 첫 내 레코드 조회 | +2.1 s 끝, `closest=0 visited=5 responders=1`(차가운 표) | +3.4 s 끝, `responders=63` |
+| 라우팅 표 | +3.5 s `table_size=97` | +3.1 s `table_size=46` |
+| 게시 앞 조회 | +0.1 s 뒤 다시 시작, +4.6 s 끝, `responders=80` | (첫 조회가 그 조회) |
+| 게시 `stored_at` | 70(+4.6 → +6.6 s) | 42(+3.5 → +5.5 s) |
+| 확인 조회 | 게시 끝 0.10 s 뒤 시작, `responders=18` | 게시 끝 0.10 s 뒤 시작, `responders=8` |
+| 관측(Active)까지 | **9.2 s** | **8.2 s**(화면 밖에서) |
+| 관측 뒤 다음 조회 | 앞 조회가 끝난 지 60.1 s 뒤(23:34:19.923) | 앞 조회가 끝난 지 60.1 s, 60.1 s 뒤(23:36:51.940, 23:37:54.888) |
+| 릴레이 사용 | 아니오. VM journal에 그 시각 요청이 없음(측정, 컨트롤러) | 아니오(추론). 계정 DHT의 실패 줄이 없고 게시가 강했다. journal 확인 기록은 run 1만 있다 |
+| EPERM | 0. 로그의 `PermissionDenied` 2줄은 시스템 `keystore2` 줄이다 | 계정 DHT 0. iroh `noq_udp`에 2줄(23:36:07.473, 23:36:10.525), 앱이 화면 밖으로 나간 지 약 22 s, 25 s 뒤 |
+| 문구와 지난 시간 | 1초마다 바뀜(사용자 확인) | 화면 밖 |
+
+수는 `fp-run1.txt`, `fp-run2.txt`에서 셌다(측정). 로그에는 공인 IP와 노드 ID가 있어 저장소에 넣지 않았다. `progress.md`의 run 2 줄은 표 크기를 +3.4 s, 첫 조회를 +5.5 s로 적었는데, 로그에서는 표 크기가 +3.1 s, 첫 조회 끝이 +3.4 s, 게시 끝이 +5.5 s다. 이 표는 로그를 따른다.
+
+### U3 판정
+
+U3의 기준은 "새 설치 3번 모두 30 s 안에 `공개 목록 반영 확인`"이다. 2번을 했고 둘 다 30 s 안이다(9.2 s, 8.2 s, 측정). 사용자는 세 번째 run을 건너뛰고 **2/2로 U3 합격을 받아들였다**(2026-12-03, "넘어가자", "마무리"). 두 run 모두 집 Wi-Fi의 건강한 DHT였다. 그래서 이 판정은 2026-11-29처럼 표가 라우터 넷에서 멈춘 경우를 시험하지 않았다. 그 경우는 자동 시험 `fresh_account_on_a_dead_dht_becomes_active_through_the_relay`(죽은 DHT, 10 s 안)와 `..._heals_on_address_change`만 본다.
+
+### 기기에서 확인하지 못한 것
+
+| spec 6절 | 상태 |
+| --- | --- |
+| 1. 새 설치 3번 | 2번. 사용자가 2번으로 받아들임 |
+| 2. 문구와 지난 시간이 바뀜 | 확인(사용자) |
+| 3. 게시 중 화면 밖 30 s 뒤 돌아오면 2 s 안에 시도 | **재현하지 못함.** run 2는 화면 밖에서 +8.2 s에 이미 Active였고, 돌아온 때(+64.6 s)에는 할 일이 없었다. Active에서 돌아오면 다시 시도하지 않는 것이 설계다. 자동 시험(`resume refreshes my record while waiting`, `resume_when_active_does_not_refresh`)만 본다 |
+| 4. Wi-Fi → LTE 뒤 2 s 안에 시도 | **사용자가 건너뜀.** `watch_addr` 신호가 Android 망 전환에서 오는지는 여전히 추론이다 |
+| 5. Active 뒤 PC가 연락처를 더할 때까지 초 | **사용자가 건너뜀.** 소개 당기기는 자동 시험 `intro_goes_right_after_first_observation`만 본다 |
+| 6. EPERM이 보이면 `netpolicy`, `deviceidle` 기록 | run 2에서 iroh에만 2줄. 그때의 `netpolicy`, `deviceidle` 기록은 없다. spec 3.2의 원인(Data Saver, 대기 버킷, Samsung 절전)은 여전히 정하지 못했다 |
+| 7. `account_dht publish outcome=`, `account_relay` 줄 | stderr라 logcat에 없다. mainline 줄로 대신했다(위) |
+| 릴레이 경로 | **기기에서 한 번도 쓰이지 않았다.** DHT가 두 run 모두 건강했다. VM 릴레이의 실제 게시와 조회는 배포 확인의 404 GET 하나와 자동 시험만 본다 |
+
+## 확인 조회가 3 s를 기다리지 않았다 (열린 질문)
+
+**본 것(측정).** spec 4.2는 게시 직후의 확인 조회를 3 s(`FAST_DELAYS_S[0]`) 뒤에 하도록 정했다. 두 run 모두 확인 조회의 `New Query … GetValue`가 `PutQuery Done` 0.104 s 뒤에 시작했다(run 1은 17.351 → 17.455, run 2는 49.135 → 49.239). run 1은 그 앞에서도 같은 간격이 한 번 더 있었다. 첫 조회가 12.827에 끝나고 다음 조회가 12.931에 시작했다. 두 run 모두 이른 확인 조회가 packet을 찾았고 Active가 되었다. 그래서 이번에는 Active가 설계보다 약 3 s 빨랐다.
+
+**추론한 원인(코드를 읽음, 기기에서 증명하지 않음).** 주소 변화 신호다.
+
+1. 전송 manager는 내 ticket이 실제로 바뀔 때 `Gate.address_changed`(`tokio::sync::Notify`)의 `notify_one()`을 부른다(`core/chat_core/src/transport/manager.rs`, `f017764`). `notify_one()`은 기다리는 쪽이 없으면 permit 하나를 남긴다.
+2. 계정 actor는 `publish_attempt()`를 `select!` 가지 안에서 끝까지 await한다(`core/chat_core/src/account/manager.rs` 1305–1327행). 그동안 `network.address_changed()` 가지는 polling되지 않는다. 시도가 끝나면 다음 turn에서 남은 permit을 받는다. 그 가지는 계정이 관측 전이면 `publish_retry.reset()`과 `schedule_publish(Duration::ZERO)`를 한다(1415–1420행). 그러면 바로 다음 turn에 `sleep_until(next_publish)`가 끝나 새 시도가 돈다.
+3. 새 설치에서는 iroh 주소가 처음 몇 초 동안 바뀐다. run 1은 23:33:13.744에 QAD로 공인 주소를 얻고 13.747에 home relay가 정해졌다. run 2는 23:35:46.600–46.601에 같은 일이 있었다(`iroh::socket`, `iroh_mainline_address_lookup` 줄, 측정). 두 시각 모두 게시로 끝난 시도(run 1은 12.931–17.351, run 2는 43.655–49.135) 안이다. run 1의 앞쪽 간격도 같은 모양이다. 처음 주소(23:33:10.653)는 `establish`가 첫 시도를 하는 동안 permit으로 남았다(추론).
+
+Task 3 보고서도 이 동작을 적었다. "새 endpoint의 bind가 처음 `Note::OwnAddress`를 내므로, 게시 뒤의 시도가 3 s 뒤가 아니라 바로 온다." `f017764`는 같은 주소의 재표본만 막았다. 새 설치 직후의 진짜 주소 변화는 여전히 확인 조회를 당긴다.
+
+**열린 질문.** 이것을 그대로 둘지 정해야 한다. 이른 확인 조회는 이번에 packet을 찾았다. 그러나 3 s 지연은 게시가 퍼질 시간을 주려고 둔 것이다. 이른 조회가 packet을 못 찾으면 그 시도는 다시 게시하거나 `NoAnswer`로 끝나고 빠른 일정을 따른다(추론). 확인하려면 주소 변화 가지가 "게시 직후의 확인 대기 중"에는 일정을 당기지 않게 하는 시험을 쓰면 된다. 이번 브랜치에서는 코드를 바꾸지 않았다.
+
+## U2 결정의 이력과 그 한계
+
+| 날짜 | 누가 | U2 규칙 |
+| --- | --- | --- |
+| 2026-11-29 | 사용자("추천대로 가자") | DHT가 아플 때의 모든 조회와 게시를 릴레이로. 건강한 DHT에서는 VM이 아무것도 보지 않는다 |
+| 2026-12-01 | 컨트롤러 판정(Task 1 minor) | 프로세스 시작 뒤 DHT가 한 번 성공할 때까지 DHT와 릴레이를 함께 쓴다. 나쁜 시작에서 DHT 시간 초과를 기다리지 않으려는 것이었다. 그 대신 앱을 켤 때마다 VM이 내 키와 연락처 키 조회를 한두 번 본다 |
+| 2026-12-03 | 사용자 변경 | **DHT 먼저, 그 DHT 호출이 실패한 때만 같은 호출 안에서 릴레이.** 동시에 쓰지 않는다. 프로세스 시작이나 "건강하지 않음" 표시만으로는 쓰지 않는다. VM이 보는 것을 최소로 하려는 것이다. 2026-12-01 판정을 뒤집었다(`afac2ea`, `8a9c604`) |
+
+이 규칙이 사용자에게 주는 비용은 spec 9절에 두 줄로 적었다(`5915d5c`).
+
+1. **작은 표에서 `CompletedAbsent`로 끝난 조회는 릴레이에 묻지 않는다.** 노드 하나만 `NoValues`로 답해도 조회는 끝난 것이다. 그래서 릴레이로만 게시된 packet(릴레이로 게시한 내 레코드, 초대한 쪽 레코드)은 DHT 표가 나아질 때까지 보이지 않는다. 그동안 시도는 확인되지 않은 채로 빠른 일정을 따른다. run 1의 첫 조회(`responders=1`)가 바로 이 모양이었다. 그때는 아직 아무것도 게시하지 않았으므로 해가 없었다(측정, 추론).
+2. **릴레이 호출에 마감 시각을 넘기지 않는다.** 일부만 답하는 느린 DHT에서 DHT 호출의 실패 시간과 릴레이의 8 s를 더하면 `service()`의 10 s를 넘을 수 있다. 그러면 릴레이의 `Found`가 버려지고 다음 시도로 미뤄진다. 죽은 bootstrap에서는 DHT 호출이 2.12–2.18 s에 실패한다(21번, 로컬 측정). 그래서 그 경우 릴레이에는 약 7.8 s가 남는다.
+
+두 한계 모두 기기에서 나오지 않았다. 기기의 DHT가 건강해서 릴레이 경로가 한 번도 돌지 않았기 때문이다.
+
+## spec 9절 한계의 결과
+
+| 한계 | 결과 |
+| --- | --- |
+| A2의 약한 게시 기억은 프로세스 안에만 있다 | 그대로. 기기 run의 게시는 모두 강했다(70, 42) |
+| R1의 원인(죽은 2차 노드인지 IP 제한인지)은 추정이다 | 그대로. 두 run 모두 bootstrap이 3.1–3.5 s에 표 46–97개를 얻어 R1이 다시 나오지 않았다(측정). 원인을 가릴 증거는 새로 없다 |
+| `watch_addr` 신호가 Wi-Fi와 LTE 전환에서 온다는 것은 추정이다 | 망 전환은 시험하지 않았다(사용자가 건너뜀). 새 설치 직후의 주소 변화에서는 신호가 오는 것으로 보인다(위 "확인 조회", 추론) |
+| 화면 밖의 EPERM은 고치지 않는다 | 그대로. run 2에서 화면 밖 약 22 s, 25 s 뒤 iroh에 EPERM 2줄. 계정 DHT는 그 전에 Active가 되어 영향이 없었다(측정) |
+| 작은 표의 `CompletedAbsent`는 릴레이에 묻지 않는다(U2) | 기기에서 해가 되는 경우는 나오지 않았다(위) |
+| 릴레이 호출에 마감 시각이 없다 | 기기에서 릴레이를 쓰지 않아 보지 못했다 |
+| (spec 9절 208행) "U1이 A만이면" | 쓰이지 않는 가정이다. U1은 VM이다. 문장은 그대로 두었다(아래 작은 것) |
+
+## 계획 6절 "증명되지 않은 것"의 결과
+
+| 계획 시점의 질문 | 결과 |
+| --- | --- |
+| 30노드 testnet에서 `stored_at`이 5 이상 나오는가 | 나온다. seeded 30노드에서 `stored_nodes=30`(Task 1, 측정). 노드 수를 늘릴 필요가 없었다 |
+| dead bootstrap에서 pkarr가 `NoResponses`와 `NoDhtNodesQueried` 중 무엇을 내는가 | 답하지 않는 bootstrap 소켓은 `ResolveError::NoResponses`(`account_dht lookup outcome=no_responses`), 빈 bootstrap 목록은 `NoDhtNodesQueried`(Task 1, 측정). 둘 다 `RecordUnavailable`이다 |
+| `contact_intro.rs` fixture가 초대받은 기기의 내 레코드 관측을 잡아 둘 수 있는가 | 잡아 둘 수 있다. `intro_goes_right_after_first_observation`이 backend의 게시 거절로 관측을 막았다가 풀고, 2 s 안에 B가 A를 더하는 것을 본다. `due_all`을 빼면 실패한다(Task 3, 측정). 대안(단위 시험과 호출 위치 검토)은 쓰지 않았다 |
+| 60 s `interval`에 기대는 기존 시험이 몇 개인가 | 3개. `account_invite.rs` `actor::duplicate_keeps_alias_and_verified`(`bf081d5`), `account_lifecycle.rs` `established_restart_reconstructs_signing_seed_and_endpoint`(`5990924`), `mls_devices.rs` `connect_fails_when_another_device_shows_a_conflicting_record`(`4f7b9e9`). 각각 제품 동작으로 기대를 다시 썼다(`task-3-report.md`). 새 시험 둘의 Linux flake도 고쳤다(`088dbf9`) |
+| `watch_addr`가 Android의 Wi-Fi↔LTE 전환에서 바뀌는가 | 증명되지 않음. 기기 확인 4번을 사용자가 건너뛰었다 |
+
+## 리뷰가 남긴 작은 것
+
+`progress.md`에서 "minor (deferred)"로 적은 줄 전부와, 나중에 고친 것이다.
+
+| 항목 | 출처 | 상태 |
+| --- | --- | --- |
+| spec 9절 208행이 U1=A만인 경우를 아직 적음 | Task 0 | 남음(쓰이지 않는 가정) |
+| 처음 `healthy() == false`라 프로세스 시작마다 첫 호출이 릴레이로 감 | Task 1 → Task 6 | 고침. 2026-12-03 U2 변경으로 시작 때 릴레이를 쓰지 않는다(`afac2ea`) |
+| 약한 게시 기억 `HashSet`에 상한이 없음(약하게 게시한 packet마다 64 B) | Task 1 | 남음 |
+| 끝난 것이 아니라 취소된 호출도 건강하지 않음으로 셈 | Task 1 | 남음. A3가 허용한다. 30 s에 한 번 더 새로 만들 뿐이다 |
+| `finish(now)`가 연속 구간이 없으면 엶 등 | Task 2 | 받아들임 |
+| 소개 당기기는 수용 레코드가 None → Some일 때만. 교체나 복구된 계정이 Observed가 될 때는 당기지 않음 | Task 3 | 남음 |
+| `fresh_account_..._heals_on_address_change`는 신호 없이도 통과할 수 있음(신호는 burst 시험이 봄) | Task 3 | 남음(선택) |
+| 내 기기 화면의 `목록 다시 확인`이 아직 `refreshRecord`를 직접 부름(`devices_screen.dart` 257행). `clamp(0, 1 << 31)` 모양. 복귀 시험은 `localReady`만 봄 | Task 4 | 남음 |
+| `nudgeMyRecord` 중의 `StorageLocked`를 다음 명령이나 이벤트까지 무시함. nudge가 `busy`를 보지 않아 명령의 `refreshRecord`와 겹칠 수 있음 | Task 4 | 남음 |
+| `join!`의 DHT 쪽이 `service()` 10 s를 넘으면 릴레이 `Found`가 버려질 수 있음 | Task 6 | 모양이 바뀌어 남음. 이제 순차 호출이라 spec 9절의 "마감 시각 없음" 한계다. 기기에서는 릴레이를 쓰지 않아 보지 못했다 |
+| `publication.rs:4` import 순서, 진짜 릴레이 시험의 게시 결과 미확인, `setup.sh` probe 문구, README 문구 | Task 6 | 고침(`83b61e3`) |
+| spec 96행의 낡은 A3 괄호 | Task 6b | 고침(`5915d5c`) |
+| 게시 충돌(`NotMostRecent` → `RecordConflict`)도 릴레이로 감 | Task 6b | 남음. 릴레이가 `200`이면 게시 성공으로 친다 |
+| DHT와 릴레이가 둘 다 실패할 때 어느 오류를 돌려주는지 시험이 없음 | Task 6b | 남음 |
+
+**flake 후보(이 브랜치의 코드가 닿지 않는 시험).**
+
+- `message_service` `reply_sent_before_storage_failure_cannot_restore_locked_body`: CI 46269753560(`eb282e3`) 첫 시도에서 `message_service.rs:593` `poll!(&mut query).is_pending()` 실패. 시험은 자기 메모리 backend를 쓰고 `PkarrBackend`를 만들지 않는다. `03b1ac1`에서 통과했고 시도 2에서 통과했다(측정). actor가 첫 poll 안에 답하면 깨지는 시험 쪽 경합으로 본다(추론).
+- `mls_messages` `revoked_or_foreign_leaf_via_mailbox_is_rejected`: CI 46644070959(`5a7de92`)에서 `:864` left `PeerNotConnected`, right `InvalidMessage`(A1–B1 세션이 hand-over 전에 사라짐). `4f7b9e9`(46430978766)와 Task 4를 포함한 `11983d6`(46648961396)에서 통과했다(측정). 회귀가 아니라 flake 후보로 본다(추론). 의심은 `f017764`의 주소 신호 변경이나 타이밍이다.
+- 같은 무렵 `message_service` `read_transaction_rollback_and_uncertain_commit_recover_from_db`도 CI 46427868392(`5990924`)에서 한 번 실패했다(`message_service.rs:515`). 로컬 5번과 다음 CI에서 통과했다(측정, `task-3-report.md`).
