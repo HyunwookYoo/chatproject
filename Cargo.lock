@@ -689,6 +689,7 @@ dependencies = [
  "iroh-tickets",
  "libc",
  "libsqlite3-sys",
+ "mainline",
  "minicbor",
  "openmls",
  "openmls_basic_credential",
@@ -700,6 +701,7 @@ dependencies = [
  "push_wire",
  "queue_server",
  "queue_wire",
+ "record_relay",
  "reqwest",
  "rmp-serde",
  "rusqlite",
@@ -4538,6 +4540,19 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
+]
+
+[[package]]
+name = "record_relay"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "http_guard",
+ "mainline",
+ "pkarr",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

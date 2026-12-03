@@ -55,6 +55,10 @@ queue_server = { path = "../../server/queue_server" }
 axum = { version = "=0.8.9", default-features = false }
 tower = { version = "=0.5.3", features = ["util"] }
 http-body-util = "=0.1.5"
+# Tests only: `Testnet` runs local DHT nodes for `PkarrBackend` (the version pkarr already uses).
+mainline = "=8.0.1"
+# Tests only: the real record relay router on 127.0.0.1, for `RecordRoutes` (first-publish 4.1 C).
+record_relay = { path = "../../server/record_relay" }
 [features]
 default = ["push-http"]
 test-hooks = ["dep:tokio-tungstenite", "dep:serde_json", "iroh/metrics"]

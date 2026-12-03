@@ -1,7 +1,7 @@
 //! Durable publication policy. All effects are committed by the account actor.
 use super::{
-    Generation, IdentityRecord, InstallationId, Lookup, PeerId, PkarrBackend, PublishIntent,
-    RecordBackend, RecordDevice, RevocationNotifier, RevokeIntent,
+    Generation, IdentityRecord, InstallationId, Lookup, PeerId, PublishIntent, RecordBackend,
+    RecordDevice, RecordRoutes, RevocationNotifier, RevokeIntent,
     clock::{Clock, SystemClock},
     record::parse_stored_record,
     record_hash, record_packet,
@@ -78,7 +78,7 @@ impl AccountServices {
     }
     pub(crate) fn backend(&mut self) -> Result<Arc<dyn RecordBackend>, CoreError> {
         if self.backend.is_none() {
-            self.backend = Some(Arc::new(PkarrBackend::new()?));
+            self.backend = Some(Arc::new(RecordRoutes::new(self.clock.clone())?));
         }
         Ok(self.backend.as_ref().unwrap().clone())
     }
@@ -90,6 +90,25 @@ pub enum PublicationState {
     Pending,
     Observed,
     Conflict,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PublishStep {
+    /// No attempt of this streak has finished yet.
+    Trying,
+    /// The last attempt stored the packet; the confirming lookup is next.
+    Checking,
+    /// The last attempt ended `RecordUnavailable` or `NetworkTimeout`.
+    NoAnswer,
+}
+/// How the unobserved streak of my own record is going. Runtime only, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PublishProgress {
+    pub step: PublishStep,
+    /// The first attempt of this streak (unix seconds, this process).
+    pub since: u64,
+    pub attempts: u32,
+    /// The next automatic attempt (unix seconds).
+    pub next_at: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublicationView {
@@ -106,6 +125,8 @@ pub struct PublicationView {
     pub tombstones: Vec<RevokeIntent>,
     pub pending_count: usize,
     pub pending_notifications: Vec<RevokeIntent>,
+    /// Set by the account actor while my record is not yet observed.
+    pub progress: Option<PublishProgress>,
 }
 impl Default for PublicationView {
     fn default() -> Self {
@@ -122,6 +143,7 @@ impl Default for PublicationView {
             tombstones: vec![],
             pending_count: 0,
             pending_notifications: vec![],
+            progress: None,
         }
     }
 }
@@ -323,6 +345,7 @@ impl RecordState {
                         .cloned()
                 })
                 .collect(),
+            progress: None,
         }
     }
     pub(crate) fn removed(&self, local: &LocalAccount) -> bool {
@@ -1557,5 +1580,11 @@ mod tests {
             ErrorCode::AccountRestricted
         );
         assert!(records.tombstones.is_empty());
+    }
+
+    #[test]
+    fn record_state_view_has_no_progress() {
+        assert_eq!(RecordState::new().unwrap().view().progress, None);
+        assert_eq!(PublicationView::default().progress, None);
     }
 }

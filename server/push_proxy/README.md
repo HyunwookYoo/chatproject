@@ -137,8 +137,9 @@ keep opening as long as the keys are the same.
 
 `/etc/caddy/Caddyfile`, with `push.example.com` pointing at the server and ports
 80 and 443 open (Caddy obtains and renews the certificate itself): every path
-but `/q/*` goes to the proxy on `127.0.0.1:8787`. The file, with the queue
-server's route, is in the [queue server README](../queue_server/README.md#caddy).
+but `/q/*` and `/pkarr/*` goes to the proxy on `127.0.0.1:8787`. The file, with
+the queue server's and the record relay's routes, is in the
+[queue server README](../queue_server/README.md#caddy).
 
 Caddy replaces any client-sent `X-Forwarded-For` with the peer address it saw,
 which is what `PUSH_TRUST_PROXY=1` relies on. Keep `PUSH_LISTEN` on

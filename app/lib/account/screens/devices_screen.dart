@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import '../../src/rust/api/account.dart' as a;
 import '../account_model.dart';
 import '../public_id.dart';
+import '../publish_status.dart';
 import '../record_review.dart';
 import '../sensitive_screen.dart';
 import 'device_warning_screen.dart';
@@ -149,12 +151,21 @@ class _DevicesScreenState extends State<DevicesScreen>
                   '${view.devices.length} / 5대',
                   style: Theme.of(context).textTheme.headlineSmall,
                 ),
-                Text(switch (view.publication.state) {
-                  a.PublicationState.localBlocked => '이 기기에서 차단됨',
-                  a.PublicationState.pending => '공개 목록 갱신 대기',
-                  a.PublicationState.observed => '공개 목록 반영 확인',
-                  a.PublicationState.conflict => '목록 충돌',
-                }),
+                if (view.publication.progress
+                    case final a.PublishProgress progress)
+                  PublishStatus(
+                    progress: progress,
+                    onRetry: model.busy
+                        ? null
+                        : () => unawaited(model.refreshMyRecord()),
+                  )
+                else
+                  Text(switch (view.publication.state) {
+                    a.PublicationState.localBlocked => '이 기기에서 차단됨',
+                    a.PublicationState.pending => '공개 목록 갱신 대기',
+                    a.PublicationState.observed => '공개 목록 반영 확인',
+                    a.PublicationState.conflict => '목록 충돌',
+                  }),
                 if (view.disclosurePossible ||
                     view.pendingImportRequiresRemoteRevoke)
                   const DeviceWarningScreen(disclosurePossible: true),

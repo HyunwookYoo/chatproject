@@ -113,7 +113,8 @@ in-memory rate buckets; the queues and entries are in the database.
 
 ## Caddy
 
-The push proxy's site, with `/q/*` routed here. `/etc/caddy/Caddyfile`, with
+The push proxy's site, with `/q/*` routed here and `/pkarr/*` to the
+[record relay](../record_relay/README.md). `/etc/caddy/Caddyfile`, with
 `push.example.com` pointing at the server and ports 80 and 443 open:
 
 ```caddy
@@ -138,6 +139,16 @@ push.example.com {
 		# a Caddy connection, not one of the server's 128.
 		reverse_proxy 127.0.0.1:8788 {
 			request_buffers 1152KiB
+		}
+	}
+	# The record relay routes /<key>, so the prefix goes (handle_path). A legal body is at most
+	# 1104 B; Caddy reads it whole before it asks the relay.
+	handle_path /pkarr/* {
+		request_body {
+			max_size 2KiB
+		}
+		reverse_proxy 127.0.0.1:8789 {
+			request_buffers 2KiB
 		}
 	}
 	handle {

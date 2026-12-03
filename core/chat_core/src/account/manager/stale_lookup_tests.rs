@@ -236,6 +236,9 @@ impl Harness {
                 push: None,
                 queue: None,
             },
+            publish_retry: Default::default(),
+            next_publish: tokio::time::Instant::now(),
+            next_publish_at: 0,
         };
         Self {
             manager,

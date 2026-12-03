@@ -72,6 +72,16 @@ class ScreenClient implements AccountClient {
   List<int>? verifiedPeer, verifiedDigest;
   Uint8List? localPeer;
   Uint8List? nextFlow;
+  a.PublishProgress? progress;
+  final refreshed = <List<int>>[];
+  Completer<void>? refreshWait;
+  @override
+  Future<void> refreshRecord(List<int> peer) async {
+    refreshed.add(List.of(peer));
+    await refreshWait?.future;
+    check();
+  }
+
   final flow = Uint8List.fromList(List.filled(16, 7));
   a.AccountView view() => a.AccountView(
     revision: BigInt.from(revision),
@@ -91,6 +101,7 @@ class ScreenClient implements AccountClient {
       tombstones: [],
       pendingCount: 1,
       pendingNotifications: [],
+      progress: progress,
     ),
     disclosurePossible: false,
     pendingPairTransactions: [],
@@ -956,6 +967,87 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.windows),
   );
+  testWidgets('home shows publish status and retries my record', (t) async {
+    final c = ScreenClient()
+      ..phase = a.AccountPhase.localReady
+      ..localPeer = Uint8List.fromList(List.filled(32, 4))
+      ..progress = a.PublishProgress(
+        step: a.PublishStep.noAnswer,
+        since: BigInt.from(DateTime.now().millisecondsSinceEpoch ~/ 1000),
+        attempts: 2,
+        nextAt: BigInt.zero,
+      );
+    await mountAccount(t, c);
+    expect(find.text('공개 목록이 아직 응답하지 않아요. 자동으로 다시 시도하고 있어요.'), findsOneWidget);
+    expect(find.text('반영되면 연락처 추가와 메시지가 자동으로 이어져요.'), findsOneWidget);
+    expect(find.text('공개 목록 반영을 기다리고 있어요.'), findsNothing);
+    await tapText(t, '지금 다시 시도');
+    expect(c.refreshed, [List.filled(32, 4)]);
+  });
+  testWidgets('resume refreshes my record while waiting', (t) async {
+    final c = ScreenClient()
+      ..phase = a.AccountPhase.localReady
+      ..localPeer = Uint8List.fromList(List.filled(32, 4));
+    await mountAccount(t, c);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await t.pumpAndSettle();
+    expect(c.refreshed, isEmpty);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(c.refreshed, [List.filled(32, 4)]);
+  });
+  const unavailable = '기기 목록을 확인할 수 없어요. 연결 상태를 확인해 주세요.';
+  ScreenClient waiting() => ScreenClient()
+    ..phase = a.AccountPhase.localReady
+    ..localPeer = Uint8List.fromList(List.filled(32, 4))
+    ..failure = r.ErrorCode.recordUnavailable
+    ..progress = a.PublishProgress(
+      step: a.PublishStep.noAnswer,
+      since: BigInt.zero,
+      attempts: 2,
+      nextAt: BigInt.zero,
+    );
+  TextButton retry(WidgetTester t) =>
+      t.widget<TextButton>(find.widgetWithText(TextButton, '지금 다시 시도'));
+  testWidgets('a failing resume refresh stays quiet and keeps buttons on', (
+    t,
+  ) async {
+    final c = waiting()..refreshWait = Completer<void>();
+    await mountAccount(t, c);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await t.pumpAndSettle();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pump();
+    expect(c.refreshed, hasLength(1));
+    expect(retry(t).onPressed, isNotNull, reason: 'resume holds no busy');
+    c.refreshWait!.complete();
+    await t.pumpAndSettle();
+    expect(find.text(unavailable), findsNothing);
+    expect(retry(t).onPressed, isNotNull);
+  });
+  testWidgets('retry that gets no answer shows no error', (t) async {
+    final c = waiting();
+    await mountAccount(t, c);
+    await tapText(t, '지금 다시 시도');
+    expect(c.refreshed, hasLength(1));
+    expect(find.text(unavailable), findsNothing);
+    c.failure = r.ErrorCode.recordConflict;
+    await tapText(t, '지금 다시 시도');
+    expect(
+      find.text('다른 기기에서 목록이 바뀌었어요. 현재 목록을 확인해 주세요.'),
+      findsOneWidget,
+      reason: 'other failures still show',
+    );
+  });
+  testWidgets('resume_when_active_does_not_refresh', (t) async {
+    final c = ScreenClient()..phase = a.AccountPhase.active;
+    await mountAccount(t, c);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await t.pumpAndSettle();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(c.refreshed, isEmpty);
+  });
   testWidgets('active does not offer overwrite recovery', (t) async {
     final c = ScreenClient()..phase = a.AccountPhase.active;
     await mountAccount(t, c);

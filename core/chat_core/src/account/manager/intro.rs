@@ -123,6 +123,15 @@ impl IntroRuntime {
         self.sending.remove(&peer);
         self.looked_up.remove(&peer);
     }
+
+    /// My record was observed for the first time (first-publish spec 4.2): an introduction that
+    /// waits out a retry window, as its dial could not start before, tries at the next tick. One
+    /// waiting `INTRO_DIAL_GRACE_MS` or less keeps its wait, which leaves the other side room to
+    /// dial.
+    pub(super) fn due_all(&mut self, now: u64) {
+        self.next_at
+            .retain(|_, at| *at <= now.saturating_add(INTRO_DIAL_GRACE_MS));
+    }
 }
 
 impl Manager {
@@ -373,6 +382,17 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn due_all_ends_retry_waits_and_keeps_the_dial_grace() {
+        let (retry, grace) = (PeerId([1; 32]), PeerId([2; 32]));
+        let mut runtime = IntroRuntime::default();
+        runtime.next_at.insert(retry, 1_000 + INTRO_RETRY_MS);
+        runtime.next_at.insert(grace, 1_000 + INTRO_DIAL_GRACE_MS);
+        runtime.due_all(1_000);
+        assert_eq!(runtime.next_at.get(&retry), None);
+        assert_eq!(runtime.next_at.get(&grace), Some(&(1_000 + INTRO_DIAL_GRACE_MS)));
+    }
 
     #[test]
     fn intro_outcome_table() {

@@ -268,7 +268,18 @@ async fn established_restart_reconstructs_signing_seed_and_endpoint() {
     let (slot, account) = open(dir.path()).await;
     let after = account.snapshot().await.unwrap();
     assert_eq!(after.revision, 1); // A fresh actor starts a new public stream epoch.
-    assert_eq!(after, chat_core::account::AccountView { revision: after.revision, ..before });
+    // Publish progress belongs to this process (first-publish spec 4.3): its attempts and
+    // next try start again in the new one.
+    let progress = after.publication.progress.expect("a restarted unobserved account reports its publish progress");
+    assert_eq!(Some(progress.step), before.publication.progress.map(|p| p.step));
+    let publication = chat_core::account::PublicationView {
+        progress: after.publication.progress,
+        ..before.publication.clone()
+    };
+    assert_eq!(
+        after,
+        chat_core::account::AccountView { revision: after.revision, publication, ..before }
+    );
     slot.network()
         .unwrap()
         .execute(NetworkOp::Start)

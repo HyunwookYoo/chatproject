@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# push_proxy and queue_server setup for an Oracle Ubuntu 24.04 VM. The systemd units are the
-# ones in server/push_proxy/README.md and server/queue_server/README.md, the Caddyfile the one in
-# server/queue_server/README.md: change the README and this script together.
+# push_proxy, queue_server and record_relay setup for an Oracle Ubuntu 24.04 VM. The systemd units
+# are the ones in server/push_proxy/README.md, server/queue_server/README.md and
+# server/record_relay/README.md, the Caddyfile the one in server/queue_server/README.md: change the
+# README and this script together.
 # Usage: sudo bash setup.sh <domain>
-# First run needs in /tmp: push_proxy and queue_server (the CI binaries) and fcm-service-account.json.
+# First run needs in /tmp: push_proxy, queue_server and record_relay (the CI binaries) and
+# fcm-service-account.json. The Oracle Cloud security list must allow UDP 6881 (record_relay's DHT
+# node); this script opens it only in the VM's own firewall.
 # Safe to run again: it installs whichever binaries are in /tmp, keeps the existing handle key
 # and never touches the queue database (/var/lib/queue_server).
 set -euo pipefail
 
 DOMAIN="${1:?usage: sudo bash setup.sh <domain>}"
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo"; exit 1; }
-for bin in push_proxy queue_server; do
+for bin in push_proxy queue_server record_relay; do
   [ -f "/tmp/$bin" ] || [ -x "/usr/local/bin/$bin" ] || { echo "/tmp/$bin missing"; exit 1; }
 done
 
@@ -42,12 +45,18 @@ for port in 80 443; do
     iptables -I INPUT "${at:-1}" -p tcp -m state --state NEW -m tcp --dport "$port" -j ACCEPT
   fi
 done
+echo "== VM firewall: open UDP 6881 (record_relay's DHT node) before the same REJECT rule"
+if ! iptables -C INPUT -p udp -m udp --dport 6881 -j ACCEPT 2>/dev/null; then
+  at=$(iptables -L INPUT --line-numbers -n | awk '$2 == "REJECT" {print $1; exit}')
+  iptables -I INPUT "${at:-1}" -p udp -m udp --dport 6881 -j ACCEPT
+fi
 netfilter-persistent save >/dev/null
 
 echo "== user, binary, secrets"
 id push-proxy >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin push-proxy
 id queue-server >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin queue-server
-for bin in push_proxy queue_server; do
+id record-relay >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin record-relay
+for bin in push_proxy queue_server record_relay; do
   if [ -f "/tmp/$bin" ]; then
     install -m 0755 "/tmp/$bin" "/usr/local/bin/$bin"
     rm -f "/tmp/$bin"
@@ -140,6 +149,41 @@ MemoryDenyWriteExecute=true
 [Install]
 WantedBy=multi-user.target
 EOF
+cat > /etc/systemd/system/record_relay.service <<'EOF'
+[Unit]
+Description=ChatProject record relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=record-relay
+Group=record-relay
+Environment=RELAY_LISTEN=127.0.0.1:8789
+Environment=RELAY_DHT_PORT=6881
+Environment=RELAY_TRUST_PROXY=1
+ExecStart=/usr/local/bin/record_relay
+Restart=on-failure
+RestartSec=2
+# The DHT node's stores are bounded by mainline (1,000 mutable and 1,000 immutable values,
+# 2,000 info hashes of up to 500 peers); bodies are at most 1104 B.
+MemoryMax=128M
+MemorySwapMax=0
+# The relay writes nothing; let it write nothing.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
 install -d -m 0755 /etc/systemd/system/caddy.service.d
 cat > /etc/systemd/system/caddy.service.d/memory.conf <<'EOF'
 [Service]
@@ -151,7 +195,7 @@ Restart=on-failure
 RestartSec=2
 EOF
 systemctl daemon-reload
-for unit in push_proxy queue_server; do
+for unit in push_proxy queue_server record_relay; do
   systemctl enable "$unit" >/dev/null
   systemctl restart "$unit"
 done
@@ -183,6 +227,16 @@ $DOMAIN {
 			request_buffers 1152KiB
 		}
 	}
+	# The record relay routes /<key>, so the prefix goes (handle_path). A legal body is at most
+	# 1104 B; Caddy reads it whole before it asks the relay.
+	handle_path /pkarr/* {
+		request_body {
+			max_size 2KiB
+		}
+		reverse_proxy 127.0.0.1:8789 {
+			request_buffers 2KiB
+		}
+	}
 	handle {
 		reverse_proxy 127.0.0.1:8787
 	}
@@ -212,12 +266,13 @@ echo "== check: each service active for 5 s"
 down=""
 for _ in 1 2 3 4 5; do
   sleep 1
-  for unit in push_proxy queue_server caddy; do
+  for unit in push_proxy queue_server record_relay caddy; do
     systemctl is-active --quiet "$unit" || down="$down $unit"
   done
 done
 journalctl -u push_proxy -n 5 --no-pager
 journalctl -u queue_server -n 5 --no-pager
+journalctl -u record_relay -n 5 --no-pager
 if [ -n "$down" ]; then
   echo "not active: $(printf '%s\n' $down | sort -u | xargs)"
   exit 1
@@ -226,3 +281,11 @@ echo "HTTPS status from this server (any 4xx means TLS and the server answer; /q
 for path in handle q/recv; do
   curl -sS -o /dev/null -w "/$path %{http_code}\n" --max-time 60 "https://$DOMAIN/$path" || echo "no answer yet: Caddy may still be getting the certificate (journalctl -u caddy)"
 done
+# Only the record relay answers 400 for a key that is not one: any other status means Caddy does
+# not route /pkarr/* to it, and phones would get nothing from the relay.
+relay=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 60 "https://$DOMAIN/pkarr/check" || true)
+echo "/pkarr/check ${relay:-no answer}"
+if [ "$relay" != "400" ]; then
+  echo "/pkarr/check must be 400 (the record relay behind Caddy). No answer: the certificate may not be ready yet, rerun this script in a minute. Any other status: check the Caddyfile and journalctl -u caddy -u record_relay"
+  exit 1
+fi

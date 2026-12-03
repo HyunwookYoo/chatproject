@@ -2259,6 +2259,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PublishProgress dco_decode_box_autoadd_publish_progress(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_publish_progress(raw);
+  }
+
+  @protected
   PushPlatform dco_decode_box_autoadd_push_platform(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_push_platform(raw);
@@ -2738,6 +2744,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PublishProgress? dco_decode_opt_box_autoadd_publish_progress(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_publish_progress(raw);
+  }
+
+  @protected
   PushPlatform? dco_decode_opt_box_autoadd_push_platform(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_push_platform(raw);
@@ -2861,8 +2873,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PublicationView dco_decode_publication_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 12)
-      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
+    if (arr.length != 13)
+      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
     return PublicationView(
       canRepublishAccepted: dco_decode_bool(arr[0]),
       state: dco_decode_publication_state(arr[1]),
@@ -2876,6 +2888,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       tombstones: dco_decode_list_revocation_view(arr[9]),
       pendingCount: dco_decode_u_32(arr[10]),
       pendingNotifications: dco_decode_list_revocation_view(arr[11]),
+      progress: dco_decode_opt_box_autoadd_publish_progress(arr[12]),
     );
   }
 
@@ -2883,6 +2896,26 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PublishIntent dco_decode_publish_intent(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return PublishIntent.values[raw as int];
+  }
+
+  @protected
+  PublishProgress dco_decode_publish_progress(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return PublishProgress(
+      step: dco_decode_publish_step(arr[0]),
+      since: dco_decode_u_64(arr[1]),
+      attempts: dco_decode_u_32(arr[2]),
+      nextAt: dco_decode_u_64(arr[3]),
+    );
+  }
+
+  @protected
+  PublishStep dco_decode_publish_step(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return PublishStep.values[raw as int];
   }
 
   @protected
@@ -3182,6 +3215,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PeerInfo sse_decode_box_autoadd_peer_info(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_peer_info(deserializer));
+  }
+
+  @protected
+  PublishProgress sse_decode_box_autoadd_publish_progress(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_publish_progress(deserializer));
   }
 
   @protected
@@ -3835,6 +3876,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PublishProgress? sse_decode_opt_box_autoadd_publish_progress(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_publish_progress(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   PushPlatform? sse_decode_opt_box_autoadd_push_platform(
     SseDeserializer deserializer,
   ) {
@@ -4004,6 +4058,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_pendingNotifications = sse_decode_list_revocation_view(
       deserializer,
     );
+    var var_progress = sse_decode_opt_box_autoadd_publish_progress(
+      deserializer,
+    );
     return PublicationView(
       canRepublishAccepted: var_canRepublishAccepted,
       state: var_state,
@@ -4017,6 +4074,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       tombstones: var_tombstones,
       pendingCount: var_pendingCount,
       pendingNotifications: var_pendingNotifications,
+      progress: var_progress,
     );
   }
 
@@ -4025,6 +4083,28 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return PublishIntent.values[inner];
+  }
+
+  @protected
+  PublishProgress sse_decode_publish_progress(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_step = sse_decode_publish_step(deserializer);
+    var var_since = sse_decode_u_64(deserializer);
+    var var_attempts = sse_decode_u_32(deserializer);
+    var var_nextAt = sse_decode_u_64(deserializer);
+    return PublishProgress(
+      step: var_step,
+      since: var_since,
+      attempts: var_attempts,
+      nextAt: var_nextAt,
+    );
+  }
+
+  @protected
+  PublishStep sse_decode_publish_step(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return PublishStep.values[inner];
   }
 
   @protected
@@ -4343,6 +4423,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_peer_info(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_publish_progress(
+    PublishProgress self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_publish_progress(self, serializer);
   }
 
   @protected
@@ -4910,6 +4999,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_publish_progress(
+    PublishProgress? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_publish_progress(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_box_autoadd_push_platform(
     PushPlatform? self,
     SseSerializer serializer,
@@ -5058,10 +5160,29 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_list_revocation_view(self.tombstones, serializer);
     sse_encode_u_32(self.pendingCount, serializer);
     sse_encode_list_revocation_view(self.pendingNotifications, serializer);
+    sse_encode_opt_box_autoadd_publish_progress(self.progress, serializer);
   }
 
   @protected
   void sse_encode_publish_intent(PublishIntent self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_publish_progress(
+    PublishProgress self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_publish_step(self.step, serializer);
+    sse_encode_u_64(self.since, serializer);
+    sse_encode_u_32(self.attempts, serializer);
+    sse_encode_u_64(self.nextAt, serializer);
+  }
+
+  @protected
+  void sse_encode_publish_step(PublishStep self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
   }
