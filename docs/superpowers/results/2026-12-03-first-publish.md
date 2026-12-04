@@ -222,23 +222,58 @@ Task 3 보고서는 "새 endpoint의 bind가 처음 `Note::OwnAddress`를 내므
 | `join!`의 DHT 쪽이 `service()` 10 s를 넘으면 릴레이 `Found`가 버려질 수 있음 | Task 6 | 모양이 바뀌어 남음. 이제 순차 호출이라 spec 9절의 "마감 시각 없음" 한계다. 기기에서는 릴레이를 쓰지 않아 보지 못했다 |
 | `publication.rs:4` import 순서, 진짜 릴레이 시험의 게시 결과 미확인, `setup.sh` probe 문구, README 문구 | Task 6 | 고침(`83b61e3`) |
 | spec 96행의 낡은 A3 괄호 | Task 6b | 고침(`5915d5c`) |
-| 게시 충돌(`NotMostRecent` → `RecordConflict`)도 릴레이로 감 | Task 6b | 남음. 릴레이가 `200`이면 게시 성공으로 친다. 아래 "후속 작업" 1 |
+| 게시 충돌(`NotMostRecent` → `RecordConflict`)도 릴레이로 감 | Task 6b | 고침(`ba3ee9a`). 아래 "후속 작업" 1 |
 | DHT와 릴레이가 둘 다 실패할 때 어느 오류를 돌려주는지 시험이 없음 | Task 6b | 남음 |
 
 **flake 후보(이 브랜치의 코드가 닿지 않는 시험).**
 
 - `message_service` `reply_sent_before_storage_failure_cannot_restore_locked_body`: CI 46269753560(`eb282e3`) 첫 시도에서 `message_service.rs:593` `poll!(&mut query).is_pending()` 실패. 시험은 자기 메모리 backend를 쓰고 `PkarrBackend`를 만들지 않는다. `03b1ac1`에서 통과했고 시도 2에서 통과했다(측정). actor가 첫 poll 안에 답하면 깨지는 시험 쪽 경합으로 본다(추론).
 - `mls_messages` `revoked_or_foreign_leaf_via_mailbox_is_rejected`: CI 46644070959(`5a7de92`)에서 `:864` left `PeerNotConnected`, right `InvalidMessage`(A1–B1 세션이 hand-over 전에 사라짐). `4f7b9e9`(46430978766)와 Task 4를 포함한 `11983d6`(46648961396)에서 통과했다(측정). 회귀가 아니라 flake 후보로 본다(추론). 의심은 `f017764`의 주소 신호 변경이나 타이밍이다.
+- `relay_backend` `the_real_relay_stores_and_finds_a_packet`(Windows): CI 47332907051(`2669c19`, 문서만 바뀐 커밋)의 `windows` 작업에서 `relay_backend.rs:274`, 릴레이 `GET`이 세 번 모두 502(각 약 2.18 s)로 실패했다. 첫 게시 `2d0bd89`의 46889763880 `windows`에서도 같은 시험이 실패한 적이 있다(측정). 후속 브랜치는 이 시험 본문을 바꾸지 않았고 같은 제품 코드의 `71c3c86`·`839cd66`에서 `windows`가 GREEN이었다(측정). runner가 loopback DHT 답을 늦게 주는 경우의 flake로 본다(추론). 후속: `account_first_publish.rs`의 `nudge_burst_inside_the_gap_adds_no_attempt`도 고정 sleep(3.2 s)과 `ended + 6.5 s` 경계에 기대므로 같은 runner 지연에 깨질 수 있다. 관측 시각으로 판정하게 고친다.
 - 같은 무렵 `message_service` `read_transaction_rollback_and_uncertain_commit_recover_from_db`도 CI 46427868392(`5990924`)에서 한 번 실패했다(`message_service.rs:515`). 로컬 5번과 다음 CI에서 통과했다(측정, `task-3-report.md`).
 
 ## 후속 작업
 
-마지막 브랜치 전체 리뷰(2026-12-03, "Ready to merge: Yes")가 미룬 것이다. 이 브랜치에서는 고치지 않았다.
+마지막 브랜치 전체 리뷰(2026-12-03, "Ready to merge: Yes")가 미룬 것이다. first-publish 브랜치에서는 고치지 않았다. 2026-12-04에 브랜치 `HyunwookYoo/fp-followups`(main `218a8c6`에서 갈라짐)에서 1, 3, 4, 5, 6, 7을 고쳤다. 2는 기기에서 재야 하므로 남겼다. 계획은 `docs/superpowers/plans/2026-12-04-first-publish-followups.md`, 보고와 판정은 `.superpowers/sdd/2026-12-04-first-publish-followups/`의 `task-1-report.md`–`task-5-report.md`와 `progress.md`에 있다. 시험 수는 각 보고서의 로컬 실행이다(측정).
 
-1. **게시 충돌이 릴레이로 간다.** DHT 게시가 `NotMostRecent`로 `RecordConflict`가 되어도 같은 호출 안에서 릴레이에 보내고, 릴레이가 `200`이면 성공으로 친다. 고칠 것은 `RecordUnavailable`일 때만 릴레이로 넘기는 것이다(`core/chat_core/src/account/record_routes.rs`).
-2. **관측 전에는 actor가 더 오래 막힌다.** 빠른 일정 때문에 관측 전의 계정 actor는 DHT 시도를 더 자주 await하고, 그동안 다른 `select!` 가지가 기다린다(추론). 기기 로그에서 명령 응답이 늦어지는지 본다.
-3. **iOS의 복귀가 시도를 두 번 연달아 돈다.** `cp_account_resume`의 `lifecycle` → `auto_refresh`와 Dart `didChangeAppLifecycleState(resumed)`의 내 레코드 `Refresh`가 둘 다 일정을 처음으로 돌린다(spec 4.2 신호 2).
-4. **`PublishRetry`가 `Refresh` 명령의 빈도를 묶지 않는다.** 데스크톱에서 창 포커스가 자주 바뀌면 그때마다 바로 시도할 수 있다.
-5. **낡은 주석.** `core/chat_core/src/account/relay_backend.rs` 2행이 "push proxy's pooled client"라고 적는다.
-6. **Android에서 진단 줄이 보이지 않는다.** `account_dht …`, `account_relay …`는 stderr로 가고, Android 앱은 stderr를 logcat에 넘기지 않는다(위 "기기 확인").
-7. **시도 중에 신호가 오는 경우의 시험이 없다.** spec 4.2 "시도 중에 온 신호"가 정한 동작(시도가 끝난 뒤 바로 다음 시도)을 직접 보는 시험을 더한다.
+| # | 문제 | 상태 |
+| --- | --- | --- |
+| 1 | 게시 충돌이 릴레이로 간다. DHT 게시가 `NotMostRecent`로 `RecordConflict`가 되어도 같은 호출 안에서 릴레이에 보내고, 릴레이가 `200`이면 성공으로 친다 | **고침(`ba3ee9a`).** `record_routes.rs`의 `falls_back`이 `RecordUnavailable`일 때만 `true`다. 조회와 게시가 둘 다 이 한 곳을 본다. 시험 `account::record_routes` `a_publish_conflict_stays_a_conflict_and_skips_the_relay`, `a_lookup_error_other_than_unavailable_skips_the_relay`(둘 다 릴레이 요청 0). 고치기 전에는 둘 다 실패했고, 로그에 `account_dht publish outcome=not_most_recent`가 있었다(측정) |
+| 2 | 관측 전에는 actor가 더 오래 막힌다. 빠른 일정 때문에 관측 전의 계정 actor는 DHT 시도를 더 자주 await하고, 그동안 다른 `select!` 가지가 기다린다(추론) | **남음(기기에서 잰다).** 기기 로그에서 명령 응답이 늦어지는지 본다 |
+| 3 | iOS의 복귀가 시도를 두 번 연달아 돈다. `cp_account_resume`의 `lifecycle` → `auto_refresh`와 Dart `didChangeAppLifecycleState(resumed)`의 내 레코드 `Refresh`가 둘 다 일정을 처음으로 돌린다 | **고침(`71c3c86`).** 플랫폼마다 복귀 경로가 하나다. iOS는 네이티브 `cp_account_resume`만 쓰고 Dart 복귀 nudge를 건너뛴다. Android와 데스크톱은 Dart가 새 FFI `nudge_my_record`를 부른다. 시험 `account_onboarding_test.dart` `resume on iOS leaves my record to the native resume`(iOS에서 nudge 0, refresh 0), `resume nudges my record while waiting` |
+| 4 | `PublishRetry`가 `Refresh` 명령의 빈도를 묶지 않는다. 데스크톱에서 창 포커스가 자주 바뀌면 그때마다 바로 시도할 수 있다 | **고침(`f8a9913`, `71c3c86`).** 복귀는 `Refresh`가 아니라 새 명령 `Nudge`로 간다. `Nudge`는 마지막 시도가 끝난 뒤 3 s(`NUDGE_MIN_GAP` = `FAST_DELAYS_S[0]`) 안이면 시도를 더하지 않는다. 관측된 계정의 `Nudge`는 아무것도 조회하지 않는다. `Refresh`는 그대로 묶지 않는다(아래 판정). 시험 `account_first_publish` `nudge_burst_inside_the_gap_adds_no_attempt`, `own_refresh_is_never_paced`, `nudge_on_an_observed_account_looks_nothing_up`, `publish_retry` `nudge_waits_out_the_gap_after_an_attempt_ends` |
+| 5 | 낡은 주석. `relay_backend.rs` 2행이 "push proxy's pooled client"라고 적는다 | **고침(`ba3ee9a`).** 자기 HTTPS client(`push::client::https_client`)를 쓴다고 적는다. `RelayBackend::new`가 그 함수로 새 client를 만드는 것을 코드에서 확인했다 |
+| 6 | Android에서 진단 줄이 보이지 않는다. `account_dht …`, `account_relay …`는 stderr로 가고, Android 앱은 stderr를 logcat에 넘기지 않는다 | **고침(`a3b27ee`), 기기 미확인.** 줄 8곳이 모두 `account::diagnostics::emit`을 거친다. `emit`은 stderr에 전과 같은 바이트를 쓰고, 같은 문장을 `log` facade에 `info`로 보낸다(target `chat_account`). 시험 `account::diagnostics` `a_line_goes_to_the_writer_and_the_log_facade_unchanged`, `pkarr_backend` `backend_diagnostics_*` 둘의 `assert_logged`, `relay_backend` `relay_404_is_completed_absent_and_5xx_is_unavailable`. 릴리스에서 지워지지 않는다. `cargo tree`에 `release_max_level_*`가 없다(Android target 포함, 측정) |
+| 7 | 시도 중에 신호가 오는 경우의 시험이 없다 | **고침(`839cd66`, 시험만).** `account_first_publish` `a_signal_during_an_attempt_runs_the_next_one_right_after_it_once`. 시도를 붙잡아 둔 동안 신호 4번을 보내고 풀면, 다음 시도가 1 s 안에 시작하고 그 뒤 1.5 s 안에 더 시작하지 않는다. 일부러 깨 본 두 경우에서 각 단언이 실패했다. permit이 남지 않으면 간격 3.005 s, 시도마다 바로 다시 돌면 시작 6번(기대 5번)(측정) |
+
+**기기 확인 시트에 더할 것(6).** logcat 태그는 `chat_core::account::diagnostics`다. flutter_rust_bridge 2.11.1이 태그 없이 `android_logger` 0.15.1을 켜고, 그러면 태그가 `log::info!`를 부른 모듈 경로가 된다(read-in-code, `flutter_rust_bridge-2.11.1/src/misc/user_utils.rs` 25–28행, `android_logger-0.15.1/src/lib.rs` 178–188행). 기기에서는 `adb logcat | grep -E "account_(dht|relay)"`로 모은다. merge 관문은 아니다.
+
+**컨트롤러 판정(2026-12-04).**
+
+- `Nudge`만 묶고 `Refresh`는 묶지 않는다. 후속 4는 포커스가 돌아올 때의 시도 반복이었고, 그것은 복귀 경로다. `Refresh`는 버튼, 코어 시험 약 80개, E2E puppet이 쓴다. 틀렸을 때의 비용은 버튼을 거듭 누르면 누를 때마다 시도가 도는 것이다.
+- iOS는 네이티브 복귀만 쓴다. Android와 데스크톱은 Dart nudge를 쓴다. 근거는 계획 작성자가 읽은 코드다(SceneDelegate가 resign마다 계정을 suspend한다). 틀렸을 때의 비용은 iOS가 복귀 시도 하나를 놓치는 것이다.
+
+**미룬 작은 것(`progress.md`와 보고서의 deferred).**
+
+| 항목 | 출처 | 상태 |
+| --- | --- | --- |
+| `relay_backend.rs` 3행 주석이 약 125열 | Task 1 | 남음 |
+| `relay_backend.rs` 218–228행의 단언을 도우미 대신 그 자리에 씀 | Task 2 | 남음 |
+| 목록 밖의 stderr 줄(`manager.rs`의 `record_conflict …`, `publication.rs` 두 줄, `connection.rs` 한 줄)은 여전히 stderr에만 감 | Task 2 | 남음(범위 밖) |
+| `account_first_publish.rs` 287행 근처의 nudge 상한이 죽은 DHT 시도 약 2.2 s를 가정함(여유 약 1.3 s) | Task 3 | 남음 |
+| onboarding 시험 이름 `a failing resume refresh stays quiet and keeps buttons on`이 아직 "refresh"라 함 | Task 3 | 남음 |
+| 간격 안의 nudge는 지연을 3 s로 둠. 관측됐지만 인증되지 않은 계정의 nudge는 아무것도 하지 않음 | Task 3 | 받아들임(spec대로) |
+| 계획 Step 3의 깨기(주소 가지의 `schedule_publish` 제거)는 간격 단언까지 가지 않음. 깨기 둘로 대신 보였다(위 7) | Task 4 | 받아들임 |
+| `rustfmt --check`가 `account_first_publish.rs`의 Task 3 줄 셋을 짚음. CI에는 fmt 단계가 없음 | Task 4 | 남음 |
+
+**CI와 Network E2E(merge 관문).**
+
+| run | 커밋 | 결과 |
+| --- | --- | --- |
+| CI 47305654283 | `a3b27ee` | `rust`가 `account_sql_lifecycle` `initial_validated_resume_stays_pending_and_new_suspend_wins`(`StorageCorrupt "storage_engine_failed"`, 첫 `Fixture::open`)로 실패. 알려진 SQLCipher 첫 열기 경합 flake다. 같은 시험이 `71c3c86`에서 통과했다(측정) |
+| CI 47308804091 | `71c3c86` | 10개 job 모두 GREEN(측정) |
+| CI 47319605445 | `839cd66` | `rust`만 실패, 나머지 9개 GREEN. `contact_intro` `mutual_scans_converge_without_events`가 `contact_intro.rs:818` `did not settle`(두 쪽 문자 `Delivered`를 60 s 안에 못 봄)로 끝났다. 기존 flake 목록에 없는 새 flake 후보다. `839cd66`은 시험 파일만 바꿨고 `contact_intro`는 같은 제품 코드인 `71c3c86`에서 통과했다. 로컬에서 이 시험만 돌리면 브랜치 코드에서 5번 중 1번, chat_core를 main(`218a8c6`)으로 되돌린 코드에서 15번 중 2번 같은 줄로 실패했다(측정). main에도 있는 flake다. 다시 돌리지 않았다 |
+| Network E2E 47319975823 | `839cd66` | 모두 GREEN. android와 windows의 two-app 시나리오, `M3 account/auth and M4 message regressions` 단계, `android-fcm`(측정) |
+| Network E2E 47327457429 | `839cd66` | 모두 GREEN. 같은 단계들(측정). 첫 run이 끝난 뒤 새로 dispatch했다. 다시 돌린 run이 아니다 |
+
+merge 관문의 기준(`m3`, `m4` 두 번 연속 GREEN)을 채웠다. 이 문서 커밋의 CI는 `task-5-report.md`에 적는다.

@@ -11,7 +11,7 @@ use pkarr::{
     errors::{PublishError, ResolveError},
 };
 
-use super::{PeerId, clock::Clock, record::check_packet_size};
+use super::{PeerId, clock::Clock, diagnostics::emit, record::check_packet_size};
 use crate::{CoreError, ErrorCode};
 
 /// A publish acknowledged by fewer nodes is not findable by a lookup of the closest nodes.
@@ -139,7 +139,7 @@ impl PkarrBackend {
             if let Ok(client) = (self.build)() {
                 state.client = client;
                 state.builds += 1;
-                let _ = writeln!(std::io::stderr().lock(), "account_dht client renewed");
+                emit(&mut std::io::stderr().lock(), format_args!("account_dht client renewed"));
             }
         }
         let call = Call {
@@ -180,7 +180,7 @@ impl RecordBackend for PkarrBackend {
             let key = PublicKey::try_from(&peer.0)
                 .map_err(|_| CoreError::new(ErrorCode::AuthFailed, "invalid account public key"))?;
             let (client, call) = self.begin();
-            let _ = writeln!(std::io::stderr().lock(), "account_dht lookup started");
+            emit(&mut std::io::stderr().lock(), format_args!("account_dht lookup started"));
             let result =
                 match resolve_result(client.resolve(&key, ResolvePolicy::NetworkOnly).await) {
                     Ok(Lookup::Found(packet))
@@ -202,7 +202,7 @@ impl RecordBackend for PkarrBackend {
         Box::pin(async move {
             check_packet_size(packet)?;
             let (client, call) = self.begin();
-            let _ = writeln!(std::io::stderr().lock(), "account_dht publish started");
+            emit(&mut std::io::stderr().lock(), format_args!("account_dht publish started"));
             let stored = client.publish(packet).await;
             log_publish(&stored, &mut std::io::stderr().lock());
             let result = match stored {
@@ -269,9 +269,9 @@ fn log_publish(result: &Result<pkarr::StoredNodeCount, PublishError>, output: &m
             } else {
                 "stored"
             };
-            let _ = writeln!(
+            emit(
                 output,
-                "account_dht publish outcome={strength} stored_nodes={count}"
+                format_args!("account_dht publish outcome={strength} stored_nodes={count}"),
             );
             return;
         }
@@ -281,7 +281,7 @@ fn log_publish(result: &Result<pkarr::StoredNodeCount, PublishError>, output: &m
         Err(PublishError::NotMostRecent) => "not_most_recent",
         Err(PublishError::Rejected { .. }) => "rejected",
     };
-    let _ = writeln!(output, "account_dht publish outcome={outcome}");
+    emit(output, format_args!("account_dht publish outcome={outcome}"));
 }
 
 fn log_lookup(result: &Result<SignedPacket, ResolveError>, output: &mut impl Write) {
@@ -294,17 +294,27 @@ fn log_lookup(result: &Result<SignedPacket, ResolveError>, output: &mut impl Wri
         Err(ResolveError::UnexpectedResponses) => "unexpected_responses",
         Err(ResolveError::InvalidSignedPacket { .. }) => "invalid_signed_packet",
     };
-    let _ = writeln!(output, "account_dht lookup outcome={outcome}");
+    emit(output, format_args!("account_dht lookup outcome={outcome}"));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::clock::FakeClock;
+    use crate::account::{clock::FakeClock, diagnostics};
     use pkarr::errors::{PublishError, ResolveError};
+
+    /// `line` reached the `log` facade at `info` under the diagnostics target.
+    fn assert_logged(line: &str) {
+        let logged = diagnostics::logged();
+        assert!(
+            logged.contains(&(log::Level::Info, "chat_account".to_owned(), line.to_owned())),
+            "{line} not in {logged:?}"
+        );
+    }
 
     #[test]
     fn backend_diagnostics_preserve_store_count_and_redact_publish_errors() {
+        diagnostics::logged();
         for (count, outcome) in [
             (0, "weak"),
             (1, "weak"),
@@ -318,6 +328,9 @@ mod tests {
                 String::from_utf8(output).unwrap(),
                 format!("account_dht publish outcome={outcome} stored_nodes={count}\n")
             );
+            assert_logged(&format!(
+                "account_dht publish outcome={outcome} stored_nodes={count}"
+            ));
         }
         for (error, expected) in [
             (PublishError::NoDhtNodesQueried, "no_nodes_queried"),
@@ -338,11 +351,13 @@ mod tests {
                 String::from_utf8(output).unwrap(),
                 format!("account_dht publish outcome={expected}\n")
             );
+            assert_logged(&format!("account_dht publish outcome={expected}"));
         }
     }
 
     #[test]
     fn backend_diagnostics_redact_lookup_packets_and_error_payloads() {
+        diagnostics::logged();
         let packet = SignedPacket::builder()
             .txt(
                 "_account".try_into().unwrap(),
@@ -357,6 +372,7 @@ mod tests {
             String::from_utf8(output).unwrap(),
             "account_dht lookup outcome=found\n"
         );
+        assert_logged("account_dht lookup outcome=found");
         for (error, expected) in [
             (ResolveError::NotFound, "not_found"),
             (ResolveError::NoDhtNodesQueried, "no_nodes_queried"),
@@ -374,6 +390,7 @@ mod tests {
                 String::from_utf8(output).unwrap(),
                 format!("account_dht lookup outcome={expected}\n")
             );
+            assert_logged(&format!("account_dht lookup outcome={expected}"));
         }
     }
 

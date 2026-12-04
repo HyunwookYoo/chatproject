@@ -25,6 +25,7 @@ abstract interface class AccountClient {
   Future<void> deleteContact(List<int> peer);
   Future<void> connectAccount(List<int> peer);
   Future<void> refreshRecord(List<int> peer);
+  Future<void> nudgeMyRecord();
   Future<void> revokeDevice(List<int> target);
   Future<void> confirmRecordConflict(List<int> baseHash);
   Future<void> republishAcceptedRecord(List<int> acceptedHash);
@@ -91,6 +92,8 @@ class FrbAccountClient implements AccountClient {
   @override
   Future<void> refreshRecord(List<int> peer) =>
       account.refreshRecord(peer: peer);
+  @override
+  Future<void> nudgeMyRecord() => account.nudgeMyRecord();
   @override
   Future<void> revokeDevice(List<int> target) =>
       account.revokeDevice(target: target);
