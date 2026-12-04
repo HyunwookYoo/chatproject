@@ -1,5 +1,5 @@
 //! The production record backend (first-publish spec 4.1 C, U2): the DHT, and the record relay
-//! only after a DHT call failed, in that same call.
+//! only after a DHT call failed with `RecordUnavailable`, in that same call.
 use std::sync::Arc;
 
 use pkarr::SignedPacket;
@@ -7,7 +7,7 @@ use pkarr::SignedPacket;
 #[cfg(feature = "push-http")]
 use super::relay_backend::RelayBackend;
 use super::{Lookup, PeerId, PkarrBackend, RecordBackend, RecordFuture, clock::Clock};
-use crate::CoreError;
+use crate::{CoreError, ErrorCode};
 
 pub struct RecordRoutes {
     dht: PkarrBackend,
@@ -45,7 +45,9 @@ impl RecordBackend for RecordRoutes {
     fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
         Box::pin(async move {
             match (self.dht.lookup(peer).await, self.relay.as_deref()) {
-                (Err(error), Some(relay)) => relay.lookup(peer).await.or(Err(error)),
+                (Err(error), Some(relay)) if falls_back(&error) => {
+                    relay.lookup(peer).await.or(Err(error))
+                }
                 (dht, _) => dht,
             }
         })
@@ -54,7 +56,7 @@ impl RecordBackend for RecordRoutes {
     fn publish<'a>(&'a self, packet: &'a SignedPacket) -> RecordFuture<'a, ()> {
         Box::pin(async move {
             match (self.dht.publish(packet).await, self.relay.as_deref()) {
-                (Err(error), Some(relay)) => {
+                (Err(error), Some(relay)) if falls_back(&error) => {
                     relay.publish(packet).await.map_err(|_| error)?;
                     // Stored strongly elsewhere: the DHT finding it again is an observation (A2).
                     self.dht.forget_weak(packet);
@@ -64,6 +66,12 @@ impl RecordBackend for RecordRoutes {
             }
         })
     }
+}
+
+/// Whether a failed DHT call goes on to the relay: only when the DHT could not answer. A conflict
+/// or a refused key is the record's own answer, and the relay must not cover it.
+fn falls_back(error: &CoreError) -> bool {
+    error.code == ErrorCode::RecordUnavailable
 }
 
 /// This build's relay: its queue server's address with `/pkarr`.
@@ -295,6 +303,39 @@ mod tests {
             }
         }
         assert_eq!(found(answer).as_bytes(), stored.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_publish_conflict_stays_a_conflict_and_skips_the_relay() {
+        let net = healthy();
+        let relay = FakeRelay::new(None, true); // a relay that would answer 200
+        let routes = routes(dht(&net.bootstrap), &relay);
+        within(routes.publish(&packet_at(SEED + 8, 2_000)))
+            .await
+            .unwrap();
+        // An older packet of the same key: pkarr refuses it as NotMostRecent (pkarr-8.1.0 client_impl.rs:217-225).
+        let older = within(routes.publish(&packet_at(SEED + 8, 1_000))).await;
+        assert_eq!(older.unwrap_err().code, ErrorCode::RecordConflict);
+        assert_eq!(relay.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_error_other_than_unavailable_skips_the_relay() {
+        let (_socket, dead) = dead();
+        let relay = FakeRelay::new(Some(packet_at(SEED + 9, 1_000)), true);
+        let routes = routes(dht(&dead), &relay);
+        let invalid = (0..=u8::MAX)
+            .map(|b| [b; 32])
+            .find(|k| pkarr::PublicKey::try_from(k).is_err())
+            .expect("some [b; 32] is not a curve point");
+        assert_eq!(
+            within(routes.lookup(PeerId(invalid)))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthFailed
+        );
+        assert_eq!(relay.requests(), 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The record relay (first-publish spec 4.1 C) over HTTPS: `GET <base>/<z32>` and
-//! `PUT <base>/<z32>` with `SignedPacket::to_relay_payload()`, on the push proxy's pooled client.
-//! The relay is trusted no more than one DHT node: a packet it returns must be signed by the key
+//! `PUT <base>/<z32>` with `SignedPacket::to_relay_payload()`, on its own HTTPS client
+//! (`push::client::https_client`). The relay is trusted no more than one DHT node: a packet it returns must be signed by the key
 //! asked for.
 use std::{io::Write, time::Duration};
 
