@@ -48,15 +48,33 @@ fn healthy() -> mainline::Testnet {
     mainline::Testnet::builder(30).build().unwrap()
 }
 
-/// Counts the lookups the account makes.
+/// Counts the lookups the account makes and when each starts and ends; holds the next one while
+/// `hold` is armed.
 struct Counting {
     inner: RecordRoutes,
     lookups: AtomicUsize,
+    hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    entered: tokio::sync::Notify,
+    starts: Mutex<Vec<tokio::time::Instant>>,
+    ends: Mutex<Vec<tokio::time::Instant>>,
 }
 impl RecordBackend for Counting {
     fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        self.inner.lookup(peer)
+        Box::pin(async move {
+            self.starts
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            let hold = self.hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                self.entered.notify_one();
+                let _ = hold.await;
+            }
+            let lookup = self.inner.lookup(peer).await;
+            self.ends.lock().unwrap().push(tokio::time::Instant::now());
+            lookup
+        })
     }
     fn publish<'a>(&'a self, packet: &'a pkarr::SignedPacket) -> RecordFuture<'a, ()> {
         self.inner.publish(packet)
@@ -95,6 +113,10 @@ async fn created(bootstrap: Vec<String>, relay: Option<String>) -> Device {
         )
         .unwrap(),
         lookups: AtomicUsize::new(0),
+        hold: Mutex::new(None),
+        entered: tokio::sync::Notify::new(),
+        starts: Mutex::new(Vec::new()),
+        ends: Mutex::new(Vec::new()),
     });
     let account = slot
         .open_account_with_services(
@@ -241,6 +263,51 @@ async fn address_change_burst_runs_one_attempt() {
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(attempts(&d.account.snapshot().await.unwrap()), k + 1);
+}
+
+/// Spec 4.2 "시도 중에 온 신호": signals that arrive while an attempt runs start one more attempt
+/// as soon as it ends, not after the fast delay, and only one however many arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_during_an_attempt_runs_the_next_one_right_after_it_once() {
+    let (_socket, dead) = dead();
+    let d = created(dead, None).await;
+    within(20, &d.account, settled).await;
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *d.counting.hold.lock().unwrap() = Some(hold);
+    let network = d.slot.network().unwrap();
+    network.simulate_address_change();
+    tokio::time::timeout(Duration::from_secs(5), d.counting.entered.notified())
+        .await
+        .expect("the signal did not start an attempt");
+    let n = d.counting.starts.lock().unwrap().len();
+    for _ in 0..3 {
+        network.simulate_address_change();
+    }
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while d.counting.ends.lock().unwrap().len() < n + 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the attempt after the held one did not end");
+    let (held_end, next_start, next_end) = {
+        let starts = d.counting.starts.lock().unwrap();
+        let ends = d.counting.ends.lock().unwrap();
+        (ends[n - 1], starts[n], ends[n])
+    };
+    let gap = next_start - held_end;
+    assert!(
+        gap < Duration::from_secs(1),
+        "the next attempt waited {gap:?}; the fast delay alone is 3 s"
+    );
+    // The next fast delay is 3 s after `next_end`; anything before it is a second follow-up.
+    tokio::time::sleep_until(next_end + Duration::from_millis(1_500)).await;
+    assert_eq!(
+        d.counting.starts.lock().unwrap().len(),
+        n + 1,
+        "the signals during the held attempt made one follow-up"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
