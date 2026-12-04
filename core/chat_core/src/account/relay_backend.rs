@@ -2,12 +2,14 @@
 //! `PUT <base>/<z32>` with `SignedPacket::to_relay_payload()`, on its own HTTPS client
 //! (`push::client::https_client`). The relay is trusted no more than one DHT node: a packet it returns must be signed by the key
 //! asked for.
-use std::{io::Write, time::Duration};
+use std::time::Duration;
 
 use pkarr::{PublicKey, SignedPacket};
 use reqwest::{RequestBuilder, StatusCode, Url};
 
-use super::{Lookup, PeerId, RecordBackend, RecordFuture, record::check_packet_size};
+use super::{
+    Lookup, PeerId, RecordBackend, RecordFuture, diagnostics::emit, record::check_packet_size,
+};
 use crate::push::client::https_client;
 use crate::{CoreError, ErrorCode};
 
@@ -67,9 +69,9 @@ impl RecordBackend for RelayBackend {
                 Ok(Lookup::CompletedAbsent) => "absent",
                 Err(_) => "unavailable",
             };
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "account_relay lookup outcome={outcome}"
+            emit(
+                &mut std::io::stderr().lock(),
+                format_args!("account_relay lookup outcome={outcome}"),
             );
             result
         })
@@ -84,9 +86,9 @@ impl RecordBackend for RelayBackend {
                 .body(packet.to_relay_payload());
             let stored = matches!(exchange(request).await, Some((StatusCode::OK, _)));
             let outcome = if stored { "stored" } else { "unavailable" };
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "account_relay publish outcome={outcome}"
+            emit(
+                &mut std::io::stderr().lock(),
+                format_args!("account_relay publish outcome={outcome}"),
             );
             stored.then_some(()).ok_or_else(unavailable)
         })
@@ -186,6 +188,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_404_is_completed_absent_and_5xx_is_unavailable() {
+        crate::account::diagnostics::logged();
         let peer = owner(&packet(3));
         let absent = answering(StatusCode::NOT_FOUND, Vec::new()).await;
         assert!(matches!(
@@ -212,6 +215,16 @@ mod tests {
         }
         let stored = answering(StatusCode::OK, Vec::new()).await;
         stored.publish(&packet(3)).await.unwrap();
+        let logged = crate::account::diagnostics::logged();
+        for line in [
+            "account_relay lookup outcome=absent",
+            "account_relay lookup outcome=unavailable",
+        ] {
+            assert!(
+                logged.contains(&(log::Level::Info, "chat_account".to_owned(), line.to_owned())),
+                "{line} not in {logged:?}"
+            );
+        }
     }
 
     #[tokio::test]

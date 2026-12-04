@@ -4,6 +4,7 @@ mod certificate;
 pub mod clock;
 mod creation;
 mod devices;
+mod diagnostics;
 mod keys;
 mod pkarr_backend;
 mod publication;
