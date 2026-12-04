@@ -100,6 +100,7 @@ EPERM은 세 번에 몰렸다(20:48:41, 20:50:33, 20:54:51). 20:54:57부터는 i
 클라이언트의 production backend는 DHT와 릴레이를 묶는다(U2 결정).
 - 모든 조회와 게시는 DHT에 먼저 한다. 그 DHT 호출이 실패한 때만(조회 오류, 또는 약한 게시를 포함한 게시 오류) 같은 호출 안에서 그 뒤에 릴레이로 한 번 더 한다. 두 길을 동시에 쓰지 않는다. 프로세스 시작이나 A3의 "건강하지 않음"만으로는 릴레이에 보내지 않는다. 조회가 `CompletedAbsent`로 끝나면 실패가 아니므로 릴레이에 묻지 않는다(2026-12-03 사용자 결정, 8절 U2: VM이 보는 것을 최소로).
 - 릴레이에 물었으면 조회는 릴레이의 `Found`나 `CompletedAbsent`이고, 릴레이도 실패하면 DHT의 오류다. 게시는 DHT가 강하거나 릴레이가 `200`이면 성공이고, 릴레이가 `200`이면 A2의 약한 게시 기억에서 지운다.
+- **릴레이로 넘기는 실패(2026-12-04 설계자 판단).** 위의 "DHT 호출이 실패한 때"는 오류 코드가 `RecordUnavailable`인 때뿐이다. 게시 충돌(`NotMostRecent` → `RecordConflict`)은 이 기기나 DHT가 더 새 packet을 안다는 답이다. 릴레이에 보내지 않고 `RecordConflict`를 그대로 돌려준다. 그전에는 릴레이가 `200`이면 충돌한 게시도 성공으로 쳤다. 조회에도 같은 규칙을 쓴다. DHT 조회의 오류는 `RecordUnavailable`과 잘못된 키의 `AuthFailed`뿐이다. `AuthFailed`는 릴레이도 HTTP 요청 전에 거절하므로 실제 요청은 달라지지 않고, 규칙이 하나로 남는다(read-in-code: `pkarr_backend.rs` 180–181·244–262행, `relay_backend.rs` 54–55행).
 - 릴레이는 DHT 노드 하나보다 믿지 않는다. 서명은 코드가 다시 검사하고, 낮은 seq와 같은 seq 다른 값은 지금처럼 보류된다(`publication.rs`의 `hold`, `stale_lookup`). 릴레이가 숨기면 `CompletedAbsent`가 되고, M3 5.1 표가 이미 그 경우를 다룬다 (read-in-code).
 
 U2의 다른 안은 "내 레코드만 릴레이로"다. 그러면 VM이 남의 계정 키를 보지 않는다. 대신 소개가 기다리는 PC 레코드 조회(bb9f)도 같은 작은 표에서 네 번 실패했는데(measured-in-log), 그 조회는 고쳐지지 않는다.
@@ -110,7 +111,11 @@ U2의 다른 안은 "내 레코드만 릴레이로"다. 그러면 VM이 남의 �
 
 **바로 다시 시도하는 신호.** 셋 모두 n을 0으로 돌리고 마감을 지금으로 당긴다.
 1. 내 레코드의 `Refresh` 명령. 홈의 새 `지금 다시 시도`와 내 기기 화면의 `목록 다시 확인`이 이것을 부른다. 새 FFI는 없다.
-2. 전경 복귀. Dart `AccountRoutes.didChangeAppLifecycleState(resumed)`에서 계정이 `LocalReady`나 `PublishPending`이면 내 레코드 `Refresh`를 부른다. Android와 iOS 모두. iOS는 지금도 `cp_account_resume`이 `lifecycle` → `auto_refresh`를 부르고, 그 경로도 n을 0으로 돌린다.
+2. 전경 복귀. Dart `AccountRoutes.didChangeAppLifecycleState(resumed)`에서 계정이 `LocalReady`나 `PublishPending`이면 내 레코드를 깨운다(아래 2026-12-04 판단부터는 `Nudge` 명령, iOS 제외). iOS는 `cp_account_resume`이 `lifecycle` → 시도를 부르고, 그 경로도 n을 0으로 돌린다.
+
+**복귀는 플랫폼마다 한 길(2026-12-04 설계자 판단).** iOS는 native 복귀만 쓴다. Dart의 복귀 nudge는 iOS에서 부르지 않는다. 근거(read-in-code): `SceneDelegate.swift` 76–86행은 `sceneWillResignActive`마다 계정을 suspend하고 `sceneDidBecomeActive`마다 `cp_account_resume`을 부른다. 그래서 iOS의 모든 복귀는 lifecycle 요청이고, actor의 그 가지가 n을 0으로 돌리고 바로 시도한다(`manager.rs` 1313–1319행). 둘 다 돌면 두 이벤트의 순서에 따라 시도가 연달아 두 번이거나, Dart 명령이 복귀 전 ticket을 들고 와 `StorageLocked`로 버려진다(`manager.rs` 1330행). native 길을 남기는 이유는 계정을 다시 여는 그 호출이 iOS에서 어차피 돌고, 관측된 계정의 조회도 그 길이 하기 때문이다. Android와 데스크톱에는 native 복귀가 없으므로(3.2절) Dart nudge가 유일한 길이다.
+
+**복귀 nudge의 최소 간격(2026-12-04 설계자 판단).** Dart nudge는 `Refresh`가 아니라 새 명령 `Nudge`(내 레코드만)를 부른다. `Nudge`는 마지막 시도가 끝난 지 `NUDGE_MIN_GAP` = 3초(`FAST_DELAYS_S[0]`와 같음)가 지났으면 n을 0으로 돌리고 바로 시도한다. 그 안에 오면 시도하지 않는다. n을 0으로 돌리고, 마감을 "끝난 시각 + 3초"보다 늦지 않게 당기고, 바로 `Ok`로 답한다. 결과는 view의 `progress`가 보인다. 관측되었고 pending이 없는 계정에는 아무것도 하지 않는다(신호 3과 같은 조건). 이유: 데스크톱은 창 포커스마다 `resumed`가 와서 nudge가 연달아 온다. 3초는 시도가 끝난 뒤 자동 일정이 가장 빨리 다시 시도하는 시각과 같으므로 간격 안의 nudge가 잃는 것은 없다. `Refresh`(`지금 다시 시도`, `목록 다시 확인`)에는 간격을 걸지 않는다. 사람이 누르는 버튼은 `busy` 동안 꺼져 연달아 오지 않는다. 그리고 코어 시험과 E2E puppet이 `Refresh`를 "지금 게시하라"로 쓰므로(`core/chat_core/tests`의 `refresh_record` 호출 약 80곳), 걸면 그 호출들이 조용히 미뤄진다. 주소 변화(신호 3)에도 걸지 않는다. `Notify`가 이미 permit 하나로 묶는다.
 3. 네트워크 변화. 전송 manager가 iroh `Endpoint::watch_addr` 변화(`Note::OwnAddress`, `transport/manager.rs:950-958`)를 받을 때 `Gate`의 `tokio::sync::Notify`를 깨운다. 계정 actor가 그것을 기다리다 관측되지 않은 상태면 바로 시도한다. 플랫폼 코드가 필요 없다. Wi-Fi와 LTE를 오가면 직접 주소가 바뀌므로 신호가 온다 (inferred, 6절 기기 확인에서 본다).
 
 신호가 와도 A3의 30초 제한은 그대로다. 그래서 신호가 잦아도 클라이언트를 1분에 두 번보다 자주 만들지 않는다.
@@ -181,6 +186,8 @@ production backend의 builder가 공유 bootstrap 목록을 읽게 한다(test-h
 5. PC 초대를 스캔해 두고, Active 뒤 PC가 연락처를 추가할 때까지 시간을 잰다.
 6. EPERM이 다시 보이면 그때 `adb shell cmd netpolicy get restrict-background`와 `adb shell dumpsys deviceidle`을 기록한다(3.2절의 원인 확정).
 7. logcat에서 `account_dht publish outcome=`, `account_relay` 줄을 모은다.
+
+**진단 줄의 logcat(2026-12-04 설계자 판단).** 2026-12-03 기기 확인에서 이 줄들은 stderr라 logcat에 없었다. whitelist 진단 줄은 stderr에 그대로 쓰고, 같은 문자열을 `log` facade에도 `info`, `target: "chat_account"`로 보낸다. Android에서는 앱이 이미 켠 `android_logger`(flutter_rust_bridge 2.11.1 `setup_default_user_utils`, Trace)가 logcat으로 넘긴다. logcat tag는 호출한 모듈 경로 `chat_core::account::diagnostics`다(android_logger 0.15.1은 tag가 없으면 module path를 쓴다). tag에 `:`가 있어 logcat filterspec으로는 고르기 어려우므로 `adb logcat`에서 `account_dht`, `account_relay` 문자열로 모은다. Windows와 Linux에는 logger가 없어 stderr 출력이 바뀌지 않는다. iOS와 macOS에서는 oslog로도 간다. 문자열에 키, 주소, seq를 더하지 않는다. `log`는 이미 `Cargo.lock`에 있는 0.4.34이고, `chat_core`의 직접 의존으로 더할 뿐이다.
 
 ## 7. 바꾸지 않는 것
 
