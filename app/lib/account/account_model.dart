@@ -246,12 +246,12 @@ class AccountModel extends ChangeNotifier {
     null => false,
   };
 
-  /// The resume nudge: no busy, no error. The core reports its outcome in the progress view.
+  /// The resume nudge: no busy, no error. The core paces it and reports its outcome in the
+  /// progress view.
   Future<void> nudgeMyRecord() async {
-    final peer = snapshot?.publicPeerId;
-    if (_closed || peer == null) return;
+    if (_closed) return;
     try {
-      await client.refreshRecord(peer);
+      await client.nudgeMyRecord();
     } catch (_) {
       // Unanswered: the next view's progress shows it. Anything else surfaces on the next command.
     }

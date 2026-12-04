@@ -80,6 +80,10 @@ Future<void> connectAccount({required List<int> peer}) =>
 Future<void> refreshRecord({required List<int> peer}) =>
     RustLib.instance.api.crateApiAccountRefreshRecord(peer: peer);
 
+/// The app came back: tries my record unless an attempt ended less than 3 s ago (spec 4.2).
+Future<void> nudgeMyRecord() =>
+    RustLib.instance.api.crateApiAccountNudgeMyRecord();
+
 Future<void> revokeDevice({required List<int> target}) =>
     RustLib.instance.api.crateApiAccountRevokeDevice(target: target);
 

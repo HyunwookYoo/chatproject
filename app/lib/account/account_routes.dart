@@ -1,7 +1,8 @@
 import 'record_review.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, listEquals;
 import '../mailbox/first_link_screen.dart';
 import '../mailbox/mailbox_model.dart';
 import '../mailbox/mailbox_settings_screen.dart';
@@ -100,11 +101,12 @@ class _AccountRoutesState extends State<AccountRoutes>
     if (state != AppLifecycleState.resumed && _page == _Page.home && _working) {
       unawaited(_cancel());
     }
-    // A backgrounded phone may have missed the scheduled attempt; look again now.
+    // Android and desktop only: iOS resumes the account natively, and that resume already tries (spec 4.2).
     final phase = model.snapshot?.phase;
     if (state == AppLifecycleState.resumed &&
         (phase == a.AccountPhase.localReady ||
-            phase == a.AccountPhase.publishPending)) {
+            phase == a.AccountPhase.publishPending) &&
+        defaultTargetPlatform != TargetPlatform.iOS) {
       unawaited(model.nudgeMyRecord());
     }
   }

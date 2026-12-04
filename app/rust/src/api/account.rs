@@ -330,6 +330,10 @@ pub async fn refresh_record(peer: Vec<u8>) -> Result<(), CoreError> {
         .await
         .map_err(Into::into)
 }
+/// The app came back: tries my record unless an attempt ended less than 3 s ago (spec 4.2).
+pub async fn nudge_my_record() -> Result<(), CoreError> {
+    handle()?.nudge_record().await.map_err(Into::into)
+}
 pub async fn revoke_device(target: Vec<u8>) -> Result<(), CoreError> {
     handle()?
         .revoke_device(chat_core::account::InstallationId(id(target)?))
