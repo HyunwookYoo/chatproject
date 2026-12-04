@@ -166,6 +166,7 @@ enum Command {
     ),
     Snapshot(oneshot::Sender<Result<AccountView, CoreError>>),
     Refresh(PeerId, oneshot::Sender<Result<(), CoreError>>),
+    Nudge(oneshot::Sender<Result<(), CoreError>>),
     Revoke(InstallationId, oneshot::Sender<Result<(), CoreError>>),
     Resolve([u8; 32], oneshot::Sender<Result<(), CoreError>>),
     RepublishAccepted([u8; 32], oneshot::Sender<Result<(), CoreError>>),
@@ -250,6 +251,7 @@ impl Command {
             | Self::Recover(_, _, reply)
             | Self::Connect(_, reply)
             | Self::Refresh(_, reply)
+            | Self::Nudge(reply)
             | Self::Revoke(_, reply)
             | Self::ResolveRemote(_, _, reply)
             | Self::Resolve(_, reply)
@@ -528,6 +530,11 @@ impl AccountHandle {
     }
     pub async fn refresh_record(&self, peer: PeerId) -> Result<(), CoreError> {
         self.send(|reply| Command::Refresh(peer, reply)).await
+    }
+    /// The app came back: tries my record now unless an attempt ended less than
+    /// `NUDGE_MIN_GAP` ago, then no sooner than that. Does nothing once my record is observed.
+    pub async fn nudge_record(&self) -> Result<(), CoreError> {
+        self.send(Command::Nudge).await
     }
     pub async fn revoke_device(&self, target: InstallationId) -> Result<(), CoreError> {
         self.send(|reply| Command::Revoke(target, reply)).await
@@ -1405,6 +1412,7 @@ impl Manager {
                             } else { self.remote_record(peer).await.map(|_|()) };
                             let _ = reply.send(result);
                         }
+                        Command::Nudge(reply) => { let result = self.nudge().await; let _ = reply.send(result); }
                         Command::Revoke(target, reply) => { let result = self.publication(Action::Revoke(target)).await; let _ = reply.send(result); }
                         Command::ResolveRemote(peer, hash, reply) => { let result = self.confirm_remote(peer, hash).await; let _ = reply.send(result); }
                         Command::RepublishAccepted(hash, reply) => { let result = self.republish_accepted_record(hash).await; let _ = reply.send(result); }
@@ -1413,7 +1421,7 @@ impl Manager {
                 }
                 // Below commands, so a stream of address changes cannot starve them. A new address may reach the record network that the old one did not.
                 _ = network.address_changed() => {
-                    if !self.local().is_ok_and(|l| l.records.state == PublicationState::Observed && l.records.pending.is_empty()) {
+                    if !self.observed() {
                         self.publish_retry.reset();
                         self.schedule_publish(Duration::ZERO);
                     }
@@ -1672,11 +1680,36 @@ impl Manager {
             (l.records.state, l.records.pending.len())
         });
         let attempt = publish_retry::attempt_of(&result, state, pending);
-        let delay = self
-            .publish_retry
-            .finish(attempt, self.services.clock.unix_seconds());
+        let delay = self.publish_retry.finish(
+            attempt,
+            self.services.clock.unix_seconds(),
+            tokio::time::Instant::now(),
+        );
         self.schedule_publish(delay);
         result
+    }
+    fn observed(&self) -> bool {
+        self.local().is_ok_and(|l| {
+            l.records.state == PublicationState::Observed && l.records.pending.is_empty()
+        })
+    }
+    /// A resume: tries now, or once `NUDGE_MIN_GAP` after the last attempt ended, whichever is
+    /// later; nothing on an observed account. A desktop's focus churn adds no attempt.
+    async fn nudge(&mut self) -> Result<(), CoreError> {
+        if self.observed() {
+            return Ok(());
+        }
+        self.publish_retry.reset();
+        let now = tokio::time::Instant::now();
+        match self.publish_retry.nudge_not_before() {
+            Some(at) if at > now => {
+                if at < self.next_publish {
+                    self.schedule_publish(at - now);
+                }
+                Ok(())
+            }
+            _ => self.publish_attempt().await,
+        }
     }
     fn schedule_publish(&mut self, delay: Duration) {
         self.next_publish = tokio::time::Instant::now() + delay;

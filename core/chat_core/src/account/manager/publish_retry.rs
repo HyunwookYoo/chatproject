@@ -6,6 +6,9 @@ use std::time::Duration;
 
 pub(super) const FAST_DELAYS_S: [u64; 5] = [3, 5, 10, 20, 40];
 pub(super) const STEADY_DELAY_S: u64 = 60;
+/// A resume nudge waits this long after the last attempt ended: the soonest the schedule itself
+/// tries again.
+pub(super) const NUDGE_MIN_GAP: Duration = Duration::from_secs(FAST_DELAYS_S[0]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Attempt {
@@ -30,12 +33,20 @@ pub(super) struct PublishRetry {
     streak: Option<Streak>,
     /// Attempts since the streak opened or the last `reset`; picks the delay.
     done: u32,
+    /// When the last attempt ended.
+    ended: Option<tokio::time::Instant>,
 }
 impl PublishRetry {
     pub(super) fn start(&mut self, now: u64) {
         self.open(now);
     }
-    pub(super) fn finish(&mut self, attempt: Attempt, now: u64) -> Duration {
+    pub(super) fn finish(
+        &mut self,
+        attempt: Attempt,
+        now: u64,
+        ended: tokio::time::Instant,
+    ) -> Duration {
+        self.ended = Some(ended);
         let step = match attempt {
             Attempt::Observed | Attempt::Blocked => {
                 self.streak = None;
@@ -55,6 +66,10 @@ impl PublishRetry {
     /// The next delays start fast again; the streak keeps its start and count.
     pub(super) fn reset(&mut self) {
         self.done = 0;
+    }
+    /// The soonest a resume nudge may try; `None` before any attempt has ended.
+    pub(super) fn nudge_not_before(&self) -> Option<tokio::time::Instant> {
+        self.ended.map(|ended| ended + NUDGE_MIN_GAP)
     }
     pub(super) fn progress(&self, next_at: u64) -> Option<PublishProgress> {
         self.streak.map(|s| PublishProgress {
@@ -92,12 +107,13 @@ pub(super) fn attempt_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::Instant;
 
     #[test]
     fn fast_delays_then_steady() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        let got: Vec<u64> = (0..7).map(|_| r.finish(Attempt::Unanswered, 1000).as_secs()).collect();
+        let got: Vec<u64> = (0..7).map(|_| r.finish(Attempt::Unanswered, 1000, Instant::now()).as_secs()).collect();
         assert_eq!(got, [3, 5, 10, 20, 40, 60, 60]);
     }
 
@@ -105,12 +121,12 @@ mod tests {
     fn published_waits_three_seconds_then_observed_ends_the_streak() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        assert_eq!(r.finish(Attempt::Published, 1001).as_secs(), 3);
+        assert_eq!(r.finish(Attempt::Published, 1001, Instant::now()).as_secs(), 3);
         assert_eq!(
             r.progress(1004).unwrap(),
             PublishProgress { step: PublishStep::Checking, since: 1000, attempts: 1, next_at: 1004 }
         );
-        assert_eq!(r.finish(Attempt::Observed, 1004).as_secs(), 60);
+        assert_eq!(r.finish(Attempt::Observed, 1004, Instant::now()).as_secs(), 60);
         assert_eq!(r.progress(1064), None);
     }
 
@@ -119,10 +135,10 @@ mod tests {
         let mut r = PublishRetry::default();
         r.start(1000);
         for _ in 0..3 {
-            r.finish(Attempt::Unanswered, 1000);
+            r.finish(Attempt::Unanswered, 1000, Instant::now());
         }
         r.reset();
-        assert_eq!(r.finish(Attempt::Unanswered, 1020).as_secs(), 3);
+        assert_eq!(r.finish(Attempt::Unanswered, 1020, Instant::now()).as_secs(), 3);
         assert_eq!(
             r.progress(1023),
             Some(PublishProgress { step: PublishStep::NoAnswer, since: 1000, attempts: 4, next_at: 1023 })
@@ -133,21 +149,21 @@ mod tests {
     fn a_new_streak_after_observed_starts_at_trying() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        r.finish(Attempt::Unanswered, 1000);
-        r.finish(Attempt::Observed, 1003);
+        r.finish(Attempt::Unanswered, 1000, Instant::now());
+        r.finish(Attempt::Observed, 1003, Instant::now());
         r.start(2000);
         assert_eq!(
             r.progress(2000),
             Some(PublishProgress { step: PublishStep::Trying, since: 2000, attempts: 0, next_at: 2000 })
         );
-        assert_eq!(r.finish(Attempt::Unanswered, 2000).as_secs(), 3);
+        assert_eq!(r.finish(Attempt::Unanswered, 2000, Instant::now()).as_secs(), 3);
     }
 
     #[test]
     fn start_during_a_streak_keeps_it() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        r.finish(Attempt::Unanswered, 1000);
+        r.finish(Attempt::Unanswered, 1000, Instant::now());
         r.start(1003);
         assert_eq!(
             r.progress(1008),
@@ -176,10 +192,23 @@ mod tests {
     fn blocked_ends_the_streak_until_the_next_start() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        r.finish(Attempt::Unanswered, 1000);
-        assert_eq!(r.finish(Attempt::Blocked, 1003).as_secs(), 60);
+        r.finish(Attempt::Unanswered, 1000, Instant::now());
+        assert_eq!(r.finish(Attempt::Blocked, 1003, Instant::now()).as_secs(), 60);
         assert_eq!(r.progress(1063), None);
         r.start(1063);
-        assert_eq!(r.finish(Attempt::Unanswered, 1063).as_secs(), 3);
+        assert_eq!(r.finish(Attempt::Unanswered, 1063, Instant::now()).as_secs(), 3);
+    }
+
+    #[test]
+    fn nudge_waits_out_the_gap_after_an_attempt_ends() {
+        let mut r = PublishRetry::default();
+        assert_eq!(r.nudge_not_before(), None);
+        let t0 = Instant::now();
+        r.start(1000);
+        r.finish(Attempt::Unanswered, 1000, t0);
+        assert_eq!(r.nudge_not_before(), Some(t0 + Duration::from_secs(3)));
+        r.finish(Attempt::Observed, 1003, t0 + Duration::from_secs(3));
+        assert_eq!(r.nudge_not_before(), Some(t0 + Duration::from_secs(6)));
+        assert_eq!(NUDGE_MIN_GAP, Duration::from_secs(FAST_DELAYS_S[0]));
     }
 }

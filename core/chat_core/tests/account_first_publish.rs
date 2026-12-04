@@ -282,3 +282,57 @@ async fn relay_sees_nothing_while_the_dht_answers() {
     }
     assert_eq!(requests.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nudge_burst_inside_the_gap_adds_no_attempt() {
+    let (_socket, dead) = dead();
+    let d = created(dead, None).await;
+    within(20, &d.account, settled).await; // next automatic attempt is >= 5 s away
+    tokio::time::sleep(Duration::from_millis(3_200)).await;
+    // Past the gap: the nudge tries now (dead DHT -> RecordUnavailable).
+    let first = tokio::time::timeout(Duration::from_secs(5), d.account.nudge_record())
+        .await
+        .expect("a nudge after the gap tries now");
+    assert_eq!(first.unwrap_err().code, ErrorCode::RecordUnavailable);
+    let k = attempts(&d.account.snapshot().await.unwrap());
+    let ended = tokio::time::Instant::now();
+    for _ in 0..5 {
+        let r = tokio::time::timeout(Duration::from_secs(1), d.account.nudge_record())
+            .await
+            .expect("a nudge inside the gap answers at once");
+        assert!(r.is_ok());
+    }
+    assert_eq!(attempts(&d.account.snapshot().await.unwrap()), k);
+    // The one attempt 3 s after `first` ended (about 2.2 s on a dead DHT), and no other before the next fast delay.
+    tokio::time::sleep_until(ended + Duration::from_millis(6_500)).await;
+    assert_eq!(attempts(&d.account.snapshot().await.unwrap()), k + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_refresh_is_never_paced() {
+    let (_socket, dead) = dead();
+    let d = created(dead, None).await;
+    let k = attempts(&within(20, &d.account, settled).await);
+    let peer = d.account.snapshot().await.unwrap().public_peer_id.unwrap();
+    for _ in 0..2 {
+        let refreshed = tokio::time::timeout(Duration::from_secs(5), d.account.refresh_record(peer))
+            .await
+            .expect("own refresh did not try now");
+        assert_eq!(refreshed.unwrap_err().code, ErrorCode::RecordUnavailable);
+    }
+    assert_eq!(attempts(&d.account.snapshot().await.unwrap()), k + 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nudge_on_an_observed_account_looks_nothing_up() {
+    let net = healthy();
+    let d = created(net.bootstrap.clone(), None).await;
+    within(15, &d.account, |v| v.phase == AccountPhase::Active).await;
+    let before = d.counting.lookups.load(Ordering::SeqCst);
+    let nudged = tokio::time::timeout(Duration::from_secs(1), d.account.nudge_record())
+        .await
+        .expect("a nudge on an observed account answers at once");
+    assert!(nudged.is_ok());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(d.counting.lookups.load(Ordering::SeqCst), before);
+}
