@@ -229,6 +229,7 @@ Task 3 보고서는 "새 endpoint의 bind가 처음 `Note::OwnAddress`를 내므
 
 - `message_service` `reply_sent_before_storage_failure_cannot_restore_locked_body`: CI 46269753560(`eb282e3`) 첫 시도에서 `message_service.rs:593` `poll!(&mut query).is_pending()` 실패. 시험은 자기 메모리 backend를 쓰고 `PkarrBackend`를 만들지 않는다. `03b1ac1`에서 통과했고 시도 2에서 통과했다(측정). actor가 첫 poll 안에 답하면 깨지는 시험 쪽 경합으로 본다(추론).
 - `mls_messages` `revoked_or_foreign_leaf_via_mailbox_is_rejected`: CI 46644070959(`5a7de92`)에서 `:864` left `PeerNotConnected`, right `InvalidMessage`(A1–B1 세션이 hand-over 전에 사라짐). `4f7b9e9`(46430978766)와 Task 4를 포함한 `11983d6`(46648961396)에서 통과했다(측정). 회귀가 아니라 flake 후보로 본다(추론). 의심은 `f017764`의 주소 신호 변경이나 타이밍이다.
+- `relay_backend` `the_real_relay_stores_and_finds_a_packet`(Windows): CI 47332907051(`2669c19`, 문서만 바뀐 커밋)의 `windows` 작업에서 `relay_backend.rs:274`, 릴레이 `GET`이 세 번 모두 502(각 약 2.18 s)로 실패했다. 첫 게시 `2d0bd89`의 46889763880 `windows`에서도 같은 시험이 실패한 적이 있다(측정). 후속 브랜치는 이 시험 본문을 바꾸지 않았고 같은 제품 코드의 `71c3c86`·`839cd66`에서 `windows`가 GREEN이었다(측정). runner가 loopback DHT 답을 늦게 주는 경우의 flake로 본다(추론). 후속: `account_first_publish.rs`의 `nudge_burst_inside_the_gap_adds_no_attempt`도 고정 sleep(3.2 s)과 `ended + 6.5 s` 경계에 기대므로 같은 runner 지연에 깨질 수 있다. 관측 시각으로 판정하게 고친다.
 - 같은 무렵 `message_service` `read_transaction_rollback_and_uncertain_commit_recover_from_db`도 CI 46427868392(`5990924`)에서 한 번 실패했다(`message_service.rs:515`). 로컬 5번과 다음 CI에서 통과했다(측정, `task-3-report.md`).
 
 ## 후속 작업
