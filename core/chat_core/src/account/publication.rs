@@ -11,9 +11,9 @@ use super::{
 use crate::{CoreError, ErrorCode};
 use minicbor::{Decoder, Encoder, data::Type};
 use pkarr::SignedPacket;
-use std::sync::Arc;
 #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
 use std::cmp::Ordering;
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub struct AccountServices {
     pub(crate) backend: Option<Arc<dyn RecordBackend>>,
@@ -23,6 +23,9 @@ pub struct AccountServices {
     pub(crate) push: Option<Arc<dyn crate::push::PushProxy>>,
     /// The queue server used for any configured address instead of `HttpQueueServer` (tests).
     pub(crate) queue: Option<Arc<dyn crate::queue::QueueServer>>,
+    /// The account's queue mode is "never" (M8 spec 5.3), kept by the account actor: the
+    /// production record backend then leaves the record relay alone.
+    pub(crate) queue_never: Arc<AtomicBool>,
 }
 impl AccountServices {
     /// Local bridge/storage fixture only. It never constructs a production backend.
@@ -48,6 +51,7 @@ impl AccountServices {
             notifier: None,
             push: None,
             queue: None,
+            queue_never: Arc::default(),
         }
     }
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -74,11 +78,21 @@ impl AccountServices {
             notifier: None,
             push: None,
             queue: None,
+            queue_never: Arc::default(),
         }
+    }
+    /// The queue mode flag a test's own `RecordRoutes` shares with the account.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub fn with_queue_never(mut self, queue_never: Arc<AtomicBool>) -> Self {
+        self.queue_never = queue_never;
+        self
     }
     pub(crate) fn backend(&mut self) -> Result<Arc<dyn RecordBackend>, CoreError> {
         if self.backend.is_none() {
-            self.backend = Some(Arc::new(RecordRoutes::new(self.clock.clone())?));
+            self.backend = Some(Arc::new(RecordRoutes::new(
+                self.clock.clone(),
+                self.queue_never.clone(),
+            )?));
         }
         Ok(self.backend.as_ref().unwrap().clone())
     }

@@ -4,15 +4,15 @@
 //! network changes. Once observed it looks its record up once a minute, as before.
 use chat_core::account::{
     AccountHandle, AccountPhase, AccountServices, AccountView, Lookup, PeerId, PkarrBackend,
-    PublishStep, RecordBackend, RecordFuture, RecordRoutes, Secret32, StoreId, clock::FakeClock,
-    storage::KeyProtector,
+    PublishStep, QueueMode, RecordBackend, RecordFuture, RecordRoutes, Secret32, StoreId,
+    clock::FakeClock, storage::KeyProtector,
 };
 use chat_core::{CoreConfig, CoreError, CoreSlot, ErrorCode, EventBus};
 use std::{
     net::UdpSocket,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -94,7 +94,18 @@ struct Device {
 /// A device that has just created an account on the DHT `bootstrap` names, with the record relay at
 /// `relay` (an `http://` base) or none.
 async fn created(bootstrap: Vec<String>, relay: Option<String>) -> Device {
-    let dir = tempfile::tempdir().unwrap();
+    let d = opened(tempfile::tempdir().unwrap(), bootstrap, relay).await;
+    let flow = d.account.begin_create().await.unwrap();
+    let answers = flow
+        .positions
+        .map(|p| flow.words[usize::from(p - 1)].clone());
+    d.account.confirm_create(flow.flow, answers).await.unwrap();
+    d
+}
+
+/// The device whose storage is `dir`, launched on the DHT `bootstrap` names with the record relay
+/// at `relay` or none, once its account has loaded.
+async fn opened(dir: tempfile::TempDir, bootstrap: Vec<String>, relay: Option<String>) -> Device {
     let slot = CoreSlot::new();
     slot.start(
         CoreConfig {
@@ -106,10 +117,12 @@ async fn created(bootstrap: Vec<String>, relay: Option<String>) -> Device {
     slot.network().unwrap().configure_local(None).await.unwrap();
     let clock = Arc::new(FakeClock::new(NOW, 0));
     let bootstrap = Arc::new(Mutex::new(bootstrap));
+    let queue_never = Arc::new(AtomicBool::new(false));
     let counting = Arc::new(Counting {
         inner: RecordRoutes::for_test(
             PkarrBackend::with_bootstrap(bootstrap.clone(), clock.clone()).unwrap(),
             relay,
+            queue_never.clone(),
         )
         .unwrap(),
         lookups: AtomicUsize::new(0),
@@ -121,7 +134,7 @@ async fn created(bootstrap: Vec<String>, relay: Option<String>) -> Device {
     let account = slot
         .open_account_with_services(
             Arc::new(Protector),
-            AccountServices::new(counting.clone(), clock.clone()),
+            AccountServices::new(counting.clone(), clock.clone()).with_queue_never(queue_never),
         )
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -131,9 +144,6 @@ async fn created(bootstrap: Vec<String>, relay: Option<String>) -> Device {
     })
     .await
     .unwrap();
-    let d = account.begin_create().await.unwrap();
-    let answers = d.positions.map(|p| d.words[usize::from(p - 1)].clone());
-    account.confirm_create(d.flow, answers).await.unwrap();
     Device {
         _dir: dir,
         slot,
@@ -334,6 +344,39 @@ async fn fresh_account_on_a_dead_dht_becomes_active_through_the_relay() {
         requests.load(Ordering::SeqCst) >= 2,
         "a publish and a lookup"
     );
+}
+
+/// M8 spec 5.3: a device set to "never" sends the queue server nothing, and the record relay is
+/// that server. Stored before a launch, the mode holds from its first record call on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mode_never_keeps_the_relay_out_after_a_restart_until_it_changes() {
+    let net = healthy();
+    let (relay, requests) = relay_on(&net).await;
+    let (_socket, dead) = dead();
+    let d = created(dead.clone(), None).await;
+    d.account.set_queue_mode(QueueMode::Never).await.unwrap();
+    let Device {
+        _dir, slot, account, ..
+    } = d;
+    drop(account);
+    drop(slot);
+
+    let d = opened(_dir, dead, Some(relay)).await;
+    let view = within(20, &d.account, |v| {
+        settled(v) || v.phase == AccountPhase::Active
+    })
+    .await;
+    assert_eq!(requests.load(Ordering::SeqCst), 0, "the relay saw a call");
+    let peer = view.public_peer_id.unwrap();
+    let refreshed = d.account.refresh_record(peer).await;
+    assert_eq!(refreshed.unwrap_err().code, ErrorCode::RecordUnavailable);
+    assert_eq!(requests.load(Ordering::SeqCst), 0, "the relay saw a call");
+
+    d.account.set_queue_mode(QueueMode::Auto).await.unwrap();
+    let _ = d.account.refresh_record(peer).await;
+    let view = within(10, &d.account, |v| v.phase == AccountPhase::Active).await;
+    assert_eq!(view.publication.progress, None);
+    assert!(requests.load(Ordering::SeqCst) >= 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

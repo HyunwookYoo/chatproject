@@ -690,7 +690,7 @@ impl Manager {
             _ => unreachable!(),
         })
     }
-    fn message_repo(&self) -> Result<MessageRepo, CoreError> {
+    pub(super) fn message_repo(&self) -> Result<MessageRepo, CoreError> {
         Ok(MessageRepo::new(self.store.clone(), self.local()?))
     }
     /// The scheduler's clock (wall time at start plus monotonic progress), for retry times.

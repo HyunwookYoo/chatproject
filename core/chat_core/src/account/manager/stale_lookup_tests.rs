@@ -235,6 +235,7 @@ impl Harness {
                 notifier: Some(backend.clone()),
                 push: None,
                 queue: None,
+                queue_never: Default::default(),
             },
             publish_retry: Default::default(),
             next_publish: tokio::time::Instant::now(),

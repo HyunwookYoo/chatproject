@@ -102,6 +102,7 @@ EPERM은 세 번에 몰렸다(20:48:41, 20:50:33, 20:54:51). 20:54:57부터는 i
 - 릴레이에 물었으면 조회는 릴레이의 `Found`나 `CompletedAbsent`이고, 릴레이도 실패하면 DHT의 오류다. 게시는 DHT가 강하거나 릴레이가 `200`이면 성공이고, 릴레이가 `200`이면 A2의 약한 게시 기억에서 지운다.
 - **릴레이로 넘기는 실패(2026-12-04 설계자 판단).** 위의 "DHT 호출이 실패한 때"는 오류 코드가 `RecordUnavailable`인 때뿐이다. 게시 충돌(`NotMostRecent` → `RecordConflict`)은 이 기기나 DHT가 더 새 packet을 안다는 답이다. 릴레이에 보내지 않고 `RecordConflict`를 그대로 돌려준다. 그전에는 릴레이가 `200`이면 충돌한 게시도 성공으로 쳤다. 조회에도 같은 규칙을 쓴다. DHT 조회의 오류는 `RecordUnavailable`과 잘못된 키의 `AuthFailed`뿐이다. `AuthFailed`는 릴레이도 HTTP 요청 전에 거절하므로 실제 요청은 달라지지 않고, 규칙이 하나로 남는다(read-in-code: `pkarr_backend.rs` 180–181·244–262행, `relay_backend.rs` 54–55행).
 - 릴레이는 DHT 노드 하나보다 믿지 않는다. 서명은 코드가 다시 검사하고, 낮은 seq와 같은 seq 다른 값은 지금처럼 보류된다(`publication.rs`의 `hold`, `stale_lookup`). 릴레이가 숨기면 `CompletedAbsent`가 되고, M3 5.1 표가 이미 그 경우를 다룬다 (read-in-code).
+- 큐 설정이 "서버 사용 안 함"(`QueueMode::Never`)인 기기는 DHT 호출이 실패해도 릴레이에 보내지 않고 DHT의 오류를 돌려준다(릴레이도 큐 서버의 것이므로 M8 설계의 "큐 서버 요청 0"을 따른다, 2026-12-05 설계자 판단).
 
 U2의 다른 안은 "내 레코드만 릴레이로"다. 그러면 VM이 남의 계정 키를 보지 않는다. 대신 소개가 기다리는 PC 레코드 조회(bb9f)도 같은 작은 표에서 네 번 실패했는데(measured-in-log), 그 조회는 고쳐지지 않는다.
 
