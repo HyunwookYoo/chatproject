@@ -1511,6 +1511,7 @@ impl Manager {
         }
         self.reset_unlaunched(request).await?;
         self.restore_message_scheduler(request).await?;
+        self.queue_mode_load(request).await?;
         let result = self.restore(request).await;
         if result.is_err() && self.current(request) {
             self.store.suspend().await?;

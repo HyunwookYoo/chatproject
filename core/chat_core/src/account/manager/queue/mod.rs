@@ -364,6 +364,27 @@ impl Manager {
         self.messages.queue.due = true;
     }
 
+    /// Reads the mode into `services.queue_never` as the account loads, before its first record
+    /// call. No account: the default, "auto".
+    pub(super) async fn queue_mode_load(&mut self, request: Request) -> Result<(), CoreError> {
+        let never = match self.local() {
+            Err(_) => false,
+            Ok(_) => match self
+                .message_repo()?
+                .operation(MessageDbOp::Queue(QueueDbOp::Load))
+                .await?
+            {
+                MessageDbReply::Queue(QueueDbReply::Loaded(view)) => view.mode == QueueMode::Never,
+                _ => return Err(unavailable(ErrorCode::InvalidMessage)),
+            },
+        };
+        if !self.current(request) {
+            return Err(unavailable(ErrorCode::StorageLocked));
+        }
+        self.services.queue_never.store(never, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The server at `url` refused a request: if it is still the configured one, no request of
     /// any job goes to it until the hourly check.
     fn queue_refused(&mut self, url: &str) {

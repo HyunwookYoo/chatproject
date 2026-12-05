@@ -963,6 +963,9 @@ impl Manager {
         let request = self.ready()?;
         self.mailbox_db(MailboxDbOp::SetQueueMode(mode), request)
             .await?;
+        self.services
+            .queue_never
+            .store(mode == QueueMode::Never, Ordering::Relaxed);
         self.queue_changed();
         Ok(())
     }

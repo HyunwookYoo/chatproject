@@ -1,6 +1,10 @@
 //! The production record backend (first-publish spec 4.1 C, U2): the DHT, and the record relay
-//! only after a DHT call failed with `RecordUnavailable`, in that same call.
-use std::sync::Arc;
+//! only after a DHT call failed with `RecordUnavailable`, in that same call, and never in the queue
+//! mode "never" (M8 spec 5.3): the relay is the queue server's.
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use pkarr::SignedPacket;
 
@@ -13,11 +17,16 @@ pub struct RecordRoutes {
     dht: PkarrBackend,
     /// `None`: a build without a queue address or without `push-http` (`chat_nse`).
     relay: Option<Arc<dyn RecordBackend>>,
+    /// The account's queue mode is "never", read at each fallback: it changes at runtime.
+    queue_never: Arc<AtomicBool>,
 }
 
 impl RecordRoutes {
     /// The DHT, and this build's relay if it has one.
-    pub(crate) fn new(clock: Arc<dyn Clock>) -> Result<Self, CoreError> {
+    pub(crate) fn new(
+        clock: Arc<dyn Clock>,
+        queue_never: Arc<AtomicBool>,
+    ) -> Result<Self, CoreError> {
         #[cfg(feature = "push-http")]
         let relay = relay_url()
             .and_then(|url| RelayBackend::new(&url).ok())
@@ -27,24 +36,39 @@ impl RecordRoutes {
         Ok(Self {
             dht: PkarrBackend::new(clock)?,
             relay,
+            queue_never,
         })
     }
 
     /// `dht` and the relay at `relay_base` (an `http://` base in tests), or none.
     #[cfg(all(feature = "test-hooks", debug_assertions, feature = "push-http"))]
-    pub fn for_test(dht: PkarrBackend, relay_base: Option<String>) -> Result<Self, CoreError> {
+    pub fn for_test(
+        dht: PkarrBackend,
+        relay_base: Option<String>,
+        queue_never: Arc<AtomicBool>,
+    ) -> Result<Self, CoreError> {
         let relay = match relay_base {
             Some(base) => Some(Arc::new(RelayBackend::new(&base)?) as Arc<dyn RecordBackend>),
             None => None,
         };
-        Ok(Self { dht, relay })
+        Ok(Self {
+            dht,
+            relay,
+            queue_never,
+        })
+    }
+
+    fn relay(&self) -> Option<&dyn RecordBackend> {
+        self.relay
+            .as_deref()
+            .filter(|_| !self.queue_never.load(Ordering::Relaxed))
     }
 }
 
 impl RecordBackend for RecordRoutes {
     fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
         Box::pin(async move {
-            match (self.dht.lookup(peer).await, self.relay.as_deref()) {
+            match (self.dht.lookup(peer).await, self.relay()) {
                 (Err(error), Some(relay)) if falls_back(&error) => {
                     relay.lookup(peer).await.or(Err(error))
                 }
@@ -55,7 +79,7 @@ impl RecordBackend for RecordRoutes {
 
     fn publish<'a>(&'a self, packet: &'a SignedPacket) -> RecordFuture<'a, ()> {
         Box::pin(async move {
-            match (self.dht.publish(packet).await, self.relay.as_deref()) {
+            match (self.dht.publish(packet).await, self.relay()) {
                 (Err(error), Some(relay)) if falls_back(&error) => {
                     relay.publish(packet).await.map_err(|_| error)?;
                     // Stored strongly elsewhere: the DHT finding it again is an observation (A2).
@@ -174,6 +198,7 @@ mod tests {
         RecordRoutes {
             dht,
             relay: Some(relay.clone()),
+            queue_never: Arc::default(),
         }
     }
 
@@ -257,6 +282,7 @@ mod tests {
         let no_relay = RecordRoutes {
             dht: dht(&dead),
             relay: None,
+            queue_never: Arc::default(),
         };
         assert_eq!(
             within(no_relay.lookup(peer)).await.unwrap_err().code,
@@ -336,6 +362,38 @@ mod tests {
             ErrorCode::AuthFailed
         );
         assert_eq!(relay.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_mode_never_keeps_failed_dht_calls_off_the_relay_until_it_changes() {
+        let (_socket, dead) = dead();
+        let held = packet_at(SEED + 10, 1_000);
+        let relay = FakeRelay::new(Some(held.clone()), true);
+        let never = Arc::new(AtomicBool::new(true));
+        let routes = RecordRoutes {
+            dht: dht(&dead),
+            relay: Some(relay.clone()),
+            queue_never: never.clone(),
+        };
+        assert_eq!(
+            within(routes.lookup(owner(&held))).await.unwrap_err().code,
+            ErrorCode::RecordUnavailable
+        );
+        assert_eq!(
+            within(routes.publish(&held)).await.unwrap_err().code,
+            ErrorCode::RecordUnavailable
+        );
+        assert_eq!(
+            relay.requests(),
+            0,
+            "the relay saw a call in the mode never"
+        );
+        never.store(false, Ordering::Relaxed);
+        assert_eq!(
+            found(within(routes.lookup(owner(&held))).await).as_bytes(),
+            held.as_bytes()
+        );
+        assert_eq!(relay.requests(), 1);
     }
 
     #[test]
