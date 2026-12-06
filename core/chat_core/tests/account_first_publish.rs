@@ -159,6 +159,9 @@ async fn opened(dir: tempfile::TempDir, bootstrap: Vec<String>, relay: Option<St
 async fn relay_on(net: &mainline::Testnet) -> (String, Arc<AtomicUsize>) {
     let mut config = pkarr::dht::DhtConfig::default();
     config.bootstrap = Some(net.bootstrap.iter().map(|a| a.parse().unwrap()).collect());
+    // Not the default 0.0.0.0:6881: on Windows a testnet node on 127.0.0.1:6881 takes its replies.
+    config.bind_address = Some(std::net::Ipv4Addr::LOCALHOST);
+    config.port = Some(0);
     let mut relay = record_relay::Relay::new(pkarr::dht::DhtClient::build(config).unwrap());
     // Every test client is 127.0.0.1: one bucket, so no request limit here.
     relay.limits = record_relay::Limits {

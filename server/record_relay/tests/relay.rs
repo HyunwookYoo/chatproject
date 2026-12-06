@@ -19,6 +19,9 @@ const PEER: [u8; 4] = [192, 0, 2, 10];
 fn dht_on(bootstrap: &[String]) -> DhtClient {
     let mut config = DhtConfig::default();
     config.bootstrap = Some(bootstrap.iter().map(|a| a.parse().unwrap()).collect());
+    // Not the default 0.0.0.0:6881: on Windows a testnet node on 127.0.0.1:6881 takes its replies.
+    config.bind_address = Some(std::net::Ipv4Addr::LOCALHOST);
+    config.port = Some(0);
     DhtClient::build(config).unwrap()
 }
 
