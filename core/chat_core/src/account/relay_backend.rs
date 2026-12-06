@@ -260,29 +260,19 @@ mod tests {
         let net = mainline::Testnet::builder(30).build().unwrap();
         let mut config = pkarr::dht::DhtConfig::default();
         config.bootstrap = Some(net.bootstrap.iter().map(|a| a.parse().unwrap()).collect());
+        // Not the default 0.0.0.0:6881: on Windows that bind succeeds beside a testnet node on
+        // 127.0.0.1:6881, which then takes every loopback reply meant for the relay.
+        config.bind_address = Some(std::net::Ipv4Addr::LOCALHOST);
+        config.port = Some(0);
         let app = record_relay::router(pkarr::dht::DhtClient::build(config).unwrap());
         let relay = RelayBackend::new(&serve(app).await).unwrap();
         let signed = packet(6);
-        // A loaded runner can miss a local node's reply within its 2 s, and the relay then
-        // answers 502: each step gets a few tries. What is tested is the answer once it comes.
-        let lookup = async || {
-            for _ in 0..2 {
-                if let Ok(answer) = relay.lookup(owner(&signed)).await {
-                    return answer;
-                }
-            }
-            relay.lookup(owner(&signed)).await.unwrap()
-        };
-        assert!(matches!(lookup().await, Lookup::CompletedAbsent));
-        let mut published = relay.publish(&signed).await;
-        for _ in 0..2 {
-            if published.is_ok() {
-                break;
-            }
-            published = relay.publish(&signed).await;
-        }
-        published.unwrap();
-        let Lookup::Found(found) = lookup().await else {
+        assert!(matches!(
+            relay.lookup(owner(&signed)).await,
+            Ok(Lookup::CompletedAbsent)
+        ));
+        relay.publish(&signed).await.unwrap();
+        let Lookup::Found(found) = relay.lookup(owner(&signed)).await.unwrap() else {
             panic!("the relay did not find what it stored");
         };
         assert_eq!(found.as_bytes(), signed.as_bytes());
