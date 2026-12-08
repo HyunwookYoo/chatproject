@@ -240,7 +240,16 @@ void main() {
         'pulls_stopped': 1,
         'pull_failure': 'session_gone',
         'own_closes': 3,
-        'own_close': 'peer_simultaneous_dial',
+        'own_close': 'restricted',
+        'pull_error': 'PeerNotConnected',
+        'own_dials_failed': 2,
+        'own_dial_error': 'PRIVATE_TOKEN',
+        'own_accepts_failed': 1,
+        'own_accept_error': 'AuthFailed',
+        'own_reader_ends': 2,
+        'own_reader_end': 'queue_full',
+        'own_closed_lost': 1,
+        'own_simultaneous': 1,
         'PRIVATE': 'PRIVATE_TOKEN',
       },
     );
@@ -253,7 +262,18 @@ void main() {
       'm6_pulls_stopped_mailbox': 'ps1plus',
       'm6_pull_failure_mailbox': 'session_gone',
       'm6_own_closes_mailbox': 'c2plus',
-      'm6_own_close_mailbox': 'peer_simultaneous_dial',
+      'm6_own_close_mailbox': 'restricted',
+      'm6_pull_error_mailbox': 'PeerNotConnected',
+      'm6_own_dials_ok_mailbox': 'k1',
+      'm6_own_dials_failed_mailbox': 'x2plus',
+      'm6_own_dial_error_mailbox': 'unknown',
+      'm6_own_accepts_ok_mailbox': 'a0',
+      'm6_own_accepts_failed_mailbox': 'r1',
+      'm6_own_accept_error_mailbox': 'AuthFailed',
+      'm6_own_reader_ends_mailbox': 'n2',
+      'm6_own_reader_end_mailbox': 'queue_full',
+      'm6_own_closed_lost_mailbox': 'l1plus',
+      'm6_own_simultaneous_mailbox': 'y1',
       'm6_own_sessions_phone': 'unknown',
       'm6_pulls_phone': 'unknown',
       'm6_pulls_done_phone': 'unknown',
@@ -262,8 +282,105 @@ void main() {
       'm6_pull_failure_phone': 'unknown',
       'm6_own_closes_phone': 'unknown',
       'm6_own_close_phone': 'unknown',
+      'm6_pull_error_phone': 'unknown',
+      'm6_own_dials_ok_phone': 'unknown',
+      'm6_own_dials_failed_phone': 'unknown',
+      'm6_own_dial_error_phone': 'unknown',
+      'm6_own_accepts_ok_phone': 'unknown',
+      'm6_own_accepts_failed_phone': 'unknown',
+      'm6_own_accept_error_phone': 'unknown',
+      'm6_own_reader_ends_phone': 'unknown',
+      'm6_own_reader_end_phone': 'unknown',
+      'm6_own_closed_lost_phone': 'unknown',
+      'm6_own_simultaneous_phone': 'unknown',
     });
     expect(safeFacts(failureFacts, loadSafeFacts()), failureFacts);
+    failureFacts.clear();
+  });
+
+  test('every own-sync key of each m6, m7 and m8 side is listed', () async {
+    failureFacts.clear();
+    for (final (scenario, sides) in [
+      ('m6', ['phone', 'mailbox']),
+      ('m7', ['phone', 'mailbox', 'node']),
+      ('m8', ['phone', 'other']),
+    ]) {
+      for (final side in sides) {
+        await noteOwnSync(side, () async => const {}, scenario: scenario);
+      }
+    }
+    expect(failureFacts, hasLength(19 * 7));
+    expect(safeFacts(failureFacts, loadSafeFacts()), failureFacts);
+    failureFacts.clear();
+  });
+
+  test('an m4 deadline notes the outbox and sessions as fixed facts', () async {
+    failureFacts.clear();
+    await noteOutbox(
+      'sender',
+      () async => {
+        'dispatch_state': 0,
+        'attempts': 4,
+        'due': 'le300s',
+        'attempt': 'transient_peer_not_connected',
+        'reader_ends': 1,
+        'reader_end': 'timeout',
+        'closed_lost': 0,
+        'closes': 2,
+        'close': 'replaced',
+        'simultaneous': 0,
+        'PRIVATE': 'PRIVATE_TOKEN',
+      },
+    );
+    await noteOutbox(
+      'receiver',
+      () async => {
+        'dispatch_state': null,
+        'attempts': null,
+        'due': 'none',
+        'attempt': 'PRIVATE_TOKEN',
+        'reader_ends': 0,
+        'reader_end': 'none',
+        'closed_lost': 0,
+        'closes': 0,
+        'close': 'none',
+        'simultaneous': 3,
+      },
+    );
+    expect(failureFacts, {
+      'm4_outbox_state_sender': 'ready',
+      'm4_outbox_attempts_sender': 't3plus',
+      'm4_outbox_due_sender': 'le300s',
+      'm4_outbox_attempt_sender': 'transient_peer_not_connected',
+      'm4_reader_ends_sender': 'n1',
+      'm4_reader_end_sender': 'timeout',
+      'm4_closed_lost_sender': 'l0',
+      'm4_closes_sender': 'c2plus',
+      'm4_close_sender': 'replaced',
+      'm4_simultaneous_sender': 'y0',
+      'm4_outbox_state_receiver': 'none',
+      'm4_outbox_attempts_receiver': 'none',
+      'm4_outbox_due_receiver': 'none',
+      'm4_outbox_attempt_receiver': 'unknown',
+      'm4_reader_ends_receiver': 'n0',
+      'm4_reader_end_receiver': 'none',
+      'm4_closed_lost_receiver': 'l0',
+      'm4_closes_receiver': 'c0',
+      'm4_close_receiver': 'none',
+      'm4_simultaneous_receiver': 'y2plus',
+    });
+    expect(safeFacts(failureFacts, loadSafeFacts()), failureFacts);
+    // Every attempt name the core gives is listed.
+    final allowed = loadSafeFacts();
+    for (final name in allowed['m4_outbox_attempt_sender']!) {
+      failureFacts.clear();
+      await noteOutbox('sender', () async => {'attempt': name});
+      expect(failureFacts['m4_outbox_attempt_sender'], name);
+    }
+    failureFacts.clear();
+    await noteOutbox('sender', () async => throw StateError('PRIVATE'));
+    expect(failureFacts.values.toSet(), {'unknown'});
+    expect(safeFacts(failureFacts, allowed), failureFacts);
     failureFacts.clear();
   });
 

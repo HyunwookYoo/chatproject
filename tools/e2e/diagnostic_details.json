@@ -827,6 +827,8 @@
       "none",
       "NetworkTimeout",
       "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
       "AuthFailed",
       "Busy",
       "StorageLocked",
@@ -869,6 +871,8 @@
       "none",
       "NetworkTimeout",
       "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
       "AuthFailed",
       "Busy",
       "StorageLocked",
@@ -997,6 +1001,8 @@
       "peer_stopped",
       "peer_other",
       "other",
+      "restricted",
+      "replaced",
       "unknown"
     ],
     "m6_pull_failure_mailbox": [
@@ -1029,6 +1035,8 @@
       "peer_stopped",
       "peer_other",
       "other",
+      "restricted",
+      "replaced",
       "unknown"
     ],
     "m7_wake_phone_network_before": [
@@ -1329,6 +1337,8 @@
       "peer_stopped",
       "peer_other",
       "other",
+      "restricted",
+      "replaced",
       "unknown"
     ],
     "m8_own_sessions_other": [
@@ -1389,6 +1399,1324 @@
       "peer_stopped",
       "peer_other",
       "other",
+      "restricted",
+      "replaced",
+      "unknown"
+    ],
+    "m6_pull_error_phone": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m6_own_dials_ok_phone": [
+      "k0",
+      "k1",
+      "k2plus",
+      "unknown"
+    ],
+    "m6_own_dials_failed_phone": [
+      "x0",
+      "x1",
+      "x2plus",
+      "unknown"
+    ],
+    "m6_own_dial_error_phone": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m6_own_accepts_ok_phone": [
+      "a0",
+      "a1",
+      "a2",
+      "a3plus",
+      "unknown"
+    ],
+    "m6_own_accepts_failed_phone": [
+      "r0",
+      "r1",
+      "r2plus",
+      "unknown"
+    ],
+    "m6_own_accept_error_phone": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m6_own_reader_ends_phone": [
+      "n0",
+      "n1",
+      "n2",
+      "n3plus",
+      "unknown"
+    ],
+    "m6_own_reader_end_phone": [
+      "none",
+      "peer_closed",
+      "read",
+      "queue_full",
+      "reply",
+      "gate",
+      "write",
+      "timeout",
+      "cancelled",
+      "unknown"
+    ],
+    "m6_own_closed_lost_phone": [
+      "l0",
+      "l1plus",
+      "unknown"
+    ],
+    "m6_own_simultaneous_phone": [
+      "y0",
+      "y1",
+      "y2plus",
+      "unknown"
+    ],
+    "m6_pull_error_mailbox": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m6_own_dials_ok_mailbox": [
+      "k0",
+      "k1",
+      "k2plus",
+      "unknown"
+    ],
+    "m6_own_dials_failed_mailbox": [
+      "x0",
+      "x1",
+      "x2plus",
+      "unknown"
+    ],
+    "m6_own_dial_error_mailbox": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m6_own_accepts_ok_mailbox": [
+      "a0",
+      "a1",
+      "a2",
+      "a3plus",
+      "unknown"
+    ],
+    "m6_own_accepts_failed_mailbox": [
+      "r0",
+      "r1",
+      "r2plus",
+      "unknown"
+    ],
+    "m6_own_accept_error_mailbox": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m6_own_reader_ends_mailbox": [
+      "n0",
+      "n1",
+      "n2",
+      "n3plus",
+      "unknown"
+    ],
+    "m6_own_reader_end_mailbox": [
+      "none",
+      "peer_closed",
+      "read",
+      "queue_full",
+      "reply",
+      "gate",
+      "write",
+      "timeout",
+      "cancelled",
+      "unknown"
+    ],
+    "m6_own_closed_lost_mailbox": [
+      "l0",
+      "l1plus",
+      "unknown"
+    ],
+    "m6_own_simultaneous_mailbox": [
+      "y0",
+      "y1",
+      "y2plus",
+      "unknown"
+    ],
+    "m7_own_sessions_phone": [
+      "s0",
+      "s1plus",
+      "unknown"
+    ],
+    "m7_pulls_phone": [
+      "p0",
+      "p1",
+      "p2plus",
+      "unknown"
+    ],
+    "m7_pulls_done_phone": [
+      "d0",
+      "d1",
+      "d2plus",
+      "unknown"
+    ],
+    "m7_pulls_failed_phone": [
+      "pf0",
+      "pf1",
+      "pf2plus",
+      "unknown"
+    ],
+    "m7_pulls_stopped_phone": [
+      "ps0",
+      "ps1plus",
+      "unknown"
+    ],
+    "m7_pull_failure_phone": [
+      "none",
+      "busy",
+      "request",
+      "entries",
+      "storage",
+      "session_gone",
+      "plain",
+      "unknown"
+    ],
+    "m7_own_closes_phone": [
+      "c0",
+      "c1",
+      "c2plus",
+      "unknown"
+    ],
+    "m7_own_close_phone": [
+      "none",
+      "open",
+      "local",
+      "timeout",
+      "reset",
+      "peer_simultaneous_dial",
+      "peer_new_proof",
+      "peer_restricted",
+      "peer_auth_failed",
+      "peer_record_changed",
+      "peer_stopped",
+      "peer_other",
+      "other",
+      "restricted",
+      "replaced",
+      "unknown"
+    ],
+    "m7_pull_error_phone": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m7_own_dials_ok_phone": [
+      "k0",
+      "k1",
+      "k2plus",
+      "unknown"
+    ],
+    "m7_own_dials_failed_phone": [
+      "x0",
+      "x1",
+      "x2plus",
+      "unknown"
+    ],
+    "m7_own_dial_error_phone": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m7_own_accepts_ok_phone": [
+      "a0",
+      "a1",
+      "a2",
+      "a3plus",
+      "unknown"
+    ],
+    "m7_own_accepts_failed_phone": [
+      "r0",
+      "r1",
+      "r2plus",
+      "unknown"
+    ],
+    "m7_own_accept_error_phone": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m7_own_reader_ends_phone": [
+      "n0",
+      "n1",
+      "n2",
+      "n3plus",
+      "unknown"
+    ],
+    "m7_own_reader_end_phone": [
+      "none",
+      "peer_closed",
+      "read",
+      "queue_full",
+      "reply",
+      "gate",
+      "write",
+      "timeout",
+      "cancelled",
+      "unknown"
+    ],
+    "m7_own_closed_lost_phone": [
+      "l0",
+      "l1plus",
+      "unknown"
+    ],
+    "m7_own_simultaneous_phone": [
+      "y0",
+      "y1",
+      "y2plus",
+      "unknown"
+    ],
+    "m7_own_sessions_mailbox": [
+      "s0",
+      "s1plus",
+      "unknown"
+    ],
+    "m7_pulls_mailbox": [
+      "p0",
+      "p1",
+      "p2plus",
+      "unknown"
+    ],
+    "m7_pulls_done_mailbox": [
+      "d0",
+      "d1",
+      "d2plus",
+      "unknown"
+    ],
+    "m7_pulls_failed_mailbox": [
+      "pf0",
+      "pf1",
+      "pf2plus",
+      "unknown"
+    ],
+    "m7_pulls_stopped_mailbox": [
+      "ps0",
+      "ps1plus",
+      "unknown"
+    ],
+    "m7_pull_failure_mailbox": [
+      "none",
+      "busy",
+      "request",
+      "entries",
+      "storage",
+      "session_gone",
+      "plain",
+      "unknown"
+    ],
+    "m7_own_closes_mailbox": [
+      "c0",
+      "c1",
+      "c2plus",
+      "unknown"
+    ],
+    "m7_own_close_mailbox": [
+      "none",
+      "open",
+      "local",
+      "timeout",
+      "reset",
+      "peer_simultaneous_dial",
+      "peer_new_proof",
+      "peer_restricted",
+      "peer_auth_failed",
+      "peer_record_changed",
+      "peer_stopped",
+      "peer_other",
+      "other",
+      "restricted",
+      "replaced",
+      "unknown"
+    ],
+    "m7_pull_error_mailbox": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m7_own_dials_ok_mailbox": [
+      "k0",
+      "k1",
+      "k2plus",
+      "unknown"
+    ],
+    "m7_own_dials_failed_mailbox": [
+      "x0",
+      "x1",
+      "x2plus",
+      "unknown"
+    ],
+    "m7_own_dial_error_mailbox": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m7_own_accepts_ok_mailbox": [
+      "a0",
+      "a1",
+      "a2",
+      "a3plus",
+      "unknown"
+    ],
+    "m7_own_accepts_failed_mailbox": [
+      "r0",
+      "r1",
+      "r2plus",
+      "unknown"
+    ],
+    "m7_own_accept_error_mailbox": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m7_own_reader_ends_mailbox": [
+      "n0",
+      "n1",
+      "n2",
+      "n3plus",
+      "unknown"
+    ],
+    "m7_own_reader_end_mailbox": [
+      "none",
+      "peer_closed",
+      "read",
+      "queue_full",
+      "reply",
+      "gate",
+      "write",
+      "timeout",
+      "cancelled",
+      "unknown"
+    ],
+    "m7_own_closed_lost_mailbox": [
+      "l0",
+      "l1plus",
+      "unknown"
+    ],
+    "m7_own_simultaneous_mailbox": [
+      "y0",
+      "y1",
+      "y2plus",
+      "unknown"
+    ],
+    "m7_own_sessions_node": [
+      "s0",
+      "s1plus",
+      "unknown"
+    ],
+    "m7_pulls_node": [
+      "p0",
+      "p1",
+      "p2plus",
+      "unknown"
+    ],
+    "m7_pulls_done_node": [
+      "d0",
+      "d1",
+      "d2plus",
+      "unknown"
+    ],
+    "m7_pulls_failed_node": [
+      "pf0",
+      "pf1",
+      "pf2plus",
+      "unknown"
+    ],
+    "m7_pulls_stopped_node": [
+      "ps0",
+      "ps1plus",
+      "unknown"
+    ],
+    "m7_pull_failure_node": [
+      "none",
+      "busy",
+      "request",
+      "entries",
+      "storage",
+      "session_gone",
+      "plain",
+      "unknown"
+    ],
+    "m7_own_closes_node": [
+      "c0",
+      "c1",
+      "c2plus",
+      "unknown"
+    ],
+    "m7_own_close_node": [
+      "none",
+      "open",
+      "local",
+      "timeout",
+      "reset",
+      "peer_simultaneous_dial",
+      "peer_new_proof",
+      "peer_restricted",
+      "peer_auth_failed",
+      "peer_record_changed",
+      "peer_stopped",
+      "peer_other",
+      "other",
+      "restricted",
+      "replaced",
+      "unknown"
+    ],
+    "m7_pull_error_node": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m7_own_dials_ok_node": [
+      "k0",
+      "k1",
+      "k2plus",
+      "unknown"
+    ],
+    "m7_own_dials_failed_node": [
+      "x0",
+      "x1",
+      "x2plus",
+      "unknown"
+    ],
+    "m7_own_dial_error_node": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m7_own_accepts_ok_node": [
+      "a0",
+      "a1",
+      "a2",
+      "a3plus",
+      "unknown"
+    ],
+    "m7_own_accepts_failed_node": [
+      "r0",
+      "r1",
+      "r2plus",
+      "unknown"
+    ],
+    "m7_own_accept_error_node": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m7_own_reader_ends_node": [
+      "n0",
+      "n1",
+      "n2",
+      "n3plus",
+      "unknown"
+    ],
+    "m7_own_reader_end_node": [
+      "none",
+      "peer_closed",
+      "read",
+      "queue_full",
+      "reply",
+      "gate",
+      "write",
+      "timeout",
+      "cancelled",
+      "unknown"
+    ],
+    "m7_own_closed_lost_node": [
+      "l0",
+      "l1plus",
+      "unknown"
+    ],
+    "m7_own_simultaneous_node": [
+      "y0",
+      "y1",
+      "y2plus",
+      "unknown"
+    ],
+    "m8_pull_error_phone": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m8_own_dials_ok_phone": [
+      "k0",
+      "k1",
+      "k2plus",
+      "unknown"
+    ],
+    "m8_own_dials_failed_phone": [
+      "x0",
+      "x1",
+      "x2plus",
+      "unknown"
+    ],
+    "m8_own_dial_error_phone": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m8_own_accepts_ok_phone": [
+      "a0",
+      "a1",
+      "a2",
+      "a3plus",
+      "unknown"
+    ],
+    "m8_own_accepts_failed_phone": [
+      "r0",
+      "r1",
+      "r2plus",
+      "unknown"
+    ],
+    "m8_own_accept_error_phone": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m8_own_reader_ends_phone": [
+      "n0",
+      "n1",
+      "n2",
+      "n3plus",
+      "unknown"
+    ],
+    "m8_own_reader_end_phone": [
+      "none",
+      "peer_closed",
+      "read",
+      "queue_full",
+      "reply",
+      "gate",
+      "write",
+      "timeout",
+      "cancelled",
+      "unknown"
+    ],
+    "m8_own_closed_lost_phone": [
+      "l0",
+      "l1plus",
+      "unknown"
+    ],
+    "m8_own_simultaneous_phone": [
+      "y0",
+      "y1",
+      "y2plus",
+      "unknown"
+    ],
+    "m8_pull_error_other": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m8_own_dials_ok_other": [
+      "k0",
+      "k1",
+      "k2plus",
+      "unknown"
+    ],
+    "m8_own_dials_failed_other": [
+      "x0",
+      "x1",
+      "x2plus",
+      "unknown"
+    ],
+    "m8_own_dial_error_other": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m8_own_accepts_ok_other": [
+      "a0",
+      "a1",
+      "a2",
+      "a3plus",
+      "unknown"
+    ],
+    "m8_own_accepts_failed_other": [
+      "r0",
+      "r1",
+      "r2plus",
+      "unknown"
+    ],
+    "m8_own_accept_error_other": [
+      "none",
+      "NetworkTimeout",
+      "TransportFailed",
+      "PeerNotConnected",
+      "InvalidMessage",
+      "AuthFailed",
+      "Busy",
+      "StorageLocked",
+      "AccountRestricted",
+      "NetworkNotStarted",
+      "other",
+      "unknown"
+    ],
+    "m8_own_reader_ends_other": [
+      "n0",
+      "n1",
+      "n2",
+      "n3plus",
+      "unknown"
+    ],
+    "m8_own_reader_end_other": [
+      "none",
+      "peer_closed",
+      "read",
+      "queue_full",
+      "reply",
+      "gate",
+      "write",
+      "timeout",
+      "cancelled",
+      "unknown"
+    ],
+    "m8_own_closed_lost_other": [
+      "l0",
+      "l1plus",
+      "unknown"
+    ],
+    "m8_own_simultaneous_other": [
+      "y0",
+      "y1",
+      "y2plus",
+      "unknown"
+    ],
+    "m7_group_phone": [
+      "none",
+      "m0",
+      "m1",
+      "m2",
+      "m3",
+      "m4plus",
+      "unknown"
+    ],
+    "m7_epoch_phone": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3plus",
+      "unknown"
+    ],
+    "m7_received_phone": [
+      "p0",
+      "p1",
+      "p2",
+      "p3plus",
+      "unknown"
+    ],
+    "m7_deliveries_phone": [
+      "d0",
+      "d1",
+      "d2plus",
+      "unknown"
+    ],
+    "m7_welcomes_phone": [
+      "w0",
+      "w1plus",
+      "unknown"
+    ],
+    "m7_holds_phone": [
+      "h0",
+      "h1plus",
+      "unknown"
+    ],
+    "m7_attempted_phone": [
+      "r0",
+      "r1",
+      "r2",
+      "r3plus",
+      "unknown"
+    ],
+    "m7_group_mailbox": [
+      "none",
+      "m0",
+      "m1",
+      "m2",
+      "m3",
+      "m4plus",
+      "unknown"
+    ],
+    "m7_epoch_mailbox": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3plus",
+      "unknown"
+    ],
+    "m7_received_mailbox": [
+      "p0",
+      "p1",
+      "p2",
+      "p3plus",
+      "unknown"
+    ],
+    "m7_deliveries_mailbox": [
+      "d0",
+      "d1",
+      "d2plus",
+      "unknown"
+    ],
+    "m7_welcomes_mailbox": [
+      "w0",
+      "w1plus",
+      "unknown"
+    ],
+    "m7_holds_mailbox": [
+      "h0",
+      "h1plus",
+      "unknown"
+    ],
+    "m7_attempted_mailbox": [
+      "r0",
+      "r1",
+      "r2",
+      "r3plus",
+      "unknown"
+    ],
+    "m7_group_node": [
+      "none",
+      "m0",
+      "m1",
+      "m2",
+      "m3",
+      "m4plus",
+      "unknown"
+    ],
+    "m7_epoch_node": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3plus",
+      "unknown"
+    ],
+    "m7_received_node": [
+      "p0",
+      "p1",
+      "p2",
+      "p3plus",
+      "unknown"
+    ],
+    "m7_deliveries_node": [
+      "d0",
+      "d1",
+      "d2plus",
+      "unknown"
+    ],
+    "m7_welcomes_node": [
+      "w0",
+      "w1plus",
+      "unknown"
+    ],
+    "m7_holds_node": [
+      "h0",
+      "h1plus",
+      "unknown"
+    ],
+    "m7_attempted_node": [
+      "r0",
+      "r1",
+      "r2",
+      "r3plus",
+      "unknown"
+    ],
+    "m4_group_sender": [
+      "none",
+      "m0",
+      "m1",
+      "m2",
+      "m3",
+      "m4plus",
+      "unknown"
+    ],
+    "m4_epoch_sender": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3plus",
+      "unknown"
+    ],
+    "m4_received_sender": [
+      "p0",
+      "p1",
+      "p2",
+      "p3plus",
+      "unknown"
+    ],
+    "m4_deliveries_sender": [
+      "d0",
+      "d1",
+      "d2plus",
+      "unknown"
+    ],
+    "m4_welcomes_sender": [
+      "w0",
+      "w1plus",
+      "unknown"
+    ],
+    "m4_holds_sender": [
+      "h0",
+      "h1plus",
+      "unknown"
+    ],
+    "m4_attempted_sender": [
+      "r0",
+      "r1",
+      "r2",
+      "r3plus",
+      "unknown"
+    ],
+    "m4_outbox_state_sender": [
+      "ready",
+      "in_flight",
+      "blocked",
+      "none",
+      "unknown"
+    ],
+    "m4_outbox_attempts_sender": [
+      "none",
+      "t0",
+      "t1",
+      "t2",
+      "t3plus",
+      "unknown"
+    ],
+    "m4_outbox_due_sender": [
+      "due",
+      "le5s",
+      "le60s",
+      "le300s",
+      "gt300s",
+      "none",
+      "unknown"
+    ],
+    "m4_outbox_attempt_sender": [
+      "none",
+      "acked",
+      "written",
+      "no_reply",
+      "peer_update",
+      "decrypt_failed",
+      "receipt",
+      "blocked",
+      "permanent",
+      "transient_network_timeout",
+      "transient_transport_failed",
+      "transient_peer_not_connected",
+      "transient_busy",
+      "transient_storage_full",
+      "transient_invalid_message",
+      "transient_other",
+      "prelaunch_busy",
+      "prelaunch_restricted",
+      "prelaunch_other",
+      "deferred_lookup",
+      "deferred_proof",
+      "deferred_group",
+      "deferred_storage",
+      "deferred_other",
+      "unknown"
+    ],
+    "m4_reader_ends_sender": [
+      "n0",
+      "n1",
+      "n2",
+      "n3plus",
+      "unknown"
+    ],
+    "m4_reader_end_sender": [
+      "none",
+      "peer_closed",
+      "read",
+      "queue_full",
+      "reply",
+      "gate",
+      "write",
+      "timeout",
+      "cancelled",
+      "unknown"
+    ],
+    "m4_closed_lost_sender": [
+      "l0",
+      "l1plus",
+      "unknown"
+    ],
+    "m4_closes_sender": [
+      "c0",
+      "c1",
+      "c2plus",
+      "unknown"
+    ],
+    "m4_close_sender": [
+      "none",
+      "open",
+      "local",
+      "timeout",
+      "reset",
+      "peer_simultaneous_dial",
+      "peer_new_proof",
+      "peer_restricted",
+      "peer_auth_failed",
+      "peer_record_changed",
+      "peer_stopped",
+      "peer_other",
+      "other",
+      "restricted",
+      "replaced",
+      "unknown"
+    ],
+    "m4_simultaneous_sender": [
+      "y0",
+      "y1",
+      "y2plus",
+      "unknown"
+    ],
+    "m4_group_receiver": [
+      "none",
+      "m0",
+      "m1",
+      "m2",
+      "m3",
+      "m4plus",
+      "unknown"
+    ],
+    "m4_epoch_receiver": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3plus",
+      "unknown"
+    ],
+    "m4_received_receiver": [
+      "p0",
+      "p1",
+      "p2",
+      "p3plus",
+      "unknown"
+    ],
+    "m4_deliveries_receiver": [
+      "d0",
+      "d1",
+      "d2plus",
+      "unknown"
+    ],
+    "m4_welcomes_receiver": [
+      "w0",
+      "w1plus",
+      "unknown"
+    ],
+    "m4_holds_receiver": [
+      "h0",
+      "h1plus",
+      "unknown"
+    ],
+    "m4_attempted_receiver": [
+      "r0",
+      "r1",
+      "r2",
+      "r3plus",
+      "unknown"
+    ],
+    "m4_outbox_state_receiver": [
+      "ready",
+      "in_flight",
+      "blocked",
+      "none",
+      "unknown"
+    ],
+    "m4_outbox_attempts_receiver": [
+      "none",
+      "t0",
+      "t1",
+      "t2",
+      "t3plus",
+      "unknown"
+    ],
+    "m4_outbox_due_receiver": [
+      "due",
+      "le5s",
+      "le60s",
+      "le300s",
+      "gt300s",
+      "none",
+      "unknown"
+    ],
+    "m4_outbox_attempt_receiver": [
+      "none",
+      "acked",
+      "written",
+      "no_reply",
+      "peer_update",
+      "decrypt_failed",
+      "receipt",
+      "blocked",
+      "permanent",
+      "transient_network_timeout",
+      "transient_transport_failed",
+      "transient_peer_not_connected",
+      "transient_busy",
+      "transient_storage_full",
+      "transient_invalid_message",
+      "transient_other",
+      "prelaunch_busy",
+      "prelaunch_restricted",
+      "prelaunch_other",
+      "deferred_lookup",
+      "deferred_proof",
+      "deferred_group",
+      "deferred_storage",
+      "deferred_other",
+      "unknown"
+    ],
+    "m4_reader_ends_receiver": [
+      "n0",
+      "n1",
+      "n2",
+      "n3plus",
+      "unknown"
+    ],
+    "m4_reader_end_receiver": [
+      "none",
+      "peer_closed",
+      "read",
+      "queue_full",
+      "reply",
+      "gate",
+      "write",
+      "timeout",
+      "cancelled",
+      "unknown"
+    ],
+    "m4_closed_lost_receiver": [
+      "l0",
+      "l1plus",
+      "unknown"
+    ],
+    "m4_closes_receiver": [
+      "c0",
+      "c1",
+      "c2plus",
+      "unknown"
+    ],
+    "m4_close_receiver": [
+      "none",
+      "open",
+      "local",
+      "timeout",
+      "reset",
+      "peer_simultaneous_dial",
+      "peer_new_proof",
+      "peer_restricted",
+      "peer_auth_failed",
+      "peer_record_changed",
+      "peer_stopped",
+      "peer_other",
+      "other",
+      "restricted",
+      "replaced",
+      "unknown"
+    ],
+    "m4_simultaneous_receiver": [
+      "y0",
+      "y1",
+      "y2plus",
+      "unknown"
+    ],
+    "m4_responses_receiver": [
+      "w0",
+      "w1",
+      "w2plus",
       "unknown"
     ]
   },

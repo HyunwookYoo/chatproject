@@ -134,11 +134,15 @@ String _bucket(Object? value, String prefix, int top) => value is! int
     : '$prefix$value';
 
 /// Notes one A side's own-device sync as buckets (`push_local_test_counts`)
-/// under the [scenario]'s prefix (`m6` or `m8`):
+/// under the [scenario]'s prefix (`m6`, `m7` or `m8`):
 /// `m6_own_sessions_<side>` (ready sessions with my other devices now),
 /// `m6_pulls_<side>` (pulls started since the core started) and how they
 /// ended (`_done`, `_failed`, `_stopped`: a `Refused` or out-of-order page ends
-/// syncing over that session). `unknown` when it could not be read.
+/// syncing over that session), how sessions with my other devices came about
+/// (`_own_dials_*`, `_own_accepts_*`, each with the last failure's code) and
+/// how they ended (`_own_closes`, `_own_reader_ends`, `_own_closed_lost`,
+/// `_own_simultaneous`, with the last one's name). `unknown` when it could not
+/// be read.
 Future<void> noteOwnSync(
   String side,
   Future<Object?> Function() facts, {
@@ -185,7 +189,168 @@ Future<void> noteOwnSync(
     map['own_close'],
     _closes,
   );
+  failureFacts['${scenario}_pull_error_$side'] = _named(
+    map['pull_error'],
+    _errors,
+  );
+  failureFacts['${scenario}_own_dials_ok_$side'] = _bucket(
+    map['own_dials_ok'],
+    'k',
+    2,
+  );
+  failureFacts['${scenario}_own_dials_failed_$side'] = _bucket(
+    map['own_dials_failed'],
+    'x',
+    2,
+  );
+  failureFacts['${scenario}_own_dial_error_$side'] = _named(
+    map['own_dial_error'],
+    _errors,
+  );
+  failureFacts['${scenario}_own_accepts_ok_$side'] = _bucket(
+    map['own_accepts_ok'],
+    'a',
+    3,
+  );
+  failureFacts['${scenario}_own_accepts_failed_$side'] = _bucket(
+    map['own_accepts_failed'],
+    'r',
+    2,
+  );
+  failureFacts['${scenario}_own_accept_error_$side'] = _named(
+    map['own_accept_error'],
+    _errors,
+  );
+  failureFacts['${scenario}_own_reader_ends_$side'] = _bucket(
+    map['own_reader_ends'],
+    'n',
+    3,
+  );
+  failureFacts['${scenario}_own_reader_end_$side'] = _named(
+    map['own_reader_end'],
+    _readerEnds,
+  );
+  failureFacts['${scenario}_own_closed_lost_$side'] = _bucket(
+    map['own_closed_lost'],
+    'l',
+    1,
+  );
+  failureFacts['${scenario}_own_simultaneous_$side'] = _bucket(
+    map['own_simultaneous'],
+    'y',
+    2,
+  );
 }
+
+/// Notes one m4 side's facts about the text (`message_local_test_outbox_facts`)
+/// under the [scenario]'s prefix: its outbox row (`_outbox_state` ready,
+/// in_flight, blocked or none; `_outbox_attempts`; `_outbox_due`, when it is
+/// due again) and how its latest try ended (`_outbox_attempt`), and how this
+/// side's sessions with the other account's devices ended (`_reader_ends`,
+/// `_reader_end`, `_closed_lost`, `_closes`, `_close`, `_simultaneous`).
+/// `unknown` when it could not be read.
+Future<void> noteOutbox(
+  String side,
+  Future<Object?> Function() facts, {
+  String scenario = 'm4',
+}) async {
+  Object? value;
+  try {
+    value = await facts();
+  } catch (_) {
+    value = null;
+  }
+  final map = value is Map ? value : const {};
+  final read = value is Map;
+  final state = map['dispatch_state'];
+  failureFacts['${scenario}_outbox_state_$side'] = !read
+      ? 'unknown'
+      : state == null
+      ? 'none'
+      : const {0: 'ready', 1: 'in_flight', 2: 'blocked'}[state] ?? 'unknown';
+  failureFacts['${scenario}_outbox_attempts_$side'] =
+      read && map['attempts'] == null
+      ? 'none'
+      : _bucket(map['attempts'], 't', 3);
+  failureFacts['${scenario}_outbox_due_$side'] = _named(map['due'], _dues);
+  failureFacts['${scenario}_outbox_attempt_$side'] = _named(
+    map['attempt'],
+    _attempts,
+  );
+  failureFacts['${scenario}_reader_ends_$side'] = _bucket(
+    map['reader_ends'],
+    'n',
+    3,
+  );
+  failureFacts['${scenario}_reader_end_$side'] = _named(
+    map['reader_end'],
+    _readerEnds,
+  );
+  failureFacts['${scenario}_closed_lost_$side'] = _bucket(
+    map['closed_lost'],
+    'l',
+    1,
+  );
+  failureFacts['${scenario}_closes_$side'] = _bucket(map['closes'], 'c', 2);
+  failureFacts['${scenario}_close_$side'] = _named(map['close'], _closes);
+  failureFacts['${scenario}_simultaneous_$side'] = _bucket(
+    map['simultaneous'],
+    'y',
+    2,
+  );
+}
+
+const _errors = {
+  'none',
+  'NetworkTimeout',
+  'TransportFailed',
+  'PeerNotConnected',
+  'InvalidMessage',
+  'AuthFailed',
+  'Busy',
+  'StorageLocked',
+  'AccountRestricted',
+  'NetworkNotStarted',
+  'other',
+};
+const _readerEnds = {
+  'none',
+  'peer_closed',
+  'read',
+  'queue_full',
+  'reply',
+  'gate',
+  'write',
+  'timeout',
+  'cancelled',
+};
+const _dues = {'due', 'le5s', 'le60s', 'le300s', 'gt300s', 'none'};
+const _attempts = {
+  'none',
+  'acked',
+  'written',
+  'no_reply',
+  'peer_update',
+  'decrypt_failed',
+  'receipt',
+  'blocked',
+  'permanent',
+  'transient_network_timeout',
+  'transient_transport_failed',
+  'transient_peer_not_connected',
+  'transient_busy',
+  'transient_storage_full',
+  'transient_invalid_message',
+  'transient_other',
+  'prelaunch_busy',
+  'prelaunch_restricted',
+  'prelaunch_other',
+  'deferred_lookup',
+  'deferred_proof',
+  'deferred_group',
+  'deferred_storage',
+  'deferred_other',
+};
 
 const _pullFailures = {
   'none',
@@ -210,6 +375,8 @@ const _closes = {
   'peer_stopped',
   'peer_other',
   'other',
+  'restricted',
+  'replaced',
 };
 String _named(Object? value, Set<String> names) =>
     names.contains(value) ? value as String : 'unknown';
