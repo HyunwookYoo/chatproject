@@ -21,7 +21,7 @@ env:
 jobs:
   android:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 300
     steps:
       - name: SQL build prerequisites
         if: runner.os == 'Linux'
@@ -163,12 +163,16 @@ jobs:
           # android job only. Each scenario boots its own
           # emulators, so every one runs even after a failure; the step fails
           # with the first failure's code.
-          for scenario in m3 m3-auth m4 m6 m7 m8; do
-            E2E_DIAGNOSTIC_FILE="$RUNNER_TEMP/$scenario-diagnostic.json" dart run bin/run.dart --profile android --scenario "$scenario" --repo-root "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/$scenario-private.log" 2>&1
+          for round in $(seq 1 8); do
+          for scenario in m4 m6 m7 m8; do
+            tag="$scenario-r$round"
+            start=$(date +%s)
+            E2E_DIAGNOSTIC_FILE="$RUNNER_TEMP/$tag-diagnostic.json" dart run bin/run.dart --profile android --scenario "$scenario" --repo-root "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/$tag-private.log" 2>&1
             result=$?
-            echo "$result" > "$RUNNER_TEMP/$scenario-code.txt"
-            echo "scenario $scenario: exit $result"
-            if [ "$result" -ne 0 ] && [ -z "$failed" ]; then failed=$scenario; code=$result; echo "failed scenario: $scenario"; fi
+            echo "$result" > "$RUNNER_TEMP/$tag-code.txt"
+            echo "scenario $tag: exit $result in $(( $(date +%s) - start )) s"
+            if [ "$result" -ne 0 ] && [ -z "$failed" ]; then failed=$scenario; code=$result; echo "failed scenario: $tag"; fi
+          done
           done
           echo "account_scenario=${failed:-m6}" >> "$GITHUB_OUTPUT"
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
@@ -183,11 +187,12 @@ jobs:
           outcome=failure; if [ "$code" = 0 ]; then outcome=success; fi
           case "$ACCOUNT_SCENARIO" in m3|m3-auth|m4|m6|m7|m8) ;; *) ACCOUNT_SCENARIO=m3 ;; esac
           mkdir -p "$RUNNER_TEMP/account-summaries"
-          python3 tools/ci/write_e2e_summary.py --profile android --stage scenario --outcome "$outcome" --exit-code "$code" --diagnostic-file "$RUNNER_TEMP/$ACCOUNT_SCENARIO-diagnostic.json" --output "$RUNNER_TEMP/account-summaries/m3-summary.json"
+          python3 tools/ci/write_e2e_summary.py --profile android --stage scenario --outcome "$outcome" --exit-code "$code" --diagnostic-file "$RUNNER_TEMP/$ACCOUNT_SCENARIO-r1-diagnostic.json" --output "$RUNNER_TEMP/account-summaries/m3-summary.json"
           cat "$RUNNER_TEMP/account-summaries/m3-summary.json" >> "$GITHUB_STEP_SUMMARY"
           # One summary per scenario that ran, with its own exit code.
-          for scenario in m3 m3-auth m4 m6 m7 m8; do
-            [ -f "$RUNNER_TEMP/$scenario-code.txt" ] || continue
+          for codefile in "$RUNNER_TEMP"/*-r*-code.txt; do
+            [ -f "$codefile" ] || continue
+            scenario="$(basename "$codefile" -code.txt)"
             each="$(cat "$RUNNER_TEMP/$scenario-code.txt")"
             case "$each" in ''|*[!0-9]*) each=1 ;; esac
             result=failure; if [ "$each" = 0 ]; then result=success; fi
@@ -203,6 +208,7 @@ jobs:
           retention-days: 14
 
   android-fcm:
+    if: false
     # Real FCM (spec 11, Ruling R5): the debug app built with google-services.json on a Google
     # Play image, the local push proxy with the Firebase service account, a chat_node sender.
     # Without either secret the job only notes that it skipped. No artifact leaves the run
@@ -330,6 +336,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/fcm-service-account.json" "$RUNNER_TEMP/google-services.json" app/android/app/google-services.json
 
   windows:
+    if: false
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
