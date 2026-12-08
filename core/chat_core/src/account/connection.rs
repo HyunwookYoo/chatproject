@@ -232,8 +232,9 @@ impl SessionEnds {
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) fn close_name(conn: &Connection) -> &'static str {
     use iroh::endpoint::ConnectionError as E;
-    const PEER: [(&[u8], &str); 6] = [
+    const PEER: [(&[u8], &str); 7] = [
         (b"simultaneous dial", "peer_simultaneous_dial"),
+        (b"account stream ended", "peer_stream_ended"),
         (b"new account proof", "peer_new_proof"),
         (b"account restricted", "peer_restricted"),
         (b"account authentication failed", "peer_auth_failed"),
