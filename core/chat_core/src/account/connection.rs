@@ -189,7 +189,69 @@ pub(crate) struct Registry(
     pub(crate) Arc<Mutex<Vec<Session>>>,
     // Actor supplies only the durable expected set immediately before delivery.
     pub(crate) Arc<Mutex<BTreeMap<[u8; 16], Vec<Recipient>>>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))] pub(crate) Arc<Mutex<SessionTrace>>,
 );
+/// How sessions ended since this core started (e2e facts), with my other devices and with other
+/// accounts' devices apart.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SessionTrace {
+    pub(crate) own: SessionEnds,
+    pub(crate) other: SessionEnds,
+}
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+impl SessionTrace {
+    pub(crate) fn side(&mut self, own: bool) -> &mut SessionEnds {
+        if own { &mut self.own } else { &mut self.other }
+    }
+}
+/// Fixed names and counts only: `reader` loops that ended and why the last one did, the
+/// `Input::Closed` notifications a full channel dropped, sessions taken out of the registry and
+/// how the last one went (`close_name`, `restricted` or `replaced`), and this side's dials
+/// closed as the loser of a simultaneous dial.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionEnds {
+    pub reader_ends: u64,
+    pub reader_end: Option<&'static str>,
+    pub closed_lost: u64,
+    pub removed: u64,
+    pub removal: Option<&'static str>,
+    pub simultaneous: u64,
+}
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+impl SessionEnds {
+    pub(crate) fn remove(&mut self, how: &'static str) {
+        self.removed += 1;
+        self.removal = Some(how);
+    }
+}
+/// How a connection ended, as a fixed name (e2e facts): by this side (`local`), by the peer
+/// with one of this app's close reasons (`peer_*`) or another one (`peer_other`), an idle
+/// timeout, a reset, or something else.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub(crate) fn close_name(conn: &Connection) -> &'static str {
+    use iroh::endpoint::ConnectionError as E;
+    const PEER: [(&[u8], &str); 6] = [
+        (b"simultaneous dial", "peer_simultaneous_dial"),
+        (b"new account proof", "peer_new_proof"),
+        (b"account restricted", "peer_restricted"),
+        (b"account authentication failed", "peer_auth_failed"),
+        (b"account record changed", "peer_record_changed"),
+        (b"account stopped", "peer_stopped"),
+    ];
+    match conn.close_reason() {
+        None => "open",
+        Some(E::LocallyClosed) => "local",
+        Some(E::TimedOut) => "timeout",
+        Some(E::Reset) => "reset",
+        Some(E::ApplicationClosed(close)) => PEER
+            .iter()
+            .find(|(reason, _)| close.reason.as_ref() == *reason)
+            .map_or("peer_other", |(_, name)| name),
+        Some(_) => "other",
+    }
+}
 impl Registry {
     pub(crate) fn capture(
         &self,
@@ -214,6 +276,7 @@ impl Registry {
     pub(crate) fn apply(
         &self,
         mut policy: impl FnMut(&AuthGrant) -> (bool, bool),
+        #[cfg(all(feature = "test-hooks", debug_assertions))] own: Option<PeerId>,
     ) -> Vec<AuthGrant> {
         let mut removed = vec![];
         self.0.lock().unwrap().retain_mut(|session| {
@@ -224,6 +287,16 @@ impl Registry {
             // Restriction is sticky: only a fresh proof may grant again.
             session.ready &= ready;
             if close || session.conn.close_reason().is_some() {
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                self.2
+                    .lock()
+                    .unwrap()
+                    .side(own == Some(session.grant.peer))
+                    .remove(if close {
+                        "restricted"
+                    } else {
+                        close_name(&session.conn)
+                    });
                 session.conn.close(0u32.into(), b"account restricted");
                 false
             } else {
@@ -335,16 +408,23 @@ impl RevocationNotifier for Notifier {
         })
     }
 }
-pub(crate) fn reader(conn: Connection, input: mpsc::Sender<Input>, cancel: CancellationToken) {
+pub(crate) fn reader(
+    conn: Connection,
+    input: mpsc::Sender<Input>,
+    cancel: CancellationToken,
+    #[cfg(all(feature = "test-hooks", debug_assertions))] trace: Arc<Mutex<SessionTrace>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))] own: bool,
+) {
     tokio::spawn(async move {
-        loop {
-            let accepted =
-                tokio::select! {biased;_=cancel.cancelled()=>break,result=conn.accept_bi()=>result};
+        let end = loop {
+            let accepted = tokio::select! {biased;_=cancel.cancelled()=>break "cancelled",result=conn.accept_bi()=>result};
             let Ok((mut send, mut recv)) = accepted else {
-                break;
+                break "peer_closed";
             };
             let work = async {
-                let body = auth::read_frame(&mut recv, 65536).await?;
+                let body = auth::read_frame(&mut recv, 65536)
+                    .await
+                    .map_err(|_| "read")?;
                 let (reply, result) = oneshot::channel();
                 input
                     .try_send(Input::Control {
@@ -352,26 +432,45 @@ pub(crate) fn reader(conn: Connection, input: mpsc::Sender<Input>, cancel: Cance
                         body,
                         reply,
                     })
-                    .map_err(|_| wire::invalid())?;
-                let response = result.await.map_err(|_| wire::invalid())??;
+                    .map_err(|_| "queue_full")?;
+                let response = result.await.map_err(|_| "reply")?.map_err(|_| "reply")?;
                 #[cfg(all(feature="test-hooks",debug_assertions))]
                 let mut response=response;
                 #[cfg(all(feature="test-hooks",debug_assertions))]
                 if let Some(gate)=&mut response.gate {gate.checkpoint().await;}
-                if response.gate.as_ref().is_some_and(|gate|!gate.permits()) {return Err(wire::invalid());}
+                if response.gate.as_ref().is_some_and(|gate| !gate.permits()) {
+                    return Err("gate");
+                }
                 #[cfg(all(feature="test-hooks",debug_assertions))]
                 if let Some(gate)=&response.gate {gate.write_started();}
-                auth::write_frame(&mut send, &response.body).await?;
-                send.finish().map_err(|_| wire::invalid())?;
-                Ok::<(), CoreError>(())
+                auth::write_frame(&mut send, &response.body)
+                    .await
+                    .map_err(|_| "write")?;
+                send.finish().map_err(|_| "write")?;
+                Ok::<(), &'static str>(())
             };
-            let result = tokio::select! {biased;_=cancel.cancelled()=>break,result=tokio::time::timeout(Duration::from_secs(10),work)=>result};
-            if !matches!(result, Ok(Ok(()))) {
-                break;
+            match tokio::select! {biased;_=cancel.cancelled()=>break "cancelled",result=tokio::time::timeout(Duration::from_secs(10),work)=>result}
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(end)) => break end,
+                Err(_) => break "timeout",
             }
-        }
+        };
         conn.close(0u32.into(), b"account stream ended");
-        let _ = input.try_send(Input::Closed(conn.stable_id()));
+        let lost = matches!(
+            input.try_send(Input::Closed(conn.stable_id())),
+            Err(mpsc::error::TrySendError::Full(_))
+        );
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        {
+            let mut trace = trace.lock().unwrap();
+            let ends = trace.side(own);
+            ends.reader_ends += 1;
+            ends.reader_end = Some(end);
+            ends.closed_lost += u64::from(lost);
+        }
+        #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
+        let _ = (end, lost);
     });
 }
 pub(crate) struct Runtime {

@@ -96,6 +96,11 @@ enum TestAction {
         conversation: ConversationId,
         key: Option<MessageKey>,
     },
+    /// A text's outbox row and latest try, and how sessions with other accounts ended, as
+    /// fixed names and counts only (e2e m4 diagnostics).
+    OutboxFacts {
+        key: MessageKey,
+    },
 }
 
 pub(super) async fn execute_test(
@@ -148,6 +153,34 @@ pub(super) async fn execute_test(
                 "holds": state.holds,
                 "rejoins": state.rejoin_count,
                 "attempted": attempted,
+            }))
+        }
+        TestAction::OutboxFacts { key } => {
+            let facts = handle.storage_test_fixture().message_facts(key).await?;
+            let trace = handle.message_test_outbox(key).await?;
+            // When the row is due again, from the scheduler's time.
+            let due = match facts.retry {
+                None => "none",
+                Some((_, _, next)) => match next.saturating_sub(trace.now_ms) {
+                    0 => "due",
+                    1..=5_000 => "le5s",
+                    5_001..=60_000 => "le60s",
+                    60_001..=300_000 => "le300s",
+                    _ => "gt300s",
+                },
+            };
+            let other = trace.other;
+            Ok(json!({
+                "dispatch_state": facts.dispatch_state,
+                "attempts": facts.retry.map(|(attempts, _, _)| attempts),
+                "due": due,
+                "attempt": trace.attempt.unwrap_or("none"),
+                "reader_ends": other.reader_ends,
+                "reader_end": other.reader_end.unwrap_or("none"),
+                "closed_lost": other.closed_lost,
+                "closes": other.removed,
+                "close": other.removal.unwrap_or("none"),
+                "simultaneous": other.simultaneous,
             }))
         }
     }

@@ -250,10 +250,47 @@ mod commands {
                    "attempted": 0}),
             "{facts}"
         );
+        // An m4 deadline's facts as fixed names and counts: B, the receiver, has no outbox row
+        // for A's text and never tried it.
+        let outbox = call(
+            &mut socket,
+            6,
+            "message_local_test_outbox_facts",
+            json!({"key": lost_key}),
+        )
+        .await;
+        let value = &outbox["value"];
+        assert_eq!(
+            (
+                &value["dispatch_state"],
+                &value["attempts"],
+                &value["due"],
+                &value["attempt"]
+            ),
+            (&json!(null), &json!(null), &json!("none"), &json!("none")),
+            "{outbox}"
+        );
+        for count in ["reader_ends", "closed_lost", "closes", "simultaneous"] {
+            assert!(value[count].is_u64(), "{outbox}");
+        }
+        for name in ["reader_end", "close"] {
+            assert!(value[name].is_string(), "{outbox}");
+        }
+        assert_eq!(value.as_object().unwrap().len(), 10, "{outbox}");
         assert_eq!(
             call(
                 &mut socket,
-                6,
+                7,
+                "message_local_test_outbox_facts",
+                json!({"key": lost_key, "unknown": true}),
+            )
+            .await["error"]["code"],
+            "InvalidConfig"
+        );
+        assert_eq!(
+            call(
+                &mut socket,
+                8,
                 "message_local_test_ack_loss_release",
                 json!({})
             )

@@ -94,6 +94,8 @@ enum Command {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     MessageWriteStarts(oneshot::Sender<Result<(usize,usize),CoreError>>),
     #[cfg(all(feature="test-hooks",debug_assertions))]
+    MessageOutbox(crate::MessageKey,oneshot::Sender<Result<messages::OutboxTrace,CoreError>>),
+    #[cfg(all(feature="test-hooks",debug_assertions))]
     MessageHoldScheduler(bool,oneshot::Sender<Result<(),CoreError>>),
     #[cfg(all(feature="test-hooks",debug_assertions))]
     MessagePause(messages::MessagePoint,oneshot::Sender<Result<messages::MessagePause,CoreError>>),
@@ -184,6 +186,8 @@ impl Command {
             Self::MessageProofWriteStarts(reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::MessageWriteStarts(reply)=>{let _=reply.send(Err(error));}
+            #[cfg(all(feature="test-hooks",debug_assertions))]
+            Self::MessageOutbox(_,reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
             Self::MessageHoldScheduler(_,reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
@@ -1344,6 +1348,8 @@ impl Manager {
                         Command::MessageProofWriteStarts(reply)=>{let _=reply.send(Ok(self.message_proof_write_starts()));}
                         #[cfg(all(feature = "test-hooks", debug_assertions))]
                         Command::MessageWriteStarts(reply)=>{let _=reply.send(Ok(self.message_write_starts()));}
+                        #[cfg(all(feature="test-hooks",debug_assertions))]
+                        Command::MessageOutbox(key,reply)=>{let _=reply.send(Ok(self.message_outbox(key)));}
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::MessageHoldScheduler(hold,reply)=>{self.message_hold_scheduler(hold);let _=reply.send(Ok(()));}
                         #[cfg(all(feature="test-hooks",debug_assertions))]
@@ -2959,11 +2965,11 @@ impl Manager {
     }
     fn restrict_grants(&self) {
         self.restrict_message_acquisitions(self.local().ok());
-        for grant in self
-            .auth
-            .registry
-            .apply(|grant| (self.grant_authorized(grant), self.must_close(grant)))
-        {
+        for grant in self.auth.registry.apply(
+            |grant| (self.grant_authorized(grant), self.must_close(grant)),
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            self.local().ok().map(|local| local.keys.peer_id()),
+        ) {
             self.bus.publish(crate::CoreEvent::AccountAuthChanged {
                 peer_id: grant.peer.to_string(),
                 installation_id: grant.installation.to_string(),
@@ -3065,7 +3071,11 @@ impl Manager {
     /// Closes every session with `peer`'s devices.
     fn restrict_peer_grants(&self, peer: PeerId) {
         self.cancel_message_proofs(peer);
-        for grant in self.auth.registry.apply(|grant| (grant.peer != peer, grant.peer == peer)) {
+        for grant in self.auth.registry.apply(
+            |grant| (grant.peer != peer, grant.peer == peer),
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            self.local().ok().map(|local| local.keys.peer_id()),
+        ) {
             self.bus.publish(crate::CoreEvent::AccountAuthChanged {
                 peer_id: grant.peer.to_string(), installation_id: grant.installation.to_string(), ready: false,
             });
@@ -3332,14 +3342,30 @@ impl Manager {
                 && other != dialed
                 && other == smaller
         };
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let own = self
+            .local()
+            .is_ok_and(|local| local.keys.peer_id() == grant.peer);
         let mut sessions = self.auth.registry.0.lock().unwrap();
         if dialed && sessions.iter().any(wins) {
             drop(sessions);
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            {
+                self.auth.registry.2.lock().unwrap().side(own).simultaneous += 1;
+            }
             conn.close(0u32.into(), b"simultaneous dial");
             return Ok(());
         }
         sessions.retain(|s| {
             if same(s) && !wins(s) {
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                self.auth
+                    .registry
+                    .2
+                    .lock()
+                    .unwrap()
+                    .side(own)
+                    .remove("replaced");
                 s.conn.close(0u32.into(), b"new account proof");
                 false
             } else {
@@ -3366,7 +3392,15 @@ impl Manager {
             installation_id: grant.installation.to_string(),
             ready: true,
         });
-        super::connection::reader(conn, self.auth.send.clone(), self.auth.cancel.child_token());
+        super::connection::reader(
+            conn,
+            self.auth.send.clone(),
+            self.auth.cancel.child_token(),
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            self.auth.registry.2.clone(),
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            own,
+        );
         // Either side of a session with another own device pulls the other's log (M6).
         self.mailbox_session_ready(&grant);
         self.intro_session_up(grant.peer, grant.installation);
@@ -3453,9 +3487,16 @@ impl Manager {
                 if let Some(at) = sessions.iter().position(|s| s.conn.stable_id() == id) {
                     let removed = sessions.remove(at);
                     #[cfg(all(feature = "test-hooks", debug_assertions))]
-                    if self.local().is_ok_and(|local| local.keys.peer_id() == removed.grant.peer) {
-                        self.messages.mailbox.note_own_close(&removed.conn);
-                    }
+                    self.auth
+                        .registry
+                        .2
+                        .lock()
+                        .unwrap()
+                        .side(
+                            self.local()
+                                .is_ok_and(|local| local.keys.peer_id() == removed.grant.peer),
+                        )
+                        .remove(super::connection::close_name(&removed.conn));
                     let closed = removed.grant;
                     // After a simultaneous dial another session with the device may be left
                     // (`install_grant`): it stays ready.

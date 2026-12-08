@@ -126,6 +126,44 @@ pub(super) struct Runtime {
     /// The text the `Ack` about to be written stores (keys the response checkpoint).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) ack_key: Option<MessageKey>,
+    /// How the latest try at each text ended, as a fixed name (`OutboxTrace::attempt`).
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    attempts: BTreeMap<MessageKey, &'static str>,
+}
+/// e2e m4: what this core holds about sending text `key` besides its outbox row.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub struct OutboxTrace {
+    /// The scheduler's time, the one `next_retry_at_ms` is in.
+    pub now_ms: u64,
+    /// How the latest try ended: an attempt's outcome (`acked`, `written`, `no_reply`,
+    /// `peer_update`, `decrypt_failed`, `receipt`, `blocked`, `permanent`, `transient_<code>`),
+    /// a start refused before launch (`prelaunch_<busy|restricted|other>`), or the job put off
+    /// (`deferred_<lookup|proof|group|storage|other>`).
+    pub attempt: Option<&'static str>,
+    /// How sessions with other accounts' devices ended.
+    pub other: crate::account::connection::SessionEnds,
+}
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+fn attempt_name(outcome: &AttemptOutcome) -> &'static str {
+    match outcome {
+        AttemptOutcome::Acked => "acked",
+        AttemptOutcome::Written => "written",
+        AttemptOutcome::NoReply => "no_reply",
+        AttemptOutcome::PeerUpdateRequired => "peer_update",
+        AttemptOutcome::DecryptFailed(..) => "decrypt_failed",
+        AttemptOutcome::Receipt(_) | AttemptOutcome::ReceiptApplied(_) => "receipt",
+        AttemptOutcome::Blocked(_) => "blocked",
+        AttemptOutcome::Permanent(_) => "permanent",
+        AttemptOutcome::Transient(code) => match code {
+            ErrorCode::NetworkTimeout => "transient_network_timeout",
+            ErrorCode::TransportFailed => "transient_transport_failed",
+            ErrorCode::PeerNotConnected => "transient_peer_not_connected",
+            ErrorCode::Busy => "transient_busy",
+            ErrorCode::StorageFull => "transient_storage_full",
+            ErrorCode::InvalidMessage => "transient_invalid_message",
+            _ => "transient_other",
+        },
+    }
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 struct TestPause {
@@ -215,6 +253,11 @@ impl AccountHandle {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub async fn message_test_write_starts(&self) -> Result<(usize, usize), CoreError> {
         self.send(Command::MessageWriteStarts).await
+    }
+
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub async fn message_test_outbox(&self, key: MessageKey) -> Result<OutboxTrace, CoreError> {
+        self.send(|reply| Command::MessageOutbox(key, reply)).await
     }
 
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -554,6 +597,15 @@ impl Manager {
             self.messages.writes.load(Ordering::SeqCst),
             self.messages.replies.load(Ordering::SeqCst),
         )
+    }
+
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(super) fn message_outbox(&self, key: MessageKey) -> OutboxTrace {
+        OutboxTrace {
+            now_ms: self.schedule_now(),
+            attempt: self.messages.attempts.get(&key).copied(),
+            other: self.auth.registry.2.lock().unwrap().other,
+        }
     }
 
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -1151,6 +1203,16 @@ impl Manager {
         .await;
         match result {
             Err(e) => {
+                // `NotAvailable` here is the wait for a group, noted by `wait_for_group`.
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                if !receipt && e.code != ErrorCode::NotAvailable {
+                    let name = match e.code {
+                        ErrorCode::Busy => "prelaunch_busy",
+                        ErrorCode::AccountRestricted => "prelaunch_restricted",
+                        _ => "prelaunch_other",
+                    };
+                    self.messages.attempts.insert(key, name);
+                }
                 if let Ok(request) = self.ready()
                     && let Some((ticket, token, _)) = self.messages.unlaunched.get(&key)
                     && *ticket == request.ticket
@@ -1211,6 +1273,12 @@ impl Manager {
         }
         let mut pending = self.messages.pending.remove(&result.key).unwrap();
         pending.completed = true;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if pending.receipt.is_none() {
+            self.messages
+                .attempts
+                .insert(result.key, attempt_name(&result.outcome));
+        }
         // Ruling 23: a receipt the message's sender did not answer is not preferred to it on
         // that session again; an answer from it, or the job done elsewhere, ends that.
         if pending.receipt.is_some() {
@@ -1677,6 +1745,10 @@ impl Manager {
         let now = self.schedule_now();
         self.message_db(MessageDbOp::Defer(key, receipt, now), request)
             .await?;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if !receipt {
+            self.messages.attempts.insert(key, "deferred_group");
+        }
         Ok(())
     }
 }
@@ -1974,13 +2046,29 @@ impl Manager {
             let receipt = job.key.sender != self.local().unwrap().keys.peer_id();
             if let Err(error) = self.message_contact(job.peer) {
                 let _ = self
-                    .scheduling_failure(job.key, job.peer, receipt, error.code, request)
+                    .scheduling_failure(
+                        job.key,
+                        job.peer,
+                        receipt,
+                        error.code,
+                        request,
+                        #[cfg(all(feature = "test-hooks", debug_assertions))]
+                        "deferred_other",
+                    )
                     .await;
                 continue;
             }
             if !self.local_authorized() {
                 let _ = self
-                    .scheduling_failure(job.key, job.peer, receipt, ErrorCode::AccountRestricted, request)
+                    .scheduling_failure(
+                        job.key,
+                        job.peer,
+                        receipt,
+                        ErrorCode::AccountRestricted,
+                        request,
+                        #[cfg(all(feature = "test-hooks", debug_assertions))]
+                        "deferred_other",
+                    )
                     .await;
                 continue;
             }
@@ -2100,6 +2188,7 @@ impl Manager {
         receipt: bool,
         code: ErrorCode,
         request: Request,
+        #[cfg(all(feature = "test-hooks", debug_assertions))] stage: &'static str,
     ) -> Result<(), CoreError> {
         let block = match code {
             ErrorCode::ContactRequired => Some(BlockReason::ContactRequired),
@@ -2109,6 +2198,15 @@ impl Manager {
             ErrorCode::StorageLocked | ErrorCode::StorageUncertain => Some(BlockReason::Storage),
             _ => None,
         };
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if !receipt {
+            let name = if block == Some(BlockReason::Storage) {
+                "deferred_storage"
+            } else {
+                stage
+            };
+            self.messages.attempts.insert(key, name);
+        }
         if !receipt && block.is_some() {
             self.message_db(
                 MessageDbOp::AttemptOutcome(key, block, None, false),
@@ -2140,7 +2238,15 @@ impl Manager {
             Ok(b) => b,
             Err(e) => {
                 let _ = self
-                    .scheduling_failure(key, peer, receipt, e.code, request)
+                    .scheduling_failure(
+                        key,
+                        peer,
+                        receipt,
+                        e.code,
+                        request,
+                        #[cfg(all(feature = "test-hooks", debug_assertions))]
+                        "deferred_lookup",
+                    )
                     .await;
                 return;
             }
@@ -2427,6 +2533,12 @@ impl Manager {
         let Some(a) = self.messages.acquiring.get_mut(&key) else {
             return;
         };
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let stage = if a.phase == AcquisitionPhase::Lookup {
+            "deferred_lookup"
+        } else {
+            "deferred_proof"
+        };
         a.phase = AcquisitionPhase::Completed;
         let (peer, receipt, ticket) = (a.peer, a.receipt, a.ticket);
         if let Ok(request) = self.ready()
@@ -2441,6 +2553,8 @@ impl Manager {
                         code
                     },
                     request,
+                    #[cfg(all(feature = "test-hooks", debug_assertions))]
+                    stage,
                 )
                 .await
                 .is_ok()

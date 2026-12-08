@@ -220,12 +220,6 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    /// e2e m6: a session with one of my other devices closed (`close_name`).
-    #[cfg(all(feature = "test-hooks", debug_assertions))]
-    pub(super) fn note_own_close(&mut self, conn: &iroh::endpoint::Connection) {
-        self.trace.own_closes += 1;
-        self.trace.own_close = Some(close_name(conn));
-    }
     /// Pulls from `installation` at the next poll, or again once its running pull ends.
     fn schedule(&mut self, installation: InstallationId) {
         match self.pulls.get_mut(&installation) {
@@ -530,38 +524,12 @@ pub struct SyncTrace {
     pub pulls_done: u64,
     pub pulls_failed: u64,
     pub pulls_stopped: u64,
-    /// Why the last failed pull failed (`pull_failed`).
+    /// Why the last failed pull failed (`pull_failed`), and the code of the last request that
+    /// failed.
     pub pull_failure: Option<&'static str>,
-    /// Sessions with my other devices that closed, and how the last one did (`close_name`).
-    pub own_closes: u64,
-    pub own_close: Option<&'static str>,
-}
-
-/// How a connection ended, as a fixed name (e2e facts): by this side (`local`), by the peer
-/// with one of this app's close reasons (`peer_*`) or another one (`peer_other`), an idle
-/// timeout, a reset, or something else.
-#[cfg(all(feature = "test-hooks", debug_assertions))]
-fn close_name(conn: &iroh::endpoint::Connection) -> &'static str {
-    use iroh::endpoint::ConnectionError as E;
-    const PEER: [(&[u8], &str); 6] = [
-        (b"simultaneous dial", "peer_simultaneous_dial"),
-        (b"new account proof", "peer_new_proof"),
-        (b"account restricted", "peer_restricted"),
-        (b"account authentication failed", "peer_auth_failed"),
-        (b"account record changed", "peer_record_changed"),
-        (b"account stopped", "peer_stopped"),
-    ];
-    match conn.close_reason() {
-        None => "open",
-        Some(E::LocallyClosed) => "local",
-        Some(E::TimedOut) => "timeout",
-        Some(E::Reset) => "reset",
-        Some(E::ApplicationClosed(close)) => PEER
-            .iter()
-            .find(|(reason, _)| close.reason.as_ref() == *reason)
-            .map_or("peer_other", |(_, name)| name),
-        Some(_) => "other",
-    }
+    pub pull_error: Option<ErrorCode>,
+    /// How sessions with my other devices ended, read from the registry's trace when asked.
+    pub own: crate::account::connection::SessionEnds,
 }
 
 /// What own-device sync counted since this core started (for the M6 results).
@@ -759,7 +727,10 @@ impl Manager {
                 self.messages.mailbox.refuse_pulls = requests;
                 MailboxTestReply::Done
             }
-            MailboxTest::SyncTrace => MailboxTestReply::Trace(self.messages.mailbox.trace),
+            MailboxTest::SyncTrace => MailboxTestReply::Trace(SyncTrace {
+                own: self.auth.registry.2.lock().unwrap().own,
+                ..self.messages.mailbox.trace
+            }),
             MailboxTest::Counters => MailboxTestReply::Counters(MailboxCounters {
                 missing: self.messages.mailbox.missing,
                 notifications: self.messages.mailbox.alerts,
@@ -1967,7 +1938,11 @@ impl Manager {
                         self.pull_failed(holder, "busy", request).await;
                         return;
                     }
-                    Err(_) => {
+                    Err(_code) => {
+                        #[cfg(all(feature = "test-hooks", debug_assertions))]
+                        {
+                            self.messages.mailbox.trace.pull_error = Some(_code);
+                        }
                         self.pull_failed(holder, "request", request).await;
                         return;
                     }
@@ -2244,7 +2219,11 @@ impl Manager {
                     self.pull_failed(holder, "busy", request).await;
                     return false;
                 }
-                Err(_) => {
+                Err(_code) => {
+                    #[cfg(all(feature = "test-hooks", debug_assertions))]
+                    {
+                        self.messages.mailbox.trace.pull_error = Some(_code);
+                    }
                     self.pull_failed(holder, "request", request).await;
                     return false;
                 }
