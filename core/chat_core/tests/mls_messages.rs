@@ -35,6 +35,58 @@ async fn send_reaches_peer_encrypted_and_shows_delivered() {
     assert!(b1.account.message_test_write_starts().await.unwrap().1 >= 1);
 }
 
+/// Nightly m4 `retransmit_delivered`: A sends B's Welcome again after B joined from it (A died
+/// before it took B's answer, so the Welcome stayed queued ahead of its text). B answers `Ack` at
+/// once and asks A nothing. Before, B asked A for the group's first Commit again and answered
+/// `Busy`, and the text behind the Welcome waited out a back-off.
+#[tokio::test]
+async fn welcome_sent_again_after_join_is_acked_at_once() {
+    use chat_core::storage_fixture::MlsFrame;
+    use sha2::{Digest, Sha256};
+    let (a1, b1, _net, _conv) = setup(&[B1]).await;
+    let sent = send(&a1, &b1, 1, "first text").await;
+    settle!(
+        [&a1, &b1],
+        delivery(&a1, sent.key).await == DeliveryState::Delivered
+    );
+    let welcome = frames(&a1)
+        .await
+        .iter()
+        .filter(|frame| kind(frame) == 17)
+        .find_map(|frame| {
+            let mut d = minicbor::Decoder::new(frame);
+            d.array().unwrap();
+            d.u8().unwrap();
+            d.u8().unwrap();
+            match MlsFrame::decode(d.bytes().unwrap()).unwrap() {
+                frame @ MlsFrame::Welcome { .. } => Some(frame),
+                _ => None,
+            }
+        })
+        .expect("A sent B a Welcome");
+    let MlsFrame::Welcome { welcome: bytes, .. } = &welcome else {
+        unreachable!()
+    };
+    let hash: [u8; 32] = Sha256::digest(bytes).into();
+    let a1_id = installation(&a1).await;
+    let asked = b1.account.mls_test_sent_frames_to(a1_id).await.unwrap();
+    let reply = a1
+        .account
+        .mls_test_exchange(installation(&b1).await, welcome)
+        .await
+        .unwrap();
+    assert!(
+        reply == MlsReply::Ack { ct_hash: hash },
+        "answered Busy: {}",
+        reply == MlsReply::Busy
+    );
+    assert_eq!(
+        b1.account.mls_test_sent_frames_to(a1_id).await.unwrap(),
+        asked,
+        "B asked A nothing"
+    );
+}
+
 #[tokio::test]
 async fn read_receipt_travels_inside_mls() {
     let (a1, b1, _net, conv) = setup(&[B1]).await;
