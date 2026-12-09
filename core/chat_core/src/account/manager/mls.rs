@@ -2629,6 +2629,11 @@ impl Manager {
                     return Ok(MlsReply::Busy);
                 }
                 let ct_hash = sha256(&welcome);
+                // The Welcome this device joined with, sent again because the sender never
+                // took the first answer: it is settled already.
+                if self.messages.mls.joined_with.get(&conversation) == Some(&ct_hash) {
+                    return Ok(MlsReply::Ack { ct_hash });
+                }
                 let Some(first_commit_hash) = self
                     .messages
                     .mls
