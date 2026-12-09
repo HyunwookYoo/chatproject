@@ -1194,8 +1194,12 @@ impl Manager {
         {
             self.messages.mailbox.sync_dials = unconnected.clone();
         }
+        let now = self.schedule_now();
         for installation in unconnected {
-            self.start_dial(own, installation, request);
+            // A dial that fails is dialed again by `poll_mailbox` once this back-off is over.
+            if self.start_dial(own, installation, request) {
+                self.messages.mailbox.back_off(installation, now);
+            }
         }
         for session in self.own_sessions() {
             self.messages.mailbox.schedule(session.grant.installation);
