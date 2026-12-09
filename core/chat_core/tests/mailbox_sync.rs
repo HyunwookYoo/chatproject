@@ -383,6 +383,46 @@ async fn failed_pull_without_a_session_dials_again_without_a_new_trigger() {
     );
 }
 
+/// Nightly m6/m7/m8 `first_text`: A1 comes back and the dial of A2 that `mailbox_sync_now`
+/// starts fails (A2 is not reachable yet, as when both devices' dials time out). Then A2 is
+/// reachable, nothing else happens (no new message, no foreground, no dial from A2), and A1
+/// still gets what A2 kept: it dials A2 again. Before, nothing dialed it again.
+#[tokio::test]
+async fn failed_sync_dial_dials_again_without_a_new_trigger() {
+    let (mut a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let a2 = a.pop().unwrap();
+    let dir = stop(a.pop().unwrap());
+    for n in 1..=2 {
+        delivered(&b1, &a2, &[], n).await;
+    }
+    let a1 = start(dir, net.clone()).await;
+    link(&a1, &b1).await;
+    a1.account.mailbox_sync_now().await.unwrap();
+    assert_eq!(
+        a1.account.mailbox_test_sync_dials().await.unwrap(),
+        vec![installation(&a2).await]
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while a1
+            .account
+            .mailbox_test_sync_trace()
+            .await
+            .unwrap()
+            .dials_failed
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    link(&a1, &a2).await;
+    settle!(
+        [&a1, &a2, &b1],
+        texts_from(&a1, conv, b1.peer).await.len() == 2 && caught_up(&a1, &a2).await
+    );
+}
+
 /// User decision 2026-11-16 (f): A2 answers A1's first pull `Refused` (as right after a join,
 /// before it serves the new device). Over the same session, with nothing else happening, A1
 /// pulls again after a back-off and gets what A2 kept; before, sync over that session ended for
