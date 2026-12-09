@@ -1365,6 +1365,7 @@ impl Manager {
         if self.messages.mailbox.halted() || self.messages.mailbox.held() {
             return;
         }
+        let own = local.keys.peer_id();
         // New devices get a cursor at the head, revoked ones lose theirs (also right after
         // the account opens: `devices` starts empty).
         if let Some(others) = other_devices(local)
@@ -1458,10 +1459,25 @@ impl Manager {
         }
         for installation in std::mem::take(&mut mailbox.due) {
             if let Some(session) = usable.iter().find(|s| s.grant.installation == installation) {
-                // A device without a session pulls when one is ready again.
                 let session = session.clone();
                 if self.pull_from(session, request).await.is_err() {
                     // The other due devices are still pulled from.
+                    self.messages.mailbox.back_off(installation, now);
+                }
+            } else if !self.ready_session(own, installation) {
+                // Nothing else dials it again: it is dialed each time its back-off is over until
+                // a session is ready, which pulls. A session that just closed waits one back-off
+                // first, so a device that keeps closing is not dialed at every poll. Not beside
+                // a dial still on its way: the later one replaces the session it makes.
+                let waited = self
+                    .messages
+                    .mailbox
+                    .retry
+                    .get(&installation)
+                    .is_some_and(|(at, _)| *at == u64::MAX);
+                let dialing = self.messages.mls.dialing.contains(&installation)
+                    || self.proof_dialing(own, installation);
+                if !waited || dialing || self.start_dial(own, installation, request) {
                     self.messages.mailbox.back_off(installation, now);
                 }
             }
