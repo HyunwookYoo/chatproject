@@ -274,7 +274,7 @@ Task 3 보고서는 "새 endpoint의 bind가 처음 `Note::OwnAddress`를 내므
 
 | run | 커밋 | 결과 |
 | --- | --- | --- |
-| CI 47305654283 | `a3b27ee` | `rust`가 `account_sql_lifecycle` `initial_validated_resume_stays_pending_and_new_suspend_wins`(`StorageCorrupt "storage_engine_failed"`, 첫 `Fixture::open`)로 실패. 알려진 SQLCipher 첫 열기 경합 flake다. 같은 시험이 `71c3c86`에서 통과했다(측정) |
+| CI 47305654283 | `a3b27ee` | `rust`가 `account_sql_lifecycle` `initial_validated_resume_stays_pending_and_new_suspend_wins`(`StorageCorrupt "storage_engine_failed"`, 첫 `Fixture::open`)로 실패. SQLCipher 첫 열기 경합이다. 원인과 수정(`HyunwookYoo/sqlcipher-open`의 `8d426bb`)은 `2026-11-26-m8-queue.md`의 "main CI `rust` 47670512855" 단락에 있다(측정). 같은 시험이 `71c3c86`에서 통과했다(측정) |
 | CI 47308804091 | `71c3c86` | 10개 job 모두 GREEN(측정) |
 | CI 47319605445 | `839cd66` | `rust`만 실패, 나머지 9개 GREEN. `contact_intro` `mutual_scans_converge_without_events`가 `contact_intro.rs:818` `did not settle`(두 쪽 문자 `Delivered`를 60 s 안에 못 봄)로 끝났다. 기존 flake 목록에 없는 새 flake 후보다. `839cd66`은 시험 파일만 바꿨고 `contact_intro`는 같은 제품 코드인 `71c3c86`에서 통과했다. 로컬에서 이 시험만 돌리면 브랜치 코드에서 5번 중 1번, chat_core를 main(`218a8c6`)으로 되돌린 코드에서 15번 중 2번 같은 줄로 실패했다(측정). main에도 있는 flake다. 다시 돌리지 않았다 |
 | Network E2E 47319975823 | `839cd66` | 모두 GREEN. android와 windows의 two-app 시나리오, `M3 account/auth and M4 message regressions` 단계, `android-fcm`(측정) |
