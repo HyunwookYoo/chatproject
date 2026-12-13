@@ -217,6 +217,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master 2026-10-01
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Provide unzip for the Flutter setup
+        shell: bash
+        working-directory: .
+        run: bash tools/ci/provide_unzip.sh
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
