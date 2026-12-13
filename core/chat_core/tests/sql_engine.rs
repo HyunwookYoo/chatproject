@@ -85,6 +85,122 @@ fn real_cipher_reopens_and_plain_sqlite_is_rejected() {
     );
 }
 
+// SQLite publishes "initialized" before it runs SQLCipher's init (`SQLITE_EXTRA_INIT`, outside its
+// init lock). This wraps SQLite's mutexes so the thread doing the first init stops in that window.
+mod paused_init {
+    use rusqlite::ffi;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::SeqCst};
+    use std::{cell::Cell, ffi::c_int, sync::OnceLock, time::Duration};
+
+    static DEFAULT: OnceLock<ffi::sqlite3_mutex_methods> = OnceLock::new();
+    static MAIN: AtomicPtr<ffi::sqlite3_mutex> = AtomicPtr::new(std::ptr::null_mut());
+    pub static IN_WINDOW: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        pub static INITIALIZER: Cell<bool> = const { Cell::new(false) };
+        static INIT_MUTEX_FREED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe extern "C" fn alloc(id: c_int) -> *mut ffi::sqlite3_mutex {
+        let m = unsafe { DEFAULT.get().unwrap().xMutexAlloc.unwrap()(id) };
+        if id == ffi::SQLITE_MUTEX_STATIC_MAIN {
+            MAIN.store(m, SeqCst);
+        }
+        m
+    }
+
+    // The initializer's first free is sqlite3_initialize freeing its init mutex after it set
+    // isInit. Its next leave of the main mutex comes right before sqlcipher_extra_init.
+    unsafe extern "C" fn free(m: *mut ffi::sqlite3_mutex) {
+        unsafe { DEFAULT.get().unwrap().xMutexFree.unwrap()(m) };
+        INIT_MUTEX_FREED.set(true);
+    }
+
+    unsafe extern "C" fn leave(m: *mut ffi::sqlite3_mutex) {
+        unsafe { DEFAULT.get().unwrap().xMutexLeave.unwrap()(m) };
+        if INITIALIZER.get()
+            && INIT_MUTEX_FREED.get()
+            && m == MAIN.load(SeqCst)
+            && !IN_WINDOW.swap(true, SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    pub fn install() {
+        unsafe {
+            // The default mutex methods are only filled in by an initialize, and are only
+            // readable or replaceable while SQLite is shut down.
+            assert_eq!(ffi::sqlite3_initialize(), ffi::SQLITE_OK);
+            assert_eq!(ffi::sqlite3_shutdown(), ffi::SQLITE_OK);
+            let mut default: ffi::sqlite3_mutex_methods = std::mem::zeroed();
+            assert_eq!(
+                ffi::sqlite3_config(ffi::SQLITE_CONFIG_GETMUTEX, &raw mut default),
+                ffi::SQLITE_OK
+            );
+            let wrapped = ffi::sqlite3_mutex_methods {
+                xMutexAlloc: Some(alloc),
+                xMutexFree: Some(free),
+                xMutexLeave: Some(leave),
+                ..default
+            };
+            DEFAULT.set(default).unwrap();
+            assert_eq!(
+                ffi::sqlite3_config(ffi::SQLITE_CONFIG_MUTEX, &raw const wrapped),
+                ffi::SQLITE_OK
+            );
+        }
+    }
+}
+
+#[test]
+fn open_during_another_threads_first_init_succeeds() {
+    const CHILD: &str = "SQL_ENGINE_PAUSED_INIT_CHILD";
+    let Some(initializer) = std::env::var_os(CHILD) else {
+        // The first init may come from another engine open or from any other SQLite user.
+        for initializer in ["engine", "plain"] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "open_during_another_threads_first_init_succeeds",
+                    "--nocapture",
+                ])
+                .env(CHILD, initializer)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{initializer}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        return;
+    };
+    paused_init::install();
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| {
+        engine::open(&dir.path().join(name), &Secret32::from([1; 32]), &[2; 16]).is_ok()
+    };
+    std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            paused_init::INITIALIZER.set(true);
+            if initializer == "engine" {
+                open("first.db")
+            } else {
+                rusqlite::Connection::open_in_memory().is_ok()
+            }
+        });
+        while !paused_init::IN_WINDOW.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                !first.is_finished(),
+                "first open never reached the init window"
+            );
+            std::thread::yield_now();
+        }
+        assert!(open("second.db"), "open during the first init failed");
+        assert!(first.join().unwrap(), "first open failed");
+    });
+}
+
 #[test]
 fn plaintext_pragma_noop_is_not_encryption() {
     let dir = tempfile::tempdir().unwrap();
