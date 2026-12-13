@@ -341,6 +341,88 @@ async fn failed_or_busy_pull_is_retried_without_a_new_trigger() {
     );
 }
 
+/// Nightly m6/m7/m8 `first_text`: A1 comes back, its first pull from A2 fails (as a timeout
+/// would), and their session closes before the back-off is over. Nothing else happens (no new
+/// message, no foreground, no dial from A2), and A1 still gets what A2 kept: it dials A2 again.
+/// Before, a device due for a pull that had no session was dropped and never dialed.
+#[tokio::test]
+async fn failed_pull_without_a_session_dials_again_without_a_new_trigger() {
+    let (mut a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let a2 = a.pop().unwrap();
+    let dir = stop(a.pop().unwrap());
+    for n in 1..=2 {
+        delivered(&b1, &a2, &[], n).await;
+    }
+    let a1 = start(dir, net.clone()).await;
+    a1.account.mailbox_test_fail_pulls(1).await.unwrap();
+    link(&a1, &a2).await;
+    link(&a1, &b1).await;
+    a1.account.mailbox_sync_now().await.unwrap();
+    // No clock moves until the session is gone, so the failed pull's back-off is not over.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while a1.account.mailbox_test_sync_trace().await.unwrap().pulls_failed == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    a1.account
+        .mls_test_close_session(installation(&a2).await)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while own_session(&a1, &a2).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    settle!(
+        [&a1, &a2, &b1],
+        texts_from(&a1, conv, b1.peer).await.len() == 2 && caught_up(&a1, &a2).await
+    );
+}
+
+/// Nightly m6/m7/m8 `first_text`: A1 comes back and the dial of A2 that `mailbox_sync_now`
+/// starts fails (A2 is not reachable yet, as when both devices' dials time out). Then A2 is
+/// reachable, nothing else happens (no new message, no foreground, no dial from A2), and A1
+/// still gets what A2 kept: it dials A2 again. Before, nothing dialed it again.
+#[tokio::test]
+async fn failed_sync_dial_dials_again_without_a_new_trigger() {
+    let (mut a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let a2 = a.pop().unwrap();
+    let dir = stop(a.pop().unwrap());
+    for n in 1..=2 {
+        delivered(&b1, &a2, &[], n).await;
+    }
+    let a1 = start(dir, net.clone()).await;
+    link(&a1, &b1).await;
+    a1.account.mailbox_sync_now().await.unwrap();
+    assert_eq!(
+        a1.account.mailbox_test_sync_dials().await.unwrap(),
+        vec![installation(&a2).await]
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while a1
+            .account
+            .mailbox_test_sync_trace()
+            .await
+            .unwrap()
+            .dials_failed
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    link(&a1, &a2).await;
+    settle!(
+        [&a1, &a2, &b1],
+        texts_from(&a1, conv, b1.peer).await.len() == 2 && caught_up(&a1, &a2).await
+    );
+}
+
 /// User decision 2026-11-16 (f): A2 answers A1's first pull `Refused` (as right after a join,
 /// before it serves the new device). Over the same session, with nothing else happening, A1
 /// pulls again after a back-off and gets what A2 kept; before, sync over that session ended for
@@ -684,6 +766,46 @@ async fn own_records_with_equal_seq_and_another_hash_never_authenticate() {
             "A2 dials {a2_dials}: {d:?} {acc:?}"
         );
     }
+}
+
+/// The e2e facts of nightly m6/m7/m8 `first_text` and m4 `retransmit_delivered` deadlines: a
+/// text's latest try is named, and a session with my other device that ends is counted with how
+/// its reader ended and how it left the registry. Before, a session `restrict_grants` took out
+/// was never counted (`own_closes` stayed 0).
+#[tokio::test]
+async fn ended_own_session_and_text_attempt_are_named() {
+    let (mut a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    let key = delivered(&a1, &b1, &[], 1).await;
+    let outbox = a1.account.message_test_outbox(key).await.unwrap();
+    assert_eq!(outbox.attempt, Some("acked"));
+    assert_eq!(
+        b1.account.message_test_outbox(key).await.unwrap().attempt,
+        None
+    );
+
+    let was = a1.account.mailbox_test_sync_trace().await.unwrap().own;
+    let was_other = outbox.other;
+    a2.slot
+        .network()
+        .unwrap()
+        .execute(NetworkOp::Stop)
+        .await
+        .unwrap();
+    settle!([&a1, &a2], {
+        let own = a1.account.mailbox_test_sync_trace().await.unwrap().own;
+        own.removed > was.removed && own.reader_ends > was.reader_ends
+    });
+    let own = a1.account.mailbox_test_sync_trace().await.unwrap().own;
+    assert!(own.removal.is_some() && own.reader_end.is_some(), "{own:?}");
+    // A1's session with B1 stays: the ended own session is not counted as another account's.
+    let other = a1.account.message_test_outbox(key).await.unwrap().other;
+    assert_eq!(
+        (other.removed, other.reader_ends),
+        (was_other.removed, was_other.reader_ends),
+        "{other:?}"
+    );
 }
 
 /// Own-device dials and accepts `f` made so far, failed or not.

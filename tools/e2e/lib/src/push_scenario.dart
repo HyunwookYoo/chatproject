@@ -530,6 +530,8 @@ Future<void> runPushScenario(
       'none',
       'NetworkTimeout',
       'TransportFailed',
+      'PeerNotConnected',
+      'InvalidMessage',
       'AuthFailed',
       'Busy',
       'StorageLocked',
@@ -798,17 +800,40 @@ Future<void> runPushScenario(
     });
   }
   // The first text makes the group with both of A's devices.
-  await call(b1, 'message_local_send_text', {
-    'peer': aPeer,
-    'id': id(0),
-    'body': 'm7 setup text',
-  });
-  for (final p in [a1, a2]) {
-    await until(
-      () => messages(p, conversation),
-      (items) => idsFrom(items, bPeer).length == 1,
-      'first_text',
-    );
+  final setupKey = object(
+    await call(b1, 'message_local_send_text', {
+      'peer': aPeer,
+      'id': id(0),
+      'body': 'm7 setup text',
+    }),
+  )['key'];
+  try {
+    for (final p in [a1, a2]) {
+      await until(
+        () => messages(p, conversation),
+        (items) => idsFrom(items, bPeer).length == 1,
+        'first_text',
+      );
+    }
+  } on ScenarioDeadline {
+    // As m8 notes it: each side's group, and how A's devices' own sessions
+    // came about and ended.
+    for (final (side, p) in [('phone', a1), ('mailbox', a2), ('node', b1)]) {
+      await noteGroup(
+        side,
+        () => _factCall(p, 'message_local_test_group_facts', {
+          'conversation': conversation,
+          'key': p == b1 ? setupKey : null,
+        }),
+        scenario: 'm7',
+      );
+      await noteOwnSync(
+        side,
+        () => _factCall(p, 'push_local_test_counts'),
+        scenario: 'm7',
+      );
+    }
+    rethrow;
   }
   await call(a2, 'mailbox_local_set', {'enabled': true});
 

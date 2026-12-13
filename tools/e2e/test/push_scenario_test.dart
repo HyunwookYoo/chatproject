@@ -309,6 +309,38 @@ NOTIFICATION MANAGER (dumpsys notification)
     },
   );
 
+  // Nightly runs: A2 never showed B1's setup text, and the facts said nothing of
+  // its group or of how its sessions with A1 came about and ended.
+  test('a first text that never arrives notes groups and own sync', () async {
+    final fixture = PushFixture()..fault = 'first_text_lost';
+    await fixture.start();
+    failureFacts.clear();
+    try {
+      await expectLater(
+        fixture.run(),
+        throwsA(
+          isA<ScenarioDeadline>().having(
+            (e) => e.message,
+            'text',
+            'Push scenario deadline: first_text',
+          ),
+        ),
+      );
+      for (final side in ['phone', 'mailbox', 'node']) {
+        expect(failureFacts['m7_group_$side'], 'm3');
+        expect(failureFacts['m7_own_dials_failed_$side'], 'x0');
+        expect(failureFacts['m7_own_reader_end_$side'], 'unknown');
+      }
+      expect(failureFacts['m7_attempted_node'], 'r1');
+      expect(failureFacts['m7_own_accepts_ok_mailbox'], 'a1');
+      expect(failureFacts['m7_own_sessions_mailbox'], 's1plus');
+      expect(safeFacts(failureFacts, loadSafeFacts()), failureFacts);
+    } finally {
+      failureFacts.clear();
+      await fixture.close();
+    }
+  });
+
   // E2E 43747301926: the read clear's fetch left A1's network on, so B1 reached it directly
   // and no wake was pushed. Step 4 takes A1 off line itself, as step 3 does.
   test('step 4 takes the phone off line again before the wake', () async {
@@ -758,7 +790,7 @@ class PushFixture {
         bodies[idOf(text['key'])] = body;
         if (utf8.encode(body).length > 2900) phoneStoppedAtWakeSend = stopped;
         texts['node']!.add(text);
-        texts['mailbox']!.add(text);
+        if (fault != 'first_text_lost') texts['mailbox']!.add(text);
         if (reachable) {
           storeOnPhone(text);
           show();

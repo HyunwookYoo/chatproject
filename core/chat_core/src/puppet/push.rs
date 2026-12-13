@@ -111,6 +111,8 @@ pub async fn execute(
                 None => "none",
                 Some(ErrorCode::NetworkTimeout) => "NetworkTimeout",
                 Some(ErrorCode::TransportFailed) => "TransportFailed",
+                Some(ErrorCode::PeerNotConnected) => "PeerNotConnected",
+                Some(ErrorCode::InvalidMessage) => "InvalidMessage",
                 Some(ErrorCode::AuthFailed) => "AuthFailed",
                 Some(ErrorCode::Busy) => "Busy",
                 Some(ErrorCode::StorageLocked) => "StorageLocked",
@@ -154,8 +156,15 @@ pub async fn execute(
                 "pulls_failed": sync.pulls_failed,
                 "pulls_stopped": sync.pulls_stopped,
                 "pull_failure": sync.pull_failure.unwrap_or("none"),
-                "own_closes": sync.own_closes,
-                "own_close": sync.own_close.unwrap_or("none"),
+                "pull_error": code(sync.pull_error),
+                // How sessions with my other devices ended: taken out of the registry, their
+                // control stream readers, `Closed` notices dropped, simultaneous dials lost.
+                "own_closes": sync.own.removed,
+                "own_close": sync.own.removal.unwrap_or("none"),
+                "own_reader_ends": sync.own.reader_ends,
+                "own_reader_end": sync.own.reader_end.unwrap_or("none"),
+                "own_closed_lost": sync.own.closed_lost,
+                "own_simultaneous": sync.own.simultaneous,
             })
         }
     })

@@ -200,7 +200,13 @@ class SummaryTests(unittest.TestCase):
         cases += [('android', {'android': a}, True) for a in ([], [probe], [unknown, probe])]
         cases += [('android', {'facts': f}, True)
                   for f in ({'owner_pair': 'WaitingQr', 'scanner_phase': 'Candidate'},
-                            {'owner_publication': 'Observed', 'scanner_pair': 'none'})]
+                            {'owner_publication': 'Observed', 'scanner_pair': 'none'},
+                            {'m4_outbox_attempt_sender': 'deferred_proof',
+                             'm4_reader_end_receiver': 'queue_full',
+                             'm4_responses_receiver': 'w2plus'},
+                            {'m7_own_close_mailbox': 'restricted',
+                             'm7_pull_error_phone': 'PeerNotConnected',
+                             'm7_group_node': 'm3'})]
         cases += [('windows', {'last_view': 'Active', 'participant': 'windows-1'}, True),
                   ('windows', {'android': [probe]}, False)]
         bad = [{'last_view': 'PRIVATE_TOKEN'}, {'last_view': 1}, {'participant': 'PRIVATE_TOKEN'},
@@ -208,6 +214,8 @@ class SummaryTests(unittest.TestCase):
                {'rpc_op': 'network_info'}, {'rpc_op': 1},
                {'facts': {}}, {'facts': []}, {'facts': {'PRIVATE_TOKEN': 'Active'}},
                {'facts': {'owner_pair': 'PRIVATE_TOKEN'}}, {'facts': {'owner_pair': 1}},
+               {'facts': {'m4_outbox_attempt_sender': 'PRIVATE_TOKEN'}},
+               {'facts': {'m4_outbox_attempt_node': 'acked'}},
                {'android': [{**probe, 'config_masks': [-1]}]},
                {'android': [{**probe, 'config_masks': [1] * 9}]},
                {'android': [{**probe, 'clock_skew_s': 1.5}]},

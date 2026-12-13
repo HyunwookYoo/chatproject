@@ -166,6 +166,84 @@ void main() {
       },
     );
   }
+  // Nightly runs: after A's restart its row stayed Queued for 45 s with a live
+  // connection, and the summary said nothing of why.
+  test(
+    'a retransmission that never lands notes the outbox and sessions',
+    () async {
+      final fixture = MessageFixture(retransmitLost: true);
+      await fixture.start();
+      failureFacts.clear();
+      try {
+        await expectLater(
+          runMessageScenario(
+            fixture.controller,
+            fixture.participants.values.toList(),
+            restart: (old, {bool freshStore = false}) async {
+              if (freshStore) {
+                fixture.generations[old.name] =
+                    fixture.generations[old.name]! + 1;
+                fixture.active[old.name] = false;
+                fixture.contacts[old.name] = false;
+                fixture.rows.clear();
+                fixture.received.clear();
+              }
+              return fixture.join(old.name);
+            },
+            timeout: const Duration(milliseconds: 350),
+          ),
+          throwsA(
+            isA<ScenarioDeadline>().having(
+              (e) => e.message,
+              'text',
+              'Message scenario deadline: retransmit_delivered',
+            ),
+          ),
+        );
+        expect(failureFacts, {
+          'm4_outbox_state_sender': 'ready',
+          'm4_outbox_attempts_sender': 't2',
+          'm4_outbox_due_sender': 'le60s',
+          'm4_outbox_attempt_sender': 'no_reply',
+          'm4_reader_ends_sender': 'n1',
+          'm4_reader_end_sender': 'timeout',
+          'm4_closed_lost_sender': 'l0',
+          'm4_closes_sender': 'c1',
+          'm4_close_sender': 'local',
+          'm4_simultaneous_sender': 'y0',
+          'm4_group_sender': 'm2',
+          'm4_epoch_sender': 'e1',
+          'm4_received_sender': 'p0',
+          'm4_deliveries_sender': 'd0',
+          'm4_welcomes_sender': 'w0',
+          'm4_holds_sender': 'h0',
+          'm4_attempted_sender': 'r1',
+          'm4_outbox_state_receiver': 'none',
+          'm4_outbox_attempts_receiver': 'none',
+          'm4_outbox_due_receiver': 'none',
+          'm4_outbox_attempt_receiver': 'none',
+          'm4_reader_ends_receiver': 'n1',
+          'm4_reader_end_receiver': 'timeout',
+          'm4_closed_lost_receiver': 'l0',
+          'm4_closes_receiver': 'c1',
+          'm4_close_receiver': 'local',
+          'm4_simultaneous_receiver': 'y0',
+          'm4_group_receiver': 'm2',
+          'm4_epoch_receiver': 'e1',
+          'm4_received_receiver': 'p0',
+          'm4_deliveries_receiver': 'd0',
+          'm4_welcomes_receiver': 'w0',
+          'm4_holds_receiver': 'h0',
+          'm4_attempted_receiver': 'r0',
+          'm4_responses_receiver': 'w0',
+        });
+        expect(safeFacts(failureFacts, loadSafeFacts()), failureFacts);
+      } finally {
+        failureFacts.clear();
+        await fixture.close();
+      }
+    },
+  );
   for (final confirmFails in [false, true]) {
     test(
       'recovery audit failure clears patterns after confirm failure=$confirmFails',
@@ -394,8 +472,12 @@ class MessageFixture {
     this.introduce = true,
     this.introductions = 1,
     this.introducedAlias,
+    this.retransmitLost = false,
   });
   final bool loseStore;
+
+  /// A's retransmission after the lost `Ack` never lands.
+  final bool retransmitLost;
 
   /// Accepting an invite also adds the recipient to the inviter's contacts
   /// under the sent name, with a `contact_introduced` event, as the core does.
@@ -556,6 +638,32 @@ class MessageFixture {
             'payload_writes': payloadWrites[name],
             'response_writes': mls && held && name == 'b' ? ++groupAnswers : 0,
           };
+        case 'message_local_test_outbox_facts':
+          final sender = name == 'a';
+          result = {
+            'dispatch_state': sender ? 0 : null,
+            'attempts': sender ? 2 : null,
+            'due': sender ? 'le60s' : 'none',
+            'attempt': sender ? 'no_reply' : 'none',
+            'reader_ends': 1,
+            'reader_end': 'timeout',
+            'closed_lost': 0,
+            'closes': 1,
+            'close': 'local',
+            'simultaneous': 0,
+          };
+        case 'message_local_test_group_facts':
+          result = {
+            'group': true,
+            'epoch': 1,
+            'members': 2,
+            'processed_mls': 0,
+            'deliveries': 0,
+            'welcomes': 0,
+            'holds': 0,
+            'rejoins': 0,
+            'attempted': args['key'] == null ? 0 : 1,
+          };
         case 'message_local_open_dm':
           result = {'unread': rows.length, 'id': List.filled(32, 5)};
         case 'set_offline':
@@ -575,7 +683,7 @@ class MessageFixture {
                   if (held && !consumed) {
                     row['state'] = 'SentDirect';
                     consumed = true;
-                  } else {
+                  } else if (!(retransmitLost && consumed)) {
                     row['state'] = 'Delivered';
                   }
                 }

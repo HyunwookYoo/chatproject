@@ -420,7 +420,49 @@ Future<void> runMessageScenario(
   await routes();
   await call(a, 'account_local_connect_account', {'peer': bPeer});
   await wakeSenderBackoff();
-  await state(a, key, {'Delivered'}, 'retransmit_delivered');
+  try {
+    await state(a, key, {'Delivered'}, 'retransmit_delivered');
+  } on ScenarioDeadline {
+    // Whether A's row waits, was tried or is under way, how each side's
+    // sessions with the other account ended, and whether B answered again.
+    Future<Object?> facts(
+      Participant p,
+      String op, [
+      Map<String, Object?> args = const {},
+    ]) => p.call(
+      op,
+      args,
+      timeout: const Duration(seconds: 5),
+      failOnTimeout: false,
+    );
+    for (final (side, p) in [('sender', a), ('receiver', b)]) {
+      await noteOutbox(
+        side,
+        () => facts(p, 'message_local_test_outbox_facts', {'key': key}),
+      );
+      await noteGroup(
+        side,
+        () => facts(p, 'message_local_test_group_facts', {
+          'conversation': key['conversation'],
+          'key': p == a ? key : null,
+        }),
+        scenario: 'm4',
+      );
+    }
+    Object? writes;
+    try {
+      writes = await facts(b, 'message_local_test_write_counts');
+    } catch (_) {
+      /* What could not be read stays unknown. */
+    }
+    final now = writes is Map ? writes['response_writes'] : null;
+    final held = ackHeld['response_writes'];
+    failureFacts['m4_responses_receiver'] =
+        now is int && held is int && now >= held
+        ? factBucket(now - held, 'w', 2)
+        : 'unknown';
+    rethrow;
+  }
   final secondWrites = object(await call(a, 'message_local_test_write_counts'));
   require(
     (secondWrites['payload_writes'] as int) >= 1,
