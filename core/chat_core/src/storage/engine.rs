@@ -51,10 +51,29 @@ pub(crate) fn info(conn: &Connection) -> R<EngineInfo> {
     })
 }
 
+unsafe extern "C" {
+    // SQLCipher's SQLITE_EXTRA_INIT hook. It runs under SQLite's main mutex and returns at once
+    // when SQLCipher is already initialized.
+    fn sqlcipher_extra_init(arg: *const std::ffi::c_char) -> std::ffi::c_int;
+}
+
 // This synchronous entry point must run off the async network/UI executors.
 // Interim until the T2 worker consumes the private engine.
 #[allow(dead_code)]
 pub(crate) fn open(path: &Path, key: &Secret32, salt: &[u8; 16]) -> R<Connection> {
+    // sqlite3_initialize marks SQLite initialized before it runs sqlcipher_extra_init, outside its
+    // lock. A thread whose first SQLite call lands in between would key a connection before
+    // SQLCipher is ready. Calling the init here either waits for the one in progress or runs it.
+    // SAFETY: both take no pointers we own; sqlcipher_extra_init ignores its argument.
+    let rc = unsafe {
+        match rusqlite::ffi::sqlite3_initialize() {
+            rusqlite::ffi::SQLITE_OK => sqlcipher_extra_init(std::ptr::null()),
+            rc => rc,
+        }
+    };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return Err(failure());
+    }
     let conn = Connection::open(path).map_err(|_| failure())?;
     // Raw SQLCipher key material is 32 key bytes followed by 16 salt bytes.
     // Build it directly in the erased allocation; never trace this statement.
