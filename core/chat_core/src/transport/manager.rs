@@ -67,6 +67,8 @@ pub(crate) struct Gate {
     /// Starts asked for (`NetworkOp::Start`, a key installed with start): a received push that
     /// started the network stops it only if nobody else asked for a start since (M7).
     starts: AtomicU64,
+    /// The endpoint is bound: an account dial can run (`NetworkState::Online`).
+    online: AtomicBool,
     /// This device's own address changed in the current epoch (`Note::OwnAddress`). One stored
     /// wake covers a burst; the account actor tries an unobserved record again on it.
     address_changed: tokio::sync::Notify,
@@ -140,6 +142,8 @@ impl NetworkHandle {
     pub(crate) fn desired_suspend(&self) -> bool { self.gate.desired_suspend() }
     /// How many starts were asked for so far.
     pub(crate) fn starts(&self) -> u64 { self.gate.starts.load(Ordering::Acquire) }
+    /// Whether an account dial can run now; without a bound endpoint it fails `NetworkNotStarted`.
+    pub(crate) fn online(&self) -> bool { self.gate.online.load(Ordering::Acquire) }
     pub(crate) fn lifecycle_gate(&self, suspend: bool) { self.gate.lifecycle(suspend); }
     /// Returns after this device's own address changed (a network change, spec 4.2).
     pub(crate) async fn address_changed(&self) { self.gate.address_changed.notified().await }
@@ -981,6 +985,7 @@ impl Manager {
                             session::notify(&notes, &cancel, Note::Incoming { epoch, incoming, sequence: accepted.fetch_add(1, Ordering::AcqRel) + 1 }).await;
                         }});
                         self.endpoint = Some(endpoint);
+                        self.gate.online.store(true, Ordering::Release);
                         #[cfg(all(feature = "test-hooks", debug_assertions))]
                         for (id, target) in std::mem::take(&mut self.offline_targets) {
                             let tag = self.tag(id.clone());
@@ -1352,6 +1357,7 @@ impl Manager {
             peer.info.phase = PeerPhase::Disconnected;
             peer.info.path = PeerPath::Unknown;
         }
+        self.gate.online.store(false, Ordering::Release);
         if let Some(endpoint) = self.endpoint.take() {
             endpoint.close().await;
         }
