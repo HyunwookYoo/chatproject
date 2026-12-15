@@ -423,6 +423,91 @@ async fn failed_sync_dial_dials_again_without_a_new_trigger() {
     );
 }
 
+/// A1's network is off (the app in the background) while A2 waits for a pull retry, longer
+/// than the 30 s back-off cap, and A1 dials nothing meanwhile. Then the app comes to the
+/// foreground as `mailbox_foreground` does: the network starts, and `mailbox_sync_now` runs
+/// before it is up. A1 dials A2 as soon as the network is up, with no clock moving. Before,
+/// each redial failed `NetworkNotStarted` and doubled the back-off, the foreground dial failed
+/// the same way, and A2 was dialed only when the 30 s back-off ended.
+#[tokio::test]
+async fn own_device_is_dialed_once_the_network_is_up() {
+    let (mut a, _b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    a1.account.mailbox_test_fail_pulls(1).await.unwrap();
+    a1.account.mailbox_sync_now().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while a1.account.mailbox_test_sync_trace().await.unwrap().pulls_failed == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let network = a1.slot.network().unwrap();
+    network.execute(NetworkOp::Stop).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while own_session(&a1, &a2).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..8 {
+        a1.clock.advance_monotonic_ms(30_000);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let off = a1.account.mailbox_test_sync_trace().await.unwrap();
+    assert_eq!(off.dials_failed, 0, "{off:?}");
+    let bind = network.hold_next_bind_for_test();
+    network.execute(NetworkOp::Start).await.unwrap();
+    a1.account.mailbox_sync_now().await.unwrap();
+    bind.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !own_session(&a1, &a2).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("A2 dialed once the network is up");
+}
+
+/// `mailbox_sync_now` does not dial an own device that a dial is already on its way to: the
+/// later dial would replace the session the first one makes. Before, A1 dialed A2 twice.
+#[tokio::test]
+async fn sync_now_does_not_dial_beside_a_dial_on_its_way() {
+    let (mut a, _b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    let a2_id = installation(&a2).await;
+    a1.account.mls_test_close_session(a2_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while own_session(&a1, &a2).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let was = a1.account.mailbox_test_sync_trace().await.unwrap();
+    a1.account.mls_test_hold_dials(true).await.unwrap();
+    assert!(a1.account.mls_test_dial(a1.peer, a2_id).await.unwrap());
+    a1.account.mailbox_sync_now().await.unwrap();
+    a1.account.mls_test_hold_dials(false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !own_session(&a1, &a2).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let now = a1.account.mailbox_test_sync_trace().await.unwrap();
+    assert_eq!(
+        now.dials_ok + now.dials_failed,
+        was.dials_ok + was.dials_failed + 1,
+        "{now:?}"
+    );
+}
+
 /// User decision 2026-11-16 (f): A2 answers A1's first pull `Refused` (as right after a join,
 /// before it serves the new device). Over the same session, with nothing else happening, A1
 /// pulls again after a back-off and gets what A2 kept; before, sync over that session ended for

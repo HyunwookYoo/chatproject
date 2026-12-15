@@ -116,8 +116,9 @@ pub(crate) struct Runtime {
     due: BTreeSet<InstallationId>,
     /// Pulls running, by the device whose log is pulled.
     pulls: BTreeMap<InstallationId, Pull>,
-    /// Own devices whose last pull failed: the scheduler time it is tried again (`u64::MAX`:
-    /// it was), and the back-off that wait was. Gone once a pull from it gets to the end.
+    /// Own devices whose last pull or dial failed: the scheduler time it is tried again
+    /// (`u64::MAX`: it was), and the back-off that wait was (0: none yet). Gone once a pull from
+    /// it gets to the end.
     retry: BTreeMap<InstallationId, (u64, u64)>,
     /// Connections (`stable_id`) this device stopped syncing over for now (`Refused`, or a page
     /// that broke the order rules): the device, and the scheduler time it is pulled from again.
@@ -236,10 +237,16 @@ impl Runtime {
             .retry
             .get(&installation)
             .map_or(PULL_RETRY_MIN_MS, |(_, last)| {
-                last.saturating_mul(2).min(PULL_RETRY_MAX_MS)
+                last.saturating_mul(2).clamp(PULL_RETRY_MIN_MS, PULL_RETRY_MAX_MS)
             });
         self.retry
             .insert(installation, (now.saturating_add(delay), delay));
+    }
+    /// `installation` is dialed at the first poll with the network up, without waiting for a
+    /// back-off first; the back-off it had stays for the next failure.
+    fn dial_when_online(&mut self, installation: InstallationId) {
+        self.retry.entry(installation).or_insert((u64::MAX, 0)).0 = u64::MAX;
+        self.due.insert(installation);
     }
     /// Sync over connection `conn` with `installation` stops for now (`Refused`, or a page out
     /// of order): that device is pulled from again after a back-off twice the last one
@@ -1157,7 +1164,8 @@ impl Manager {
     }
 
     /// The app came to the foreground: pulls from every connected own device, and dials each
-    /// one without a session (not revoked); a dial that succeeds pulls when its session is ready.
+    /// one without a session (not revoked), or has `poll_mailbox` dial it once the network is up;
+    /// a dial that succeeds pulls when its session is ready.
     /// The dials run in spawned tasks (`start_dial`, Ruling 17): an own device that is off must
     /// not hold this actor for a dial timeout.
     pub(super) async fn mailbox_sync_now(&mut self) -> Result<(), CoreError> {
@@ -1196,6 +1204,18 @@ impl Manager {
         }
         let now = self.schedule_now();
         for installation in unconnected {
+            // Not beside a dial still on its way: the later one replaces the session it makes.
+            if self.messages.mls.dialing.contains(&installation)
+                || self.proof_dialing(own, installation)
+            {
+                continue;
+            }
+            // The app's foreground starts the network just before this, and it is not up yet:
+            // a dial now could not run.
+            if !self.shared.network.online() {
+                self.messages.mailbox.dial_when_online(installation);
+                continue;
+            }
             // A dial that fails is dialed again by `poll_mailbox` once this back-off is over.
             if self.start_dial(own, installation, request) {
                 self.messages.mailbox.back_off(installation, now);
@@ -1461,6 +1481,7 @@ impl Manager {
                 mailbox.due.insert(*installation);
             }
         }
+        let mut offline = Vec::new();
         for installation in std::mem::take(&mut mailbox.due) {
             if let Some(session) = usable.iter().find(|s| s.grant.installation == installation) {
                 let session = session.clone();
@@ -1469,6 +1490,12 @@ impl Manager {
                     self.messages.mailbox.back_off(installation, now);
                 }
             } else if !self.ready_session(own, installation) {
+                // While the network is off a dial could not run: the device stays due with its
+                // back-off as it is, and is dialed once the network is up.
+                if !self.shared.network.online() {
+                    offline.push(installation);
+                    continue;
+                }
                 // Nothing else dials it again: it is dialed each time its back-off is over until
                 // a session is ready, which pulls. A session that just closed waits one back-off
                 // first, so a device that keeps closing is not dialed at every poll. Not beside
@@ -1486,6 +1513,7 @@ impl Manager {
                 }
             }
         }
+        self.messages.mailbox.due.extend(offline);
         // Ruling 35: what an earlier run stored from a log and did not notify before it died,
         // for holders no pull runs from now (a running one notifies it when it ends). A queue
         // fetch on its way runs under this device's own installation.
