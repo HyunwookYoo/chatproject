@@ -23,6 +23,13 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
+/// Incoming handshakes out at once (`Manager::incoming`): as many as the transport prepares
+/// before it hands a connection over. One more is closed at once.
+const INCOMING_HANDSHAKES: usize = 8;
+/// From a connection coming in to its session: the peer's preface, the lookup of its record
+/// (10 s at most, as every lookup) and the exchange.
+const INCOMING_LIMIT: Duration = Duration::from_secs(20);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AccountPhase {
     Unconfigured,
@@ -3548,58 +3555,12 @@ impl Manager {
             Input::Mailbox(event)=>self.mailbox_event(event).await,
             Input::Push(event)=>self.push_event(event).await,
             Input::Queue(event)=>self.queue_event(event).await,
-            Input::Incoming(conn) => {
-                // My device that showed an older record of the accepted shape (Ruling R30), dialed
-                // back if its authentication still fails (Ruling R31).
-                let mut stale_own = None;
-                let result = async {
-                    let request = self.ready()?;
-                    if !self.local_authorized() {
-                        return Err(unavailable(ErrorCode::AccountRestricted));
-                    }
-                    let preface = self
-                        .service(request, Box::pin(super::auth::receive_preface(&conn)))
-                        .await?;
-                    let peer = preface.hello.peer;
-                    let installation = preface.hello.cert.installation_id;
-                    let record = self.remote_record(peer).await?;
-                    let mut evidence = None;
-                    let result = self
-                        .service(
-                            request,
-                            Box::pin(super::auth::authenticate_incoming(
-                                &conn,
-                                self.local()?,
-                                &record,
-                                &*self.services.clock,
-                                preface,
-                                &mut evidence,
-                            )),
-                        )
-                        .await;
-                    if let Some(signed) = evidence {
-                        let local = self.local()?;
-                        if local.keys.peer_id() == peer && local.records.is_stale_renewal(&signed) {
-                            stale_own = Some((peer, installation, request));
-                        }
-                        self.observe_auth_record(peer, signed, request).await?;
-                    }
-                    self.install_grant(conn.clone(), result?, None).await
-                }
-                .await;
-                if result.is_err() {
-                    conn.close(0u32.into(), b"account authentication failed");
-                    // The close loses the newer record this side sent; dialing that device
-                    // hands it over in the record exchange, and its next session is accepted.
-                    if let Some((peer, installation, request)) = stale_own {
-                        self.start_dial(peer, installation, request);
-                    }
-                }
-                #[cfg(all(feature = "test-hooks", debug_assertions))]
-                {
-                    self.messages.mls.settled += 1;
-                    self.trace_own_accept(&conn, &result);
-                }
+            Input::Incoming(conn) => self.incoming(conn),
+            Input::IncomingLookup(handshake, result) => {
+                self.incoming_lookup(handshake, result).await
+            }
+            Input::IncomingProof(handshake, hello, evidence, grant) => {
+                self.incoming_proof(handshake, hello, evidence, grant).await
             }
             Input::Control {
                 connection,
@@ -3645,6 +3606,178 @@ impl Manager {
                     }
                 }
             }
+        }
+    }
+    /// A connection came in on the account ALPN. Its handshake runs in spawned steps (Ruling 17),
+    /// so the actor never waits for the peer or the record network: the peer's preface and the
+    /// lookup of its record (`incoming_lookup`), then the exchange (`incoming_proof`). The
+    /// account is read and written here between them. At most `INCOMING_HANDSHAKES` are out,
+    /// each ends within `INCOMING_LIMIT`, and a lifecycle change cancels them.
+    fn incoming(&mut self, conn: iroh::endpoint::Connection) {
+        if self.auth.handshakes >= INCOMING_HANDSHAKES {
+            conn.close(0u32.into(), b"account busy");
+            return;
+        }
+        self.auth.handshakes += 1;
+        let checked = self.ready().and_then(|request| {
+            if !self.local_authorized() {
+                return Err(unavailable(ErrorCode::AccountRestricted));
+            }
+            Ok((request.ticket, self.local()?.keys.peer_id()))
+        });
+        let (ticket, own) = match checked {
+            Ok(checked) => checked,
+            Err(error) => return self.incoming_ended(&conn, Err(error)),
+        };
+        let handshake = super::connection::Handshake {
+            conn,
+            ticket,
+            deadline: tokio::time::Instant::now() + INCOMING_LIMIT,
+        };
+        let backend = self.services.backend();
+        let cancel = self.auth.cancel.child_token();
+        let input = self.auth.send.clone();
+        tokio::spawn(async move {
+            let work = async {
+                let preface = super::auth::receive_preface(&handshake.conn).await?;
+                let peer = preface.hello.peer;
+                // The lookup of the peer's record, which `incoming_lookup` stores. This account's
+                // own record is the one it holds.
+                let lookup = if peer == own {
+                    None
+                } else {
+                    let backend = backend?;
+                    let lookup =
+                        tokio::time::timeout(Duration::from_secs(10), backend.lookup(peer));
+                    Some(
+                        lookup
+                            .await
+                            .unwrap_or_else(|_| Err(unavailable(ErrorCode::RecordUnavailable))),
+                    )
+                };
+                Ok((preface, lookup))
+            };
+            let result = tokio::select! {biased;
+                _ = cancel.cancelled() => Err(unavailable(ErrorCode::StorageLocked)),
+                result = tokio::time::timeout_at(handshake.deadline, work) =>
+                    result.unwrap_or_else(|_| Err(unavailable(ErrorCode::NetworkTimeout))),
+            };
+            let _ = input
+                .send(super::connection::Input::IncomingLookup(handshake, result))
+                .await;
+        });
+    }
+    /// An incoming handshake's preface and record lookup came back: the record is taken here as
+    /// `remote_record` takes it, and the exchange goes out under it.
+    async fn incoming_lookup(
+        &mut self,
+        handshake: super::connection::Handshake,
+        result: Result<
+            (
+                super::auth::Preface,
+                Option<Result<super::Lookup, CoreError>>,
+            ),
+            CoreError,
+        >,
+    ) {
+        let checked = async {
+            let (preface, lookup) = result?;
+            let request = self.ready()?;
+            if request.ticket != handshake.ticket {
+                return Err(unavailable(ErrorCode::StorageLocked));
+            }
+            if !self.local_authorized() {
+                return Err(unavailable(ErrorCode::AccountRestricted));
+            }
+            let record = match lookup {
+                None => self.local()?.records.accepted.clone().unwrap(),
+                Some(lookup) => {
+                    self.finish_remote_record(preface.hello.peer, lookup, request)
+                        .await?
+                }
+            };
+            let Some(AccountState::Active(local)) = self.copy_state() else {
+                return Err(unavailable(ErrorCode::AccountRestricted));
+            };
+            Ok((preface, record, local))
+        }
+        .await;
+        let (preface, record, local) = match checked {
+            Ok(checked) => checked,
+            Err(error) => return self.incoming_ended(&handshake.conn, Err(error)),
+        };
+        let hello = (preface.hello.peer, preface.hello.cert.installation_id);
+        let clock = self.services.clock.clone();
+        let cancel = self.auth.cancel.child_token();
+        let input = self.auth.send.clone();
+        tokio::spawn(async move {
+            let mut evidence = None;
+            let work = super::auth::authenticate_incoming(
+                &handshake.conn,
+                &local,
+                &record,
+                &*clock,
+                preface,
+                &mut evidence,
+            );
+            let result = tokio::select! {biased;
+                _ = cancel.cancelled() => Err(unavailable(ErrorCode::StorageLocked)),
+                result = tokio::time::timeout_at(handshake.deadline, work) =>
+                    result.unwrap_or_else(|_| Err(unavailable(ErrorCode::NetworkTimeout))),
+            };
+            let _ = input
+                .send(super::connection::Input::IncomingProof(
+                    handshake, hello, evidence, result,
+                ))
+                .await;
+        });
+    }
+    /// An incoming handshake's exchange came back: the record the peer showed is observed and
+    /// the session installed.
+    async fn incoming_proof(
+        &mut self,
+        handshake: super::connection::Handshake,
+        (peer, installation): (PeerId, InstallationId),
+        evidence: Option<super::publication::SignedRecord>,
+        grant: Result<super::auth::AuthGrant, CoreError>,
+    ) {
+        // My device that showed an older record of the accepted shape (Ruling R30), dialed
+        // back if its authentication still fails (Ruling R31).
+        let mut stale_own = None;
+        let result = async {
+            let request = self.ready()?;
+            if request.ticket != handshake.ticket {
+                return Err(unavailable(ErrorCode::StorageLocked));
+            }
+            if let Some(signed) = evidence {
+                let local = self.local()?;
+                if local.keys.peer_id() == peer && local.records.is_stale_renewal(&signed) {
+                    stale_own = Some(request);
+                }
+                self.observe_auth_record(peer, signed, request).await?;
+            }
+            self.install_grant(handshake.conn.clone(), grant?, None)
+                .await
+        }
+        .await;
+        let failed = result.is_err();
+        self.incoming_ended(&handshake.conn, result);
+        // The close loses the newer record this side sent; dialing that device hands it over in
+        // the record exchange, and its next session is accepted.
+        if failed && let Some(request) = stale_own {
+            self.start_dial(peer, installation, request);
+        }
+    }
+    /// An incoming handshake ended: its slot is free, and a failure closes the connection.
+    fn incoming_ended(&mut self, conn: &iroh::endpoint::Connection, result: Result<(), CoreError>) {
+        self.auth.handshakes -= 1;
+        if result.is_err() {
+            conn.close(0u32.into(), b"account authentication failed");
+        }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        {
+            self.messages.mls.settled += 1;
+            self.trace_own_accept(conn, &result);
         }
     }
     async fn observe_auth_record(

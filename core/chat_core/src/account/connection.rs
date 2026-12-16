@@ -172,12 +172,34 @@ pub(crate) enum Input {
     /// A queue server reply (M8).
     Queue(super::manager::queue::QueueEvent),
     Incoming(Connection),
+    /// The preface of an incoming handshake and, unless the peer is this account, the lookup
+    /// of its record.
+    IncomingLookup(
+        Handshake,
+        Result<(auth::Preface, Option<Result<super::Lookup, CoreError>>), CoreError>,
+    ),
+    /// The exchange of an incoming handshake with the account and installation its preface
+    /// named, and the record the peer showed in it.
+    IncomingProof(
+        Handshake,
+        (PeerId, super::InstallationId),
+        Option<SignedRecord>,
+        Result<AuthGrant, CoreError>,
+    ),
     Control {
         connection: Connection,
         body: Vec<u8>,
         reply: oneshot::Sender<Result<Response, CoreError>>,
     },
     Closed(usize),
+}
+/// A connection that came in, while its handshake is out (`Manager::incoming`).
+pub(crate) struct Handshake {
+    pub(crate) conn: Connection,
+    /// The lifecycle ticket it came in under.
+    pub(crate) ticket: u64,
+    /// When it must have authenticated by.
+    pub(crate) deadline: tokio::time::Instant,
 }
 #[derive(Clone)]
 pub(crate) struct Session {
@@ -482,6 +504,8 @@ pub(crate) struct Runtime {
     pub(crate) input: mpsc::Receiver<Input>,
     pub(crate) send: mpsc::Sender<Input>,
     pub(crate) cancel: CancellationToken,
+    /// Incoming handshakes out, each until `Manager::incoming_ended`.
+    pub(crate) handshakes: usize,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -492,6 +516,7 @@ impl Default for Runtime {
             input,
             send,
             cancel: CancellationToken::new(),
+            handshakes: 0,
         }
     }
 }
