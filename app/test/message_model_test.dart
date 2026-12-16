@@ -388,13 +388,44 @@ void main() {
     await settle();
     expect(model.revision, BigInt.from(9));
     expect(model.messages.map((row) => row.key.id.first), [2, 1]);
-    expect(model.conversations, hasLength(1));
+    expect(model.conversations, isEmpty); // a room reads no conversation page
     expect(client.maxQueries, 1);
     final count = client.messageQueries;
     client.changed(9);
     client.changed(8);
     await settle();
     expect(client.messageQueries, count);
+  });
+
+  test('room_rereads_only_its_messages_and_only_for_its_events', () async {
+    final list = MessageModel(client, account: accounts);
+    await list.reload();
+    await model.openConversation(bytes(2));
+    expect(client.listQueries, 1);
+    expect(client.messageQueries, 1);
+    client.revision = BigInt.from(3);
+    client.controller.add(
+      rust.ChatEvent.messagesChanged(
+        revision: BigInt.two,
+        conversation: bytes(9),
+      ),
+    );
+    client.controller.add(
+      rust.ChatEvent.messageStateChanged(
+        revision: BigInt.from(3),
+        key: message(1, conversation: 9).key,
+        state: DeliveryState.delivered,
+        cancelRequested: false,
+      ),
+    );
+    await settle();
+    expect(client.listQueries, 2);
+    expect(client.messageQueries, 1);
+    client.changed(4);
+    await settle();
+    expect(client.listQueries, 3);
+    expect(client.messageQueries, 2);
+    list.dispose();
   });
 
   test('double_tap_and_lost_reply_reuse_request_id', () async {
@@ -1035,6 +1066,7 @@ Future<Map<String, Object>> _checkedAdapterAndSharedBus() async {
   final network = NetworkModel(core);
   await network.open();
   final model = MessageModel(core.messages, account: accounts);
+  await model.reload();
   await model.openConversation(bytes(2));
   final messageCount = model.messages.length;
   final saved = await model.send('fixture');

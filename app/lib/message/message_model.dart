@@ -111,12 +111,20 @@ class MessageModel extends ChangeNotifier {
 
   void _event(rust.ChatEvent event) {
     if (!ready) return;
-    final next = switch (event) {
-      rust.ChatEvent_MessagesChanged(:final revision) => revision,
-      rust.ChatEvent_MessageStateChanged(:final revision) => revision,
-      _ => null,
+    final (next, conversation) = switch (event) {
+      rust.ChatEvent_MessagesChanged(:final revision, :final conversation) => (
+        revision,
+        conversation,
+      ),
+      rust.ChatEvent_MessageStateChanged(:final revision, :final key) => (
+        revision,
+        key.conversation,
+      ),
+      _ => (null, null),
     };
+    final room = currentConversation?.id;
     if (next == null ||
+        (room != null && !listEquals(conversation, room)) ||
         next <= _seenRevision ||
         (revision != null && next <= revision!)) {
       return;
@@ -146,7 +154,7 @@ class MessageModel extends ChangeNotifier {
       final view = await client.openDm(peer: List.of(peer));
       if (!_current(generation)) return;
       // open_dm has no global revision envelope: use only selection identity.
-      // Last/unread come from the revision-checked conversation pages.
+      // A room shows no last/unread, so it never reads them.
       currentConversation = ConversationView(
         id: Uint8List.fromList(view.id),
         peer: Uint8List.fromList(view.peer),
@@ -231,7 +239,8 @@ class MessageModel extends ChangeNotifier {
         ConversationCursor? conversationFirstNext;
         MessageCursor? messageFirstNext;
         var stale = false;
-        for (var i = 0; i < _conversationPages; i++) {
+        // A room shows only its own messages, so it reads no conversation page.
+        for (var i = 0; selected == null && i < _conversationPages; i++) {
           final ConversationPage page;
           try {
             page = await client.listConversations(
@@ -291,6 +300,7 @@ class MessageModel extends ChangeNotifier {
               _dirty = true;
               break;
             }
+            passRevision = page.revision;
             for (final row in page.items) {
               messages[_key(row.key)] = row;
             }
@@ -309,9 +319,6 @@ class MessageModel extends ChangeNotifier {
         _messageNext = messageCursor;
         _conversationFirstNext = conversationFirstNext;
         _messageFirstNext = messageFirstNext;
-        if (selected != null) {
-          currentConversation = conversations[_bytes(selected.id)] ?? selected;
-        }
         if (scrollAnchor != null &&
             !messages.containsKey(_key(scrollAnchor!))) {
           scrollAnchor = null;
