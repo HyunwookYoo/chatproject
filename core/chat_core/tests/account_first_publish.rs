@@ -5,7 +5,8 @@
 use chat_core::account::{
     AccountHandle, AccountPhase, AccountServices, AccountView, Lookup, PeerId, PkarrBackend,
     PublishStep, QueueMode, RecordBackend, RecordFuture, RecordRoutes, Secret32, StoreId,
-    clock::FakeClock, storage::KeyProtector,
+    clock::FakeClock, derive_account, encode_recovery, parse_record, record_hash, record_packet,
+    storage::KeyProtector,
 };
 use chat_core::{CoreConfig, CoreError, CoreSlot, ErrorCode, EventBus};
 use std::{
@@ -48,11 +49,12 @@ fn healthy() -> mainline::Testnet {
     mainline::Testnet::builder(30).build().unwrap()
 }
 
-/// Counts the lookups the account makes and when each starts and ends; holds the next one while
-/// `hold` is armed.
+/// Counts the lookups and publishes the account makes and when each lookup starts and ends;
+/// holds the next lookup while `hold` is armed.
 struct Counting {
     inner: RecordRoutes,
     lookups: AtomicUsize,
+    puts: AtomicUsize,
     hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     entered: tokio::sync::Notify,
     starts: Mutex<Vec<tokio::time::Instant>>,
@@ -77,6 +79,7 @@ impl RecordBackend for Counting {
         })
     }
     fn publish<'a>(&'a self, packet: &'a pkarr::SignedPacket) -> RecordFuture<'a, ()> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.publish(packet)
     }
 }
@@ -126,6 +129,7 @@ async fn opened(dir: tempfile::TempDir, bootstrap: Vec<String>, relay: Option<St
         )
         .unwrap(),
         lookups: AtomicUsize::new(0),
+        puts: AtomicUsize::new(0),
         hold: Mutex::new(None),
         entered: tokio::sync::Notify::new(),
         starts: Mutex::new(Vec::new()),
@@ -435,6 +439,257 @@ async fn own_refresh_is_never_paced() {
         assert_eq!(refreshed.unwrap_err().code, ErrorCode::RecordUnavailable);
     }
     assert_eq!(attempts(&d.account.snapshot().await.unwrap()), k + 2);
+}
+
+/// The record network as a BEP 44 node keeps one item: a put of an older seq than the one held
+/// is refused with `RecordConflict` (what `PkarrBackend` makes of mainline's `NotMostRecent`), the
+/// same or a newer one is stored. Counts lookups and keeps every put; a test may drop the item.
+#[derive(Default)]
+struct Dht {
+    held: Mutex<Option<pkarr::SignedPacket>>,
+    lookups: AtomicUsize,
+    puts: Mutex<Vec<pkarr::SignedPacket>>,
+}
+impl Dht {
+    fn held(&self) -> Option<pkarr::SignedPacket> {
+        self.held.lock().unwrap().clone()
+    }
+    fn lookups(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
+    fn puts(&self) -> Vec<pkarr::SignedPacket> {
+        self.puts.lock().unwrap().clone()
+    }
+}
+impl RecordBackend for Dht {
+    fn lookup(&self, _: PeerId) -> RecordFuture<'_, Lookup> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        let held = self.held();
+        Box::pin(async move { Ok(held.map_or(Lookup::CompletedAbsent, Lookup::Found)) })
+    }
+    fn publish<'a>(&'a self, packet: &'a pkarr::SignedPacket) -> RecordFuture<'a, ()> {
+        self.puts.lock().unwrap().push(packet.clone());
+        let mut held = self.held.lock().unwrap();
+        let result = if held
+            .as_ref()
+            .is_some_and(|h| h.timestamp() > packet.timestamp())
+        {
+            Err(CoreError::new(ErrorCode::RecordConflict, "fixture holds a newer record"))
+        } else {
+            *held = Some(packet.clone());
+            Ok(())
+        };
+        Box::pin(async move { result })
+    }
+}
+
+/// The account of the all-zero recovery secret, whose keys a test can sign with.
+fn keys() -> chat_core::account::AccountKeys {
+    derive_account(&Secret32::from([0; 32])).unwrap()
+}
+
+struct Recovered {
+    _dir: tempfile::TempDir,
+    _slot: CoreSlot,
+    account: AccountHandle,
+    clock: Arc<FakeClock>,
+}
+
+/// A device that recovered the account of `keys` on `dht` and saw its record there (Active).
+async fn recovered(dht: &Arc<Dht>) -> Recovered {
+    let dir = tempfile::tempdir().unwrap();
+    let slot = CoreSlot::new();
+    slot.start(
+        CoreConfig {
+            data_dir: dir.path().into(),
+        },
+        &EventBus::new(),
+    )
+    .unwrap();
+    slot.network().unwrap().configure_local(None).await.unwrap();
+    let clock = Arc::new(FakeClock::new(NOW, 0));
+    let account = slot
+        .open_account_with_services(
+            Arc::new(Protector),
+            AccountServices::new(dht.clone(), clock.clone()),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while account.lifecycle_status() == 1 {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    account
+        .recover(encode_recovery(&Secret32::from([0; 32])).unwrap(), true)
+        .await
+        .unwrap();
+    within(15, &account, |v| v.phase == AccountPhase::Active).await;
+    Recovered {
+        _dir: dir,
+        _slot: slot,
+        account,
+        clock,
+    }
+}
+
+/// Waits up to `seconds` for `done`, then fails with `what`.
+async fn until(seconds: u64, what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(seconds), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// Once observed, my record is put again 50 to 60 minutes after the last put, the same packet,
+/// and never looked up: not on a minute of real time, not across hours of the device clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn observed_record_is_put_again_hourly_and_never_looked_up() {
+    let dht = Arc::new(Dht::default());
+    let d = recovered(&dht).await;
+    let accepted = dht.held().unwrap();
+    let (lookups, puts) = (dht.lookups(), dht.puts().len());
+
+    d.clock.advance_seconds(50 * 60 - 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(dht.puts().len(), puts, "put again before 50 minutes");
+    // Six hours over more than a minute of real time.
+    for (hour, step) in [10 * 60 + 1, 3600, 3600, 3600, 3600, 3600].into_iter().enumerate() {
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        d.clock.advance_seconds(step);
+        until(5, "the accepted packet was not put again within the hour", || {
+            dht.puts().len() == puts + hour + 1
+        })
+        .await;
+        assert_eq!(
+            dht.puts().last().unwrap().as_bytes(),
+            accepted.as_bytes(),
+            "the put is the accepted packet"
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(dht.puts().len(), puts + 6, "one put an hour");
+    assert_eq!(dht.lookups(), lookups, "my record was looked up");
+    assert_eq!(
+        d.account.snapshot().await.unwrap().phase,
+        AccountPhase::Active
+    );
+}
+
+/// The nodes dropped my record: the next keep-alive put brings it back, with no lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_record_is_back_within_an_hour() {
+    let dht = Arc::new(Dht::default());
+    let d = recovered(&dht).await;
+    let accepted = dht.held().unwrap();
+    let lookups = dht.lookups();
+    *dht.held.lock().unwrap() = None;
+    d.clock.advance_seconds(3600);
+    until(5, "the dropped record did not come back", || {
+        dht.held().is_some_and(|h| h.as_bytes() == accepted.as_bytes())
+    })
+    .await;
+    assert_eq!(dht.lookups(), lookups, "my record was looked up");
+}
+
+/// Another device of the account renewed the record: the keep-alive put of the older packet is
+/// refused, the device looks its record up once and takes the renewal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_refused_for_a_newer_record_looks_up_and_takes_it() {
+    let dht = Arc::new(Dht::default());
+    let d = recovered(&dht).await;
+    let keys = keys();
+    let accepted = dht.held().unwrap();
+    let mut record = parse_record(&accepted, keys.peer_id(), NOW).unwrap();
+    record.issued_at = NOW + 1800;
+    record.expires_at = NOW + 1800 + 604_800;
+    let renewal = record_packet(&keys, &record, (NOW + 1800) * 1_000_000).unwrap();
+    *dht.held.lock().unwrap() = Some(renewal.clone());
+    let lookups = dht.lookups();
+    d.clock.advance_seconds(3600);
+    let view = within(10, &d.account, |v| {
+        v.publication.accepted_hash == Some(record_hash(&renewal))
+    })
+    .await;
+    assert_eq!(view.phase, AccountPhase::Active);
+    assert_eq!(dht.lookups(), lookups + 1, "one lookup after the refused put");
+    assert_eq!(dht.held().unwrap().as_bytes(), renewal.as_bytes());
+}
+
+/// The lookup also renewed my record 23 hours after it was issued; it still does, with one
+/// lookup before the renewal and one to confirm it.
+#[tokio::test(flavor = "multi_thread")]
+async fn record_is_renewed_after_23_hours() {
+    let dht = Arc::new(Dht::default());
+    let d = recovered(&dht).await;
+    let keys = keys();
+    let accepted = dht.held().unwrap();
+    let lookups = dht.lookups();
+    d.clock.advance_seconds(23 * 3600);
+    let view = within(15, &d.account, |v| {
+        v.phase == AccountPhase::Active
+            && v.publication.accepted_hash != Some(record_hash(&accepted))
+    })
+    .await;
+    let renewed = dht.held().unwrap();
+    assert_eq!(view.publication.accepted_hash, Some(record_hash(&renewed)));
+    let record = parse_record(&renewed, keys.peer_id(), NOW + 23 * 3600).unwrap();
+    assert_eq!(record.issued_at, NOW + 23 * 3600);
+    assert_eq!(dht.lookups(), lookups + 2);
+}
+
+/// With the DHT answering, the keep-alive puts go to the DHT and the record relay sees nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_alive_puts_leave_the_relay_alone_while_the_dht_answers() {
+    let net = healthy();
+    let (relay, requests) = relay_on(&net).await;
+    let d = created(net.bootstrap.clone(), Some(relay)).await;
+    within(15, &d.account, |v| v.phase == AccountPhase::Active).await;
+    let (lookups, puts) = (
+        d.counting.lookups.load(Ordering::SeqCst),
+        d.counting.puts.load(Ordering::SeqCst),
+    );
+    for hour in 1..=3 {
+        d.clock.advance_seconds(3600);
+        until(10, "the accepted packet was not put again within the hour", || {
+            d.counting.puts.load(Ordering::SeqCst) == puts + hour
+        })
+        .await;
+    }
+    assert_eq!(d.counting.lookups.load(Ordering::SeqCst), lookups);
+    assert_eq!(requests.load(Ordering::SeqCst), 0, "the relay saw a call");
+}
+
+/// M8 spec 5.3: a keep-alive put that the DHT fails, and the attempt it hands over to, send the
+/// record relay nothing in the queue mode "never".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_keep_alive_put_skips_the_relay_in_mode_never() {
+    let (net, relay_net) = (healthy(), healthy());
+    let (relay, requests) = relay_on(&relay_net).await;
+    let d = created(net.bootstrap.clone(), Some(relay)).await;
+    within(15, &d.account, |v| v.phase == AccountPhase::Active).await;
+    d.account.set_queue_mode(QueueMode::Never).await.unwrap();
+    let (lookups, puts) = (
+        d.counting.lookups.load(Ordering::SeqCst),
+        d.counting.puts.load(Ordering::SeqCst),
+    );
+    // Every node of the device's DHT goes away.
+    drop(net);
+    d.clock.advance_seconds(3600);
+    until(10, "the keep-alive put was not made", || {
+        d.counting.puts.load(Ordering::SeqCst) > puts
+    })
+    .await;
+    until(30, "the failed put did not hand over to a lookup", || {
+        d.counting.ends.lock().unwrap().len() > lookups
+    })
+    .await;
+    within(10, &d.account, no_answer).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 0, "the relay saw a call");
 }
 
 #[tokio::test(flavor = "multi_thread")]
