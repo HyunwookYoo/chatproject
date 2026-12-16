@@ -41,6 +41,9 @@ pub struct PkarrBackend {
     build: Build,
     clock: Arc<dyn Clock>,
     state: Mutex<DhtState>,
+    /// Held through a publish: mainline refuses a second put of a key while one is out
+    /// (`ConflictRisk`), and pkarr reports that as `NotMostRecent`, a conflict no node answered.
+    publishing: tokio::sync::Mutex<()>,
 }
 
 struct DhtState {
@@ -106,6 +109,7 @@ impl PkarrBackend {
             build,
             clock,
             state: Mutex::new(state),
+            publishing: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -201,6 +205,7 @@ impl RecordBackend for PkarrBackend {
     fn publish<'a>(&'a self, packet: &'a SignedPacket) -> RecordFuture<'a, ()> {
         Box::pin(async move {
             check_packet_size(packet)?;
+            let _one = self.publishing.lock().await;
             let (client, call) = self.begin();
             emit(&mut std::io::stderr().lock(), format_args!("account_dht publish started"));
             let stored = client.publish(packet).await;

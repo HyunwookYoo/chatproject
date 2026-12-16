@@ -1,7 +1,8 @@
 #![cfg(all(feature = "test-hooks", debug_assertions))]
 //! First publish (spec 2026-11-29 4.2, 4.3, 6): a new account on a record network that does not
 //! answer says so and tries again within seconds, on its own, on its own `Refresh` and when the
-//! network changes. Once observed it looks its record up once a minute, as before.
+//! network changes. Once observed it puts its record again about once an hour and looks it up
+//! only when a put is refused or unanswered, at a renewal, a launch or a lifecycle resume.
 use chat_core::account::{
     AccountHandle, AccountPhase, AccountServices, AccountView, Lookup, PeerId, PkarrBackend,
     PublishStep, QueueMode, RecordBackend, RecordFuture, RecordRoutes, Secret32, StoreId,
@@ -329,7 +330,7 @@ async fn a_signal_during_an_attempt_runs_the_next_one_right_after_it_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn observed_account_still_looks_up_once_a_minute() {
+async fn address_change_on_an_observed_account_looks_nothing_up() {
     let net = healthy();
     let d = created(net.bootstrap.clone(), None).await;
     within(15, &d.account, |v| v.phase == AccountPhase::Active).await;

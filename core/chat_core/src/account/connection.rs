@@ -172,6 +172,9 @@ pub(crate) enum Input {
     MessageLookup(crate::message::types::MessageKey,u64,Result<super::Lookup,CoreError>),
     /// The lookup of my record for the publication that is out, and the ticket it ran under.
     PublicationLookup(u64, Result<super::Lookup, CoreError>),
+    /// The put that keeps my accepted record in the DHT (`Manager::keep_alive`) and the ticket it
+    /// ran under.
+    KeepAlive(u64, Result<(), CoreError>),
     /// A lookup of another account's record that this device started
     /// (`Manager::start_remote_lookup`): the ticket it ran under, the account, and what for.
     RemoteLookup(u64, PeerId, LookupFor, Result<super::Lookup, CoreError>),

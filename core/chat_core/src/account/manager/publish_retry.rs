@@ -1,5 +1,6 @@
-//! When my own record is next published or looked up, and the progress the screen shows.
-//! Pure: the account actor passes the time in and applies the result.
+//! When my own record is next published, looked up or put again, and the progress the screen
+//! shows. Pure but for `keep_alive_delay`'s draw: the account actor passes the time and the
+//! waits in and applies the result.
 use super::super::{PublicationState, PublishProgress, PublishStep};
 use crate::{CoreError, ErrorCode};
 use std::time::Duration;
@@ -9,15 +10,37 @@ pub(super) const STEADY_DELAY_S: u64 = 60;
 /// A resume nudge waits this long after the last attempt ended: the soonest the schedule itself
 /// tries again.
 pub(super) const NUDGE_MIN_GAP: Duration = Duration::from_secs(FAST_DELAYS_S[0]);
+/// An observed record is put again at most this long after this device last put it. BEP 44 lets
+/// a node drop an item that is not put again within 2 hours and asks for a put once an hour.
+pub(super) const KEEP_ALIVE_S: u64 = 3600;
+/// Up to this much is taken off each wait at random, so the puts keep no fixed clock.
+pub(super) const KEEP_ALIVE_JITTER_S: u64 = 600;
+
+/// `KEEP_ALIVE_S` less a random part of `KEEP_ALIVE_JITTER_S`: the wait before my observed
+/// record is put again, and before a record in conflict is looked up again.
+pub(super) fn keep_alive_delay() -> Duration {
+    let jitter = getrandom::u64().unwrap_or(0) % (KEEP_ALIVE_JITTER_S + 1);
+    Duration::from_secs(KEEP_ALIVE_S - jitter)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Attempt {
     /// The record network did not answer (`RecordUnavailable`, `NetworkTimeout`).
     Unanswered,
-    /// This device may not publish now (a conflict, the clock, membership).
+    /// This device may not publish now (the clock, membership).
     Blocked,
+    /// My record is in conflict. `reconcile` holds every lookup while it is, so only the user's
+    /// `Resolve` or `RepublishAccepted` ends it.
+    Conflict,
     Published,
     Observed,
+}
+
+/// When the accepted packet `hash` is next put again.
+#[derive(Clone, Copy)]
+struct Kept {
+    hash: [u8; 32],
+    due: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -35,23 +58,33 @@ pub(super) struct PublishRetry {
     done: u32,
     /// When the last attempt ended.
     ended: Option<tokio::time::Instant>,
+    /// The packet this device last put, and when it is put again.
+    kept: Option<Kept>,
 }
 impl PublishRetry {
     pub(super) fn start(&mut self, now: u64) {
         self.open(now);
     }
+    /// How long until the next attempt after one that ended as `attempt`; `None` once my record
+    /// is observed, which is put again (`keep_alive`) and never looked up on a schedule.
+    /// `quiet` is the wait in conflict (`keep_alive_delay`).
     pub(super) fn finish(
         &mut self,
         attempt: Attempt,
         now: u64,
         ended: tokio::time::Instant,
-    ) -> Duration {
+        quiet: Duration,
+    ) -> Option<Duration> {
         self.ended = Some(ended);
         let step = match attempt {
-            Attempt::Observed | Attempt::Blocked => {
+            Attempt::Observed | Attempt::Blocked | Attempt::Conflict => {
                 self.streak = None;
                 self.done = 0;
-                return Duration::from_secs(STEADY_DELAY_S);
+                return match attempt {
+                    Attempt::Observed => None,
+                    Attempt::Conflict => Some(quiet),
+                    _ => Some(Duration::from_secs(STEADY_DELAY_S)),
+                };
             }
             Attempt::Unanswered => PublishStep::NoAnswer,
             Attempt::Published => PublishStep::Checking,
@@ -61,11 +94,33 @@ impl PublishRetry {
         streak.step = step;
         self.done = self.done.saturating_add(1);
         let delay = FAST_DELAYS_S.get(self.done as usize - 1).copied().unwrap_or(STEADY_DELAY_S);
-        Duration::from_secs(delay)
+        Some(Duration::from_secs(delay))
     }
     /// The next delays start fast again; the streak keeps its start and count.
     pub(super) fn reset(&mut self) {
         self.done = 0;
+    }
+    /// This device put the packet `hash` at `now`, or set out to: it is put again `delay` later.
+    pub(super) fn kept(&mut self, hash: [u8; 32], now: u64, delay: Duration) {
+        self.kept = Some(Kept {
+            hash,
+            due: now.saturating_add(delay.as_secs()),
+        });
+    }
+    /// Whether to put the accepted packet `hash` again at `now`; when it is, the next put is
+    /// `delay()` on. A packet this device has not put starts that wait now, unput: the lookup
+    /// that found it shows the network holds it.
+    pub(super) fn keep_alive(
+        &mut self,
+        hash: [u8; 32],
+        now: u64,
+        delay: impl FnOnce() -> Duration,
+    ) -> bool {
+        let due = self.kept.filter(|k| k.hash == hash).map(|k| now >= k.due);
+        if due != Some(false) {
+            self.kept(hash, now, delay());
+        }
+        due == Some(true)
     }
     /// The soonest a resume nudge may try; `None` before any attempt has ended.
     pub(super) fn nudge_not_before(&self) -> Option<tokio::time::Instant> {
@@ -95,7 +150,7 @@ pub(super) fn attempt_of(
 ) -> Attempt {
     match (result, state) {
         (_, PublicationState::Observed) if pending == 0 => Attempt::Observed,
-        (_, PublicationState::Conflict) => Attempt::Blocked,
+        (_, PublicationState::Conflict) => Attempt::Conflict,
         (Ok(()), _) if pending > 0 => Attempt::Published,
         (Err(e), _) if matches!(e.code, ErrorCode::RecordUnavailable | ErrorCode::NetworkTimeout) => {
             Attempt::Unanswered
@@ -109,24 +164,32 @@ mod tests {
     use super::*;
     use tokio::time::Instant;
 
+    /// The conflict wait a test passes as `keep_alive_delay`.
+    const QUIET: Duration = Duration::from_secs(3_300);
+
+    /// `finish` now: the seconds to the next attempt, `None` for none.
+    fn end(r: &mut PublishRetry, attempt: Attempt, now: u64) -> Option<u64> {
+        r.finish(attempt, now, Instant::now(), QUIET).map(|d| d.as_secs())
+    }
+
     #[test]
     fn fast_delays_then_steady() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        let got: Vec<u64> = (0..7).map(|_| r.finish(Attempt::Unanswered, 1000, Instant::now()).as_secs()).collect();
-        assert_eq!(got, [3, 5, 10, 20, 40, 60, 60]);
+        let got: Vec<Option<u64>> = (0..7).map(|_| end(&mut r, Attempt::Unanswered, 1000)).collect();
+        assert_eq!(got, [3, 5, 10, 20, 40, 60, 60].map(Some));
     }
 
     #[test]
-    fn published_waits_three_seconds_then_observed_ends_the_streak() {
+    fn published_waits_three_seconds_then_observed_ends_the_streak_with_no_attempt_ahead() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        assert_eq!(r.finish(Attempt::Published, 1001, Instant::now()).as_secs(), 3);
+        assert_eq!(end(&mut r, Attempt::Published, 1001), Some(3));
         assert_eq!(
             r.progress(1004).unwrap(),
             PublishProgress { step: PublishStep::Checking, since: 1000, attempts: 1, next_at: 1004 }
         );
-        assert_eq!(r.finish(Attempt::Observed, 1004, Instant::now()).as_secs(), 60);
+        assert_eq!(end(&mut r, Attempt::Observed, 1004), None);
         assert_eq!(r.progress(1064), None);
     }
 
@@ -135,10 +198,10 @@ mod tests {
         let mut r = PublishRetry::default();
         r.start(1000);
         for _ in 0..3 {
-            r.finish(Attempt::Unanswered, 1000, Instant::now());
+            end(&mut r, Attempt::Unanswered, 1000);
         }
         r.reset();
-        assert_eq!(r.finish(Attempt::Unanswered, 1020, Instant::now()).as_secs(), 3);
+        assert_eq!(end(&mut r, Attempt::Unanswered, 1020), Some(3));
         assert_eq!(
             r.progress(1023),
             Some(PublishProgress { step: PublishStep::NoAnswer, since: 1000, attempts: 4, next_at: 1023 })
@@ -149,21 +212,21 @@ mod tests {
     fn a_new_streak_after_observed_starts_at_trying() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        r.finish(Attempt::Unanswered, 1000, Instant::now());
-        r.finish(Attempt::Observed, 1003, Instant::now());
+        end(&mut r, Attempt::Unanswered, 1000);
+        end(&mut r, Attempt::Observed, 1003);
         r.start(2000);
         assert_eq!(
             r.progress(2000),
             Some(PublishProgress { step: PublishStep::Trying, since: 2000, attempts: 0, next_at: 2000 })
         );
-        assert_eq!(r.finish(Attempt::Unanswered, 2000, Instant::now()).as_secs(), 3);
+        assert_eq!(end(&mut r, Attempt::Unanswered, 2000), Some(3));
     }
 
     #[test]
     fn start_during_a_streak_keeps_it() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        r.finish(Attempt::Unanswered, 1000, Instant::now());
+        end(&mut r, Attempt::Unanswered, 1000);
         r.start(1003);
         assert_eq!(
             r.progress(1008),
@@ -183,20 +246,54 @@ mod tests {
         assert_eq!(attempt_of(&unavailable, PublicationState::LocalBlocked, 1), Attempt::Unanswered);
         assert_eq!(attempt_of(&timeout, PublicationState::Pending, 1), Attempt::Unanswered);
         assert_eq!(attempt_of(&ok, PublicationState::Observed, 1), Attempt::Published);
-        assert_eq!(attempt_of(&conflict, PublicationState::Conflict, 1), Attempt::Blocked);
+        assert_eq!(attempt_of(&conflict, PublicationState::Conflict, 1), Attempt::Conflict);
         assert_eq!(attempt_of(&restricted, PublicationState::LocalBlocked, 1), Attempt::Blocked);
-        assert_eq!(attempt_of(&unavailable, PublicationState::Conflict, 1), Attempt::Blocked);
+        assert_eq!(attempt_of(&unavailable, PublicationState::Conflict, 1), Attempt::Conflict);
+        assert_eq!(attempt_of(&conflict, PublicationState::LocalBlocked, 0), Attempt::Blocked);
     }
 
     #[test]
     fn blocked_ends_the_streak_until_the_next_start() {
         let mut r = PublishRetry::default();
         r.start(1000);
-        r.finish(Attempt::Unanswered, 1000, Instant::now());
-        assert_eq!(r.finish(Attempt::Blocked, 1003, Instant::now()).as_secs(), 60);
+        end(&mut r, Attempt::Unanswered, 1000);
+        assert_eq!(end(&mut r, Attempt::Blocked, 1003), Some(60));
         assert_eq!(r.progress(1063), None);
         r.start(1063);
-        assert_eq!(r.finish(Attempt::Unanswered, 1063, Instant::now()).as_secs(), 3);
+        assert_eq!(end(&mut r, Attempt::Unanswered, 1063), Some(3));
+    }
+
+    #[test]
+    fn a_conflict_ends_the_streak_and_waits_the_quiet_delay() {
+        let mut r = PublishRetry::default();
+        r.start(1000);
+        end(&mut r, Attempt::Unanswered, 1000);
+        assert_eq!(end(&mut r, Attempt::Conflict, 1003), Some(QUIET.as_secs()));
+        assert_eq!(r.progress(1003), None);
+    }
+
+    #[test]
+    fn keep_alive_comes_the_delay_after_the_last_put() {
+        let mut r = PublishRetry::default();
+        let (a, b, q) = ([1; 32], [2; 32], QUIET.as_secs());
+        let quiet = || QUIET;
+        r.kept(a, 1000, QUIET);
+        assert!(!r.keep_alive(a, 1000 + q - 1, quiet));
+        assert!(r.keep_alive(a, 1000 + q, quiet));
+        assert!(!r.keep_alive(a, 1000 + 2 * q - 1, quiet), "the put moved the next one on");
+        assert!(r.keep_alive(a, 1000 + 2 * q, quiet));
+        assert!(!r.keep_alive(b, 5000, quiet), "a packet this device never put waits first");
+        assert!(!r.keep_alive(b, 5000 + q - 1, quiet));
+        assert!(r.keep_alive(b, 5000 + q, quiet));
+    }
+
+    #[test]
+    fn keep_alive_delay_is_an_hour_less_up_to_ten_minutes() {
+        for _ in 0..1000 {
+            let delay = keep_alive_delay().as_secs();
+            assert!((KEEP_ALIVE_S - KEEP_ALIVE_JITTER_S..=KEEP_ALIVE_S).contains(&delay), "{delay}");
+        }
+        assert_eq!((KEEP_ALIVE_S, KEEP_ALIVE_JITTER_S), (3600, 600));
     }
 
     #[test]
@@ -205,9 +302,9 @@ mod tests {
         assert_eq!(r.nudge_not_before(), None);
         let t0 = Instant::now();
         r.start(1000);
-        r.finish(Attempt::Unanswered, 1000, t0);
+        r.finish(Attempt::Unanswered, 1000, t0, QUIET);
         assert_eq!(r.nudge_not_before(), Some(t0 + Duration::from_secs(3)));
-        r.finish(Attempt::Observed, 1003, t0 + Duration::from_secs(3));
+        r.finish(Attempt::Observed, 1003, t0 + Duration::from_secs(3), QUIET);
         assert_eq!(r.nudge_not_before(), Some(t0 + Duration::from_secs(6)));
         assert_eq!(NUDGE_MIN_GAP, Duration::from_secs(FAST_DELAYS_S[0]));
     }

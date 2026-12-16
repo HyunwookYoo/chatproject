@@ -317,6 +317,13 @@ pub struct AccountHandle {
 fn unavailable(code: ErrorCode) -> CoreError {
     CoreError::new(code, "Account operation unavailable")
 }
+/// Waits for `at`, or for ever without one.
+async fn until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
 
 impl AccountHandle {
     pub(crate) async fn message(&self, request: crate::message::service::MessageRequest) -> Result<crate::message::service::MessageReply, CoreError> {
@@ -402,9 +409,10 @@ impl AccountHandle {
                 shared: shared.clone(),
                 services,
                 publish_retry: Default::default(),
-                next_publish: tokio::time::Instant::now(),
+                next_publish: None,
                 next_publish_at: 0,
                 publishing: None,
+                keeping: None,
                 publish_queue: Default::default(),
             }
             .run(input, received),
@@ -627,12 +635,14 @@ struct Manager {
     shared: Arc<Shared>,
     services: AccountServices,
     publish_retry: publish_retry::PublishRetry,
-    /// When my record is next published or looked up.
-    next_publish: tokio::time::Instant,
+    /// When my record is next published or looked up; `None` while it is observed (`tend_record`).
+    next_publish: Option<tokio::time::Instant>,
     /// `next_publish` in unix seconds, as the view shows it.
     next_publish_at: u64,
     /// The publication of my record that is out: one runs at a time.
     publishing: Option<Publishing>,
+    /// The keep-alive put of my record that is out, by the ticket it runs under.
+    keeping: Option<u64>,
     /// Publication commands that came while one was out, oldest first (`next_publication`).
     publish_queue: VecDeque<Queued>,
 }
@@ -1361,6 +1371,7 @@ impl Manager {
                     if let Some(c) = self.auth.connecting.take() {
                         let _ = c.reply.send(Err(unavailable(ErrorCode::StorageLocked)));
                     }
+                    self.keeping = None;
                     let result = self.lifecycle(request).await;
                     let loaded = result.is_ok();
                     self.complete(request, result);
@@ -1376,7 +1387,7 @@ impl Manager {
                 _ = import_poll.tick(), if self.pair.current.is_some() && matches!(self.state,Some(AccountState::PendingImport(_))) => {let _=self.refresh_import().await;}
                 Some(input)=self.pair.input.recv()=>{self.pair_input(input).await;}
                 Some(input) = self.auth.input.recv() => { self.auth_input(input).await; }
-                _ = tokio::time::sleep_until(self.next_publish), if self.publishing.is_none() => { self.publish_attempt(None); }
+                _ = until(self.next_publish), if self.publishing.is_none() => { self.publish_attempt(None); }
                 command = commands.recv() => {
                     let Some(queued) = command else { break; };
                     if !matches!(queued.command, Command::Snapshot(_)) && queued.ticket != self.shared.requests.borrow().ticket {
@@ -1468,6 +1479,7 @@ impl Manager {
             }
             self.next_publication().await;
             self.next_connect();
+            self.tend_record();
             self.publish_view();
         }
         self.pair.current=None;
@@ -1729,12 +1741,15 @@ impl Manager {
             (l.records.state, l.records.pending.len())
         });
         let attempt = publish_retry::attempt_of(result, state, pending);
-        let delay = self.publish_retry.finish(
+        match self.publish_retry.finish(
             attempt,
             self.services.clock.unix_seconds(),
             tokio::time::Instant::now(),
-        );
-        self.schedule_publish(delay);
+            publish_retry::keep_alive_delay(),
+        ) {
+            Some(delay) => self.schedule_publish(delay),
+            None => self.next_publish = None,
+        }
     }
     fn observed(&self) -> bool {
         self.local().is_ok_and(|l| {
@@ -1752,7 +1767,7 @@ impl Manager {
         let now = tokio::time::Instant::now();
         match self.publish_retry.nudge_not_before() {
             Some(at) if at > now => {
-                if at < self.next_publish {
+                if self.next_publish.is_none_or(|next| at < next) {
                     self.schedule_publish(at - now);
                 }
                 let _ = reply.send(Ok(()));
@@ -1761,12 +1776,103 @@ impl Manager {
         }
     }
     fn schedule_publish(&mut self, delay: Duration) {
-        self.next_publish = tokio::time::Instant::now() + delay;
+        self.next_publish = Some(tokio::time::Instant::now() + delay);
         self.next_publish_at = self
             .services
             .clock
             .unix_seconds()
             .saturating_add(delay.as_secs());
+    }
+    /// After every turn, from my record as it stands: an observed one has no attempt ahead and
+    /// is put again when due (`keep_alive`). Any other has its next attempt at most a minute
+    /// away, as the 60 s tick had it, or `KEEP_ALIVE_S` in conflict. That covers a record a
+    /// command took out of observed (a revoke, a resolve, a pair flow) whose confirming lookup
+    /// no attempt has scheduled.
+    fn tend_record(&mut self) {
+        if self.publishing.is_some() {
+            return;
+        }
+        if self.observed() {
+            self.next_publish = None;
+            return self.keep_alive();
+        }
+        let conflict = self
+            .local()
+            .is_ok_and(|l| l.records.state == PublicationState::Conflict);
+        let longest = Duration::from_secs(if conflict {
+            publish_retry::KEEP_ALIVE_S
+        } else {
+            publish_retry::STEADY_DELAY_S
+        });
+        if self
+            .next_publish
+            .is_none_or(|at| at > tokio::time::Instant::now() + longest)
+        {
+            self.schedule_publish(longest);
+        }
+    }
+    /// Puts my accepted record again once it is due (`PublishRetry::keep_alive`), in a spawned
+    /// task whose result comes back as `Input::KeepAlive`. A record due for renewal, or one this
+    /// device may not put as it stands, gets an attempt that looks it up instead. Either way the
+    /// next one is due about an hour on, so a put that keeps failing while lookups find the
+    /// record cannot loop.
+    fn keep_alive(&mut self) {
+        if self.keeping.is_some() {
+            return;
+        }
+        let Some(hash) = self.local().ok().and_then(|l| l.records.accepted.as_ref()).map(|a| a.hash)
+        else {
+            return;
+        };
+        let now = self.services.clock.unix_seconds();
+        if !self
+            .publish_retry
+            .keep_alive(hash, now, publish_retry::keep_alive_delay)
+        {
+            return;
+        }
+        let (Ok(request), Ok(local)) = (self.ready(), self.local()) else {
+            return;
+        };
+        let Some(accepted) = &local.records.accepted else {
+            return;
+        };
+        let lookup = now
+            >= accepted.record.issued_at.saturating_add(super::publication::RENEW_AFTER_SECONDS)
+            || !Self::local_authorized_at(local, now)
+            || !local.records.can_publish(&accepted.record, local);
+        let packet = accepted.packet.clone();
+        if lookup {
+            return self.publish_attempt(None);
+        }
+        let Ok(backend) = self.services.backend() else {
+            return;
+        };
+        let cancel = self.auth.cancel.child_token();
+        let input = self.auth.send.clone();
+        tokio::spawn(async move {
+            let result = tokio::select! {biased;
+                _ = cancel.cancelled() => Err(unavailable(ErrorCode::StorageLocked)),
+                put = tokio::time::timeout(Duration::from_secs(10), backend.publish(&packet)) =>
+                    put.unwrap_or_else(|_| Err(unavailable(ErrorCode::RecordUnavailable))),
+            };
+            let _ = input
+                .send(super::connection::Input::KeepAlive(request.ticket, result))
+                .await;
+        });
+        self.keeping = Some(request.ticket);
+    }
+    /// The keep-alive put of my record came back. Refused (the network holds a newer or another
+    /// record) or unanswered: the attempt that looks my record up runs now, unless one is out.
+    fn kept_alive(&mut self, ticket: u64, result: Result<(), CoreError>) {
+        if self.keeping != Some(ticket) {
+            return;
+        }
+        self.keeping = None;
+        if result.is_err() && self.publishing.is_none() {
+            self.publish_retry.reset();
+            self.publish_attempt(None);
+        }
     }
     async fn service<T>(
         &self,
@@ -2135,6 +2241,9 @@ impl Manager {
                 }
                 return Err(error);
             }
+            let now = self.services.clock.unix_seconds();
+            self.publish_retry
+                .kept(intent.signed.hash, now, publish_retry::keep_alive_delay());
         }
         // A publish ACK is deliberately not an observation or completion.
         Ok(())
@@ -2420,9 +2529,10 @@ mod tests {
             shared,
             services: offline_services(),
             publish_retry: Default::default(),
-            next_publish: tokio::time::Instant::now(),
+            next_publish: None,
             next_publish_at: 0,
             publishing: None,
+            keeping: None,
             publish_queue: Default::default(),
         };
         // Exercise exactly the private path used by Command::Snapshot.
@@ -2578,9 +2688,10 @@ mod tests {
             shared,
             services: AccountServices::new(backend.clone(), Arc::new(FakeClock::new(1000, 0))),
             publish_retry: Default::default(),
-            next_publish: tokio::time::Instant::now(),
+            next_publish: None,
             next_publish_at: 0,
             publishing: None,
+            keeping: None,
             publish_queue: Default::default(),
         };
         let restored = manager.lifecycle(request).await;
@@ -2678,9 +2789,10 @@ mod tests {
                 }),
                 services: offline_services(),
                 publish_retry: Default::default(),
-                next_publish: tokio::time::Instant::now(),
+                next_publish: None,
                 next_publish_at: 0,
                 publishing: None,
+                keeping: None,
                 publish_queue: Default::default(),
             };
             let result = manager.lifecycle(request).await;
@@ -2830,9 +2942,10 @@ mod tests {
             shared,
             services: offline_services(),
             publish_retry: Default::default(),
-            next_publish: tokio::time::Instant::now(),
+            next_publish: None,
             next_publish_at: 0,
             publishing: None,
+            keeping: None,
             publish_queue: Default::default(),
         };
         let restored = manager.lifecycle(request).await;
@@ -2935,9 +3048,10 @@ mod tests {
             shared,
             services: offline_services(),
             publish_retry: Default::default(),
-            next_publish: tokio::time::Instant::now(),
+            next_publish: None,
             next_publish_at: 0,
             publishing: None,
+            keeping: None,
             publish_queue: Default::default(),
         };
         let restored = manager.lifecycle(request).await;
@@ -3702,6 +3816,7 @@ impl Manager {
             Input::MessageAttempt(result)=>self.message_attempt_result(result).await,
             Input::MessageLookup(key,ticket,result)=>self.message_lookup(key,ticket,result).await,
             Input::PublicationLookup(ticket, lookup) => self.publication_lookup(ticket, lookup).await,
+            Input::KeepAlive(ticket, result) => self.kept_alive(ticket, result),
             Input::RemoteLookup(ticket, peer, then, lookup) => {
                 self.remote_lookup(ticket, peer, then, lookup).await
             }

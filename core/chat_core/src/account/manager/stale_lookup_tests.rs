@@ -238,9 +238,10 @@ impl Harness {
                 queue_never: Default::default(),
             },
             publish_retry: Default::default(),
-            next_publish: tokio::time::Instant::now(),
+            next_publish: None,
             next_publish_at: 0,
             publishing: None,
+            keeping: None,
             publish_queue: Default::default(),
         };
         Self {

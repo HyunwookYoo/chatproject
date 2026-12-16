@@ -175,6 +175,17 @@ async fn start(dir: tempfile::TempDir, backend: Arc<Backend>) -> Fixture {
 
 /// Starts a core on an existing data directory of a device of account `seed`.
 async fn start_as(seed: u8, dir: tempfile::TempDir, backend: Arc<Backend>) -> Fixture {
+    start_as_at(seed, dir, backend, NOW).await
+}
+
+/// `start_as` with the device's wall clock at `unix_seconds`: a device that was off while the
+/// clocks of the others went on.
+async fn start_as_at(
+    seed: u8,
+    dir: tempfile::TempDir,
+    backend: Arc<Backend>,
+    unix_seconds: u64,
+) -> Fixture {
     let slot = CoreSlot::new();
     let bus = EventBus::new();
     let events = Arc::new(Events::default());
@@ -187,7 +198,7 @@ async fn start_as(seed: u8, dir: tempfile::TempDir, backend: Arc<Backend>) -> Fi
     )
     .unwrap();
     slot.network().unwrap().configure_local(None).await.unwrap();
-    let clock = Arc::new(FakeClock::new(NOW, 0));
+    let clock = Arc::new(FakeClock::new(unix_seconds, 0));
     let account = slot
         .open_account_with_services(support::protector(), services(backend, clock.clone()))
         .unwrap();
