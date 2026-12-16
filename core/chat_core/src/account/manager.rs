@@ -1354,9 +1354,12 @@ impl Manager {
                 changed = requests.changed() => {
                     if changed.is_err() { break; }
                     let request = *requests.borrow_and_update();
-                    // A new ticket ends the publication that is out, as it ends a `service` call.
+                    // A new ticket ends the publication and the connect that are out, as it ends a `service` call.
                     if let Some(p) = self.publishing.take() {
                         self.publication_ended(p.attempt, p.reply, Err(unavailable(ErrorCode::StorageLocked)));
+                    }
+                    if let Some(c) = self.auth.connecting.take() {
+                        let _ = c.reply.send(Err(unavailable(ErrorCode::StorageLocked)));
                     }
                     let result = self.lifecycle(request).await;
                     let loaded = result.is_ok();
@@ -1440,7 +1443,7 @@ impl Manager {
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
                         Command::DeleteContact(peer,reply) => {let result=self.delete_contact(peer).await;let _=reply.send(result);}
-                        Command::Connect(peer,reply) => {let result=self.connect(peer).await;let _=reply.send(result);}
+                        Command::Connect(peer,reply) => {self.auth.connects.push_back(super::connection::Connecting::new(peer,queued.ticket,reply));}
                         Command::Prepare(reply) => { let result = self.prepare().await; let _ = reply.send(result); }
                         Command::Begin(reply) => { let result = self.begin(); let _ = reply.send(result); }
                         Command::Confirm(flow, answers, reply) => { let result = self.confirm(flow, &answers).await; let _ = reply.send(result); }
@@ -1464,6 +1467,7 @@ impl Manager {
                 }
             }
             self.next_publication().await;
+            self.next_connect();
             self.publish_view();
         }
         self.pair.current=None;
@@ -1986,7 +1990,19 @@ impl Manager {
                         self.publish_retry.reset();
                         self.publish_attempt(Some(reply));
                     } else {
-                        let _ = reply.send(self.remote_record(peer).await.map(|_| ()));
+                        // Another account's record, answered by `remote_lookup`.
+                        let ticket = self.ready().and_then(|r| self.local().map(|_| r.ticket));
+                        match ticket.and_then(|ticket| Ok((ticket, self.services.backend()?))) {
+                            Ok((ticket, backend)) => self.start_remote_lookup(
+                                ticket,
+                                backend,
+                                peer,
+                                super::connection::LookupFor::Refresh(reply),
+                            ),
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
                     }
                 }
                 Command::Nudge(reply) => self.nudge(reply),
@@ -3310,20 +3326,51 @@ impl Manager {
             });
         }
     }
-    async fn remote_record(
-        &mut self,
+    /// Looks `peer`'s record up in a spawned task (Ruling 17), with the 10 s cap of every lookup;
+    /// a lifecycle change ends it. `remote_lookup` takes the answer.
+    fn start_remote_lookup(
+        &self,
+        ticket: u64,
+        backend: Arc<dyn super::RecordBackend>,
         peer: PeerId,
-    ) -> Result<super::publication::SignedRecord, CoreError> {
-        let request = self.ready()?;
-        if self.local()?.keys.peer_id() == peer {
-            if !self.local_authorized() {
-                return Err(unavailable(ErrorCode::AccountRestricted));
+        then: super::connection::LookupFor,
+    ) {
+        let cancel = self.auth.cancel.child_token();
+        let input = self.auth.send.clone();
+        tokio::spawn(async move {
+            let lookup = tokio::select! {biased;
+                _ = cancel.cancelled() => Err(unavailable(ErrorCode::StorageLocked)),
+                lookup = tokio::time::timeout(Duration::from_secs(10), backend.lookup(peer)) =>
+                    lookup.unwrap_or_else(|_| Err(unavailable(ErrorCode::RecordUnavailable))),
+            };
+            let _ = input
+                .send(super::connection::Input::RemoteLookup(ticket, peer, then, lookup))
+                .await;
+        });
+    }
+    /// A lookup of another account's record that this device started came back: the record is
+    /// taken as every lookup takes it, for a Refresh's answer or for the connect that is out.
+    async fn remote_lookup(
+        &mut self,
+        ticket: u64,
+        peer: PeerId,
+        then: super::connection::LookupFor,
+        lookup: Result<super::Lookup, CoreError>,
+    ) {
+        let record = async {
+            let request = self.ready()?;
+            if request.ticket != ticket {
+                return Err(unavailable(ErrorCode::StorageLocked));
             }
-            return Ok(self.local()?.records.accepted.clone().unwrap());
+            self.finish_remote_record(peer, lookup, request, true).await
         }
-        let backend = self.services.backend()?;
-        let lookup = self.service(request, backend.lookup(peer)).await;
-        self.finish_remote_record(peer, lookup, request, true).await
+        .await;
+        match then {
+            super::connection::LookupFor::Refresh(reply) => {
+                let _ = reply.send(record.map(|_| ()));
+            }
+            super::connection::LookupFor::Connect => self.connect_record(ticket, peer, record),
+        }
     }
     /// Takes the lookup of `peer`'s record, as `observe_remote` with `durable`.
     async fn finish_remote_record(
@@ -3389,93 +3436,107 @@ impl Manager {
         }
         Ok(record)
     }
-    /// Connects to every device in `peer`'s record that has no ready session yet; the sessions
-    /// already ready (with this or other devices of the account) stay as they are. `Ok` when at
-    /// least one device of the account is connected afterwards.
-    async fn connect(&mut self, peer: PeerId) -> Result<(), CoreError> {
-        self.restrict_grants();
-        if !self.local_authorized() {
-            return Err(unavailable(ErrorCode::AccountRestricted));
-        }
-        let record = self.remote_record(peer).await?;
-        let installations: Vec<_> = record
-            .record
-            .devices
-            .iter()
-            .map(|d| d.installation_id)
-            .filter(|installation| self.dial_target(peer, &record, *installation).is_some())
-            .collect();
-        let mut last = unavailable(ErrorCode::AccountRestricted);
-        for installation in &installations {
-            if let Err(error) = self.connect_installation(peer, *installation).await {
-                last = error;
+    /// Starts the connect that came first, once none is out (`connect`).
+    fn next_connect(&mut self) {
+        while self.auth.connecting.is_none()
+            && let Some(connect) = self.auth.connects.pop_front()
+        {
+            if connect.ticket != self.shared.requests.borrow().ticket {
+                let _ = connect.reply.send(Err(unavailable(ErrorCode::StorageLocked)));
+                continue;
             }
-        }
-        // Decided afterwards: a record one device presented may have taken every session with
-        // the account out of use, including ones that were ready before.
-        if installations.iter().any(|i| self.ready_session(peer, *i)) {
-            Ok(())
-        } else {
-            Err(last)
+            self.connect(connect);
         }
     }
-    /// Connects to one device of `peer` (this account's or a contact's) under a freshly looked
-    /// up record, unless a ready session with it exists already. Runs in the actor turn.
-    async fn connect_installation(
-        &mut self,
-        peer: PeerId,
-        installation: InstallationId,
-    ) -> Result<(), CoreError> {
-        if self.ready_session(peer, installation) {
-            return Ok(());
-        }
-        if !self.local_authorized() {
-            return Err(unavailable(ErrorCode::AccountRestricted));
-        }
-        let request = self.ready()?;
-        let record = self.remote_record(peer).await?;
-        let Some(key) = self.dial_target(peer, &record, installation) else {
-            return Err(unavailable(ErrorCode::AccountRestricted));
+    /// Connects to every device in the record of the account `connect` names that has no ready
+    /// session yet; the sessions already ready (with this or other devices of the account) stay
+    /// as they are. The actor waits on none of it (Ruling 17): another account's record is
+    /// looked up in a spawned task (`remote_lookup`), then the devices are dialed one at a time
+    /// (`connect_next`). Its reply gets `Ok` when at least one device of the account is
+    /// connected afterwards.
+    fn connect(&mut self, connect: super::connection::Connecting) {
+        self.restrict_grants();
+        let own = if self.local_authorized() {
+            self.local().map(|local| local.keys.peer_id())
+        } else {
+            Err(unavailable(ErrorCode::AccountRestricted))
         };
-        let id = iroh::EndpointId::from_bytes(&key)
-            .map_err(|_| unavailable(ErrorCode::AuthFailed))?;
-        let conn = self
-            .service(
-                request,
-                Box::pin(
-                    self.shared
-                        .network
-                        .dial_account(iroh::EndpointAddr::from(id)),
-                ),
-            )
-            .await?;
-        let mut evidence = None;
-        let result = self
-            .service(
-                request,
-                Box::pin(super::auth::authenticate(
-                    conn.clone(),
-                    peer,
-                    self.local()?,
-                    &record,
-                    &*self.services.clock,
-                    &mut evidence,
-                    None,
-                )),
-            )
-            .await;
-        if let Some(signed) = evidence
-            && let Err(error) = self.observe_auth_record(peer, signed, request, true).await {
-            conn.close(0u32.into(), b"account record changed");
-            return Err(error);
-        }
-        match result {
-            Ok(grant) => self.install_grant(conn, grant, None).await,
+        let own = match own {
+            Ok(own) => own,
             Err(error) => {
-                conn.close(0u32.into(), b"account authentication failed");
-                Err(error)
+                let _ = connect.reply.send(Err(error));
+                return;
             }
+        };
+        let (peer, ticket) = (connect.peer, connect.ticket);
+        self.auth.connecting = Some(connect);
+        if peer == own {
+            // This account's record is the one it holds.
+            let record = self.local().map(|local| local.records.accepted.clone().unwrap());
+            return self.connect_record(ticket, peer, record);
         }
+        match self.services.backend() {
+            Ok(backend) => self.start_remote_lookup(
+                ticket,
+                backend,
+                peer,
+                super::connection::LookupFor::Connect,
+            ),
+            Err(error) => self.connect_record(ticket, peer, Err(error)),
+        }
+    }
+    /// The record of the connect that is out, or why there is none: its devices go next.
+    fn connect_record(
+        &mut self,
+        ticket: u64,
+        peer: PeerId,
+        record: Result<super::publication::SignedRecord, CoreError>,
+    ) {
+        if !self.auth.connecting.as_ref().is_some_and(|c| {
+            c.ticket == ticket && c.peer == peer && c.tried == 0 && c.dialing.is_none()
+        }) {
+            return;
+        }
+        let devices = record.map(|record| {
+            record
+                .record
+                .devices
+                .iter()
+                .map(|d| d.installation_id)
+                .filter(|installation| self.dial_target(peer, &record, *installation).is_some())
+                .collect()
+        });
+        let c = self.auth.connecting.as_mut().unwrap();
+        match devices {
+            Ok(devices) => c.devices = devices,
+            Err(error) => c.last = error,
+        }
+        self.connect_next();
+    }
+    /// Dials the next device of the connect that is out without a ready session (`spawn_dial`;
+    /// `connect_dialed` takes the answer), or ends the connect once each was tried. Decided then:
+    /// a record one device showed may have taken every session with the account out of use,
+    /// including ones that were ready before.
+    fn connect_next(&mut self) {
+        let Some(mut c) = self.auth.connecting.take() else {
+            return;
+        };
+        while let Some(&installation) = c.devices.get(c.tried) {
+            c.tried += 1;
+            if self.ready_session(c.peer, installation) {
+                continue;
+            }
+            if let Ok(request) = self.ready()
+                && self.spawn_dial(c.peer, installation, request, true)
+            {
+                c.dialing = Some(installation);
+                self.auth.connecting = Some(c);
+                return;
+            }
+            c.last = unavailable(ErrorCode::AccountRestricted);
+        }
+        let connected = c.devices.iter().any(|i| self.ready_session(c.peer, *i));
+        let _ = c.reply.send(if connected { Ok(()) } else { Err(c.last) });
     }
     /// Whether a ready, currently authorized session with that device exists.
     fn ready_session(&self, peer: PeerId, installation: InstallationId) -> bool {
@@ -3641,6 +3702,9 @@ impl Manager {
             Input::MessageAttempt(result)=>self.message_attempt_result(result).await,
             Input::MessageLookup(key,ticket,result)=>self.message_lookup(key,ticket,result).await,
             Input::PublicationLookup(ticket, lookup) => self.publication_lookup(ticket, lookup).await,
+            Input::RemoteLookup(ticket, peer, then, lookup) => {
+                self.remote_lookup(ticket, peer, then, lookup).await
+            }
             Input::MessageProof(result)=>self.message_proof(result).await,
             Input::Mls(event)=>self.mls_event(event).await,
             Input::Mailbox(event)=>self.mailbox_event(event).await,
@@ -3769,7 +3833,7 @@ impl Manager {
         });
     }
     /// An incoming handshake's preface and record lookup came back: the record is taken here as
-    /// `remote_record` takes it (in memory for an account that is not known), and the exchange
+    /// every lookup takes it (in memory for an account that is not known), and the exchange
     /// goes out under it.
     async fn incoming_lookup(
         &mut self,

@@ -172,6 +172,9 @@ pub(crate) enum Input {
     MessageLookup(crate::message::types::MessageKey,u64,Result<super::Lookup,CoreError>),
     /// The lookup of my record for the publication that is out, and the ticket it ran under.
     PublicationLookup(u64, Result<super::Lookup, CoreError>),
+    /// A lookup of another account's record that this device started
+    /// (`Manager::start_remote_lookup`): the ticket it ran under, the account, and what for.
+    RemoteLookup(u64, PeerId, LookupFor, Result<super::Lookup, CoreError>),
     MessageProof(super::manager::messages::ProofResult),
     Mls(super::manager::mls::MlsEvent),
     /// A page (or failure) of an own-device sync request (M6).
@@ -209,6 +212,46 @@ pub(crate) struct Handshake {
     pub(crate) ticket: u64,
     /// When it must have authenticated by.
     pub(crate) deadline: tokio::time::Instant,
+}
+/// What a lookup of another account's record that this device started is for.
+pub(crate) enum LookupFor {
+    /// A Refresh of that account, answered with how the lookup was taken.
+    Refresh(oneshot::Sender<Result<(), CoreError>>),
+    /// The connect that is out (`Runtime::connecting`), which dials the account's devices next.
+    Connect,
+}
+/// The connect that is out (`Manager::connect`): the lookup of its account's record, then a
+/// dial of each of its devices in turn.
+pub(crate) struct Connecting {
+    pub(crate) peer: PeerId,
+    /// The lifecycle ticket it runs under.
+    pub(crate) ticket: u64,
+    pub(crate) reply: oneshot::Sender<Result<(), CoreError>>,
+    /// The devices to connect, in the record's order, once the record is taken.
+    pub(crate) devices: Vec<super::InstallationId>,
+    /// How many of `devices` were tried.
+    pub(crate) tried: usize,
+    /// The device whose dial is out.
+    pub(crate) dialing: Option<super::InstallationId>,
+    /// How the last device that failed ended.
+    pub(crate) last: CoreError,
+}
+impl Connecting {
+    pub(crate) fn new(
+        peer: PeerId,
+        ticket: u64,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    ) -> Self {
+        Self {
+            peer,
+            ticket,
+            reply,
+            devices: Vec::new(),
+            tried: 0,
+            dialing: None,
+            last: CoreError::new(ErrorCode::AccountRestricted, "Account operation unavailable"),
+        }
+    }
 }
 #[derive(Clone)]
 pub(crate) struct Session {
@@ -527,6 +570,10 @@ pub(crate) struct Runtime {
     /// or session with one of their devices needs them (`Manager::prune_strangers`). They never
     /// go into account state unless the account becomes known.
     pub(crate) strangers: Vec<RemoteRecord>,
+    /// The connect that is out, and the connects that came meanwhile, oldest first
+    /// (`Manager::next_connect`).
+    pub(crate) connecting: Option<Connecting>,
+    pub(crate) connects: std::collections::VecDeque<Connecting>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -539,6 +586,8 @@ impl Default for Runtime {
             cancel: CancellationToken::new(),
             handshakes: Vec::new(),
             strangers: Vec::new(),
+            connecting: None,
+            connects: Default::default(),
         }
     }
 }

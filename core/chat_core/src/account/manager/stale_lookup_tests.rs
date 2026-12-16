@@ -260,6 +260,14 @@ impl Harness {
             .payload
             .to_vec()
     }
+    /// A lookup of `peer`'s record taken as a Refresh or a connect takes it (`remote_lookup`).
+    async fn remote_record(&mut self, peer: PeerId) -> Result<SignedRecord, CoreError> {
+        let request = self.manager.ready()?;
+        let lookup = self.backend.lookup(peer).await;
+        self.manager
+            .finish_remote_record(peer, lookup, request, true)
+            .await
+    }
     fn no_effects(&self) {
         assert_eq!(self.backend.published.load(Ordering::SeqCst), 0);
         assert_eq!(self.backend.notified.load(Ordering::SeqCst), 0);
@@ -329,7 +337,7 @@ async fn stale_lookup_remote_uses_cached_provenance_without_installing_grant() {
     });
     let mut h = Harness::new(local, Some(old.packet.clone())).await;
     let before = h.bytes();
-    let result = h.manager.remote_record(peer).await.unwrap();
+    let result = h.remote_record(peer).await.unwrap();
     assert_eq!(result.hash, accepted.hash);
     assert_eq!(h.bytes(), before);
     assert!(h.manager.auth.cached_lookups.contains(&peer));
@@ -444,7 +452,7 @@ async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
         });
         let mut h = Harness::new(local, Some(candidate.packet)).await;
         assert_eq!(
-            h.manager.remote_record(peer).await.err().unwrap().code,
+            h.remote_record(peer).await.err().unwrap().code,
             ErrorCode::RecordConflict,
             "{case}"
         );
@@ -571,7 +579,7 @@ async fn stale_lookup_ineligible_remote_authority_keeps_strict_path() {
         });
         let mut h = Harness::new(local, Some(candidate.packet)).await;
         assert_eq!(
-            h.manager.remote_record(peer).await.err().unwrap().code,
+            h.remote_record(peer).await.err().unwrap().code,
             ErrorCode::RecordConflict,
             "{case}"
         );
@@ -632,7 +640,7 @@ async fn stale_lookup_invalid_account_or_signature_never_falls_back() {
         let mut h = Harness::new(local, Some(packet)).await;
         let before = h.bytes();
         assert_eq!(
-            h.manager.remote_record(peer).await.err().unwrap().code,
+            h.remote_record(peer).await.err().unwrap().code,
             ErrorCode::AuthFailed
         );
         assert_eq!(h.bytes(), before);
@@ -675,7 +683,7 @@ async fn stale_lookup_revalidates_time_after_lookup_await() {
     let mut h = Harness::new(local, Some(candidate.packet)).await;
     *h.backend.clock_after_lookup.lock().unwrap() = Some((h.clock.clone(), 2000));
     assert_eq!(
-        h.manager.remote_record(peer).await.err().unwrap().code,
+        h.remote_record(peer).await.err().unwrap().code,
         ErrorCode::RecordConflict
     );
     assert!(!h.manager.auth.cached_lookups.contains(&peer));
@@ -731,10 +739,10 @@ async fn stale_lookup_exact_accepted_and_completed_absence_keep_distinct_paths()
     });
     let mut h = Harness::new(local, Some(accepted.packet)).await;
     h.manager.auth.cached_lookups.insert(peer);
-    h.manager.remote_record(peer).await.unwrap();
+    h.remote_record(peer).await.unwrap();
     assert!(!h.manager.auth.cached_lookups.contains(&peer));
     *h.backend.lookup.lock().unwrap() = None;
-    h.manager.remote_record(peer).await.unwrap();
+    h.remote_record(peer).await.unwrap();
     assert!(h.manager.auth.cached_lookups.contains(&peer));
     h.no_effects();
 }
