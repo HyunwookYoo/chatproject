@@ -19,6 +19,13 @@ enum Answer {
     Absent,
     Found(SignedPacket),
     Blocked(Arc<tokio::sync::Notify>),
+    Held(Arc<Held>),
+}
+/// A lookup notifies `entered`, then answers as `Unavailable` once `release` is notified.
+#[derive(Default)]
+struct Held {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 struct Backend {
     answer: Mutex<Answer>,
@@ -52,6 +59,11 @@ impl RecordBackend for Backend {
                 Answer::Blocked(entered) => {
                     entered.notify_one();
                     std::future::pending().await
+                }
+                Answer::Held(held) => {
+                    held.entered.notify_one();
+                    held.release.notified().await;
+                    Err(CoreError::new(ErrorCode::RecordUnavailable, "fixture offline"))
                 }
             }
         })
@@ -153,6 +165,100 @@ async fn open_services(
     .unwrap();
     assert_eq!(account.lifecycle_status(), 0);
     (slot, account)
+}
+/// The first snapshot within 5 s that `done` accepts.
+async fn until(account: &AccountHandle, done: impl Fn(&AccountView) -> bool) -> AccountView {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let view = account.snapshot().await.unwrap();
+            if done(&view) {
+                return view;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the account did not get there in time")
+}
+
+/// The account actor does not wait for a lookup of my record. While one is out, at launch and
+/// when the publish timer runs the next attempt, a snapshot and a message read answer; once it
+/// returns, the attempt ends as an unanswered lookup does. An own refresh that comes meanwhile
+/// waits for it and gets its own result.
+#[tokio::test]
+async fn reads_answer_while_my_record_lookup_is_out() {
+    use chat_core::account::PublishStep;
+    use std::time::Duration;
+    async fn reads_answer(account: &AccountHandle) -> AccountView {
+        let view = tokio::time::timeout(Duration::from_secs(2), account.snapshot())
+            .await
+            .expect("a snapshot waited for the lookup")
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            account.messages().list_conversations(None, 50),
+        )
+        .await
+        .expect("a message read waited for the lookup")
+        .unwrap();
+        view
+    }
+    async fn lookup_out(held: &Held) {
+        tokio::time::timeout(Duration::from_secs(6), held.entered.notified())
+            .await
+            .expect("no lookup of my record started");
+    }
+    let attempts = |view: &AccountView| view.publication.progress.map_or(0, |p| p.attempts);
+    let f = Fixture::new().await;
+    f.recover().await;
+    f.account.request_suspend();
+    while f.account.lifecycle_status() == 1 {
+        tokio::task::yield_now().await;
+    }
+    let Fixture {
+        _sql,
+        _dir: dir,
+        slot,
+        account,
+        backend,
+        clock,
+    } = f;
+    drop(account);
+    drop(slot);
+    drop(_sql);
+    let held = Arc::new(Held::default());
+    backend.answer(Answer::Held(held.clone()));
+    let (_slot, account) = open(dir.path(), backend.clone(), clock).await;
+    let _sql = sql_store::Store::from_fixture(account.storage_test_fixture());
+    // The launch attempt.
+    lookup_out(&held).await;
+    assert_eq!(attempts(&reads_answer(&account).await), 0);
+    held.release.notify_one();
+    let view = until(&account, |v| attempts(v) == 1).await;
+    assert_eq!(view.publication.progress.unwrap().step, PublishStep::NoAnswer);
+    assert_eq!(view.phase, AccountPhase::PublishPending);
+    // The next attempt, which the publish timer runs.
+    lookup_out(&held).await;
+    let view = reads_answer(&account).await;
+    assert_eq!(attempts(&view), 1);
+    let peer = view.public_peer_id.unwrap();
+    let refresh = tokio::spawn({
+        let account = account.clone();
+        async move { account.refresh_record(peer).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!refresh.is_finished(), "an own refresh ran beside the lookup that was out");
+    backend.answer(Answer::Unavailable);
+    held.release.notify_one();
+    let refreshed = tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .expect("the own refresh did not run once the lookup returned")
+        .unwrap();
+    assert_eq!(refreshed.unwrap_err().code, ErrorCode::RecordUnavailable);
+    let view = account.snapshot().await.unwrap();
+    assert!(attempts(&view) >= 3, "the timer's attempt and the refresh's each ended");
+    assert_eq!(view.publication.progress.unwrap().step, PublishStep::NoAnswer);
+    assert_eq!(view.phase, AccountPhase::PublishPending);
 }
 
 #[tokio::test]
