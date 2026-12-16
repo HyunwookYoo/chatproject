@@ -419,6 +419,17 @@ void main() {
     expect(client.tokens[2], isNot(client.tokens[0]));
   });
 
+  test('saved_row_shows_without_rereading_pages', () async {
+    await model.openConversation(bytes(2));
+    final lists = client.listQueries;
+    final pages = client.messageQueries;
+    expect(await model.send('fixture'), isTrue);
+    await settle();
+    expect(client.listQueries, lists);
+    expect(client.messageQueries, pages);
+    expect(model.messages.map((row) => row.key.id.first), [2, 1]);
+  });
+
   test('failed_save_keeps_composer', () async {
     await model.openConversation(bytes(2));
     client.sending = (_, _) async => throw const rust.CoreError(

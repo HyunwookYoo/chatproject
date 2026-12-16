@@ -366,10 +366,10 @@ class MessageModel extends ChangeNotifier {
     int generation,
   ) async {
     try {
-      await client.sendText(peer: peer, id: id, body: body);
+      final row = await client.sendText(peer: peer, id: id, body: body);
       if (!_current(generation)) return false;
       _pendingSend = null;
-      unawaited(reload());
+      _showSaved(row);
       return true;
     } catch (failure) {
       if (_current(generation)) _failure(failure);
@@ -381,6 +381,22 @@ class MessageModel extends ChangeNotifier {
         notifyListeners();
       }
     }
+  }
+
+  /// Shows the row the core saved in the latest window without a re-read; the
+  /// change event the save publishes refreshes it. A row already shown came
+  /// from a page read after the save, so it stays.
+  void _showSaved(MessageView row) {
+    final id = _key(row.key);
+    if (_messageStart != null || _messages.any((m) => _key(m.key) == id)) {
+      return;
+    }
+    var at = _messages.indexWhere((m) => m.lamport < row.lamport);
+    if (at < 0) {
+      if (_messageNext != null) return; // Older than the window.
+      at = _messages.length;
+    }
+    _messages = ([..._messages]..insert(at, row)).take(150).toList();
   }
 
   Future<bool> _command(
