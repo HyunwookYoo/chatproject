@@ -1953,6 +1953,88 @@ async fn strangers_leave_handshake_slots_for_known_devices() {
     assert_eq!(closed.len(), 4, "{closed:?}");
     assert!(closed.iter().all(|c| matches!(c, ApplicationClosed(_))), "{closed:?}");
 }
+/// A (device 11), and B's device 12 as a raw peer with a session A dialed (`raw_peer`), and B's
+/// record.
+async fn raw_session() -> (Fixture, iroh::Endpoint, iroh::endpoint::Connection, SignedPacket) {
+    let own = packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000);
+    let remote = packet(2, &[12], 2, NOW, NOW + 600, NOW * 1_000_000);
+    let backend = Arc::new(Backend::default());
+    for (seed, p) in [(1, &own), (2, &remote)] {
+        let peer = derive_account(&Secret32::from([seed; 32])).unwrap().peer_id();
+        backend.packets.lock().unwrap().insert(peer, p.clone());
+    }
+    let a = Fixture::new(1, 11, &own, backend).await;
+    let (raw, conn) = raw_peer(&a, 2, 12, remote.clone()).await;
+    (a, raw, conn, remote)
+}
+/// Holds A's actor in a read that waits for A's store, then opens connections to A until its
+/// input channel is full: the transport refuses one with "account busy". The actor goes on once
+/// the pause is released.
+async fn hold_full(
+    a: &Fixture,
+) -> (chat_core::storage_fixture::Pause, Vec<(iroh::Endpoint, iroh::endpoint::Connection)>) {
+    use iroh::endpoint::ConnectionError::ApplicationClosed;
+    let pause = a.account.storage_test_fixture().pause().await;
+    pause.wait_entered().await;
+    let account = a.account.clone();
+    tokio::spawn(async move { account.messages().list_conversations(None, 50).await });
+    let mut queued = vec![];
+    for _ in 0..40 {
+        queued.push(silent(a).await);
+    }
+    let busy = |conn: &iroh::endpoint::Connection| {
+        matches!(conn.close_reason(), Some(ApplicationClosed(close)) if close.reason.as_ref() == b"account busy")
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !queued.iter().any(|(_, conn)| busy(conn)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A's input channel never filled");
+    (pause, queued)
+}
+/// A busy account does not close a healthy session: with A's actor held and its input channel
+/// full, a control frame from B waits, is answered once the actor goes on, and the session
+/// still carries frames after it.
+#[tokio::test]
+async fn full_queue_waits_to_answer_a_peer_frame() {
+    let (a, _raw, conn, remote) = raw_session().await;
+    let (pause, _queued) = hold_full(&a).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send_control(&mut send, &control(2, remote.as_bytes())).await;
+    send.finish().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), conn.closed()).await.is_err(),
+        "a full queue closed the session: {:?}",
+        conn.close_reason()
+    );
+    pause.release();
+    tokio::time::timeout(Duration::from_secs(5), read_control(&mut recv))
+        .await
+        .expect("the frame was not answered once the actor went on");
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send_control(&mut send, &control(2, remote.as_bytes())).await;
+    send.finish().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), read_control(&mut recv))
+        .await
+        .expect("the session stopped answering");
+    assert!(conn.close_reason().is_none(), "{:?}", conn.close_reason());
+}
+/// A session that ends while A's actor is held and its input channel full is reported closed
+/// once the actor goes on.
+#[tokio::test]
+async fn session_ended_while_queue_full_is_reported_closed() {
+    let (a, _raw, conn, _) = raw_session().await;
+    let b_peer = derive_account(&Secret32::from([2; 32])).unwrap().peer_id();
+    ready_with(&a, b_peer).await;
+    let (pause, _queued) = hold_full(&a).await;
+    conn.close(0u32.into(), b"done");
+    // Time for A's side of the session to see the close while the channel is full.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    pause.release();
+    ended_with(&a, b_peer).await;
+}
 
 #[path = "support/sql_account_store.rs"]
 mod sql_store;
