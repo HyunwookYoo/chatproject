@@ -1662,6 +1662,11 @@ async fn invited_current_installation_proof_does_not_report_new_device() {
 /// A and B as `pair` makes them, but each with its own record network, so what A's holds back
 /// leaves B's lookups alone. Returns A's.
 async fn apart() -> (Fixture, Fixture, Arc<Backend>) {
+    let (a, b, a_backend, _) = apart_backends().await;
+    (a, b, a_backend)
+}
+/// As `apart`, returning A's record network and B's.
+async fn apart_backends() -> (Fixture, Fixture, Arc<Backend>, Arc<Backend>) {
     let packets = [
         (1, packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000)),
         (2, packet(2, &[12], 2, NOW, NOW + 600, NOW * 1_000_000)),
@@ -1676,12 +1681,12 @@ async fn apart() -> (Fixture, Fixture, Arc<Backend>) {
         }
         backend
     };
-    let a_backend = backend();
+    let (a_backend, b_backend) = (backend(), backend());
     let a = Fixture::new(1, 11, &packets[0].1, a_backend.clone()).await;
-    let b = Fixture::new(2, 12, &packets[1].1, backend()).await;
+    let b = Fixture::new(2, 12, &packets[1].1, b_backend.clone()).await;
     a.route(&b).await;
     b.route(&a).await;
-    (a, b, a_backend)
+    (a, b, a_backend, b_backend)
 }
 /// A connection to `to` with the account ALPN, from an endpoint of no account, that sends
 /// nothing.
@@ -1728,14 +1733,14 @@ async fn reads_answer(account: &AccountHandle) {
     for _ in 0..5 {
         tokio::time::timeout(Duration::from_secs(2), account.snapshot())
             .await
-            .expect("a snapshot waited for an incoming handshake")
+            .expect("a snapshot waited on the network")
             .unwrap();
         tokio::time::timeout(
             Duration::from_secs(2),
             account.messages().list_conversations(None, 50),
         )
         .await
-        .expect("a conversation list waited for an incoming handshake")
+        .expect("a conversation list waited on the network")
         .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -2034,6 +2039,68 @@ async fn session_ended_while_queue_full_is_reported_closed() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     pause.release();
     ended_with(&a, b_peer).await;
+}
+/// A connect spawned on its own, so the test reads A while it is out.
+fn connect_out(
+    from: &Fixture,
+    to: PeerId,
+) -> tokio::task::JoinHandle<Result<(), CoreError>> {
+    let account = from.account.clone();
+    tokio::spawn(async move { account.connect_account(to).await })
+}
+/// The account does not wait for the lookup a connect starts: reads answer while A's record
+/// network holds the lookup of B's record, and once it returns the connect ends as before, with
+/// a ready session with B.
+#[tokio::test]
+async fn held_connect_lookup_leaves_reads_answering() {
+    let (a, b, a_backend) = apart().await;
+    let held = Arc::new(Held {
+        peer: b.peer,
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    *a_backend.hold.lock().unwrap() = Some(held.clone());
+    let connect = connect_out(&a, b.peer);
+    tokio::time::timeout(Duration::from_secs(5), held.entered.notified())
+        .await
+        .expect("A did not look up B's record");
+    reads_answer(&a.account).await;
+    assert!(!connect.is_finished(), "the connect ended while the lookup was held");
+    *a_backend.hold.lock().unwrap() = None;
+    held.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), connect)
+        .await
+        .expect("the connect did not end once the lookup returned")
+        .unwrap()
+        .unwrap();
+    ready_with(&a, b.peer).await;
+}
+/// The account does not wait for the dial and exchange a connect starts: B answers A's dial only
+/// once B's own lookup of A's record returns, which B's record network holds. Reads on A answer
+/// meanwhile, and once B answers the connect ends as before.
+#[tokio::test]
+async fn held_connect_dial_leaves_reads_answering() {
+    let (a, b, _, b_backend) = apart_backends().await;
+    let held = Arc::new(Held {
+        peer: a.peer,
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    *b_backend.hold.lock().unwrap() = Some(held.clone());
+    let connect = connect_out(&a, b.peer);
+    tokio::time::timeout(Duration::from_secs(5), held.entered.notified())
+        .await
+        .expect("A's dial did not reach B");
+    reads_answer(&a.account).await;
+    assert!(!connect.is_finished(), "the connect ended while B held its answer");
+    *b_backend.hold.lock().unwrap() = None;
+    held.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), connect)
+        .await
+        .expect("the connect did not end once B answered")
+        .unwrap()
+        .unwrap();
+    ready_with(&a, b.peer).await;
 }
 
 #[path = "support/sql_account_store.rs"]
