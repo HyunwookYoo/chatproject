@@ -400,6 +400,8 @@ async fn handshake_changed_signed_record_restricts_live_grant_durably() {
 #[tokio::test]
 async fn cached_unexpired_allows_new_proof_but_not_mutation() {
     let (a, b, backend) = pair().await;
+    // B keeps A's record past a session only for a contact.
+    b.account.contact_test_add(a.peer).await.unwrap();
     a.account.connect_account(b.peer).await.unwrap();
     backend.offline.store(true, Ordering::SeqCst);
     // `connect_account` dials only devices without a ready session: close B's for a new proof.
@@ -1442,6 +1444,9 @@ async fn durable_remote(receiver: &Fixture, peer: PeerId) -> Option<(Vec<u8>, u6
 #[tokio::test]
 async fn different_accounts_exchange_expired_public_records_durably_before_fresh_proof() {
     let (a, b, backend) = pair().await;
+    // Only a known account's record is kept in account state.
+    a.account.contact_test_add(b.peer).await.unwrap();
+    b.account.contact_test_add(a.peer).await.unwrap();
     a.account.connect_account(b.peer).await.unwrap();
     let ready = |fixture: &Fixture| {
         fixture
@@ -1681,6 +1686,17 @@ async fn apart() -> (Fixture, Fixture, Arc<Backend>) {
 /// A connection to `to` with the account ALPN, from an endpoint of no account, that sends
 /// nothing.
 async fn silent(to: &Fixture) -> (iroh::Endpoint, iroh::endpoint::Connection) {
+    silent_with(to, None).await
+}
+/// As `silent`, from the endpoint of the device with seed `device_seed` (its transport key).
+async fn silent_from(to: &Fixture, device_seed: u8) -> (iroh::Endpoint, iroh::endpoint::Connection) {
+    let key = derive_seed(device_seed, b"ChatProject/device-keys/v1", b"transport-ed25519");
+    silent_with(to, Some(iroh::SecretKey::from_bytes(&key))).await
+}
+async fn silent_with(
+    to: &Fixture,
+    key: Option<iroh::SecretKey>,
+) -> (iroh::Endpoint, iroh::endpoint::Connection) {
     let NetworkReply::Info(info) = to
         .slot
         .network()
@@ -1692,7 +1708,11 @@ async fn silent(to: &Fixture) -> (iroh::Endpoint, iroh::endpoint::Connection) {
         panic!()
     };
     let ticket: iroh_tickets::endpoint::EndpointTicket = info.ticket.unwrap().parse().unwrap();
-    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+    let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
+    if let Some(key) = key {
+        builder = builder.secret_key(key);
+    }
+    let endpoint = builder
         .relay_mode(iroh::RelayMode::Disabled)
         .bind()
         .await
@@ -1772,24 +1792,36 @@ async fn held_incoming_lookup_leaves_reads_answering() {
         .unwrap();
     ready_with(&a, b.peer).await;
 }
-/// Incoming handshakes that have not authenticated are capped at 8: a peer still authenticates
-/// beside silent connections up to the cap, one over it is closed at once, and the handshake's
+/// Incoming handshakes that have not authenticated are capped at 8: a contact still
+/// authenticates beside silent connections up to the cap (4 from endpoints of no account, the
+/// rest from devices of another contact), one over it is closed at once, and the handshake's
 /// time limit closes each silent one and frees its slot.
 #[tokio::test]
 async fn incoming_handshakes_are_capped_and_time_limited() {
     use iroh::endpoint::ConnectionError::ApplicationClosed;
-    let (a, b, _) = pair().await;
+    let (a, b, backend) = pair().await;
+    // Contact C's devices may take the slots the endpoints of no account leave.
+    let c_peer = derive_account(&Secret32::from([3; 32])).unwrap().peer_id();
+    let c_packet = packet(3, &[13, 14, 15, 16, 17], 3, NOW, NOW + 600, NOW * 1_000_000);
+    backend.packets.lock().unwrap().insert(c_peer, c_packet);
+    for peer in [b.peer, c_peer] {
+        a.account.contact_test_add(peer).await.unwrap();
+        a.account.refresh_record(peer).await.unwrap();
+    }
     let mut silent_ones = vec![];
-    for _ in 0..7 {
+    for _ in 0..4 {
         silent_ones.push(silent(&a).await);
+    }
+    for seed in [13, 14, 15] {
+        silent_ones.push(silent_from(&a, seed).await);
     }
     tokio::time::timeout(Duration::from_secs(5), b.account.connect_account(a.peer))
         .await
         .expect("B waited behind silent connections")
         .unwrap();
     ready_with(&a, b.peer).await;
-    silent_ones.push(silent(&a).await);
-    let (_endpoint, over) = silent(&a).await;
+    silent_ones.push(silent_from(&a, 16).await);
+    let (_endpoint, over) = silent_from(&a, 17).await;
     let closed = tokio::time::timeout(Duration::from_secs(2), over.closed())
         .await
         .expect("a connection over the cap stayed open");

@@ -345,7 +345,7 @@ async fn stale_lookup_remote_uses_cached_provenance_without_installing_grant() {
     let request = h.manager.ready().unwrap();
     assert_eq!(
         h.manager
-            .observe_remote(peer, old, request)
+            .observe_remote(peer, old, request, true)
             .await
             .unwrap_err()
             .code,

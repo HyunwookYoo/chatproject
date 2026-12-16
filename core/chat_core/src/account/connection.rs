@@ -43,6 +43,15 @@ struct RemoteRecordComparison {
     time_valid: bool,
 }
 impl RemoteRecord {
+    /// The entry of an account first seen with `found`, held back as a conflict unless current.
+    pub(crate) fn first(peer: PeerId, found: SignedRecord, now: u64) -> Self {
+        Self {
+            peer,
+            floor: found.seq,
+            conflict: (!found.current(now)).then(|| found.clone()),
+            accepted: found,
+        }
+    }
     pub(crate) fn observe(&mut self, found: SignedRecord, now: u64) -> Result<(), CoreError> {
         let comparison = RemoteRecordComparison {
             retained_before: self.conflict.is_some(),
@@ -498,14 +507,26 @@ pub(crate) fn reader(
         let _ = (end, lost);
     });
 }
+/// An incoming handshake out, from `Manager::incoming` until `Manager::incoming_ended`.
+pub(crate) struct Slot {
+    /// Its connection's `stable_id`.
+    pub(crate) connection: usize,
+    /// Whether the connection comes from a device of a known account (`Manager::known_device`).
+    pub(crate) known: bool,
+    /// The account its preface named, once read.
+    pub(crate) peer: Option<PeerId>,
+}
 pub(crate) struct Runtime {
     pub(crate) cached_lookups: std::collections::BTreeSet<PeerId>,
     pub(crate) registry: Registry,
     pub(crate) input: mpsc::Receiver<Input>,
     pub(crate) send: mpsc::Sender<Input>,
     pub(crate) cancel: CancellationToken,
-    /// Incoming handshakes out, each until `Manager::incoming_ended`.
-    pub(crate) handshakes: usize,
+    pub(crate) handshakes: Vec<Slot>,
+    /// The records of accounts that are not known (`Manager::known`), only while a handshake
+    /// or session with one of their devices needs them (`Manager::prune_strangers`). They never
+    /// go into account state unless the account becomes known.
+    pub(crate) strangers: Vec<RemoteRecord>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -516,7 +537,8 @@ impl Default for Runtime {
             input,
             send,
             cancel: CancellationToken::new(),
-            handshakes: 0,
+            handshakes: Vec::new(),
+            strangers: Vec::new(),
         }
     }
 }

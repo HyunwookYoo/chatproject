@@ -26,6 +26,10 @@ use zeroize::Zeroizing;
 /// Incoming handshakes out at once (`Manager::incoming`): as many as the transport prepares
 /// before it hands a connection over. One more is closed at once.
 const INCOMING_HANDSHAKES: usize = 8;
+/// Of them, those from no device of a known account (`Manager::known_device`): anyone can
+/// open such a connection, so they leave the other half to this account's and contacts'
+/// devices.
+const STRANGER_HANDSHAKES: usize = INCOMING_HANDSHAKES / 2;
 /// From a connection coming in to its session: the peer's preface, the lookup of its record
 /// (10 s at most, as every lookup) and the exchange.
 const INCOMING_LIMIT: Duration = Duration::from_secs(20);
@@ -1334,7 +1338,11 @@ impl Manager {
     ) {
         let initial = *requests.borrow_and_update();
         let result = self.lifecycle(initial).await;
+        let loaded = result.is_ok();
         self.complete(initial, result);
+        if loaded {
+            self.prune_remote().await;
+        }
         self.publish_attempt(None);
         self.publish_view();
         let mut expiry = tokio::time::interval(Duration::from_millis(100));
@@ -1351,7 +1359,11 @@ impl Manager {
                         self.publication_ended(p.attempt, p.reply, Err(unavailable(ErrorCode::StorageLocked)));
                     }
                     let result = self.lifecycle(request).await;
+                    let loaded = result.is_ok();
                     self.complete(request, result);
+                    if loaded {
+                        self.prune_remote().await;
+                    }
                     self.publish_retry.reset();
                     self.publish_attempt(None);
                 }
@@ -1496,6 +1508,7 @@ impl Manager {
         self.pair.current=None;
         self.auth.cancel.cancel();
         self.close_auth();
+        self.prune_strangers();
         self.auth.cancel = tokio_util::sync::CancellationToken::new();
         if self.creation.take().is_some() {
             self.revision += 1;
@@ -3035,15 +3048,55 @@ impl Manager {
                 .as_ref()
                 .is_some_and(|r| grant.valid(r, &local.records.tombstones, now));
         }
-        local
-            .remote
-            .iter()
-            .find(|r| r.peer == grant.peer)
-            .is_some_and(|r| {
-                r.conflict.is_none()
-                    && r.accepted.seq >= r.floor
-                    && grant.valid(&r.accepted, &[], now)
-            })
+        self.remote_entry(grant.peer).is_some_and(|r| {
+            r.conflict.is_none() && r.accepted.seq >= r.floor && grant.valid(&r.accepted, &[], now)
+        })
+    }
+    /// `peer`'s record as this device holds it: in account state, or in memory while the
+    /// account is not known (`strangers`).
+    fn remote_entry(&self, peer: PeerId) -> Option<&super::connection::RemoteRecord> {
+        let durable = self.local().ok()?.remote.iter().find(|r| r.peer == peer);
+        durable.or_else(|| self.auth.strangers.iter().find(|r| r.peer == peer))
+    }
+    /// Whether `peer`'s record belongs in account state: this account, a contact, or an account
+    /// whose record is kept for a conversation with it (`delete_contact`, `prune_remote`).
+    fn known(&self, peer: PeerId) -> bool {
+        self.local().is_ok_and(|local| {
+            peer == local.keys.peer_id()
+                || local.contacts.binary_search_by_key(&peer, |c| c.peer).is_ok()
+                || local.remote.binary_search_by_key(&peer, |r| r.peer).is_ok()
+        })
+    }
+    /// Whether `conn` comes from a device of a known account, by the transport key the
+    /// transport authenticated: one of this account's devices that is not revoked, or one the
+    /// record of an account in account state lists.
+    fn known_device(&self, conn: &iroh::endpoint::Connection) -> bool {
+        let key = *conn.remote_id().as_bytes();
+        let Ok(local) = self.local() else {
+            return false;
+        };
+        let lists = |record: &super::publication::SignedRecord| {
+            record.record.devices.iter().any(|d| d.transport_public_key == key)
+        };
+        let own = local.records.accepted.as_ref().is_some_and(lists)
+            && !local.records.tombstones.iter().any(|t| t.target_transport == key);
+        own || local.remote.iter().any(|r| lists(&r.accepted))
+    }
+    /// Forgets the records of accounts that are not known once no handshake or session with
+    /// them needs them.
+    fn prune_strangers(&mut self) {
+        let needed: Vec<PeerId> = (self.auth.registry.0.lock().unwrap().iter())
+            .map(|s| s.grant.peer)
+            .chain(self.auth.handshakes.iter().filter_map(|h| h.peer))
+            .collect();
+        let cached = &mut self.auth.cached_lookups;
+        self.auth.strangers.retain(|r| {
+            let keep = needed.contains(&r.peer);
+            if !keep {
+                cached.remove(&r.peer);
+            }
+            keep
+        });
     }
     fn must_close(&self, grant: &super::auth::AuthGrant) -> bool {
         let Ok(local) = self.local() else { return true };
@@ -3074,7 +3127,7 @@ impl Manager {
             }
             own
         } else {
-            let Some(remote) = local.remote.iter().find(|r| r.peer == grant.peer) else {
+            let Some(remote) = self.remote_entry(grant.peer) else {
                 return true;
             };
             if remote.conflict.is_some() || remote.accepted.seq < remote.floor {
@@ -3114,6 +3167,27 @@ impl Manager {
             });
         }
     }
+    /// Drops the stored records of accounts that are not known: neither a contact nor the peer
+    /// of a conversation with a group. Run when the account loads; a failure leaves them to the
+    /// next load.
+    async fn prune_remote(&mut self) {
+        let (Ok(request), Ok(local)) = (self.ready(), self.local()) else {
+            return;
+        };
+        // Both in peer order, as the account keeps its contacts.
+        let contacts: Vec<PeerId> = local.contacts.iter().map(|c| c.peer).collect();
+        if local.remote.iter().all(|r| contacts.binary_search(&r.peer).is_ok()) {
+            return;
+        }
+        let Ok(mut grouped) = self.group_peers(request).await else {
+            return;
+        };
+        grouped.sort();
+        let Ok(local) = self.local() else { return };
+        let known = |peer| contacts.binary_search(peer).is_ok() || grouped.binary_search(peer).is_ok();
+        let remote = local.remote.iter().filter(|r| known(&r.peer)).cloned().collect();
+        let _ = self.commit_remote(remote, request).await;
+    }
     async fn commit_remote(
         &mut self,
         remote: Vec<super::connection::RemoteRecord>,
@@ -3143,34 +3217,52 @@ impl Manager {
         self.restrict_grants();
         result
     }
+    /// Observes `signed` for `peer` (another account) in account state, or, unless `durable` or
+    /// the account holds `peer`'s record already, in memory (`strangers`): what a connection
+    /// that came in shows of an account that is not known is not written.
     async fn observe_remote(
         &mut self,
         peer: PeerId,
         signed: super::publication::SignedRecord,
         request: Request,
+        durable: bool,
     ) -> Result<(), CoreError> {
+        let now = self.services.clock.unix_seconds();
         let mut remote = self.local()?.remote.clone();
+        let stranger = self.auth.strangers.iter().position(|r| r.peer == peer);
         let result = if let Some(existing) = remote.iter_mut().find(|r| r.peer == peer) {
-            existing.observe(signed, self.services.clock.unix_seconds())
+            existing.observe(signed, now)
+        } else if !durable {
+            let result = match stranger {
+                Some(at) => self.auth.strangers[at].observe(signed, now),
+                None => {
+                    self.prune_strangers();
+                    let first = super::connection::RemoteRecord::first(peer, signed, now);
+                    self.auth.strangers.push(first);
+                    Ok(())
+                }
+            };
+            self.restrict_grants();
+            return result;
         } else {
             if remote.len() >= 1000 {
                 return Err(unavailable(ErrorCode::StorageFull));
             }
-            let conflict = if signed.current(self.services.clock.unix_seconds()) {
-                None
-            } else {
-                Some(signed.clone())
+            // What was seen of the account while it was held in memory carries over.
+            let (entry, result) = match stranger {
+                Some(at) => {
+                    let mut entry = self.auth.strangers[at].clone();
+                    let result = entry.observe(signed, now);
+                    (entry, result)
+                }
+                None => (super::connection::RemoteRecord::first(peer, signed, now), Ok(())),
             };
-            remote.push(super::connection::RemoteRecord {
-                peer,
-                floor: signed.seq,
-                accepted: signed,
-                conflict,
-            });
+            remote.push(entry);
             remote.sort_by_key(|r| r.peer);
-            Ok(())
+            result
         };
         self.commit_remote(remote, request).await?;
+        self.auth.strangers.retain(|r| r.peer != peer);
         result
     }
     async fn confirm_remote(&mut self, peer: PeerId, hash: [u8; 32]) -> Result<(), CoreError> {
@@ -3188,7 +3280,7 @@ impl Manager {
         };
         let signed = super::publication::SignedRecord::new(packet, peer)?;
         // Retain newly observed evidence even when consent is stale.
-        let observed = self.observe_remote(peer, signed.clone(), request).await;
+        let observed = self.observe_remote(peer, signed.clone(), request, true).await;
         if let Err(error) = observed && error.code != ErrorCode::RecordConflict {
             return Err(error);
         }
@@ -3231,10 +3323,12 @@ impl Manager {
         }
         let backend = self.services.backend()?;
         let lookup = self.service(request, backend.lookup(peer)).await;
-        self.finish_remote_record(peer, lookup, request).await
+        self.finish_remote_record(peer, lookup, request, true).await
     }
+    /// Takes the lookup of `peer`'s record, as `observe_remote` with `durable`.
     async fn finish_remote_record(
         &mut self, peer: PeerId, lookup: Result<super::Lookup, CoreError>, request: Request,
+        durable: bool,
     ) -> Result<super::publication::SignedRecord, CoreError> {
         self.ensure_ready(request)?;
         self.auth.cached_lookups.remove(&peer);
@@ -3243,13 +3337,13 @@ impl Manager {
             Ok(super::Lookup::Found(packet)) => {
                 let signed = super::publication::SignedRecord::new(packet, peer)?;
                 let now = self.services.clock.unix_seconds();
-                cached = self.local()?.remote.iter().find(|r| r.peer == peer).is_some_and(|r| {
+                cached = self.remote_entry(peer).is_some_and(|r| {
                     r.conflict.is_none()
                         && r.accepted.seq >= r.floor
                         && Self::stale_lookup(&signed, &r.accepted, now)
                 });
                 if !cached {
-                    let observed = self.observe_remote(peer, signed, request).await;
+                    let observed = self.observe_remote(peer, signed, request, durable).await;
                     if let Err(error) = &observed && error.code == ErrorCode::RecordConflict {
                         use std::io::Write;
                         let _ = writeln!(std::io::stderr().lock(), "record_conflict remote_observation source=lookup");
@@ -3262,10 +3356,7 @@ impl Manager {
             }
         }
         let accepted = self
-            .local()?
-            .remote
-            .iter()
-            .find(|r| r.peer == peer)
+            .remote_entry(peer)
             .ok_or_else(|| unavailable(ErrorCode::RecordUnavailable))?;
         if accepted.conflict.is_some()
             || accepted.accepted.seq < accepted.floor
@@ -3374,7 +3465,7 @@ impl Manager {
             )
             .await;
         if let Some(signed) = evidence
-            && let Err(error) = self.observe_auth_record(peer, signed, request).await {
+            && let Err(error) = self.observe_auth_record(peer, signed, request, true).await {
             conn.close(0u32.into(), b"account record changed");
             return Err(error);
         }
@@ -3607,18 +3698,28 @@ impl Manager {
                 }
             }
         }
+        self.prune_strangers();
     }
     /// A connection came in on the account ALPN. Its handshake runs in spawned steps (Ruling 17),
     /// so the actor never waits for the peer or the record network: the peer's preface and the
     /// lookup of its record (`incoming_lookup`), then the exchange (`incoming_proof`). The
     /// account is read and written here between them. At most `INCOMING_HANDSHAKES` are out,
-    /// each ends within `INCOMING_LIMIT`, and a lifecycle change cancels them.
+    /// `STRANGER_HANDSHAKES` of them from no device of a known account, each ends within
+    /// `INCOMING_LIMIT`, and a lifecycle change cancels them.
     fn incoming(&mut self, conn: iroh::endpoint::Connection) {
-        if self.auth.handshakes >= INCOMING_HANDSHAKES {
+        let known = self.known_device(&conn);
+        let strangers = self.auth.handshakes.iter().filter(|h| !h.known).count();
+        if self.auth.handshakes.len() >= INCOMING_HANDSHAKES
+            || !known && strangers >= STRANGER_HANDSHAKES
+        {
             conn.close(0u32.into(), b"account busy");
             return;
         }
-        self.auth.handshakes += 1;
+        self.auth.handshakes.push(super::connection::Slot {
+            connection: conn.stable_id(),
+            known,
+            peer: None,
+        });
         let checked = self.ready().and_then(|request| {
             if !self.local_authorized() {
                 return Err(unavailable(ErrorCode::AccountRestricted));
@@ -3668,7 +3769,8 @@ impl Manager {
         });
     }
     /// An incoming handshake's preface and record lookup came back: the record is taken here as
-    /// `remote_record` takes it, and the exchange goes out under it.
+    /// `remote_record` takes it (in memory for an account that is not known), and the exchange
+    /// goes out under it.
     async fn incoming_lookup(
         &mut self,
         handshake: super::connection::Handshake,
@@ -3682,6 +3784,11 @@ impl Manager {
     ) {
         let checked = async {
             let (preface, lookup) = result?;
+            let peer = preface.hello.peer;
+            let id = handshake.conn.stable_id();
+            if let Some(slot) = self.auth.handshakes.iter_mut().find(|h| h.connection == id) {
+                slot.peer = Some(peer);
+            }
             let request = self.ready()?;
             if request.ticket != handshake.ticket {
                 return Err(unavailable(ErrorCode::StorageLocked));
@@ -3692,7 +3799,8 @@ impl Manager {
             let record = match lookup {
                 None => self.local()?.records.accepted.clone().unwrap(),
                 Some(lookup) => {
-                    self.finish_remote_record(preface.hello.peer, lookup, request)
+                    let durable = self.known(peer);
+                    self.finish_remote_record(peer, lookup, request, durable)
                         .await?
                 }
             };
@@ -3754,7 +3862,8 @@ impl Manager {
                 if local.keys.peer_id() == peer && local.records.is_stale_renewal(&signed) {
                     stale_own = Some(request);
                 }
-                self.observe_auth_record(peer, signed, request).await?;
+                let durable = self.known(peer);
+                self.observe_auth_record(peer, signed, request, durable).await?;
             }
             self.install_grant(handshake.conn.clone(), grant?, None)
                 .await
@@ -3768,12 +3877,14 @@ impl Manager {
             self.start_dial(peer, installation, request);
         }
     }
-    /// An incoming handshake ended: its slot is free, and a failure closes the connection.
+    /// An incoming handshake ended: its slot is free, and a failure closes the connection and
+    /// forgets what it showed of an account that is not known.
     fn incoming_ended(&mut self, conn: &iroh::endpoint::Connection, result: Result<(), CoreError>) {
-        self.auth.handshakes -= 1;
+        self.auth.handshakes.retain(|h| h.connection != conn.stable_id());
         if result.is_err() {
             conn.close(0u32.into(), b"account authentication failed");
         }
+        self.prune_strangers();
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             self.messages.mls.settled += 1;
@@ -3785,11 +3896,12 @@ impl Manager {
         peer: PeerId,
         signed: super::publication::SignedRecord,
         request: Request,
+        durable: bool,
     ) -> Result<(), CoreError> {
         if peer == self.local()?.keys.peer_id() {
             self.apply_record_change(&signed, request).await
         } else {
-            self.observe_remote(peer, signed, request).await
+            self.observe_remote(peer, signed, request, durable).await
         }
     }
     async fn apply_record_change(
@@ -3851,7 +3963,8 @@ impl Manager {
             } else {
                 // Verified future/rollback evidence must retain the same durable
                 // floor/conflict policy as lookup, even when unusable right now.
-                self.observe_remote(grant.peer, signed, request).await?;
+                let durable = self.known(grant.peer);
+                self.observe_remote(grant.peer, signed, request, durable).await?;
                 current?;
             }
             return Ok(super::auth::envelope(
@@ -3996,8 +4109,8 @@ impl Manager {
         result
     }
     /// The one place a contact is added (spec 10): `StorageFull` at the contact limit, else one
-    /// commit keeping peer order and taking the account off the removed list, then
-    /// `release_contact`.
+    /// commit keeping peer order, taking the account off the removed list and its record from
+    /// memory into account state, then `release_contact`.
     async fn add_contact(
         &mut self,
         contact: super::contacts::Contact,
@@ -4011,11 +4124,22 @@ impl Manager {
         if local.contacts.len() >= super::contacts::MAX_CONTACTS {
             return Err(unavailable(ErrorCode::StorageFull));
         }
+        let record = (local.remote.binary_search_by_key(&peer, |r| r.peer))
+            .err()
+            .filter(|_| local.remote.len() < 1000)
+            .zip(self.auth.strangers.iter().find(|r| r.peer == peer).cloned());
+        let moved = record.is_some();
         self.commit_local(request, |l| {
             l.contacts.insert(at, contact);
             l.removed.remove(peer);
+            if let Some((at, record)) = record {
+                l.remote.insert(at, record);
+            }
         })
         .await?;
+        if moved {
+            self.auth.strangers.retain(|r| r.peer != peer);
+        }
         self.release_contact(peer).await;
         Ok(())
     }
@@ -4034,9 +4158,10 @@ impl Manager {
         self.add_contact(contact, request).await
     }
     /// The one place a contact is deleted (spec 13.2). Its texts still waiting are cancelled
-    /// first, then one commit drops the contact (its pending introduction with it) and records
-    /// the account as removed. Stopped in between, the contact stays and deleting again ends the
-    /// same. Not a contact: nothing to do.
+    /// first, then one commit drops the contact (its pending introduction with it), and its
+    /// record unless their conversation has a group (its members are still synced, spec 13.4),
+    /// and records the account as removed. Stopped in between, the contact stays and deleting
+    /// again ends the same. Not a contact: nothing to do.
     async fn delete_contact(&mut self, peer: PeerId) -> Result<(), CoreError> {
         let request = self.ready()?;
         let local = self.local()?;
@@ -4047,12 +4172,25 @@ impl Manager {
         let cancel =
             crate::message::store::MessageDbOp::CancelPeer(peer, self.services.clock.wall_ms());
         self.message_db(cancel, request).await?;
+        let grouped = self.group_peers(request).await?.contains(&peer);
+        let record = (!grouped)
+            .then(|| self.local().ok()?.remote.iter().find(|r| r.peer == peer).cloned())
+            .flatten();
         let now = self.services.clock.unix_seconds();
         self.commit_local(request, |l| {
             l.contacts.retain(|c| c.peer != peer);
             l.removed.record(peer, now);
+            if !grouped {
+                l.remote.retain(|r| r.peer != peer);
+            }
         })
         .await?;
+        // A session with the account goes on under its record in memory, as with any account
+        // that is not known.
+        if let Some(record) = record {
+            self.auth.strangers.push(record);
+            self.prune_strangers();
+        }
         self.intro_forget(peer);
         // Left going, the setup could make a group with an account that is no contact.
         self.stop_group_setup(conversation);

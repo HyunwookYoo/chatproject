@@ -1142,6 +1142,14 @@ impl Manager {
         Ok(Ok(peer))
     }
 
+    /// The accounts this device has a conversation with a group with.
+    pub(super) async fn group_peers(&mut self, request: Request) -> Result<Vec<PeerId>, CoreError> {
+        match self.group_db(NO_CONVERSATION, GroupOp::Groups, request).await? {
+            GroupReply::Groups(groups) => Ok(groups.into_iter().map(|(_, peer)| peer).collect()),
+            _ => Err(unavailable(ErrorCode::InvalidMessage)),
+        }
+    }
+
     fn mls_trusted(&self, sender: PeerId) -> bool {
         self.local().is_ok_and(|local| {
             sender == local.keys.peer_id() || local.contacts.iter().any(|c| c.peer == sender)
@@ -1719,7 +1727,7 @@ impl Manager {
             }
         } else {
             let found = matches!(lookup, Ok(Lookup::Found(_)));
-            self.finish_remote_record(peer, lookup, request)
+            self.finish_remote_record(peer, lookup, request, true)
                 .await
                 .is_ok()
                 && found

@@ -2312,7 +2312,7 @@ impl Manager {
             if !self.local_authorized() {
                 return Err(unavailable(ErrorCode::AccountRestricted));
             }
-            let record = self.finish_remote_record(peer, result, request).await?;
+            let record = self.finish_remote_record(peer, result, request, true).await?;
             self.ensure_ready(request)?;
             let a = self.messages.acquiring.get_mut(&key).unwrap();
             a.remaining = record
@@ -2484,7 +2484,7 @@ impl Manager {
                 return Err(unavailable(ErrorCode::StorageLocked));
             }
             if let Some(evidence) = proof.evidence.take() {
-                self.observe_auth_record(peer, evidence, request).await?;
+                self.observe_auth_record(peer, evidence, request, true).await?;
             }
             self.ensure_ready(request)?;
             self.check_message_proof(owner)?;
