@@ -266,8 +266,20 @@ async fn established_restart_reconstructs_signing_seed_and_endpoint() {
     drop(net);
     drop(slot);
     let (slot, account) = open(dir.path()).await;
-    let after = account.snapshot().await.unwrap();
-    assert_eq!(after.revision, 1); // A fresh actor starts a new public stream epoch.
+    // The launch attempt no longer holds back the first snapshot: read the view it ends with.
+    let after = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let view = account.snapshot().await.unwrap();
+            if view.publication.progress.is_some_and(|p| p.attempts > 0) {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // A fresh actor starts a new public stream epoch: its launch view, then this one.
+    assert_eq!(after.revision, 2);
     // Publish progress belongs to this process (first-publish spec 4.3): its attempts and
     // next try start again in the new one.
     let progress = after.publication.progress.expect("a restarted unobserved account reports its publish progress");

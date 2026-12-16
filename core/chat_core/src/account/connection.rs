@@ -161,6 +161,8 @@ pub(crate) struct Response {
 pub(crate) enum Input {
     MessageAttempt(super::manager::messages::AttemptResult),
     MessageLookup(crate::message::types::MessageKey,u64,Result<super::Lookup,CoreError>),
+    /// The lookup of my record for the publication that is out, and the ticket it ran under.
+    PublicationLookup(u64, Result<super::Lookup, CoreError>),
     MessageProof(super::manager::messages::ProofResult),
     Mls(super::manager::mls::MlsEvent),
     /// A page (or failure) of an own-device sync request (M6).

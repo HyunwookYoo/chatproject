@@ -844,10 +844,8 @@ async fn suspend_cancels_lookup_before_allocation_or_send() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        f.view().await.publication.allocated_seq,
-        1_800_000_000_000_000
-    );
+    // The attempt the resume starts no longer holds back the commands after it.
+    until(&f.account, |v| v.publication.allocated_seq == 1_800_000_000_000_000).await;
 }
 
 #[tokio::test]
@@ -1113,8 +1111,8 @@ async fn revoke_is_durable_before_notification_and_failed_notification_blocks_pu
     .await;
     notifier.store.send_replace(Some(account.storage_test_fixture().handle));
     let _sql = sql_store::Store::from_fixture(account.storage_test_fixture());
-    let resumed = account.snapshot().await.unwrap();
-    assert_eq!(resumed.publication.pending_notifications.len(), 0);
+    // The launch attempt no longer holds back the commands after it.
+    let resumed = until(&account, |v| v.publication.pending_notifications.is_empty()).await;
     assert!(notifier.calls.lock().unwrap().len() >= 2);
     assert_eq!(
         backend.sent.lock().unwrap().len(),

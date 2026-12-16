@@ -274,8 +274,9 @@ async fn address_change_burst_runs_one_attempt() {
     for _ in 0..10 {
         network.simulate_address_change();
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(attempts(&d.account.snapshot().await.unwrap()), k + 1);
+    // A snapshot no longer waits for the attempt: read the count once it has ended.
+    let view = within(10, &d.account, |v| attempts(v) > k).await;
+    assert_eq!(attempts(&view), k + 1);
 }
 
 /// Spec 4.2 "시도 중에 온 신호": signals that arrive while an attempt runs start one more attempt

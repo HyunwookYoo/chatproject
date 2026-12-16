@@ -1406,15 +1406,17 @@ async fn completed_proof_queued_behind_new_local_record_closes_before_payload() 
     })
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), pause.release_and_wait_queued())
-        .await
-        .unwrap();
+    // The held lookup no longer holds the actor: the old proof's result reaches it after the
+    // new local record once it is sent after the refresh commits that record.
     backend.lookup_holds.lock().unwrap().remove(&a.peer);
     hold.notify_one();
     tokio::time::timeout(Duration::from_secs(5), refresh)
         .await
         .unwrap()
         .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), pause.release_and_wait_queued())
+        .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), pause.wait_connection_closed())
         .await

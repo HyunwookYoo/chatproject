@@ -12,6 +12,7 @@ use super::{
 use crate::mailbox::verdict::{QueueMode, Verdict};
 use crate::{CoreError, ErrorCode, NetworkHandle, storage::worker::StorageHandle};
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         Arc,
@@ -177,6 +178,14 @@ enum Command {
 struct Queued {
     ticket: u64,
     command: Command,
+}
+/// A publication of my record whose lookup is out (`Input::PublicationLookup`).
+struct Publishing {
+    action: Action,
+    request: Request,
+    /// An attempt of the publish schedule: how it ends sets when the next one runs.
+    attempt: bool,
+    reply: Option<oneshot::Sender<Result<(), CoreError>>>,
 }
 impl Command {
     fn reject(self, error: CoreError) {
@@ -384,6 +393,8 @@ impl AccountHandle {
                 publish_retry: Default::default(),
                 next_publish: tokio::time::Instant::now(),
                 next_publish_at: 0,
+                publishing: None,
+                publish_queue: Default::default(),
             }
             .run(input, received),
         );
@@ -609,6 +620,10 @@ struct Manager {
     next_publish: tokio::time::Instant,
     /// `next_publish` in unix seconds, as the view shows it.
     next_publish_at: u64,
+    /// The publication of my record that is out: one runs at a time.
+    publishing: Option<Publishing>,
+    /// Publication commands that came while one was out, oldest first (`next_publication`).
+    publish_queue: VecDeque<Queued>,
 }
 impl Manager {
     fn copy_state(&self) -> Option<AccountState> {
@@ -1313,7 +1328,7 @@ impl Manager {
         let initial = *requests.borrow_and_update();
         let result = self.lifecycle(initial).await;
         self.complete(initial, result);
-        let _ = self.publish_attempt().await;
+        self.publish_attempt(None);
         self.publish_view();
         let mut expiry = tokio::time::interval(Duration::from_millis(100));
         let mut import_poll = tokio::time::interval(Duration::from_secs(1));
@@ -1324,10 +1339,14 @@ impl Manager {
                 changed = requests.changed() => {
                     if changed.is_err() { break; }
                     let request = *requests.borrow_and_update();
+                    // A new ticket ends the publication that is out, as it ends a `service` call.
+                    if let Some(p) = self.publishing.take() {
+                        self.publication_ended(p.attempt, p.reply, Err(unavailable(ErrorCode::StorageLocked)));
+                    }
                     let result = self.lifecycle(request).await;
                     self.complete(request, result);
                     self.publish_retry.reset();
-                    let _ = self.publish_attempt().await;
+                    self.publish_attempt(None);
                 }
                 // Coalesce overdue maintenance: a slow SQL turn must leave commands a ready window.
                 _ = expiry.tick() => { self.restrict_grants(); self.expire_pair(); self.poll_messages().await; expiry.reset(); }
@@ -1335,7 +1354,7 @@ impl Manager {
                 _ = import_poll.tick(), if self.pair.current.is_some() && matches!(self.state,Some(AccountState::PendingImport(_))) => {let _=self.refresh_import().await;}
                 Some(input)=self.pair.input.recv()=>{self.pair_input(input).await;}
                 Some(input) = self.auth.input.recv() => { self.auth_input(input).await; }
-                _ = tokio::time::sleep_until(self.next_publish) => { let _ = self.publish_attempt().await; }
+                _ = tokio::time::sleep_until(self.next_publish), if self.publishing.is_none() => { self.publish_attempt(None); }
                 command = commands.recv() => {
                     let Some(queued) = command else { break; };
                     if !matches!(queued.command, Command::Snapshot(_)) && queued.ticket != self.shared.requests.borrow().ticket {
@@ -1409,30 +1428,23 @@ impl Manager {
                         Command::Cancel(flow, reply) => { let result = self.cancel(flow); let _ = reply.send(result); }
                         Command::Recover(words, confirmed, reply) => { let result = self.recover(&words, confirmed).await; let _ = reply.send(result); }
                         Command::Snapshot(reply) => { let _ = reply.send(Ok(self.snapshot_view())); }
-                        Command::Refresh(peer, reply) => {
-                            let result = if matches!(&self.state,Some(AccountState::PendingImport(p)) if p.pin.peer==peer) {
-                                self.refresh_import().await
-                            } else if self.local().is_ok_and(|local| local.keys.peer_id() == peer) {
-                                self.publish_retry.reset();
-                                self.publish_attempt().await
-                            } else { self.remote_record(peer).await.map(|_|()) };
-                            let _ = reply.send(result);
+                        command @ (Command::Refresh(..) | Command::Nudge(_) | Command::Revoke(..) | Command::Resolve(..)) => {
+                            self.publish_queue.push_back(Queued { ticket: queued.ticket, command });
                         }
-                        Command::Nudge(reply) => { let result = self.nudge().await; let _ = reply.send(result); }
-                        Command::Revoke(target, reply) => { let result = self.publication(Action::Revoke(target)).await; let _ = reply.send(result); }
                         Command::ResolveRemote(peer, hash, reply) => { let result = self.confirm_remote(peer, hash).await; let _ = reply.send(result); }
                         Command::RepublishAccepted(hash, reply) => { let result = self.republish_accepted_record(hash).await; let _ = reply.send(result); }
-                        Command::Resolve(hash, reply) => { let result = self.publication(Action::Confirm(hash)).await; let _ = reply.send(result); }
                     }
                 }
                 // Below commands, so a stream of address changes cannot starve them. A new address may reach the record network that the old one did not.
-                _ = network.address_changed() => {
+                // Held while a publication is out, so the attempt it schedules follows that one.
+                _ = network.address_changed(), if self.publishing.is_none() => {
                     if !self.observed() {
                         self.publish_retry.reset();
                         self.schedule_publish(Duration::ZERO);
                     }
                 }
             }
+            self.next_publication().await;
             self.publish_view();
         }
         self.pair.current=None;
@@ -1642,7 +1654,10 @@ impl Manager {
             .install_key(iroh::SecretKey::from_bytes(device.transport().as_bytes()), true, self.shared.network.block())
             .await?;
         self.ensure_ready(request)?;
-        let _ = self.publish_attempt().await;
+        // The new account's first attempt runs before this command answers.
+        self.publish_retry.start(self.services.clock.unix_seconds());
+        let result = self.publication(Action::Refresh).await;
+        self.attempt_ended(&result);
         Ok(())
     }
     async fn persist(&mut self, state: &AccountState, request: Request) -> Result<(), CoreError> {
@@ -1674,26 +1689,28 @@ impl Manager {
             _ => Err(unavailable(ErrorCode::AccountRestricted)),
         }
     }
-    /// Publishes or looks up my record once, and sets when the next attempt runs from how this
-    /// one ended (`PublishRetry`). Without an open account the next look is a steady delay away.
-    async fn publish_attempt(&mut self) -> Result<(), CoreError> {
+    /// Starts one publish-or-lookup of my record (`start_publication`); how it ends sets when the
+    /// next attempt runs (`PublishRetry`) and goes to `reply`. Without an open account the next
+    /// look is a steady delay away.
+    fn publish_attempt(&mut self, reply: Option<oneshot::Sender<Result<(), CoreError>>>) {
         if let Err(error) = self.ready().and_then(|_| self.local().map(|_| ())) {
             self.schedule_publish(Duration::from_secs(publish_retry::STEADY_DELAY_S));
-            return Err(error);
+            return self.publication_ended(false, reply, Err(error));
         }
         self.publish_retry.start(self.services.clock.unix_seconds());
-        let result = self.publication(Action::Refresh).await;
+        self.start_publication(Action::Refresh, true, reply);
+    }
+    fn attempt_ended(&mut self, result: &Result<(), CoreError>) {
         let (state, pending) = self.local().map_or((PublicationState::LocalBlocked, 0), |l| {
             (l.records.state, l.records.pending.len())
         });
-        let attempt = publish_retry::attempt_of(&result, state, pending);
+        let attempt = publish_retry::attempt_of(result, state, pending);
         let delay = self.publish_retry.finish(
             attempt,
             self.services.clock.unix_seconds(),
             tokio::time::Instant::now(),
         );
         self.schedule_publish(delay);
-        result
     }
     fn observed(&self) -> bool {
         self.local().is_ok_and(|l| {
@@ -1702,9 +1719,10 @@ impl Manager {
     }
     /// A resume: tries now, or once `NUDGE_MIN_GAP` after the last attempt ended, whichever is
     /// later; nothing on an observed account. A desktop's focus churn adds no attempt.
-    async fn nudge(&mut self) -> Result<(), CoreError> {
+    fn nudge(&mut self, reply: oneshot::Sender<Result<(), CoreError>>) {
         if self.observed() {
-            return Ok(());
+            let _ = reply.send(Ok(()));
+            return;
         }
         self.publish_retry.reset();
         let now = tokio::time::Instant::now();
@@ -1713,9 +1731,9 @@ impl Manager {
                 if at < self.next_publish {
                     self.schedule_publish(at - now);
                 }
-                Ok(())
+                let _ = reply.send(Ok(()));
             }
-            _ => self.publish_attempt().await,
+            _ => self.publish_attempt(Some(reply)),
         }
     }
     fn schedule_publish(&mut self, delay: Duration) {
@@ -1854,8 +1872,17 @@ impl Manager {
         result?;
         eligible
     }
+    /// A publication of `action` that waits for its lookup here, for callers that go on from its
+    /// result (`establish`, the pair flows). The rest start one (`start_publication`).
     async fn publication(&mut self, action: Action) -> Result<(), CoreError> {
         let request = self.ready()?;
+        let peer = self.publishable(action)?.keys.peer_id();
+        let backend = self.services.backend()?;
+        let lookup = self.service(request, backend.lookup(peer)).await;
+        self.reconcile_publication(action, request, lookup).await
+    }
+    /// Checks a publication of `action` against my records as they are now.
+    fn publishable(&self, action: Action) -> Result<&LocalAccount, CoreError> {
         let local = self.local()?;
         if local.records.removed(local) {
             return Err(unavailable(ErrorCode::AccountRestricted));
@@ -1867,11 +1894,103 @@ impl Manager {
         {
             return Err(unavailable(ErrorCode::RecordConflict));
         }
-        let peer = local.keys.peer_id();
-        let backend = self.services.backend()?;
-        let lookup = self.service(request, backend.lookup(peer)).await;
+        Ok(local)
+    }
+    /// Starts a publication of `action`: checks it, looks my record up in a spawned task
+    /// (Ruling 17) whose result comes back as `Input::PublicationLookup`, and leaves the rest to
+    /// `publication_lookup`. `reply` gets how it ends.
+    fn start_publication(
+        &mut self,
+        action: Action,
+        attempt: bool,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        let checked = self.ready().and_then(|request| {
+            let peer = self.publishable(action)?.keys.peer_id();
+            Ok((request, peer, self.services.backend()?))
+        });
+        let (request, peer, backend) = match checked {
+            Ok(checked) => checked,
+            Err(error) => return self.publication_ended(attempt, reply, Err(error)),
+        };
+        let cancel = self.auth.cancel.child_token();
+        let input = self.auth.send.clone();
+        tokio::spawn(async move {
+            let lookup = tokio::select! {biased;
+                _ = cancel.cancelled() => Err(unavailable(ErrorCode::StorageLocked)),
+                lookup = tokio::time::timeout(Duration::from_secs(10), backend.lookup(peer)) =>
+                    lookup.unwrap_or_else(|_| Err(unavailable(ErrorCode::RecordUnavailable))),
+            };
+            let _ = input
+                .send(super::connection::Input::PublicationLookup(request.ticket, lookup))
+                .await;
+        });
+        self.publishing = Some(Publishing { action, request, attempt, reply });
+    }
+    /// The lookup of the publication that is out came back. One a new ticket already ended
+    /// (`run`) is dropped.
+    async fn publication_lookup(&mut self, ticket: u64, lookup: Result<super::Lookup, CoreError>) {
+        let Some(p) = self.publishing.take_if(|p| p.request.ticket == ticket) else {
+            return;
+        };
+        let result = self.reconcile_publication(p.action, p.request, lookup).await;
+        self.publication_ended(p.attempt, p.reply, result);
+    }
+    fn publication_ended(
+        &mut self,
+        attempt: bool,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+        result: Result<(), CoreError>,
+    ) {
+        if attempt {
+            self.attempt_ended(&result);
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
+        }
+    }
+    /// Runs the publication commands that wait, oldest first, until one has its lookup out.
+    async fn next_publication(&mut self) {
+        while self.publishing.is_none()
+            && let Some(queued) = self.publish_queue.pop_front()
+        {
+            if queued.ticket != self.shared.requests.borrow().ticket {
+                queued.command.reject(unavailable(ErrorCode::StorageLocked));
+                continue;
+            }
+            match queued.command {
+                Command::Refresh(peer, reply) => {
+                    if matches!(&self.state,Some(AccountState::PendingImport(p)) if p.pin.peer==peer) {
+                        let _ = reply.send(self.refresh_import().await);
+                    } else if self.local().is_ok_and(|local| local.keys.peer_id() == peer) {
+                        self.publish_retry.reset();
+                        self.publish_attempt(Some(reply));
+                    } else {
+                        let _ = reply.send(self.remote_record(peer).await.map(|_| ()));
+                    }
+                }
+                Command::Nudge(reply) => self.nudge(reply),
+                Command::Revoke(target, reply) => {
+                    self.start_publication(Action::Revoke(target), false, Some(reply))
+                }
+                Command::Resolve(hash, reply) => {
+                    self.start_publication(Action::Confirm(hash), false, Some(reply))
+                }
+                _ => unreachable!("only publication commands wait"),
+            }
+        }
+    }
+    /// The rest of a publication of `action` once its lookup came back. Other commands may have
+    /// run while the lookup was out, so `publishable` checks it again.
+    async fn reconcile_publication(
+        &mut self,
+        action: Action,
+        request: Request,
+        lookup: Result<super::Lookup, CoreError>,
+    ) -> Result<(), CoreError> {
         self.ensure_ready(request)?;
-        let local = self.local()?;
+        let local = self.publishable(action)?;
+        let peer = local.keys.peer_id();
         let now = self.services.clock.unix_seconds();
         if local.records.pending.is_empty()
             && Self::local_authorized_at(local, now)
@@ -1924,6 +2043,7 @@ impl Manager {
         // Includes observed floors and conflicting signed evidence on Err.
         self.commit_records(records, request).await?;
         result?;
+        let backend = self.services.backend()?;
         let pending = self.local()?.records.pending.clone();
         for intent in pending {
             if intent.status == PacketStatus::Held {
@@ -2266,6 +2386,8 @@ mod tests {
             publish_retry: Default::default(),
             next_publish: tokio::time::Instant::now(),
             next_publish_at: 0,
+            publishing: None,
+            publish_queue: Default::default(),
         };
         // Exercise exactly the private path used by Command::Snapshot.
         let snapshots = [manager.snapshot_view(), manager.snapshot_view(), manager.snapshot_view()];
@@ -2422,6 +2544,8 @@ mod tests {
             publish_retry: Default::default(),
             next_publish: tokio::time::Instant::now(),
             next_publish_at: 0,
+            publishing: None,
+            publish_queue: Default::default(),
         };
         let restored = manager.lifecycle(request).await;
         manager.complete(request, restored);
@@ -2520,6 +2644,8 @@ mod tests {
                 publish_retry: Default::default(),
                 next_publish: tokio::time::Instant::now(),
                 next_publish_at: 0,
+                publishing: None,
+                publish_queue: Default::default(),
             };
             let result = manager.lifecycle(request).await;
             manager.complete(request, result);
@@ -2670,6 +2796,8 @@ mod tests {
             publish_retry: Default::default(),
             next_publish: tokio::time::Instant::now(),
             next_publish_at: 0,
+            publishing: None,
+            publish_queue: Default::default(),
         };
         let restored = manager.lifecycle(request).await;
         manager.complete(request, restored);
@@ -2773,6 +2901,8 @@ mod tests {
             publish_retry: Default::default(),
             next_publish: tokio::time::Instant::now(),
             next_publish_at: 0,
+            publishing: None,
+            publish_queue: Default::default(),
         };
         let restored = manager.lifecycle(request).await;
         manager.complete(request, restored);
@@ -3412,6 +3542,7 @@ impl Manager {
         match input {
             Input::MessageAttempt(result)=>self.message_attempt_result(result).await,
             Input::MessageLookup(key,ticket,result)=>self.message_lookup(key,ticket,result).await,
+            Input::PublicationLookup(ticket, lookup) => self.publication_lookup(ticket, lookup).await,
             Input::MessageProof(result)=>self.message_proof(result).await,
             Input::Mls(event)=>self.mls_event(event).await,
             Input::Mailbox(event)=>self.mailbox_event(event).await,
