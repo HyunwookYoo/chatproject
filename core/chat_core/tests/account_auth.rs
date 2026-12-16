@@ -1818,6 +1818,109 @@ async fn incoming_handshakes_are_capped_and_time_limited() {
         .expect("B found no free slot after the time limit")
         .unwrap();
 }
+/// Waits up to 5 s for `of` to report `peer`'s session no longer ready.
+async fn ended_with(of: &Fixture, peer: PeerId) {
+    let peer = peer.to_string();
+    let ended = |e: &CoreEvent| match e {
+        CoreEvent::AccountAuthChanged { peer_id, ready, .. } => !*ready && *peer_id == peer,
+        _ => false,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !of.events.0.lock().unwrap().iter().any(ended) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the session with the peer did not end");
+}
+/// An account that is neither this one, a contact nor the peer of a conversation authenticates
+/// as before, but nothing of it goes into this account's state: not while its session is up,
+/// not after it ends, and not after a restart.
+#[tokio::test]
+async fn stranger_session_leaves_no_record() {
+    let (a, b, _) = pair().await;
+    b.account.connect_account(a.peer).await.unwrap();
+    ready_with(&a, b.peer).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored while the session was up");
+    assert!(a.view().await.remote_records.is_empty());
+
+    let installation = a.view().await.installation.unwrap();
+    b.account.mls_test_close_session(installation).await.unwrap();
+    ended_with(&a, b.peer).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored once the session ended");
+    reload(&a).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored after a restart");
+    assert!(a.view().await.remote_records.is_empty());
+}
+/// A handshake that fails after A looked up the record of an account that is not known (it does
+/// not list the device that came in) leaves that record out of A's state, before and after a
+/// restart.
+#[tokio::test]
+async fn failed_stranger_handshake_leaves_no_record() {
+    let (a, b, a_backend) = apart().await;
+    let other_device = packet(2, &[13], 2, NOW, NOW + 600, NOW * 1_000_000);
+    a_backend.packets.lock().unwrap().insert(b.peer, other_device);
+    assert!(b.account.connect_account(a.peer).await.is_err());
+    // A has ended the handshake, after taking what its exchange showed.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while a.account.mls_test_sessions().await.unwrap().0 == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("A never ended the handshake");
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored by a failed handshake");
+    reload(&a).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored after a restart");
+    assert!(a.view().await.remote_records.is_empty());
+}
+/// A record held for an account that is not known (here one this device looked up itself) is
+/// dropped when the account loads; a contact's stays.
+#[tokio::test]
+async fn record_of_account_not_known_is_dropped_at_load() {
+    let (a, b, backend) = pair().await;
+    let c_packet = packet(3, &[14], 3, NOW, NOW + 600, NOW * 1_000_000);
+    let c_peer = derive_account(&Secret32::from([3; 32])).unwrap().peer_id();
+    backend.packets.lock().unwrap().insert(c_peer, c_packet.clone());
+    a.account.contact_test_add(c_peer).await.unwrap();
+    for peer in [b.peer, c_peer] {
+        a.account.refresh_record(peer).await.unwrap();
+        assert!(durable_remote(&a, peer).await.is_some());
+    }
+
+    reload(&a).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "kept a record of no known account");
+    let (kept, _) = durable_remote(&a, c_peer).await.expect("dropped a contact's record");
+    assert_eq!(kept.as_slice(), c_packet.as_bytes().as_ref());
+    let listed: Vec<PeerId> = a.view().await.remote_records.iter().map(|r| r.peer).collect();
+    assert_eq!(listed, vec![c_peer]);
+}
+/// Connections from no device of a known account hold at most half of the incoming handshake
+/// slots: eight silent ones leave room for a contact's device, which authenticates beside them,
+/// and the four over their share are closed at once.
+#[tokio::test]
+async fn strangers_leave_handshake_slots_for_known_devices() {
+    use iroh::endpoint::ConnectionError::ApplicationClosed;
+    let (a, b, _) = pair().await;
+    a.account.contact_test_add(b.peer).await.unwrap();
+    a.account.refresh_record(b.peer).await.unwrap();
+    let mut silent_ones = vec![];
+    for _ in 0..8 {
+        silent_ones.push(silent(&a).await);
+    }
+    tokio::time::timeout(Duration::from_secs(5), b.account.connect_account(a.peer))
+        .await
+        .expect("B waited behind silent connections")
+        .expect("B found no slot beside silent connections");
+    ready_with(&a, b.peer).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let closed: Vec<_> = silent_ones
+        .iter()
+        .filter_map(|(_, conn)| conn.close_reason())
+        .collect();
+    assert_eq!(closed.len(), 4, "{closed:?}");
+    assert!(closed.iter().all(|c| matches!(c, ApplicationClosed(_))), "{closed:?}");
+}
 
 #[path = "support/sql_account_store.rs"]
 mod sql_store;
