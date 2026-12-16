@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:chat_app/message/message_bridge.dart';
 import 'package:chat_app/message/message_model.dart';
 import 'package:chat_app/account/account_model.dart';
@@ -72,6 +73,32 @@ void main() {
       await t.tap(newest);
       expect(opened, bytes(227));
       expect(t.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a refresh of 150 conversations builds only the tiles near view',
+    (t) async {
+      await f.open();
+      f.client.conversations = List.generate(
+        150,
+        (i) => _CountedConversation(i + 1),
+      );
+      await pumpConversation(
+        t,
+        Scaffold(
+          body: ConversationListScreen(model: f.model, onOpen: (_) {}),
+        ),
+      );
+      for (var i = 0; i < 2; i++) {
+        unawaited(f.model.loadOlder());
+        await t.pumpAndSettle();
+      }
+      expect(f.model.conversations, hasLength(150));
+      _CountedConversation.built = 0;
+      f.client.changed(2);
+      await t.pumpAndSettle();
+      expect(_CountedConversation.built, inInclusiveRange(1, 20));
     },
   );
 
@@ -223,4 +250,22 @@ void main() {
       expect(find.text('fixture'), findsNothing);
     },
   );
+}
+
+/// Counts tile builds: a tile reads its conversation's peer for the title.
+class _CountedConversation extends ConversationView {
+  _CountedConversation(int id)
+    : super(
+        id: bytes(id),
+        peer: bytes(id + 1),
+        last: message(1, conversation: id),
+        unread: BigInt.zero,
+        changeRevision: BigInt.from(id),
+      );
+  static int built = 0;
+  @override
+  Uint8List get peer {
+    built++;
+    return super.peer;
+  }
 }

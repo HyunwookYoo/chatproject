@@ -46,11 +46,12 @@ class MessageModel extends ChangeNotifier {
   ConversationCursor? _conversationFirstNext;
   bool _opening = false;
   bool _commandBusy = false;
-  List<MessageView> _messages = [];
-  List<ConversationView> _conversations = [];
+  // Replaced, never mutated: the getters hand out the stored unmodifiable lists.
+  List<MessageView> _messages = const [];
+  List<ConversationView> _conversations = const [];
 
-  List<MessageView> get messages => List.unmodifiable(_messages);
-  List<ConversationView> get conversations => List.unmodifiable(_conversations);
+  List<MessageView> get messages => _messages;
+  List<ConversationView> get conversations => _conversations;
   BigInt? revision;
   ConversationView? currentConversation;
   MessageKey? scrollAnchor;
@@ -86,8 +87,8 @@ class MessageModel extends ChangeNotifier {
       ++_generation;
       _ready = allowed;
       _identity = identity;
-      _messages = [];
-      _conversations = [];
+      _messages = const [];
+      _conversations = const [];
       currentConversation = null;
       scrollAnchor = null;
       _peer = null;
@@ -142,7 +143,7 @@ class MessageModel extends ChangeNotifier {
     saving = false;
     _commandBusy = false;
     _opening = true;
-    _messages = [];
+    _messages = const [];
     currentConversation = null;
     scrollAnchor = null;
     _messagePages = 1;
@@ -310,8 +311,8 @@ class MessageModel extends ChangeNotifier {
           }
         }
         if (stale || !_current(generation)) continue;
-        _conversations = conversations.values.take(150).toList();
-        _messages = messages.values.take(150).toList();
+        _conversations = List.unmodifiable(conversations.values.take(150));
+        _messages = List.unmodifiable(messages.values.take(150));
         for (final row in _messages.where((row) => row.cancelRequested)) {
           _retirePendingSend(_key(row.key));
         }
@@ -403,7 +404,7 @@ class MessageModel extends ChangeNotifier {
       if (_messageNext != null) return; // Older than the window.
       at = _messages.length;
     }
-    _messages = ([..._messages]..insert(at, row)).take(150).toList();
+    _messages = List.unmodifiable(([..._messages]..insert(at, row)).take(150));
   }
 
   Future<bool> _command(
@@ -506,8 +507,8 @@ class MessageModel extends ChangeNotifier {
     ++_generation;
     account.removeListener(_accountChanged);
     unawaited(_subscription.cancel());
-    _messages = [];
-    _conversations = [];
+    _messages = const [];
+    _conversations = const [];
     currentConversation = null;
     scrollAnchor = null;
     _pendingSend = null;

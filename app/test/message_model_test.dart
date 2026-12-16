@@ -428,6 +428,20 @@ void main() {
     list.dispose();
   });
 
+  test('rows_are_one_unmodifiable_list_per_snapshot', () async {
+    await model.openConversation(bytes(2));
+    expect(identical(model.messages, model.messages), isTrue);
+    expect(() => model.messages.add(message(9)), throwsUnsupportedError);
+    final list = MessageModel(client, account: accounts);
+    await list.reload();
+    expect(identical(list.conversations, list.conversations), isTrue);
+    expect(
+      () => list.conversations.add(conversation(9)),
+      throwsUnsupportedError,
+    );
+    list.dispose();
+  });
+
   test('double_tap_and_lost_reply_reuse_request_id', () async {
     await model.openConversation(bytes(2));
     final response = Completer<MessageView>();
