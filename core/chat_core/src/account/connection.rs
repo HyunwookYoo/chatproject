@@ -239,7 +239,8 @@ impl SessionTrace {
     }
 }
 /// Fixed names and counts only: `reader` loops that ended and why the last one did, the
-/// `Input::Closed` notifications a full channel dropped, sessions taken out of the registry and
+/// `Input::Closed` notifications a full channel dropped (none since the reader waits for room;
+/// the count stays for the e2e facts), sessions taken out of the registry and
 /// how the last one went (`close_name`, `restricted` or `replaced`), and this side's dials
 /// closed as the loser of a simultaneous dial.
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -460,13 +461,16 @@ pub(crate) fn reader(
                     .await
                     .map_err(|_| "read")?;
                 let (reply, result) = oneshot::channel();
+                // A full channel means a busy actor, not a bad peer: the frame waits for room
+                // within the frame's time limit.
                 input
-                    .try_send(Input::Control {
+                    .send(Input::Control {
                         connection: conn.clone(),
                         body,
                         reply,
                     })
-                    .map_err(|_| "queue_full")?;
+                    .await
+                    .map_err(|_| "reply")?;
                 let response = result.await.map_err(|_| "reply")?.map_err(|_| "reply")?;
                 #[cfg(all(feature="test-hooks",debug_assertions))]
                 let mut response=response;
@@ -491,20 +495,16 @@ pub(crate) fn reader(
             }
         };
         conn.close(0u32.into(), b"account stream ended");
-        let lost = matches!(
-            input.try_send(Input::Closed(conn.stable_id())),
-            Err(mpsc::error::TrySendError::Full(_))
-        );
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             let mut trace = trace.lock().unwrap();
             let ends = trace.side(own);
             ends.reader_ends += 1;
             ends.reader_end = Some(end);
-            ends.closed_lost += u64::from(lost);
         }
         #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
-        let _ = (end, lost);
+        let _ = end;
+        let _ = input.send(Input::Closed(conn.stable_id())).await;
     });
 }
 /// An incoming handshake out, from `Manager::incoming` until `Manager::incoming_ended`.
