@@ -196,6 +196,31 @@ async fn a_stale_stored_relay_leaves_the_dial_to_the_address_lookup() {
     assert_eq!(relay_writes(&a1), 1);
 }
 
+/// A1 and B1 are homed on two relays. A1 dials B1 through B1's relay, named by B's invite, and
+/// stores that relay for B1, not its own. After a restart, with the address lookup held, A1's
+/// dial reaches B1 through the relay it stored.
+#[tokio::test]
+async fn a_device_stores_the_relay_of_the_device_it_dialed_not_its_own() {
+    let (mine, theirs) = local_relays().await;
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = Fixture::on_relay(A, A1, &ra, net.clone(), &mine.url).await;
+    let b1 = Fixture::on_relay(B, B1, &rb, net.clone(), &theirs.url).await;
+    a1.account.intro_test_hold(true).await.unwrap();
+    befriend(&a1, &b1).await;
+    a1.account.connect_account(b1.peer).await.unwrap();
+    settle!([&a1, &b1], !stored(&a1).await.is_empty());
+    assert_eq!(stored(&a1).await, vec![(transport(B1), theirs.url.to_string())]);
+
+    let b_ticket = ticket(&b1).await;
+    let (a1, _held) = start_on(A, stop(a1), net.clone(), &mine.url, Some(&b_ticket)).await;
+    tokio::time::timeout(Duration::from_secs(10), a1.account.connect_account(b1.peer))
+        .await
+        .expect("the dial waited for the address lookup")
+        .expect("B1 was not reached through its stored relay");
+    assert_eq!(relay_writes(&a1), 0);
+}
+
 /// Deleting a contact deletes the relays stored for its devices with it, and they stay deleted
 /// after a restart.
 #[tokio::test]
