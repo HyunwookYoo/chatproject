@@ -285,7 +285,9 @@ Invite {
   - [옵션] 자체 DNS 조회 (배치 시 <10 ms)
 - n0 preset은 `dns.iroh.link` 조회까지 켠다. 최소 구성(Minimal)에서 직접 조립하고 `dns.iroh.link`는 쓰지 않는다(실측 258 ms, 독일).
 - pkarr 레코드에는 기본값대로 **홈 릴레이 URL만** 게시한다(`AddrFilter::relay_only`). IP를 공개 DHT에 올리지 않는다.
-- 기기는 자기 계정의 다른 기기와 연락처의 기기마다, 마지막으로 그 기기에 연결했을 때 거친 릴레이의 호스트 이름을 암호화된 DB에 저장한다(`device_relay`, 스키마 v6). 앱을 다시 켠 뒤 첫 dial은 주소 조회를 기다리지 않고 그 릴레이로 바로 간다. 조회는 동시에 돌기 때문에 저장한 릴레이가 낡았어도 연결은 조회 결과로 성립한다. IP와 직접 주소는 저장하지 않는다. 연락처가 아닌 계정의 기기는 저장하지 않고, 연락처를 지우거나 기기가 레코드에서 빠지면 같은 트랜잭션에서 그 행을 지운다(2026-12-17 추가, `message/relay_store.rs`, `account/manager/relays.rs`).
+- 기기는 자기 계정의 다른 기기와 연락처의 기기마다, 마지막으로 그 기기에 연결했을 때 거친 릴레이의 URL(초대에 실을 수 있는 형태: HTTPS, 호스트 이름, 256바이트 이하, IP 없음)을 암호화된 DB에 저장한다(`device_relay`, 스키마 v6). 앱을 다시 켠 뒤 첫 dial은 주소 조회를 기다리지 않고 그 릴레이로 바로 간다. 조회는 동시에 돌기 때문에 저장한 릴레이가 낡았어도 연결은 조회 결과로 성립한다. IP와 직접 주소는 저장하지 않는다. 연락처가 아닌 계정의 기기는 저장하지 않고, 연락처를 지우거나 기기가 레코드에서 빠지면 같은 트랜잭션에서 그 행을 지운다(2026-12-17 추가, `message/relay_store.rs`, `account/manager/relays.rs`).
+  - 저장되는 릴레이는 이 기기가 dial해서 세운 세션이 거친 릴레이, 곧 그때 상대 기기가 홈으로 쓰던 릴레이뿐이다. 상대가 고른 릴레이다. 행은 이 기기가 dial한 세션이 다른 릴레이를 거칠 때 바뀌고, 위의 삭제 때 지워진다. 시간이 지나도 만료되지 않는다.
+  - 낡은 릴레이도 dial을 본다. 주소를 모르는 계정 dial은 재시작 직후뿐 아니라 행이 바뀌기 전까지 매번 저장한 릴레이로도 간다. 상대가 떠난 릴레이가 아직 돌고 있으면, 이 기기는 dial할 때 그 릴레이에 접속해 핸드셰이크로 자기 엔드포인트 ID를 증명하고, 상대 엔드포인트 ID를 수신자로 적은 QUIC 핸드셰이크 데이터그램을 보낸다. 상대가 접속해 있지 않으므로 릴레이는 그것을 버린다. 그래서 그 릴레이는 이 기기의 IP 주소(접속의 출발지), 이 기기와 상대의 엔드포인트 ID, dial 시각과 데이터그램의 수·크기를 알게 된다. 데이터그램은 QUIC 핸드셰이크 패킷이다. 첫 패킷의 TLS ClientHello는 QUIC 규격상(RFC 9001 Initial 보호) 누구나 풀 수 있어 상대 ID가 담긴 SNI와 ALPN(`chatproject/account/1`)이 보이고, 인증서와 그 뒤의 내용은 암호화되어 읽지 못한다(iroh 1.3.0 `tls/name.rs`에서 추론, 측정하지 않음). 상대가 그 릴레이를 쓰던 동안 dial했을 때 알던 것과 같은 종류이고, 새로 알게 되는 것은 상대가 떠난 뒤에도 이 기기가 그 상대에게 연결하려 한다는 사실과 그 시각이다. 상대가 꺼져 있어 조회도 답하지 않는 동안에는 dial할 때마다 반복된다(로컬 릴레이 두 개로 실측: 떠난 릴레이는 이 기기가 켜질 때는 아무도 받지 않고, dial한 뒤에 이 기기를 받아들이고 상대 앞 데이터그램을 버렸다. `tests/relay_memory.rs`의 `a_stale_stored_relay_leaves_the_dial_to_the_address_lookup`, 2026-12-18).
 - 연결은 먼저 릴레이를 거쳐 성립하고, 홀펀칭에 성공하면 직접 경로로 올라간다. 그래서 릴레이 거리는 모든 새 연결의 성립 시간에 붙는다. 스파이크 A 도구로 같은 PC에서 잰 값은 싱가포르 릴레이 경유 연결 162–169 ms, 직접 경로 전환까지 344–356 ms였다(릴레이 URL만으로 dial, 실제 조회 방식과 같음).
 
 **iOS 주의**
@@ -602,7 +604,7 @@ message(id PK, conversation_id, sender_peer_id, sender_installation, msg_id,
         lamport, prev_hash, sent_at, recv_at, content_json, state)
   INDEX (conversation_id, lamport, sender_installation, msg_id)
 processed_ct(hash PK, seen_at)                           -- 복호 전 중복 제거 (6.3절)
-device_relay(transport PK, relay)                        -- 내 다른 기기·연락처 기기의 마지막 릴레이 호스트 (5.1절)
+device_relay(transport PK, relay)                        -- 내 다른 기기·연락처 기기의 마지막 릴레이 URL (5.1절)
 outbox(id PK, conversation_id, target, payload, attempts, next_retry_at, created_at)
 mailbox_store(id PK AUTOINCREMENT, conversation_id, envelope, for_installation, received_at)
 push_handle(installation_id, conversation_id, handle,
