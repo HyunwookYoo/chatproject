@@ -303,7 +303,7 @@ fn log_lookup(result: &Result<SignedPacket, ResolveError>, output: &mut impl Wri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::account::{clock::FakeClock, diagnostics};
     use pkarr::errors::{PublishError, ResolveError};
@@ -554,8 +554,33 @@ mod tests {
         (socket, vec![address])
     }
 
-    fn tiny() -> mainline::Testnet {
-        mainline::Testnet::builder(1).seeded(false).build().unwrap()
+    /// Too few nodes for a strong publish, but more than one, so one lost datagram is not the
+    /// whole answer.
+    pub(crate) fn tiny() -> mainline::Testnet {
+        mainline::Testnet::builder(MIN_STORED_NODES as usize - 1)
+            .build()
+            .unwrap()
+    }
+
+    pub(crate) const WEAK_FOUND: &str = "account DHT lookup found a weak publication";
+
+    /// Repeats `attempt` while its lookup says nothing about the packet, up to 5 times. A loaded
+    /// Windows runner loses loopback datagrams: mainline receives with a 50 ms read timeout, and
+    /// a datagram that arrives as it fires is gone. A lost put leaves nothing to find
+    /// (`CompletedAbsent`); lost answers fail the lookup.
+    pub(crate) async fn retry_lost<F: Future<Output = Result<Lookup, CoreError>>>(
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<Lookup, CoreError> {
+        let mut answer = attempt().await;
+        for _ in 1..5 {
+            match &answer {
+                Ok(Lookup::CompletedAbsent) => {}
+                Err(error) if error.detail == "account DHT lookup failed" => {}
+                _ => break,
+            }
+            answer = attempt().await;
+        }
+        answer
     }
 
     fn healthy_net() -> mainline::Testnet {
@@ -593,14 +618,19 @@ mod tests {
         let net = tiny();
         let (backend, _, _) = on(&net.bootstrap);
         let packet = packet(11);
-        let published = within(backend.publish(&packet)).await;
-        assert_eq!(published.unwrap_err().code, ErrorCode::RecordUnavailable);
-        let found = within(backend.lookup(owner(&packet))).await;
-        assert_eq!(found.unwrap_err().code, ErrorCode::RecordUnavailable);
+        let (backend, packet) = (&backend, &packet);
+        let found = retry_lost(|| async move {
+            let published = within(backend.publish(packet)).await;
+            assert_eq!(published.unwrap_err().code, ErrorCode::RecordUnavailable);
+            within(backend.lookup(owner(packet))).await
+        })
+        .await;
+        assert_eq!(found.unwrap_err().detail, WEAK_FOUND);
         assert!(!backend.healthy());
-        // The node does hold it: once forgotten (a relay accepted it), the same answer is Found.
-        backend.forget_weak(&packet);
-        let Lookup::Found(found) = within(backend.lookup(owner(&packet))).await.unwrap() else {
+        // The nodes do hold it: once forgotten (a relay accepted it), the same answer is Found.
+        backend.forget_weak(packet);
+        let found = retry_lost(|| within(backend.lookup(owner(packet)))).await;
+        let Lookup::Found(found) = found.unwrap() else {
             panic!("the forgotten packet was not found");
         };
         assert_eq!(found.as_bytes(), packet.as_bytes());
