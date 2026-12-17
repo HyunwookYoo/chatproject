@@ -1403,7 +1403,13 @@ impl Manager {
                         continue;
                     }
                     match queued.command {
-                        Command::Message(operation, reply) => { let result = self.message_request(operation).await; let _ = reply.send(result); }
+                        Command::Message(operation, reply) => {
+                            // A queued text goes out at the next turn, not at the next tick.
+                            let queued = matches!(operation, crate::message::service::MessageRequest::Send(..));
+                            let result = self.message_request(operation).await;
+                            if queued && result.is_ok() { message_wake.notify_one(); }
+                            let _ = reply.send(result);
+                        }
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::MessageProofWriteStarts(reply)=>{let _=reply.send(Ok(self.message_proof_write_starts()));}
                         #[cfg(all(feature = "test-hooks", debug_assertions))]
