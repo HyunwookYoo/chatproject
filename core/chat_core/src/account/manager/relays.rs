@@ -175,4 +175,52 @@ mod tests {
             assert_eq!(host(refused.clone()), None, "{refused:?}");
         }
     }
+
+    /// The relay a session names is the one the peer's device is homed on, so the peer picks it.
+    /// Every one `session_relay` takes is a row `device_relay` holds (its CHECK: `https://`, 9 to
+    /// 256 bytes) and reads back as the same URL, so no relay a contact picks makes the write
+    /// fail: at the 256-byte bound, with a trailing dot, a port, upper case, a non-ASCII or
+    /// punycode host, a query.
+    #[test]
+    fn every_relay_a_session_names_is_a_row_the_table_holds() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../../storage/schema.sql")).unwrap();
+        // "https://relay.example/" and a path that brings the URL to `len` bytes.
+        let long = |len: usize| format!("https://relay.example/{}", "p".repeat(len - 22));
+        let labels = |len: usize| {
+            let host = vec!["a".repeat(49); 5].join(".");
+            format!("https://{}/", &host[..len - 9])
+        };
+        let mut urls: Vec<String> = [
+            "https://a",
+            "HTTPS://RELAY.EXAMPLE/",
+            "https://relay.example./",
+            "https://relay.example:4443/",
+            "https://relay.example:443/",
+            "https://릴레이.example/",
+            "https://xn--ox6bz9h1ra.example/",
+            "https://relay.example/경로?x=y z",
+        ]
+        .map(String::from)
+        .into();
+        urls.extend((250..=258).flat_map(|len| [long(len), labels(len)]));
+        urls.push(format!("https://{}.example/", "릴".repeat(300)));
+        let mut kept = Vec::new();
+        for (n, url) in urls.iter().enumerate() {
+            let Some(taken) = session_relay(vec![relay(url)]) else {
+                continue;
+            };
+            let (key, row) = ([n as u8; 32], taken.to_string());
+            c.execute("INSERT INTO device_relay VALUES(?1,?2)", rusqlite::params![key.as_slice(), row])
+                .unwrap_or_else(|e| panic!("{url} as {row}: {e}"));
+            let read: String = c
+                .query_row("SELECT relay FROM device_relay WHERE transport=?1", [key.as_slice()], |r| r.get(0))
+                .unwrap();
+            assert_eq!(read.parse::<RelayUrl>().unwrap(), taken, "{url}");
+            kept.push(row.len());
+        }
+        // Only the URLs past 256 bytes, and the non-ASCII host whose punycode is, were refused.
+        assert_eq!(kept.len(), urls.len() - 2 * 2 - 1, "{kept:?}");
+        assert_eq!(kept.iter().max(), Some(&256));
+    }
 }
