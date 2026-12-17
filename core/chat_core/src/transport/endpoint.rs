@@ -25,6 +25,40 @@ pub fn trust_local_relay_for_test(relay: iroh::RelayUrl, roots: iroh::tls::CaTls
     LOCAL_RELAY_ROOTS.lock().unwrap().push((relay, roots));
 }
 
+/// An address lookup a test adds beside an endpoint's own (`NetworkHandle::address_lookup_for_test`):
+/// a lookup of `addr`'s endpoint answers `addr` once `released` holds `true`; others find nothing.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+#[derive(Debug)]
+pub(crate) struct TestLookup {
+    pub(crate) addr: EndpointAddr,
+    pub(crate) released: tokio::sync::watch::Receiver<bool>,
+}
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+impl iroh::address_lookup::AddressLookup for TestLookup {
+    fn resolve(
+        &self,
+        id: EndpointId,
+    ) -> Option<
+        futures_util::stream::BoxStream<
+            'static,
+            Result<iroh::address_lookup::Item, iroh::address_lookup::Error>,
+        >,
+    > {
+        use futures_util::StreamExt;
+        if id != self.addr.id {
+            return None;
+        }
+        let (addr, mut released) = (self.addr.clone(), self.released.clone());
+        Some(
+            futures_util::stream::once(async move {
+                let _ = released.wait_for(|released| *released).await;
+                Ok(iroh::address_lookup::Item::new(addr.into(), "test", None))
+            })
+            .boxed(),
+        )
+    }
+}
+
 pub(crate) async fn bind_endpoint(
     profile: &NetworkProfile,
     key: SecretKey,

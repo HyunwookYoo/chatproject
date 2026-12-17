@@ -1210,6 +1210,13 @@ impl Fixture {
         self.handle.0.test(TestOp::Message(FixtureOp::QueueTables(tx))).await;
         rx.await.unwrap()
     }
+    /// The `device_relay` rows: each device's transport key and the relay stored for it, in key
+    /// order.
+    pub async fn device_relays(&self) -> Result<Vec<([u8; 32], String)>, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.0.test(TestOp::Message(FixtureOp::DeviceRelays(tx))).await;
+        rx.await.unwrap()
+    }
     /// This device's push setting, handles and their queued deliveries.
     pub async fn push_state(&self) -> Result<PushState, CoreError> {
         let (tx, rx) = oneshot::channel();

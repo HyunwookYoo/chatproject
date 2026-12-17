@@ -87,6 +87,9 @@ pub(crate) struct Gate {
     /// The endpoint id of every account dial asked for (`dial_account`), in order.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     account_dials: Mutex<Vec<[u8; 32]>>,
+    /// The address lookup each endpoint bound from now on has (`address_lookup_for_test`).
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    address_lookup: Mutex<Option<Arc<super::endpoint::TestLookup>>>,
     /// Public-safe timing of each connection attempt (e2e `network_trace`).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     trace: super::trace::Trace,
@@ -192,6 +195,16 @@ impl NetworkHandle {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub fn account_dials_for_test(&self, transport: [u8; 32]) -> usize {
         self.gate.account_dials.lock().unwrap().iter().filter(|id| **id == transport).count()
+    }
+    /// Each endpoint this network binds from now on has an address lookup (the local profile has
+    /// none) that finds `ticket`'s endpoint at the ticket's address once the returned sender
+    /// sends `true`, and finds no other.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub fn address_lookup_for_test(&self, ticket: &str) -> Result<tokio::sync::watch::Sender<bool>, CoreError> {
+        let addr = parse_target(ticket)?;
+        let (release, released) = tokio::sync::watch::channel(false);
+        *self.gate.address_lookup.lock().unwrap() = Some(Arc::new(super::endpoint::TestLookup { addr, released }));
+        Ok(release)
     }
     /// Fixed kinds, counts and milliseconds of this network's binds and connection attempts.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -997,6 +1010,12 @@ impl Manager {
                 let completion = result.as_ref().map(|_| ()).map_err(Clone::clone);
                 match result {
                     Ok(endpoint) => {
+                        #[cfg(all(feature = "test-hooks", debug_assertions))]
+                        if let Some(lookup) = self.gate.address_lookup.lock().unwrap().clone()
+                            && let Ok(lookups) = endpoint.address_lookup()
+                        {
+                            lookups.add(lookup);
+                        }
                         self.info.endpoint_id = Some(endpoint.id().to_string());
                         self.info.ticket = Some(endpoint_ticket(&endpoint, &self.profile));
                         self.sample_home_relay(&endpoint);

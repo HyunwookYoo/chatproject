@@ -39,6 +39,9 @@ pub(crate) struct OpenFrom {
     /// into the sender's queue).
     pub delivered_receipt: bool,
 }
+/// The relay stored for each device, by its transport key (`device_relay`).
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub(crate) type DeviceRelays = Vec<([u8; 32], String)>;
 pub(crate) enum MessageDbOp {
     Observed(Box<MessageDbOp>),
     /// The user saw these received messages: conversation, keys, scheduler time (receipt jobs)
@@ -960,6 +963,8 @@ pub(crate) enum FixtureOp {
     PushState(tokio::sync::oneshot::Sender<R<super::push_store::PushState>>),
     /// The `queue_own` and `queue_peer` rows.
     QueueTables(tokio::sync::oneshot::Sender<R<super::queue_store::QueueTables>>),
+    /// The `device_relay` rows, in transport key order.
+    DeviceRelays(tokio::sync::oneshot::Sender<R<DeviceRelays>>),
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) fn fixture(c: &mut Connection, op: FixtureOp) {
@@ -1118,6 +1123,16 @@ pub(crate) fn fixture(c: &mut Connection, op: FixtureOp) {
         }
         FixtureOp::QueueTables(reply) => {
             let _ = reply.send(super::queue_store::fixture_state(c));
+        }
+        FixtureOp::DeviceRelays(reply) => {
+            let result = c
+                .prepare("SELECT transport,relay FROM device_relay ORDER BY transport")
+                .and_then(|mut q| {
+                    q.query_map([], |r| Ok((bytes(r, 0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .map_err(sql_error);
+            let _ = reply.send(result);
         }
         FixtureOp::DropMessage(k, reply) => {
             let result = ["receipt_job", "mls_receipt", "outbox", "message"].iter().try_for_each(|table| {
