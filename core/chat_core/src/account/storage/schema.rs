@@ -109,6 +109,12 @@ pub(super) fn unseal(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Accounts decoded on this thread; each storage writer runs on a thread of its own.
+    pub(crate) static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Private seed state never implements Debug, Clone, or serde.
 pub(crate) enum AccountState {
     Candidate(crate::account::DeviceKeys),
@@ -298,6 +304,8 @@ impl AccountState {
         }
     }
     pub(crate) fn decode(stored: &StoredPlaintext) -> Result<Self, CoreError> {
+        #[cfg(test)]
+        DECODES.with(|n| n.set(n.get() + 1));
         if stored.payload.first() == Some(&0x88) {
             return Self::decode_pending(stored).map_err(|_| corrupt());
         }

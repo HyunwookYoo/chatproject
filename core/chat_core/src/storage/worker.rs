@@ -692,6 +692,23 @@ fn run(mut w: Worker, mut rx: mpsc::Receiver<Request>, fence: Arc<Mutex<Fence>>)
                     });
                     let _ = reply.send(result);
                 }
+                #[cfg(test)]
+                TestOp::Decodes(reply) => {
+                    let decodes = crate::account::storage::schema::DECODES.with(|n| n.get());
+                    let _ = reply.send(decodes);
+                }
+                #[cfg(test)]
+                TestOp::AccountPayload(stored, reply) => {
+                    let result = w.operation(|c| {
+                        c.execute(
+                            "UPDATE account_state SET payload=?1 WHERE singleton=1",
+                            params![stored.payload.as_slice()],
+                        )
+                        .map(|_| ())
+                        .map_err(|_| corrupt())
+                    });
+                    let _ = reply.send(result);
+                }
                 TestOp::Message(op) => {
                     let _ = w.operation(|c| {
                         messages::fixture(c, op);
@@ -757,6 +774,12 @@ pub(crate) enum CommitAction {
 pub(crate) enum TestOp {
     #[cfg(test)]
     MessageCounts(oneshot::Sender<R<(i64, i64, i64, i64)>>),
+    /// Accounts decoded on the writer thread so far.
+    #[cfg(test)]
+    Decodes(oneshot::Sender<u64>),
+    /// Writes the account row's payload directly, as another process holding the lock may.
+    #[cfg(test)]
+    AccountPayload(StoredPlaintext, oneshot::Sender<R<()>>),
     Message(messages::FixtureOp),
     MessageFault(CommitFault, Option<crate::message::types::MessageKey>, oneshot::Sender<()>),
     MessageOpenFault(usize, CommitFault, oneshot::Sender<()>),
@@ -840,6 +863,16 @@ mod tests {
             let (tx, rx) = oneshot::channel();
             self.handle.test(TestOp::MessageCounts(tx)).await;
             rx.await.unwrap().unwrap()
+        }
+        async fn decodes(&self) -> u64 {
+            let (tx, rx) = oneshot::channel();
+            self.handle.test(TestOp::Decodes(tx)).await;
+            rx.await.unwrap()
+        }
+        async fn write_payload(&self, stored: StoredPlaintext) {
+            let (tx, rx) = oneshot::channel();
+            self.handle.test(TestOp::AccountPayload(stored, tx)).await;
+            rx.await.unwrap().unwrap();
         }
     }
 
@@ -1208,6 +1241,60 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// The account is decoded once while its stored bytes stay the same, and a row written
+    /// underneath the worker (as another process, holding the lock in turn, writes it on iOS)
+    /// is seen by the very next message operation: a device revoked, then a contact removed.
+    #[tokio::test]
+    async fn message_operations_decode_the_account_once_per_content() {
+        use crate::account::storage::migration_fixtures::mls_account;
+        let store = OwnedStore::open().await;
+        let account = mls_account((40, 41), (42, 43));
+        let identity = Identity {
+            peer: account.peer,
+            installation: account.installation,
+        };
+        let AccountState::Active(local) = AccountState::decode(&account.state).unwrap() else {
+            unreachable!()
+        };
+        let peer = local.contacts[0].peer;
+        let device = local.remote[0].accepted.record.devices[0].installation_id;
+        store.handle.commit_account(account.state).await.unwrap();
+        let enqueue = MessageDbOp::Enqueue(peer, MessageId([1; 16]), "text".into(), 1_000_000);
+        let Ok(MessageDbReply::Message(text)) = store.handle.message(identity, enqueue).await else {
+            panic!("not enqueued")
+        };
+        let code = async |op| store.handle.message(identity, op).await.err().map(|e| e.code);
+        let prepare = || {
+            let (_, transition) = messages::PrepareToken::new();
+            let at = 1_000_000;
+            MessageDbOp::Prepare(text.key, device, false, at, at, transition)
+        };
+        let release = || MessageDbOp::ReleasePeer(peer, 1_000_000);
+        let decodes = store.decodes().await;
+        for _ in 0..3 {
+            // Authorized for the contact's device; the text is not sealed yet.
+            assert_eq!(code(prepare()).await, Some(ErrorCode::NotAvailable));
+        }
+        assert_eq!(code(release()).await, None);
+        assert_eq!(store.decodes().await, decodes, "an unchanged account was decoded again");
+
+        // The contact revokes that device: its record now lists another one.
+        let revoked = mls_account((40, 41), (42, 44)).state;
+        let mut state = AccountState::decode(&revoked).unwrap();
+        store.write_payload(revoked).await;
+        assert_eq!(code(prepare()).await, Some(ErrorCode::AccountRestricted));
+        assert_eq!(code(release()).await, None);
+        assert_eq!(store.decodes().await, decodes + 1);
+
+        // The contact is removed.
+        let AccountState::Active(local) = &mut state else {
+            unreachable!()
+        };
+        local.contacts.clear();
+        store.write_payload(state.encode()).await;
+        assert_eq!(code(release()).await, Some(ErrorCode::ContactRequired));
     }
 
     /// Median, 95th percentile and range of `samples`, in microseconds.
