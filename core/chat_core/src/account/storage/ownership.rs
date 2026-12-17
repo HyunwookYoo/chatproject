@@ -115,22 +115,48 @@ impl Ownership {
 /// already released, so a concurrent test that reacquires its account lock
 /// sees WriterBusy. `spawn()` returning does not end that window (the parent
 /// resumes before exec has closed the copies), so the guard is held until the
-/// child has exited, and `acquire` waits for it.
+/// child has run its own code, and `acquire` waits for it.
 #[cfg(test)]
 pub(crate) mod child {
-    use std::process::{Command, Output};
+    use std::io::Read;
+    use std::process::{Command, Output, Stdio};
     use std::sync::{RwLock, RwLockWriteGuard};
 
     pub(super) static SPAWNING: RwLock<()> = RwLock::new(());
 
-    /// Hold until every child spawned under it has been waited for.
+    /// Hold until every child spawned under it has started or been waited for.
     pub(crate) fn spawning() -> RwLockWriteGuard<'static, ()> {
         SPAWNING.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// `Command::output`, holding `spawning()` only until the child writes to stdout or exits.
+    /// A child that writes has run its own code, so exec has closed the copies. Children are
+    /// test binaries, which print before their test runs; a test may then run for seconds.
     pub(crate) fn output(command: &mut Command) -> Output {
-        let _spawning = spawning();
-        command.output().unwrap()
+        let spawning = spawning();
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let stderr = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let mut stdout = child.stdout.take().unwrap();
+        let mut bytes = vec![0];
+        let first = stdout.read(&mut bytes).unwrap();
+        drop(spawning);
+        bytes.truncate(first);
+        stdout.read_to_end(&mut bytes).unwrap();
+        Output {
+            status: child.wait().unwrap(),
+            stdout: bytes,
+            stderr: stderr.join().unwrap(),
+        }
     }
 }
 
