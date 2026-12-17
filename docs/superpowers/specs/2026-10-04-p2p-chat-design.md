@@ -242,7 +242,7 @@ Invite {
 - QR / 딥링크 / 복붙으로 전달한다. 이후 **안전번호**(양쪽 IdentityKey 해시) 대조로 MITM을 검증한다.
 - 초대장과 기기 연결 QR의 주소 힌트는 만든 기기의 홈 릴레이 호스트 이름뿐이다. IP는 담지 않는다(`invite.rs`의 `relay_hint`). 초대장을 가진 사람은 만든 사람의 PeerId, 만든 기기의 인증서(EndpointId, 종류, 만든 시각), 홈 릴레이, 표시 이름을 안다. 초대를 받아들인 기기는 초대장이 적은 릴레이로 바로 연결하므로, 그 릴레이는 받아들인 기기의 IP와 EndpointId, 시각을 본다. 릴레이 이름은 초대장을 만든 사람이 정하므로 자기 서버를 적을 수 있다(inferred).
 - `display_name`은 보내는 사람이 정한 표시 이름이다. 받는 쪽은 연락처를 추가할 때 이 값을 기본값으로 보여 주고 바꿀 수 있게 한다. 이름은 받는 쪽의 `contact.display_name`에만 저장한다(2026-10-04 UI 목업 결정).
-- KeyPackage는 원칙적으로 1회용인데 초대장은 여러 사람이 쓸 수 있다. 그래서 초대장의 KeyPackage는 last-resort로 표시하고, 첫 연결 때 상대의 기기마다 새 KeyPackage를 받는다.
+- KeyPackage는 원칙적으로 1회용인데 초대장은 여러 사람이 쓸 수 있다. 그래서 초대장에는 KeyPackage를 담지 않는다. 대화의 그룹을 만드는 기기가 연결된 기기마다 새 KeyPackage를 받아 만든다(2026-12-17 정정: 이전 문장은 초대장이 last-resort KeyPackage를 담는다고 했다. 초대장에는 KeyPackage가 없다, `account/invite.rs`의 `Invite::encode`, `account/manager/mls.rs`의 `ensure_group`).
 
 ### 4.5 기기 연결·해제·복구
 
@@ -678,7 +678,7 @@ iOS NSE(Swift)와 Android 푸시 수신기(Kotlin)는 Flutter 없이 Rust 코어
 
 **iOS NSE 처리 순서**
 
-1. 푸시의 암호문 해시가 `processed_ct`에 있으면 알림만 띄우고 끝낸다.
+1. NSE는 중복을 거르지 않는다. 메인 DB를 열지 않으므로 `processed_ct`를 볼 수 없다. 이미 저장한 암호문은 앱이 inbox를 처리할 때 건너뛴다(2026-12-17 정정: 이전 문장은 NSE가 `processed_ct`를 본다고 했다, `chat_nse`의 `nse_open`, `account/manager/push.rs`의 `push_ingest_inbox`).
 2. NSE는 푸시의 대화 태그(`t`)가 가리키는 상태 파일(앱이 App Group의 `push/`에 쓴 그 대화의 MLS 상태 snapshot)을 읽기만 한다. 복호 중 OpenMLS의 쓰기는 메모리에만 한 뒤 버린다. 즉 복호는 하되 **그룹 상태를 바꾸지 않는다.** (2026-12-17 정정: 이전 문장은 NSE가 메인 DB에서 읽는다고 했다. `chat_nse`의 `nse_open`, `mls/nse.rs`의 `decrypt_readonly`.)
 3. 암호문을 inbox 파일로 쓰고 알림 문구를 만든다.
 4. 앱은 실행될 때 inbox를 순서대로 처리한다(6.3절). 이때 비로소 그룹 상태가 바뀐다.
