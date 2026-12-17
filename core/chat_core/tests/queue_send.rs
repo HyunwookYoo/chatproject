@@ -194,7 +194,9 @@ async fn one_send_covers_every_unreached_device() {
     off(&a2, &[&b1]).await;
     let key = send(&b1, &a1, 1, "to both").await.key;
     settle!([&b1], server.held(q1) == 1 && server.held(q2) == 1);
-    settle!([&b1], outbox(&b1, key).await.attempts >= 4);
+    // One retry, not the three `unreached_device_with_queue_gets_one_send` waits for: an
+    // attempt dials the two devices in turn and each dial takes 8 s of real time to give up.
+    settle!([&b1], outbox(&b1, key).await.attempts >= 2);
     quiet(&[&b1]).await;
     let sends = server.sends(&b1);
     assert_eq!(sends.len(), 1);
