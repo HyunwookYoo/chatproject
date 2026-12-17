@@ -802,7 +802,7 @@ struct IdentityBinding {
 | 푸시 | 없음 (트레이 앱이 직접 받음) | FCM(기본, 프록시 경유) / UnifiedPush(선택) | APNs(프록시 경유) + NSE |
 | LAN 발견 | mDNS | mDNS (MulticastLock, FGS 안에서). Android 17 타깃부터 `ACCESS_LOCAL_NETWORK` | Bonjour(NWBrowser) 또는 캐시·DHT. raw mDNS는 multicast entitlement 필요 |
 | 제약 | Modern Standby 중 앱 정지. 새 기본 절전 시간 5–15분 | 백그라운드에서 FGS 시작 불가. Doze, OEM 배터리 킬러 | NSE 15 MB·30초, App Group + SQLCipher 평문 헤더, Local Network 팝업 |
-| 저장 키 | DPAPI | Keystore/StrongBox | Keychain (공유 그룹) |
+| 저장 키 | DPAPI | Keystore/StrongBox | Keychain (앱만 가진 접근 그룹, 11.1) |
 | 배포 | — | Play Console에 `remoteMessaging` FGS 사용 신고 | 유료 Apple Developer Program 필수. TestFlight 빌드 90일 만료, 외부 테스트 첫 빌드 App Review. TestFlight는 운영 APNs 사용 |
 
 ---
