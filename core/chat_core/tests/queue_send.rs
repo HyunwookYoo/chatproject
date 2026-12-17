@@ -761,6 +761,8 @@ async fn rotated_queue_reaches_a_peer_that_rotated_too() {
         peer_queue(&b1, conv, &a1).await.flatten().map(|q| q.1) == Some(new.queue_id)
     );
     let key = send(&b1, &a1, 1, "to the new queue").await.key;
+    // Until the attempt has ended: B1's `QueueRef` is in the new queue at once, the text only
+    // after the dial to A1 gave up, and B1 stopped between the two never puts the text in.
     settle!(
         [&b1],
         outbox(&b1, key).await.attempts >= 1 && server.held(new.queue_id) >= 1
