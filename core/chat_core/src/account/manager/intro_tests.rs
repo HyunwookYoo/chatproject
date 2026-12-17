@@ -231,7 +231,7 @@ async fn replaced_intro_ignores_the_old_answer_and_silent_count() {
             .await;
     }
     let (text, issued) =
-        crate::account::invite::create(&inviter.keys, &inviter.cert, None, NOW).unwrap();
+        crate::account::invite::create(&inviter.keys, &inviter.cert, None, None, NOW).unwrap();
     h.manager
         .accept_invite(&text, "비".into(), None)
         .await

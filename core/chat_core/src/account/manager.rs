@@ -4257,7 +4257,8 @@ impl Manager {
         let request = self.ready()?;
         let local = self.local()?;
         let now = self.services.clock.unix_seconds();
-        let (text, invite) = super::invite::create(&local.keys, &local.cert, name, now)?;
+        let relay = super::invite::relay_hint(self.shared.network.home_relay());
+        let (text, invite) = super::invite::create(&local.keys, &local.cert, name, relay, now)?;
         self.commit_local(request, |l| l.invites.issue(invite, now))
             .await?;
         Ok(text)
@@ -4436,6 +4437,15 @@ impl Manager {
         let local = self.local()?;
         if local.keys.peer_id() == preview.peer_id {
             return Err(unavailable(ErrorCode::AccountRestricted));
+        }
+        // The introduction's dial goes to the inviting device's relay too, so it does not wait
+        // on the address lookup to find it.
+        let hint = &preview.endpoint_hint;
+        if let (Some(Ok(relay)), Ok(id)) = (
+            hint.relay_url.as_deref().map(str::parse),
+            iroh::EndpointId::from_bytes(&hint.transport_public_key),
+        ) {
+            self.shared.network.hint_relay(id, relay);
         }
         // An existing contact keeps its alias and safety state; only the
         // introduction moves to the newer invite.
@@ -4646,7 +4656,7 @@ impl Manager {
                 None
             },
             resume,
-            relay: None,
+            relay: super::invite::relay_hint(self.shared.network.home_relay()),
             expires: self.services.clock.unix_seconds().saturating_add(300),
             psk: super::random_secret()?,
         };
