@@ -17,19 +17,54 @@ include!("support/local_relay.rs");
 const C: u8 = 3;
 const C1: u8 = 15;
 
+/// The endpoint ids of the clients a relay admitted, in order. The relay handshake proves each
+/// one before the relay admits it.
+#[derive(Debug, Default)]
+struct Admitted(std::sync::Mutex<Vec<iroh::EndpointId>>);
+
+impl iroh_relay::server::AccessControl for Admitted {
+    async fn on_connect(
+        &self,
+        request: &iroh_relay::server::ClientRequest,
+    ) -> iroh_relay::server::Access {
+        self.0.lock().unwrap().push(request.endpoint_id());
+        iroh_relay::server::Access::Allow
+    }
+}
+
+impl Admitted {
+    fn ids(&self) -> Vec<iroh::EndpointId> {
+        self.0.lock().unwrap().clone()
+    }
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+/// The datagrams a relay dropped, as their recipient was not connected to it.
+fn dropped(relay: &LocalRelay) -> u64 {
+    relay._server.metrics().server.send_packets_dropped.get()
+}
+
+fn endpoint(seed: u8) -> iroh::EndpointId {
+    iroh::EndpointId::from_bytes(&transport(seed)).unwrap()
+}
+
 /// Two relays as `local_relay` runs one, with one certificate between them, so a device homed on
-/// either can reach the other too.
-async fn local_relays() -> (LocalRelay, LocalRelay) {
+/// either can reach the other too. Each comes with the clients it admitted.
+async fn local_relays() -> ((LocalRelay, Arc<Admitted>), (LocalRelay, Arc<Admitted>)) {
     use iroh_relay::server::{CertConfig, RelayConfig, Server, ServerConfig, TlsConfig};
     let loopback = std::net::Ipv4Addr::LOCALHOST;
     let (roots, server_config) = iroh_relay::server::testing::self_signed_tls_certs_and_config();
     let mut relays = Vec::new();
     for _ in 0..2 {
+        let admitted = Arc::new(Admitted::default());
         let mut relay = RelayConfig::new((loopback, 0));
         let cert = CertConfig::Manual {
             server_config: server_config.clone(),
         };
         relay.tls = Some(TlsConfig::new((loopback, 0), cert));
+        relay.access = admitted.clone();
         let mut config = ServerConfig::default();
         config.relay = Some(relay);
         let server = Server::spawn(config).await.unwrap();
@@ -39,10 +74,13 @@ async fn local_relays() -> (LocalRelay, LocalRelay) {
             url.clone(),
             iroh::tls::CaTlsConfig::custom_roots(roots.clone()),
         );
-        relays.push(LocalRelay {
-            _server: server,
-            url,
-        });
+        relays.push((
+            LocalRelay {
+                _server: server,
+                url,
+            },
+            admitted,
+        ));
     }
     let second = relays.pop().unwrap();
     (relays.pop().unwrap(), second)
@@ -184,25 +222,50 @@ async fn after_a_restart_a_contact_device_is_dialed_through_its_stored_relay() {
     assert_eq!(relay_writes(&a1), 0);
 }
 
+/// The control of the test above: the same restart with the stored row deleted first. With no
+/// stored relay, no invite and no address lookup, A1 has no way to B1, and its dial does not reach
+/// it in the same wait.
+#[tokio::test]
+async fn after_a_restart_without_a_stored_relay_a_contact_device_is_not_reached() {
+    let relay = local_relay().await;
+    let (a1, b1, net) = reached(&relay.url).await;
+    settle!([&a1, &b1], !stored(&a1).await.is_empty());
+    a1.account.storage_test_fixture().drop_device_relays().await.unwrap();
+
+    let (a1, _) = start_on(A, stop(a1), net.clone(), &relay.url, None).await;
+    assert_eq!(stored(&a1).await, vec![]);
+    let dial =
+        tokio::time::timeout(Duration::from_secs(10), a1.account.connect_account(b1.peer)).await;
+    assert!(!matches!(dial, Ok(Ok(_))), "B1 was reached with no stored relay");
+}
+
 /// B1 moved to another relay while A1 was off; the one A1 stored for it still runs, without B1.
 /// A1's dial goes there first, does not reach B1, and is not refused for it: once the address
 /// lookup answers with B1's new relay, the dial reaches B1 through that one, and A1 stores it in
-/// place of the old one with one write.
+/// place of the old one with one write. The stale relay sees the dial: it admits A1, by its
+/// endpoint id, only once A1 dials, and drops what A1 sends it for B1.
 #[tokio::test]
 async fn a_stale_stored_relay_leaves_the_dial_to_the_address_lookup() {
-    let (old, new) = local_relays().await;
+    let ((old, old_admitted), (new, _)) = local_relays().await;
     let (a1, b1, net) = reached(&old.url).await;
     settle!([&a1, &b1], stored(&a1).await == vec![(transport(B1), old.url.to_string())]);
     let a_dir = stop(a1);
     let (b1, _) = start_on(B, stop(b1), net.clone(), &new.url, None).await;
     let b_ticket = ticket(&b1).await;
+    old_admitted.clear();
+    let dropped_before = dropped(&old);
     let (a1, release) = start_on(A, a_dir, net.clone(), &new.url, Some(&b_ticket)).await;
+    assert_eq!(old_admitted.ids(), vec![], "A1 went to the stale relay before it dialed");
 
     let account = a1.account.clone();
     let peer = b1.peer;
     let connect = tokio::spawn(async move { account.connect_account(peer).await });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!connect.is_finished(), "the dial ended before the address lookup answered");
+    // The stale relay admitted A1, by the endpoint id its handshake proves, and dropped what A1
+    // sent it for B1, which is not on it.
+    assert_eq!(old_admitted.ids(), vec![endpoint(A1)]);
+    assert!(dropped(&old) > dropped_before, "the stale relay got nothing for B1");
     release.unwrap().send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(10), connect)
         .await
@@ -215,10 +278,10 @@ async fn a_stale_stored_relay_leaves_the_dial_to_the_address_lookup() {
 
 /// A1 and B1 are homed on two relays. A1 dials B1 through B1's relay, named by B's invite, and
 /// stores that relay for B1, not its own. After a restart, with the address lookup held, A1's
-/// dial reaches B1 through the relay it stored.
+/// dial reaches B1 through the relay it stored: that relay admits A1 only once A1 dials.
 #[tokio::test]
 async fn a_device_stores_the_relay_of_the_device_it_dialed_not_its_own() {
-    let (mine, theirs) = local_relays().await;
+    let ((mine, _), (theirs, theirs_admitted)) = local_relays().await;
     let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
     let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
     let a1 = Fixture::on_relay(A, A1, &ra, net.clone(), &mine.url).await;
@@ -230,12 +293,17 @@ async fn a_device_stores_the_relay_of_the_device_it_dialed_not_its_own() {
     assert_eq!(stored(&a1).await, vec![(transport(B1), theirs.url.to_string())]);
 
     let b_ticket = ticket(&b1).await;
-    let (a1, _held) = start_on(A, stop(a1), net.clone(), &mine.url, Some(&b_ticket)).await;
+    let a_dir = stop(a1);
+    theirs_admitted.clear();
+    let (a1, _held) = start_on(A, a_dir, net.clone(), &mine.url, Some(&b_ticket)).await;
+    assert_eq!(theirs_admitted.ids(), vec![]);
     tokio::time::timeout(Duration::from_secs(10), a1.account.connect_account(b1.peer))
         .await
         .expect("the dial waited for the address lookup")
         .expect("B1 was not reached through its stored relay");
     assert_eq!(relay_writes(&a1), 0);
+    // B1's relay, the one stored, is the one A1's dial went to.
+    assert_eq!(theirs_admitted.ids(), vec![endpoint(A1)]);
 }
 
 /// Deleting a contact deletes the relays stored for its devices with it, and they stay deleted

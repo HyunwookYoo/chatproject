@@ -975,6 +975,8 @@ pub(crate) enum FixtureOp {
     QueueTables(tokio::sync::oneshot::Sender<R<super::queue_store::QueueTables>>),
     /// The `device_relay` rows, in transport key order.
     DeviceRelays(tokio::sync::oneshot::Sender<R<DeviceRelays>>),
+    /// Deletes every `device_relay` row.
+    DropDeviceRelays(tokio::sync::oneshot::Sender<R<()>>),
     /// `true`: every row written to `device_relay` is refused, also across reopens, until
     /// `false`. Deletes still run.
     DeviceRelayWriteFault(bool, tokio::sync::oneshot::Sender<R<()>>),
@@ -1142,6 +1144,9 @@ pub(crate) fn fixture(c: &mut Connection, op: FixtureOp) {
         }
         FixtureOp::DeviceRelays(reply) => {
             let _ = reply.send(super::relay_store::load(c));
+        }
+        FixtureOp::DropDeviceRelays(reply) => {
+            let _ = reply.send(c.execute("DELETE FROM device_relay", []).map(|_| ()).map_err(sql_error));
         }
         FixtureOp::DeviceRelayWriteFault(on, reply) => {
             let sql = if on {
