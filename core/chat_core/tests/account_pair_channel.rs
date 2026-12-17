@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 const NOW: u64 = 1_800_000_000;
+include!("support/local_relay.rs");
 
 #[tokio::test]
 async fn ended_pair_cancel_is_idempotent_and_never_cancels_replacement() {
@@ -104,6 +105,19 @@ impl Fixture {
         backend: Arc<dyn RecordBackend>,
         clock: Arc<FakeClock>,
     ) -> Self {
+        Self::start(existing, backend, clock, None).await
+    }
+    /// As `new`, with `relay` as the home relay and no address lookup beside it.
+    async fn on_relay(existing: bool, backend: Arc<dyn RecordBackend>, relay: &iroh::RelayUrl) -> Self {
+        let clock = Arc::new(FakeClock::new(NOW, 0));
+        Self::start(existing, backend, clock, Some(relay.clone())).await
+    }
+    async fn start(
+        existing: bool,
+        backend: Arc<dyn RecordBackend>,
+        clock: Arc<FakeClock>,
+        relay: Option<iroh::RelayUrl>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let slot = CoreSlot::new();
         slot.start(
@@ -113,7 +127,7 @@ impl Fixture {
             &EventBus::new(),
         )
         .unwrap();
-        slot.network().unwrap().configure_local(None).await.unwrap();
+        slot.network().unwrap().configure_local(relay).await.unwrap();
         let a = slot
             .open_account_with_services(
                 Arc::new(Protector),
@@ -426,6 +440,50 @@ async fn scanner_clock_seconds_behind_the_owner_still_pairs() {
         far.a.snapshot().await.unwrap().phase,
         chat_core::account::AccountPhase::Unconfigured
     );
+}
+/// The relay URL a pairing QR carries (its eighth field).
+fn qr_relay(qr: &str) -> Option<String> {
+    let encoded = qr.strip_prefix("chatproject:pair/1/").unwrap();
+    let bytes = data_encoding::BASE64URL_NOPAD.decode(encoded.as_bytes()).unwrap();
+    let mut d = minicbor::Decoder::new(&bytes);
+    d.array().unwrap();
+    for _ in 0..7 {
+        d.skip().unwrap();
+    }
+    if d.datatype().unwrap() == minicbor::data::Type::Null {
+        return None;
+    }
+    Some(d.str().unwrap().to_owned())
+}
+/// A pairing QR made with the network up carries its owner's home relay by its name, no IP,
+/// and the device that scans it reaches the owner through it, in both directions: both devices
+/// are on a relay of their own with no route between them, and the local network has no
+/// address lookup, so a dial by bare id finds nothing.
+#[tokio::test]
+async fn qr_with_the_home_relay_reaches_the_owner_without_address_lookup() {
+    let relay = local_relay().await;
+    for direction in [PairDirection::NewDisplays, PairDirection::ExistingDisplays] {
+        let backend = Arc::new(Backend::default());
+        let e = Fixture::on_relay(true, backend.clone(), &relay.url).await;
+        let n = Fixture::on_relay(false, backend, &relay.url).await;
+        let (owner, scanner) = if direction == PairDirection::NewDisplays {
+            (&n, &e)
+        } else {
+            (&e, &n)
+        };
+        let d = owner.a.pair_begin(direction, None).await.unwrap();
+        let carried = qr_relay(&d.qr).map(|u| u.parse::<iroh::RelayUrl>().unwrap());
+        assert_eq!(carried.as_ref(), Some(&relay.url), "the QR does not carry the home relay");
+        assert!(relay.url.host_str().unwrap().parse::<std::net::IpAddr>().is_err());
+        scanner.a.pair_scan(d.qr.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while owner.a.pair_view().await.unwrap().is_none_or(|v| v.sas.is_none()) {
+                tokio::task::yield_now().await
+            }
+        })
+        .await
+        .expect("the scanner did not reach the owner");
+    }
 }
 struct Raw {
     conn: iroh::endpoint::Connection,

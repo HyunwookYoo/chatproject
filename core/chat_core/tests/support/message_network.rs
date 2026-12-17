@@ -194,7 +194,21 @@ fn packet(
 }
 impl Fixture {
     async fn new(seed: u8, device_seed: u8, signed: &SignedPacket, backend: Arc<Backend>) -> Self {
-        Self::with_protector(seed, device_seed, signed, backend, support::protector()).await
+        Self::with_protector(seed, device_seed, signed, backend, support::protector(), None).await
+    }
+    /// As `new`, with `relay` as the home relay, which the local profile has no address lookup
+    /// beside: without a route (`route`) or a relay URL to dial by, no other device is found.
+    #[allow(dead_code)] // Shared harness; only the relay hint tests use a relay.
+    async fn on_relay(
+        seed: u8,
+        device_seed: u8,
+        signed: &SignedPacket,
+        backend: Arc<Backend>,
+        relay: &iroh::RelayUrl,
+    ) -> Self {
+        let protector = support::protector();
+        Self::with_protector(seed, device_seed, signed, backend, protector, Some(relay.clone()))
+            .await
     }
     async fn with_protector(
         seed: u8,
@@ -202,6 +216,7 @@ impl Fixture {
         signed: &SignedPacket,
         backend: Arc<Backend>,
         protector: Arc<dyn KeyProtector>,
+        relay: Option<iroh::RelayUrl>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
@@ -283,7 +298,7 @@ impl Fixture {
         )
         .unwrap();
         let network = slot.network().unwrap();
-        network.configure_local(None).await.unwrap();
+        network.configure_local(relay).await.unwrap();
         let clock = Arc::new(FakeClock::new(NOW, 0));
         let account = slot
             .open_account_with_services(protector, services(backend, clock.clone()))

@@ -536,7 +536,15 @@ impl Manager {
             }
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             NetworkOp::ConfigureLocal { relay } => {
+                // Besides the harness relay, a test's own TLS relay by the name `localhost`,
+                // which resolves to loopback without a query (RFC 6761).
+                let tls_localhost = |url: &iroh::RelayUrl| {
+                    url.scheme() == "https"
+                        && url.host_str() == Some("localhost")
+                        && url.path() == "/"
+                };
                 if let Some(url) = &relay
+                    && !tls_localhost(url)
                     && let Err(error) = crate::puppet::protocol::validate_relay(url.as_str()) {
                     let _ = reply.send(Err(error));
                     return;

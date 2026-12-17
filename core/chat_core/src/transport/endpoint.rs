@@ -12,6 +12,19 @@ pub enum NetworkProfile {
     },
 }
 
+/// The roots each local relay's TLS certificate is checked against, by relay URL: a test runs
+/// its own relay for `https://localhost` with a certificate made for that run.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+static LOCAL_RELAY_ROOTS: std::sync::Mutex<Vec<(iroh::RelayUrl, iroh::tls::CaTlsConfig)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Endpoints bound later with the local profile and `relay` check its certificate against
+/// `roots` alone.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub fn trust_local_relay_for_test(relay: iroh::RelayUrl, roots: iroh::tls::CaTlsConfig) {
+    LOCAL_RELAY_ROOTS.lock().unwrap().push((relay, roots));
+}
+
 pub(crate) async fn bind_endpoint(
     profile: &NetworkProfile,
     key: SecretKey,
@@ -29,10 +42,23 @@ pub(crate) async fn bind_endpoint(
                 .addr_filter(iroh::address_lookup::AddrFilter::relay_only()),
         ),
         #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
-        NetworkProfile::Local { relay } => builder.relay_mode(match relay {
-            Some(url) => RelayMode::Custom(iroh::RelayMap::from_iter([url.clone()])),
-            None => RelayMode::Disabled,
-        }),
+        NetworkProfile::Local { relay } => {
+            let builder = builder.relay_mode(match relay {
+                Some(url) => RelayMode::Custom(iroh::RelayMap::from_iter([url.clone()])),
+                None => RelayMode::Disabled,
+            });
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            let roots = relay.as_ref().and_then(|url| {
+                let trusted = LOCAL_RELAY_ROOTS.lock().unwrap();
+                trusted.iter().find(|(u, _)| u == url).map(|(_, roots)| roots.clone())
+            });
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            let builder = match roots {
+                Some(roots) => builder.ca_tls_config(roots),
+                None => builder,
+            };
+            builder
+        }
     };
     builder
         .bind()
