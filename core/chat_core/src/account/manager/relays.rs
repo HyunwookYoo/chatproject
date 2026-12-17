@@ -2,7 +2,8 @@
 //! (`message::relay_store`), so the first dial to it after a restart goes there at once. Read
 //! back after each lifecycle that loaded the account, and written when a session this device
 //! dialed runs through a relay other than the one stored for its device. Both run in spawned
-//! tasks whose results come back as `RelayEvent`s under the lifecycle ticket.
+//! tasks whose results come back as `RelayEvent`s. The rows are a cache that sessions rebuild,
+//! so a failed read or write leaves out what it could not read or write and locks nothing.
 //!
 //! The relay is learned only from a session this device dialed: iroh names a path by the relay
 //! that carries it, and the dialer sends to the relay its peer is homed on. A session that came
@@ -18,9 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) enum RelayEvent {
     /// The stored relays, by transport key, read under the ticket.
     Loaded(u64, Result<Vec<([u8; 32], String)>, CoreError>),
-    /// The relay of a device written under the ticket (`true`), or not as no device this
-    /// account keeps (`false`).
-    Stored(u64, EndpointId, RelayUrl, Result<bool, CoreError>),
+    /// The relay of a device written (`true`), or not as no device this account keeps (`false`).
+    Stored(EndpointId, RelayUrl, Result<bool, CoreError>),
 }
 
 /// The relay among `paths` (a session's open paths), if an invite could carry it
@@ -71,8 +71,7 @@ impl Manager {
         if self.auth.relays.get(&id) == Some(&relay) {
             return;
         }
-        let (Ok(request), Ok(local), Ok(repo)) = (self.ready(), self.local(), self.message_repo())
-        else {
+        let (Ok(_), Ok(local), Ok(repo)) = (self.ready(), self.local(), self.message_repo()) else {
             return;
         };
         if !relay_store::kept(local).any(|key| key == *id.as_bytes()) {
@@ -88,7 +87,7 @@ impl Manager {
                 _ => Err(unavailable(ErrorCode::InvalidMessage)),
             });
             let _ = input
-                .send(Input::Relay(RelayEvent::Stored(request.ticket, id, relay, result)))
+                .send(Input::Relay(RelayEvent::Stored(id, relay, result)))
                 .await;
         });
     }
@@ -102,11 +101,10 @@ impl Manager {
                 if request.ticket != ticket {
                     return;
                 }
-                let rows = match result {
-                    Ok(rows) => rows,
-                    Err(error) => return self.message_storage_failure(error.code, request),
-                };
-                let mut relays: BTreeMap<EndpointId, RelayUrl> = rows
+                // A failed read leaves the dials to the address lookup, as before any row was
+                // stored; the next operation on account or message data reports a broken database.
+                let mut relays: BTreeMap<EndpointId, RelayUrl> = result
+                    .unwrap_or_default()
                     .into_iter()
                     .filter_map(|(key, relay)| {
                         Some((EndpointId::from_bytes(&key).ok()?, relay.parse().ok()?))
@@ -119,16 +117,12 @@ impl Manager {
                 self.auth.relays = relays;
                 self.relays_publish();
             }
-            RelayEvent::Stored(ticket, id, relay, result) => {
-                // Not stored: the next session with the device writes it again.
+            RelayEvent::Stored(id, relay, result) => {
+                // Not stored: the next session with the device writes it again. A failed write
+                // is not reported: nothing depends on the row.
                 if !matches!(result, Ok(true)) && self.auth.relays.get(&id) == Some(&relay) {
                     self.auth.relays.remove(&id);
                     self.relays_publish();
-                }
-                if let (Err(error), Ok(request)) = (result, self.ready())
-                    && request.ticket == ticket
-                {
-                    self.message_storage_failure(error.code, request);
                 }
             }
         }
