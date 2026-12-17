@@ -19,10 +19,10 @@ use std::{fs, path::Path};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 type R<T> = Result<T, CoreError>;
-/// Current SQL schema. v1 (M4), v2 (M5), v3 (M6) and v4 (M7) are upgraded in place by
-/// `upgrade_v1_to_v2`, `upgrade_v2_to_v3`, `upgrade_v3_to_v4` and `upgrade_v4_to_v5`; nothing else
-/// is accepted.
-const SCHEMA_VERSION: i64 = 5;
+/// Current SQL schema. v1 (M4), v2 (M5), v3 (M6), v4 (M7) and v5 (M8) are upgraded in place by
+/// `upgrade_v1_to_v2`, `upgrade_v2_to_v3`, `upgrade_v3_to_v4`, `upgrade_v4_to_v5` and
+/// `upgrade_v5_to_v6`; nothing else is accepted.
+const SCHEMA_VERSION: i64 = 6;
 const DB: &str = "db.sqlite3";
 const PREP: &str = "migration.prep";
 pub(crate) struct OpenedStore {
@@ -525,6 +525,9 @@ fn upgrade_if_old(conn: &mut Connection) -> R<()> {
     if (1..=4).contains(&version) {
         upgrade_v4_to_v5(conn)?;
     }
+    if (1..=5).contains(&version) {
+        upgrade_v5_to_v6(conn)?;
+    }
     Ok(())
 }
 /// The one `push_local` row every v4 and later database starts with (fresh or upgraded): push on, no
@@ -680,6 +683,40 @@ pub(crate) fn upgrade_v4_to_v5(c: &mut Connection) -> R<()> {
     })
 }
 
+/// One transaction: the `device_relay` table, `storage_meta` rebuilt as v6, `user_version = 6`.
+/// Any failure rolls back to an intact v5 database. A v5 app opening the result rejects it as
+/// corrupt (version != 5).
+pub(crate) fn upgrade_v5_to_v6(c: &mut Connection) -> R<()> {
+    let tx = c.transaction().map_err(upgrade_failed)?;
+    let version: i64 = tx
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|_| corrupt())?;
+    let schema: i64 = tx
+        .query_row(
+            "SELECT schema_version FROM storage_meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| corrupt())?;
+    if version != 5 || schema != 5 {
+        return Err(corrupt());
+    }
+    tx.execute_batch(include_str!("upgrade_v5_to_v6.sql"))
+        .map_err(upgrade_failed)?;
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    if take_upgrade_fault(&tx) {
+        return Err(CoreError::new(
+            ErrorCode::StorageCorrupt,
+            "schema_upgrade_fixture_fault",
+        ));
+    }
+    tx.pragma_update(None, "user_version", 6)
+        .map_err(upgrade_failed)?;
+    tx.commit().map_err(|_| {
+        CoreError::new(ErrorCode::StorageUncertain, "schema_upgrade_commit_uncertain")
+    })
+}
+
 // ---- debug fixtures: raw access that deliberately bypasses the upgrade -------------------
 
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -786,6 +823,25 @@ pub(crate) fn ready_v4(conn: &Connection) -> R<()> {
         )
         .map_err(|_| corrupt())?;
     if version != 4 || schema != 4 {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+/// Test-only copy of the M8 (v5) reader's version check, to prove v5 rejects a v6 database.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub(crate) fn ready_v5(conn: &Connection) -> R<()> {
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|_| corrupt())?;
+    let schema: i64 = conn
+        .query_row(
+            "SELECT schema_version FROM storage_meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| corrupt())?;
+    if version != 5 || schema != 5 {
         return Err(corrupt());
     }
     Ok(())
@@ -1067,5 +1123,20 @@ mod tests {
             let plan = plan(&c, sql);
             assert!(plan.contains(index) && !plan.starts_with("SCAN"), "{sql}: {plan}");
         }
+    }
+
+    #[test]
+    fn device_relay_holds_one_https_url_per_device() {
+        let c = fresh();
+        let row = |n: u8, relay: &str| format!("INSERT INTO device_relay VALUES({},{relay})", blob(n));
+        assert!(ok(&c, &row(1, "'https://aps1-1.relay.n0.iroh.link./'")));
+        assert!(ok(&c, &row(2, "'https://localhost:4443/'")));
+        assert!(!ok(&c, &row(1, "'https://other.example/'")));
+        assert!(ok(&c, &row(3, &format!("'https://{}'", "a".repeat(248)))));
+        for refused in ["'http://relay.example/'", "'https://'", "NULL", "x'01'", &format!("'https://{}'", "a".repeat(249))] {
+            assert!(!ok(&c, &row(4, refused)), "{refused}");
+        }
+        assert!(!ok(&c, "INSERT INTO device_relay VALUES(zeroblob(31),'https://relay.example/')"));
+        assert!(!ok(&c, "UPDATE device_relay SET relay='ftp://relay.example/'"));
     }
 }

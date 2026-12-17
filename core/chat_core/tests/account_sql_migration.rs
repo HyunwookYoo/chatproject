@@ -550,7 +550,7 @@ async fn v1_db_upgrades_through_v2_to_v3() {
     assert_eq!(r.list_conversations(None, 50).await.unwrap().items.len(), 1);
     f.close().await;
     let after = Fixture::probe_database(dir.path(), p.clone()).unwrap();
-    assert_eq!((after.user_version, after.schema_version), (5, 5));
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
     for table in [
         "mls_kv",
         "mls_conversation",
@@ -588,7 +588,7 @@ async fn v1_db_upgrades_through_v2_to_v3() {
 }
 
 #[tokio::test]
-async fn upgraded_schema_matches_a_fresh_v5_schema() {
+async fn upgraded_schema_matches_a_fresh_v6_schema() {
     let upgraded = tempfile::tempdir().unwrap();
     let fresh = tempfile::tempdir().unwrap();
     let p: Arc<dyn KeyProtector> = protector();
@@ -629,7 +629,7 @@ async fn upgrade_interrupted_keeps_v1() {
     // The next open migrates again and succeeds.
     Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
     let after = Fixture::probe_database(dir.path(), p).unwrap();
-    assert_eq!((after.user_version, after.schema_version), (5, 5));
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
     assert_eq!(after.message_rows, before.message_rows);
     assert!(after.outbox.iter().all(|o| o.codec == 3));
 }
@@ -652,7 +652,7 @@ async fn v2_db_upgrades_to_v3_preserving_everything() {
 
     Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
     let after = Fixture::probe_database(dir.path(), p.clone()).unwrap();
-    assert_eq!((after.user_version, after.schema_version), (5, 5));
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
     // Every v2 table is byte-identical; storage_meta is compared without its schema_version,
     // which is the one value the upgrade rebuilds (asserted above).
     assert_eq!(after.v2_rows, before.v2_rows);
@@ -695,7 +695,7 @@ async fn upgrade_v2_interrupted_keeps_v2() {
     // The next open migrates again and succeeds.
     Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
     let after = Fixture::probe_database(dir.path(), p).unwrap();
-    assert_eq!((after.user_version, after.schema_version), (5, 5));
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
     assert_eq!(after.v2_rows, before.v2_rows);
 }
 
@@ -737,12 +737,12 @@ fn assert_push_seed(probe: &chat_core::storage_fixture::DbProbe) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn fresh_database_is_v5_with_push_local_seed() {
+async fn fresh_database_is_v6_with_push_local_seed() {
     let dir = tempfile::tempdir().unwrap();
     let p: Arc<dyn KeyProtector> = protector();
     populated_database(dir.path(), p.clone()).await;
     let probe = Fixture::probe_database(dir.path(), p.clone()).unwrap();
-    assert_eq!((probe.user_version, probe.schema_version), (5, 5));
+    assert_eq!((probe.user_version, probe.schema_version), (6, 6));
     let tag = assert_push_seed(&probe);
     assert_queue_seed(&probe);
     assert_eq!(probe.outbox.len(), 2);
@@ -773,7 +773,7 @@ async fn v3_upgrades_to_v4_keeping_rows() {
 
     Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
     let after = Fixture::probe_database(dir.path(), p.clone()).unwrap();
-    assert_eq!((after.user_version, after.schema_version), (5, 5));
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
     // Every v3 row is byte-identical (storage_meta without schema_version, outbox without
     // pushed); queued outbox rows stay queued with pushed = 0.
     assert_eq!(after.v2_rows, before.v2_rows);
@@ -781,13 +781,13 @@ async fn v3_upgrades_to_v4_keeping_rows() {
     assert_eq!(after.outbox, pushed_zero(&before.outbox));
     assert_eq!(after.mailbox_local, before.mailbox_local);
     assert_push_seed(&after);
-    // A second open is a no-op on a v5 database.
+    // A second open is a no-op on a v6 database.
     Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
     assert_eq!(Fixture::probe_database(dir.path(), p).unwrap(), after);
 }
 
 #[tokio::test]
-async fn v1_and_v2_chain_to_v5() {
+async fn v1_and_v2_chain_to_v6() {
     let p: Arc<dyn KeyProtector> = protector();
     for (version, dir) in [(1, tempfile::tempdir().unwrap()), (2, tempfile::tempdir().unwrap())] {
         if version == 1 {
@@ -799,7 +799,7 @@ async fn v1_and_v2_chain_to_v5() {
         assert_eq!((before.user_version, before.schema_version), (version, version));
         Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
         let after = Fixture::probe_database(dir.path(), p.clone()).unwrap();
-        assert_eq!((after.user_version, after.schema_version), (5, 5), "v{version}");
+        assert_eq!((after.user_version, after.schema_version), (6, 6), "v{version}");
         assert_push_seed(&after);
         for table in MAILBOX_TABLES {
             assert!(after.tables.iter().any(|t| t == table), "v{version} {table}");
@@ -827,7 +827,7 @@ async fn upgrade_fault_leaves_v3_intact() {
     // The next open upgrades again and succeeds.
     Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
     let after = Fixture::probe_database(dir.path(), p).unwrap();
-    assert_eq!((after.user_version, after.schema_version), (5, 5));
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
     assert_eq!(after.v2_rows, before.v2_rows);
     assert_eq!(after.outbox, pushed_zero(&before.outbox));
     assert_push_seed(&after);
@@ -888,7 +888,7 @@ async fn v4_upgrades_to_v5_keeping_rows() {
 
     Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
     let after = Fixture::probe_database(dir.path(), p.clone()).unwrap();
-    assert_eq!((after.user_version, after.schema_version), (5, 5));
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
     // Every v4 row is byte-identical, the new columns aside: queued frames are PushHandle frames
     // (kind 1) and the recorded device is not qualified and not yet seen.
     assert_eq!(after.v2_rows, before.v2_rows);
@@ -905,12 +905,12 @@ async fn v4_upgrades_to_v5_keeping_rows() {
     f.close().await;
     let seen: Vec<_> = deliveries.iter().map(|d| (d.recipient.0[0], d.msg_id.0[0], d.attempts, d.handed_off)).collect();
     assert_eq!(seen, vec![(3, 3, 0, false), (4, 4, 7, true)]);
-    // A second open is a no-op on a v5 database.
+    // A second open is a no-op on a v6 database.
     assert_eq!(Fixture::probe_database(dir.path(), p).unwrap(), after);
 }
 
 #[tokio::test]
-async fn upgraded_v4_schema_matches_a_fresh_v5_schema() {
+async fn upgraded_v4_schema_matches_a_fresh_v6_schema() {
     let upgraded = tempfile::tempdir().unwrap();
     let fresh = tempfile::tempdir().unwrap();
     let p: Arc<dyn KeyProtector> = protector();
@@ -943,7 +943,7 @@ async fn upgrade_fault_leaves_v4_intact() {
     // The next open upgrades again and succeeds.
     Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
     let after = Fixture::probe_database(dir.path(), p).unwrap();
-    assert_eq!((after.user_version, after.schema_version), (5, 5));
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
     assert_eq!(after.v2_rows, before.v2_rows);
     assert_eq!(after.v4_rows, before.v4_rows);
     assert_eq!(after.push_delivery_kind, vec![1, 1]);
@@ -961,4 +961,95 @@ async fn v5_db_rejected_by_v4_reader() {
     let v4 = tempfile::tempdir().unwrap();
     v4_database(v4.path(), p.clone()).await;
     Fixture::v4_reader_check(v4.path(), p).unwrap();
+}
+
+// ---- schema v5 -> v6 (relay memory) ------------------------------------------------------
+
+/// A real M8-shaped database: the v4 content plus a `queue_own`, a `queue_peer` and a
+/// `queue_delivery` row, rewritten to the exact v5 shape by the narrow fixture.
+async fn v5_database(root: &Path, p: Arc<dyn KeyProtector>) {
+    v4_database(root, p.clone()).await;
+    Fixture::open(root, p.clone()).await.unwrap().close().await;
+    Fixture::downgrade_to_v5(root, p.clone()).unwrap();
+    Fixture::seed_v5_rows(root, p).unwrap();
+}
+
+#[tokio::test]
+async fn v5_upgrades_to_v6_keeping_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let p: Arc<dyn KeyProtector> = protector();
+    v5_database(dir.path(), p.clone()).await;
+    let before = Fixture::probe_database(dir.path(), p.clone()).unwrap();
+    assert_eq!((before.user_version, before.schema_version), (5, 5));
+    assert!(!before.tables.iter().any(|t| t == "device_relay"));
+    let rows = |name: &str| before.v5_rows.iter().find(|(t, _)| t == name).unwrap().1.len();
+    assert!(QUEUE_TABLES.iter().all(|table| rows(table) > 0));
+
+    Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
+    let after = Fixture::probe_database(dir.path(), p.clone()).unwrap();
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
+    assert!(after.tables.iter().any(|t| t == "device_relay"));
+    // Every v5 row is byte-identical; storage_meta is compared without its schema_version.
+    assert_eq!(after.v2_rows, before.v2_rows);
+    assert_eq!(after.v4_rows, before.v4_rows);
+    assert_eq!(after.v5_rows, before.v5_rows);
+    assert_eq!(after.message_rows, before.message_rows);
+    assert_eq!(after.outbox, before.outbox);
+    assert_eq!(after.push_local, before.push_local);
+    assert_eq!(after.push_delivery_kind, before.push_delivery_kind);
+    assert_eq!(after.mailbox_device_v5, before.mailbox_device_v5);
+    // A second open is a no-op on a v6 database.
+    Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
+    assert_eq!(Fixture::probe_database(dir.path(), p).unwrap(), after);
+}
+
+#[tokio::test]
+async fn upgraded_v5_schema_matches_a_fresh_v6_schema() {
+    let upgraded = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let p: Arc<dyn KeyProtector> = protector();
+    v5_database(upgraded.path(), p.clone()).await;
+    Fixture::open(upgraded.path(), p.clone()).await.unwrap().close().await;
+    Fixture::open(fresh.path(), p.clone()).await.unwrap().close().await;
+    let a = Fixture::probe_database(upgraded.path(), p.clone()).unwrap();
+    let b = Fixture::probe_database(fresh.path(), p).unwrap();
+    for name in ["device_relay", "storage_meta"] {
+        assert!(a.schema.iter().any(|(n, _)| n == name), "{name}");
+    }
+    assert_eq!(a.schema, b.schema);
+}
+
+#[tokio::test]
+async fn upgrade_fault_leaves_v5_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let p: Arc<dyn KeyProtector> = protector();
+    v5_database(dir.path(), p.clone()).await;
+    let before = Fixture::probe_database(dir.path(), p.clone()).unwrap();
+    Fixture::fail_next_upgrade(dir.path());
+    assert!(Fixture::open(dir.path(), p.clone()).await.is_err());
+    // The relay table and the storage_meta rebuild rolled back.
+    let interrupted = Fixture::probe_database(dir.path(), p.clone()).unwrap();
+    assert_eq!(interrupted, before);
+    assert_eq!((interrupted.user_version, interrupted.schema_version), (5, 5));
+    assert!(!interrupted.tables.iter().any(|t| t == "device_relay"));
+    Fixture::v5_reader_check(dir.path(), p.clone()).unwrap();
+    // The next open upgrades again and succeeds.
+    Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
+    let after = Fixture::probe_database(dir.path(), p).unwrap();
+    assert_eq!((after.user_version, after.schema_version), (6, 6));
+    assert_eq!(after.v2_rows, before.v2_rows);
+    assert_eq!(after.v5_rows, before.v5_rows);
+}
+
+#[tokio::test]
+async fn v6_db_rejected_by_v5_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let p: Arc<dyn KeyProtector> = protector();
+    Fixture::open(dir.path(), p.clone()).await.unwrap().close().await;
+    let error = Fixture::v5_reader_check(dir.path(), p.clone()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageCorrupt);
+    // The replica is a real v5 reader: it accepts a genuine v5 database.
+    let v5 = tempfile::tempdir().unwrap();
+    v5_database(v5.path(), p.clone()).await;
+    Fixture::v5_reader_check(v5.path(), p).unwrap();
 }

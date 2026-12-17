@@ -576,6 +576,9 @@ pub struct DbProbe {
     pub push_delivery_kind: Vec<i64>,
     /// `mailbox_device` (qualified, last_seen_ms) by installation; empty before v5.
     pub mailbox_device_v5: Vec<(i64, Option<i64>)>,
+    /// Canonical dump of every `queue_*` table (all columns, column order), keyed by name;
+    /// empty before v5.
+    pub v5_rows: Vec<(String, Vec<u8>)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushLocalProbe {
@@ -712,6 +715,22 @@ INSERT INTO storage_meta_v4
 DROP TABLE storage_meta;
 ALTER TABLE storage_meta_v4 RENAME TO storage_meta;
 ";
+const V5_DOWNGRADE: &str = "
+DROP TABLE device_relay;
+CREATE TABLE storage_meta_v5 (
+    singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton = 1),
+    schema_version INTEGER NOT NULL CHECK(schema_version = 5),
+    db_id BLOB NOT NULL CHECK(length(db_id) = 16),
+    binding BLOB NOT NULL,
+    legacy_hash BLOB CHECK(legacy_hash IS NULL OR length(legacy_hash) = 32),
+    migration_ready INTEGER NOT NULL CHECK(migration_ready IN (0, 1)),
+    message_revision INTEGER NOT NULL CHECK(message_revision BETWEEN 0 AND 9223372036854775807)
+) STRICT;
+INSERT INTO storage_meta_v5
+    SELECT singleton,5,db_id,binding,legacy_hash,migration_ready,message_revision FROM storage_meta;
+DROP TABLE storage_meta;
+ALTER TABLE storage_meta_v5 RENAME TO storage_meta;
+";
 const V3_DOWNGRADE: &str = "
 DROP TABLE push_local;
 DROP TABLE push_tag;
@@ -775,6 +794,7 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
         if table.starts_with("mailbox_")
             || table.starts_with("push_")
             || table.starts_with("queue_")
+            || table == "device_relay"
             || table == "sqlite_sequence"
         {
             continue;
@@ -901,6 +921,11 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
     } else {
         Vec::new()
     };
+    let mut v5_rows = Vec::new();
+    for table in tables.iter().filter(|t| t.starts_with("queue_")) {
+        let columns = names(&format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"))?.join(",");
+        v5_rows.push((table.clone(), dump_rows(c, &format!("SELECT {columns} FROM {table} ORDER BY {columns}"))?.0));
+    }
     let outbox = c
         .prepare(&format!(
             "SELECT msg_id,codec,wire,attempts,retry_delay_ms,next_retry_at_ms,dispatch_state,{columns} \
@@ -939,6 +964,7 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
         queue_local,
         push_delivery_kind,
         mailbox_device_v5,
+        v5_rows,
     })
 }
 /// Canonical, type-tagged dump of every row `sql` returns, and the row count.
@@ -1341,7 +1367,7 @@ impl Fixture {
             })
         })
     }
-    /// Rewrite a closed, migrated store into the exact M4 (schema v1) shape: the queue, push, mailbox and MLS
+    /// Rewrite a closed, migrated store into the exact M4 (schema v1) shape: the relay, queue, push, mailbox and MLS
     /// tables and the v2/v4 outbox columns go away, `user_version` and `schema_version` return to 1, and
     /// every queued row becomes the M4 plaintext job (codec 1) with the canonical text frame an
     /// M4 app would have queued for it. Only valid while no row is sealed (codec 2).
@@ -1384,6 +1410,7 @@ impl Fixture {
                 )
                 .map_err(probe_error)?;
             }
+            tx.execute_batch(V5_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V4_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V3_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V2_DOWNGRADE).map_err(probe_error)?;
@@ -1392,11 +1419,12 @@ impl Fixture {
             tx.commit().map_err(probe_error)
         })
     }
-    /// Rewrite a closed, migrated store into the exact M5 (schema v2) shape: the queue, push and mailbox
+    /// Rewrite a closed, migrated store into the exact M5 (schema v2) shape: the relay, queue, push and mailbox
     /// tables and `outbox.pushed` go away and `user_version` and `schema_version` return to 2.
     pub fn downgrade_to_v2(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
             let tx = c.transaction().map_err(probe_error)?;
+            tx.execute_batch(V5_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V4_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V3_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V2_DOWNGRADE).map_err(probe_error)?;
@@ -1404,25 +1432,73 @@ impl Fixture {
             tx.commit().map_err(probe_error)
         })
     }
-    /// Rewrite a closed, migrated store into the exact M6 (schema v3) shape: the queue and push tables and
+    /// Rewrite a closed, migrated store into the exact M6 (schema v3) shape: the relay, queue and push tables and
     /// `outbox.pushed` go away and `user_version` and `schema_version` return to 3.
     pub fn downgrade_to_v3(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
             let tx = c.transaction().map_err(probe_error)?;
+            tx.execute_batch(V5_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V4_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V3_DOWNGRADE).map_err(probe_error)?;
             tx.pragma_update(None, "user_version", 3).map_err(probe_error)?;
             tx.commit().map_err(probe_error)
         })
     }
-    /// Rewrite a closed, migrated store into the exact M7 (schema v4) shape: the queue tables and
-    /// the v5 `mailbox_device` columns go away, `push_delivery` keeps its PushHandle (kind 1) rows
-    /// without `kind`, and `user_version` and `schema_version` return to 4.
+    /// Rewrite a closed, migrated store into the exact M7 (schema v4) shape: the relay and queue
+    /// tables and the v5 `mailbox_device` columns go away, `push_delivery` keeps its PushHandle
+    /// (kind 1) rows without `kind`, and `user_version` and `schema_version` return to 4.
     pub fn downgrade_to_v4(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
             let tx = c.transaction().map_err(probe_error)?;
+            tx.execute_batch(V5_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V4_DOWNGRADE).map_err(probe_error)?;
             tx.pragma_update(None, "user_version", 4).map_err(probe_error)?;
+            tx.commit().map_err(probe_error)
+        })
+    }
+    /// Rewrite a closed, migrated store into the exact M8 (schema v5) shape: the relay table goes
+    /// away and `user_version` and `schema_version` return to 5.
+    pub fn downgrade_to_v5(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        crate::storage::migration::with_raw_connection(root, &*p, |c| {
+            let tx = c.transaction().map_err(probe_error)?;
+            tx.execute_batch(V5_DOWNGRADE).map_err(probe_error)?;
+            tx.pragma_update(None, "user_version", 5).map_err(probe_error)?;
+            tx.commit().map_err(probe_error)
+        })
+    }
+    /// Give a closed v5 store's first conversation an `Active` `queue_own` row, a `queue_peer`
+    /// row and a `queue_delivery` row, written in the exact v5 column shapes.
+    pub fn seed_v5_rows(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        crate::storage::migration::with_raw_connection(root, &*p, |c| {
+            let tx = c.transaction().map_err(probe_error)?;
+            let conversation: Vec<u8> = tx
+                .query_row("SELECT id FROM conversation ORDER BY id LIMIT 1", [], |r| r.get(0))
+                .map_err(probe_error)?;
+            tx.execute(
+                "INSERT INTO queue_own VALUES(?1,?2,?3,?4,11,0,NULL,12,1)",
+                rusqlite::params![
+                    [6u8; 32].as_slice(),
+                    conversation,
+                    [7u8; 32].as_slice(),
+                    [8u8; 32].as_slice()
+                ],
+            )
+            .map_err(probe_error)?;
+            tx.execute(
+                "INSERT INTO queue_peer VALUES(?1,?2,'https://q.example',?3,?4,13,14,0)",
+                rusqlite::params![
+                    conversation,
+                    [3u8; 32].as_slice(),
+                    [9u8; 32].as_slice(),
+                    [10u8; 32].as_slice()
+                ],
+            )
+            .map_err(probe_error)?;
+            tx.execute(
+                "INSERT INTO queue_delivery VALUES(?1,?2,?3,15)",
+                rusqlite::params![[3u8; 32].as_slice(), [11u8; 32].as_slice(), [9u8; 32].as_slice()],
+            )
+            .map_err(probe_error)?;
             tx.commit().map_err(probe_error)
         })
     }
@@ -1538,6 +1614,12 @@ impl Fixture {
     pub fn v4_reader_check(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
             crate::storage::migration::ready_v4(c)
+        })
+    }
+    /// Run the M8 (v5) reader's version check against a closed store.
+    pub fn v5_reader_check(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        crate::storage::migration::with_raw_connection(root, &*p, |c| {
+            crate::storage::migration::ready_v5(c)
         })
     }
     /// The next schema upgrade of the store under `root` fails after its DDL, before commit.
