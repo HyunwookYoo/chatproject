@@ -113,6 +113,53 @@ pub(crate) enum MessageDbOp {
     Conversations(Option<ConversationCursor>, u32),
 }
 
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+impl MessageDbOp {
+    /// The operation's name, for the worker's timing counters.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Observed(op) | Self::FirstAttempt(op, _) => op.kind(),
+            Self::MarkRead(..) => "MarkRead",
+            Self::RejectedPrepare(..) => "RejectedPrepare",
+            Self::Due(..) => "Due",
+            Self::RecoverScheduler(..) => "RecoverScheduler",
+            Self::SettleCompleted(..) => "SettleCompleted",
+            Self::Defer(..) => "Defer",
+            Self::Cancel(..) => "Cancel",
+            Self::CancelPeer(..) => "CancelPeer",
+            Self::Retry(..) => "Retry",
+            Self::ReleasePeer(..) => "ReleasePeer",
+            Self::ResetUnlaunched(..) => "ResetUnlaunched",
+            Self::Receive(..) => "Receive",
+            Self::Prepare(..) => "Prepare",
+            Self::Target(..) => "Target",
+            Self::ApplyReceipt(..) => "ApplyReceipt",
+            Self::Applied(..) => "Applied",
+            Self::AttemptOutcome(..) => "AttemptOutcome",
+            Self::Open(..) => "Open",
+            Self::Enqueue(..) => "Enqueue",
+            Self::Seal(..) => "Seal",
+            Self::SealReceipt(..) => "SealReceipt",
+            Self::SealPending(..) => "SealPending",
+            Self::BlockPending(..) => "BlockPending",
+            Self::Reencrypt(..) => "Reencrypt",
+            Self::OpenApp(..) => "OpenApp",
+            Self::MarkWaitingPeerUpdate(..) => "MarkWaitingPeerUpdate",
+            Self::MlsAcked(..) => "MlsAcked",
+            Self::ResealReceipt(..) => "ResealReceipt",
+            Self::M4Encode(..) => "M4Encode",
+            Self::SealRouting(..) => "SealRouting",
+            Self::MlsGroupOp(..) => "MlsGroupOp",
+            Self::Mailbox(..) => "Mailbox",
+            Self::Push(..) => "Push",
+            Self::Queue(..) => "Queue",
+            Self::NotifyItems(..) => "NotifyItems",
+            Self::Messages(..) => "Messages",
+            Self::Conversations(..) => "Conversations",
+        }
+    }
+}
+
 // Provenance of one Prepare, not authority to send. Only its SQL execution can
 // become eligible; dropping a queued/rejected operation settles Pending too.
 #[derive(Clone)]

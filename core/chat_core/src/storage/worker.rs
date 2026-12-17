@@ -37,6 +37,10 @@ struct Fence {
 pub(crate) struct Counts {
     pub live: std::sync::atomic::AtomicUsize,
     pub opens: std::sync::atomic::AtomicUsize,
+    /// Per kind of message operation: how many ran on the writer thread, the nanoseconds they
+    /// took there, and the part of those spent reading and validating the account.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub messages: Mutex<std::collections::BTreeMap<&'static str, [u64; 3]>>,
 }
 impl Counts {
     fn opened(&self) {
@@ -123,10 +127,18 @@ impl Worker {
         #[cfg(all(feature="test-hooks",debug_assertions))]
         let clock=if key.is_some() || op.opens_app() {self.message_clock.take()} else {None};
         let push_dir = self.push_dir.clone();
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let (kind, started, mut validate_ns) = (op.kind(), std::time::Instant::now(), 0);
         let result = self.operation(|c| {
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            let validating = std::time::Instant::now();
             let (_, state) = migration::load_validated(c, &db_id)?.ok_or_else(|| {
                 CoreError::new(ErrorCode::AccountRestricted, "active_account_required")
             })?;
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            {
+                validate_ns = validating.elapsed().as_nanos() as u64;
+            }
             let AccountState::Active(local) = state else {
                 return Err(CoreError::new(
                     ErrorCode::AccountRestricted,
@@ -164,6 +176,13 @@ impl Worker {
             }
             result
         });
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if let Ok(mut kinds) = self.counts.messages.lock() {
+            let entry = kinds.entry(kind).or_default();
+            entry[0] += 1;
+            entry[1] += started.elapsed().as_nanos() as u64;
+            entry[2] += validate_ns;
+        }
         #[cfg(all(feature="test-hooks",debug_assertions))]
         if key.is_some() && let Some((entered,release))=self.message_reply_pause.take() {let _=entered.send(());let _=release.recv();}
         #[cfg(all(feature="test-hooks",debug_assertions))]
@@ -1189,6 +1208,95 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Median, 95th percentile and range of `samples`, in microseconds.
+    fn spread(samples: &mut [std::time::Duration]) -> String {
+        samples.sort();
+        let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
+        let at = |q: f64| us(samples[((samples.len() - 1) as f64 * q).round() as usize]);
+        format!(
+            "median={:.0} p95={:.0} min={:.0} max={:.0}",
+            at(0.5),
+            at(0.95),
+            us(samples[0]),
+            us(samples[samples.len() - 1])
+        )
+    }
+
+    /// Measurement A: one 50-message page read and one send enqueue through the worker, with
+    /// 1, 100 and 1000 contacts that each have an accepted record, and the part of each
+    /// operation the worker spent reading and validating the account. Run on an optimised
+    /// build with `--ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "measurement"]
+    async fn measure_message_operations_by_contacts() {
+        use crate::account::{AccountKeys, storage::migration_fixtures::{mls_account, with_contacts}};
+        const ROUNDS: usize = 100;
+        for contacts in [1u32, 100, 1000] {
+            let store = OwnedStore::open().await;
+            let account = mls_account((40, 41), (42, 43));
+            let stored = with_contacts(&account.state, contacts - 1, 1000);
+            let size = stored.payload.len();
+            store.handle.commit_account(stored).await.unwrap();
+            let identity = Identity {
+                peer: account.peer,
+                installation: account.installation,
+            };
+            let peer = AccountKeys::from_identity(Secret32::from([42; 32])).peer_id();
+            let conversation = messages::conversation_id(identity.peer, peer).unwrap();
+            let mut next_id = 0u32;
+            let mut enqueue = || {
+                next_id += 1;
+                let mut id = [0; 16];
+                id[..4].copy_from_slice(&next_id.to_be_bytes());
+                MessageDbOp::Enqueue(peer, MessageId(id), format!("text {next_id}"), 1_000)
+            };
+            for _ in 0..100 {
+                store.handle.message(identity, enqueue()).await.unwrap();
+            }
+            let counters = || -> [u64; 3] {
+                let kinds = store.handle.counts.messages.lock().unwrap();
+                std::array::from_fn(|i| kinds.values().map(|k| k[i]).sum())
+            };
+            for name in ["page", "enqueue"] {
+                let (mut round_trips, mut ok) = (Vec::with_capacity(ROUNDS), 0);
+                let mut before = counters();
+                for round in 0..ROUNDS + 10 {
+                    if round == 10 {
+                        before = counters();
+                    }
+                    let (op, page) = if name == "page" {
+                        (MessageDbOp::Messages(conversation, None, 50), true)
+                    } else {
+                        (enqueue(), false)
+                    };
+                    let started = std::time::Instant::now();
+                    let reply = store.handle.message(identity, op).await.unwrap();
+                    let took = started.elapsed();
+                    ok += usize::from(match reply {
+                        MessageDbReply::Messages(p) => page && p.items.len() == 50 && p.next.is_some(),
+                        MessageDbReply::Message(v) => !page && v.key.sender == identity.peer,
+                        _ => false,
+                    });
+                    if round >= 10 {
+                        round_trips.push(took);
+                    }
+                }
+                let after = counters();
+                let [n, run, validate] = std::array::from_fn(|i| after[i] - before[i]);
+                assert_eq!((n, ok), (ROUNDS as u64, ROUNDS + 10), "{name}: operations or results");
+                println!(
+                    "A contacts={contacts} account_bytes={size} op={name} n={ROUNDS} round_trip_us {} | worker_us mean={:.0} validate_us mean={:.0} validate_share={:.1}%",
+                    spread(&mut round_trips),
+                    run as f64 / n as f64 / 1e3,
+                    validate as f64 / n as f64 / 1e3,
+                    validate as f64 * 100.0 / run as f64
+                );
+            }
+            // Every enqueue above stored its text.
+            assert_eq!(store.counts().await.1, 100 + ROUNDS as i64 + 10);
+        }
     }
 
     #[tokio::test]

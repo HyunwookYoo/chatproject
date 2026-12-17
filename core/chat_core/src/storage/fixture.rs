@@ -1,6 +1,6 @@
 //! Debug-only fixtures for the real private worker. No SQL/key controls reach FFI.
 pub use crate::account::storage::migration_fixtures::{
-    MlsAccount, assert_account_preserved, migration_states, mls_account,
+    MlsAccount, assert_account_preserved, migration_states, mls_account, with_contacts,
 };
 pub use crate::message::mailbox_store::{HandoffRow, MailboxPage, MailboxRow, MailboxState};
 use crate::message::mailbox_store::{MailboxDbOp, MailboxDbReply};
@@ -1581,6 +1581,11 @@ impl Fixture {
     }
     pub fn opens(&self) -> usize {
         self.handle.0.counts.opens.load(Ordering::SeqCst)
+    }
+    /// Per kind of message operation this worker ran: how many, the nanoseconds they took on
+    /// its thread, and the part of those spent reading and validating the account.
+    pub fn message_timing(&self) -> std::collections::BTreeMap<&'static str, [u64; 3]> {
+        self.handle.0.counts.messages.lock().unwrap().clone()
     }
     pub fn remaining_capacity(&self) -> usize {
         self.handle.0.capacity()
