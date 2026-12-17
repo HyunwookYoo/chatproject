@@ -131,6 +131,23 @@ fn relay_writes(f: &Fixture) -> u64 {
         .map_or(0, |timing| timing[0])
 }
 
+/// How many times `f` read its stored relays since its core started.
+fn relay_reads(f: &Fixture) -> u64 {
+    f.account
+        .storage_test_fixture()
+        .message_timing()
+        .get("Relays")
+        .map_or(0, |timing| timing[0])
+}
+
+/// `f`'s account is open: no lifecycle failed and it is not locked.
+async fn open(f: &Fixture) -> bool {
+    let view = f.account.snapshot().await.unwrap();
+    f.account.lifecycle_status() == 0
+        && view.phase != chat_core::account::AccountPhase::Locked
+        && view.lock_error.is_none()
+}
+
 /// A1 and B1, both on `relay`. A has B as a contact from B's invite, whose introduction A1 holds,
 /// so B never has A and nothing on B1 dials A1. A1 has a session with B1 that it dialed through
 /// the relay the invite named.
@@ -232,6 +249,51 @@ async fn deleting_a_contact_deletes_its_stored_relays() {
     assert_eq!(stored(&a1).await, vec![]);
     let (a1, _) = start_on(A, stop(a1), net.clone(), &relay.url, None).await;
     assert_eq!(stored(&a1).await, vec![]);
+}
+
+/// The stored relays are a cache: nothing else is kept in them, and the next session this device
+/// dials writes a lost row again. A write of one that fails leaves the account open, and its
+/// session with B1 up.
+#[tokio::test]
+async fn a_failed_relay_write_leaves_the_account_open() {
+    let relay = local_relay().await;
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = Fixture::on_relay(A, A1, &ra, net.clone(), &relay.url).await;
+    let b1 = Fixture::on_relay(B, B1, &rb, net.clone(), &relay.url).await;
+    a1.account.intro_test_hold(true).await.unwrap();
+    befriend(&a1, &b1).await;
+    let storage = a1.account.storage_test_fixture();
+    storage.device_relay_write_fault(true).await.unwrap();
+    a1.account.connect_account(b1.peer).await.unwrap();
+    settle!([&a1, &b1], relay_writes(&a1) == 1);
+    storage.device_relay_write_fault(false).await.unwrap();
+    // The failed write's reply reaches the account a moment after the write is counted.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(stored(&a1).await, vec![]);
+    assert!(open(&a1).await, "a failed relay write locked the account");
+    a1.account.connect_account(b1.peer).await.unwrap();
+}
+
+/// A read of the stored relays that fails, after a resume, leaves the account open: the dials go
+/// on without them, as they did before any was stored.
+#[tokio::test]
+async fn a_failed_relay_read_leaves_the_account_open() {
+    let relay = local_relay().await;
+    let (a1, b1, _net) = reached(&relay.url).await;
+    settle!([&a1, &b1], !stored(&a1).await.is_empty());
+    let storage = a1.account.storage_test_fixture();
+    storage.device_relay_read_fault(true).await.unwrap();
+    let reads = relay_reads(&a1);
+    a1.account.request_suspend();
+    lifecycle_idle_handle(&a1.account).await;
+    a1.account.request_resume();
+    lifecycle_idle_handle(&a1.account).await;
+    settle!([&a1, &b1], relay_reads(&a1) == reads + 1);
+    storage.device_relay_read_fault(false).await.unwrap();
+    // The failed read's reply reaches the account a moment after the read is counted.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(open(&a1).await, "a failed relay read locked the account");
 }
 
 /// A1 dials C1, a device of an account that is no contact, as it dials B1, a contact's. Only
