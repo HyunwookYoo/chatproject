@@ -3484,7 +3484,25 @@ impl Manager {
                 let _ = reply.send(record.map(|_| ()));
             }
             super::connection::LookupFor::Connect => self.connect_record(ticket, peer, record),
+            super::connection::LookupFor::Alongside => {}
         }
+    }
+    /// `peer`'s record as this device holds it, when it is one a failed lookup would fall back
+    /// to (`held_record`: no conflict, not below its floor, current and not expired): a dial
+    /// goes ahead under it at once, with the lookup out beside it (spec 2.5, 14.1). The lookup
+    /// is taken as every lookup is when it returns, so a record that ends a session made
+    /// meanwhile ends it as any record change does. Until then the record counts as cached
+    /// (M3 5.2): no lookup confirmed it.
+    fn stored_record(
+        &mut self,
+        ticket: u64,
+        peer: PeerId,
+    ) -> Option<super::publication::SignedRecord> {
+        let record = self.held_record(peer)?;
+        let backend = self.services.backend().ok()?;
+        self.auth.cached_lookups.insert(peer);
+        self.start_remote_lookup(ticket, backend, peer, super::connection::LookupFor::Alongside);
+        Some(record)
     }
     /// Takes the lookup of `peer`'s record, as `observe_remote` with `durable`.
     async fn finish_remote_record(
@@ -3564,10 +3582,11 @@ impl Manager {
     }
     /// Connects to every device in the record of the account `connect` names that has no ready
     /// session yet; the sessions already ready (with this or other devices of the account) stay
-    /// as they are. The actor waits on none of it (Ruling 17): another account's record is
-    /// looked up in a spawned task (`remote_lookup`), then the devices are dialed one at a time
-    /// (`connect_next`). Its reply gets `Ok` when at least one device of the account is
-    /// connected afterwards.
+    /// as they are. The actor waits on none of it (Ruling 17): the devices are dialed one at a
+    /// time (`connect_next`) under the record this device holds for another account when it is
+    /// fit to authenticate with (`stored_record`, its lookup out beside them), else once a
+    /// lookup in a spawned task found it (`remote_lookup`). Its reply gets `Ok` when at least
+    /// one device of the account is connected afterwards.
     fn connect(&mut self, connect: super::connection::Connecting) {
         self.restrict_grants();
         let own = if self.local_authorized() {
@@ -3588,6 +3607,9 @@ impl Manager {
             // This account's record is the one it holds.
             let record = self.local().map(|local| local.records.accepted.clone().unwrap());
             return self.connect_record(ticket, peer, record);
+        }
+        if let Some(record) = self.stored_record(ticket, peer) {
+            return self.connect_record(ticket, peer, Ok(record));
         }
         match self.services.backend() {
             Ok(backend) => self.start_remote_lookup(
@@ -3640,10 +3662,12 @@ impl Manager {
             if self.ready_session(c.peer, installation) {
                 continue;
             }
+            let under = self.held_record(c.peer).map(|r| r.hash);
             if let Ok(request) = self.ready()
                 && self.spawn_dial(c.peer, installation, request, true)
             {
                 c.dialing = Some(installation);
+                c.under = under.unwrap_or_default();
                 self.auth.connecting = Some(c);
                 return;
             }

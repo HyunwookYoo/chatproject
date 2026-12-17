@@ -222,6 +222,9 @@ pub(crate) enum LookupFor {
     Refresh(oneshot::Sender<Result<(), CoreError>>),
     /// The connect that is out (`Runtime::connecting`), which dials the account's devices next.
     Connect,
+    /// Nothing more: a dial went ahead under the record this device holds, and the lookup out
+    /// beside it is only taken (`Manager::stored_record`).
+    Alongside,
 }
 /// The connect that is out (`Manager::connect`): the lookup of its account's record, then a
 /// dial of each of its devices in turn.
@@ -236,6 +239,11 @@ pub(crate) struct Connecting {
     pub(crate) tried: usize,
     /// The device whose dial is out.
     pub(crate) dialing: Option<super::InstallationId>,
+    /// The hash of the record that dial went out under.
+    pub(crate) under: [u8; 32],
+    /// Whether a device was dialed again under a renewal of the record it showed
+    /// (`Manager::connect_dialed`), which happens once per connect.
+    pub(crate) renewed: bool,
     /// How the last device that failed ended.
     pub(crate) last: CoreError,
 }
@@ -252,6 +260,8 @@ impl Connecting {
             devices: Vec::new(),
             tried: 0,
             dialing: None,
+            under: [0; 32],
+            renewed: false,
             last: CoreError::new(ErrorCode::AccountRestricted, "Account operation unavailable"),
         }
     }

@@ -1767,6 +1767,23 @@ struct Acquisition {
     remaining: Vec<InstallationId>,
     cancel: tokio_util::sync::CancellationToken,
     snapshot: Option<ProofSnapshot>,
+    /// Whether a proof went again under a renewal of the record (`retry_renewed`).
+    renewed: bool,
+}
+/// The devices of `record` a text or receipt `key` goes to: each, or for a receipt the
+/// installation that sent the text.
+fn proof_devices(
+    record: &crate::account::publication::SignedRecord,
+    receipt: bool,
+    key: MessageKey,
+) -> Vec<InstallationId> {
+    record
+        .record
+        .devices
+        .iter()
+        .filter(|d| !receipt || d.installation_id == key.installation)
+        .map(|d| d.installation_id)
+        .collect()
 }
 struct ProofSnapshot {
     own: [u8; 32],
@@ -2262,6 +2279,7 @@ impl Manager {
                 remaining: Vec::new(),
                 cancel: cancel.clone(),
                 snapshot: None,
+                renewed: false,
             },
         );
         self.messages
@@ -2269,6 +2287,16 @@ impl Manager {
             .as_mut()
             .unwrap()
             .dispatched(receipt);
+        // The record this device holds goes first, its lookup out beside the proof; only
+        // without one does the acquisition wait for the lookup.
+        if let Some(record) = self.stored_record(request.ticket, peer) {
+            self.messages.acquiring.get_mut(&key).unwrap().remaining =
+                proof_devices(&record, receipt, key);
+            if let Err(e) = self.start_message_proof(key, request) {
+                self.finish_acquisition(key, e.code).await;
+            }
+            return;
+        }
         let shared = self.shared.clone();
         let mailbox = self.auth.send.clone();
         tokio::spawn(async move {
@@ -2315,13 +2343,7 @@ impl Manager {
             let record = self.finish_remote_record(peer, result, request, true).await?;
             self.ensure_ready(request)?;
             let a = self.messages.acquiring.get_mut(&key).unwrap();
-            a.remaining = record
-                .record
-                .devices
-                .iter()
-                .filter(|d| !a.receipt || d.installation_id == key.installation)
-                .map(|d| d.installation_id)
-                .collect();
+            a.remaining = proof_devices(&record, a.receipt, key);
             self.start_message_proof(key, request)
         }
         .await;
@@ -2525,9 +2547,55 @@ impl Manager {
             }
         }
         .await;
-        if let Err(e) = result {
+        if let Err(e) = result
+            && !self.retry_renewed(proof.key, proof.installation)
+        {
             self.finish_acquisition(proof.key, e.code).await;
         }
+    }
+    /// A proof to `installation` that ended without a session goes again, once per acquisition,
+    /// when the record this device holds for the peer is no longer the one it ran under but
+    /// still lists the device: the renewal the device showed (taken from the exchange) or one a
+    /// lookup brought meanwhile. A text goes out under the stored record (`stored_record`),
+    /// which may be older than the one the peer shows now, and the record of another account
+    /// must match exactly (M3 5.2).
+    fn retry_renewed(&mut self, key: MessageKey, installation: InstallationId) -> bool {
+        let Ok(request) = self.ready() else {
+            return false;
+        };
+        let Some(a) = self.messages.acquiring.get(&key) else {
+            return false;
+        };
+        let Some(snapshot) = &a.snapshot else {
+            return false;
+        };
+        if a.renewed || a.phase != AcquisitionPhase::Proof(installation) {
+            return false;
+        }
+        let renewed = self.held_record(a.peer).is_some_and(|r| {
+            r.hash != snapshot.remote
+                && r.record.devices.iter().any(|d| {
+                    d.installation_id == installation
+                        && d.transport_public_key == snapshot.transport
+                })
+        });
+        if !renewed {
+            return false;
+        }
+        let cancel = self.auth.cancel.child_token();
+        let a = self.messages.acquiring.get_mut(&key).unwrap();
+        a.snapshot = None;
+        let current = self.local().is_ok_and(|local| {
+            self.acquisition_snapshot_current(&self.messages.acquiring[&key], local)
+        });
+        if !current {
+            return false;
+        }
+        let a = self.messages.acquiring.get_mut(&key).unwrap();
+        a.renewed = true;
+        a.remaining.insert(0, installation);
+        a.cancel = cancel;
+        self.start_message_proof(key, request).is_ok()
     }
     async fn finish_acquisition(&mut self, key: MessageKey, code: ErrorCode) {
         let Some(a) = self.messages.acquiring.get_mut(&key) else {
