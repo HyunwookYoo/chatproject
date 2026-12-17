@@ -61,6 +61,10 @@ struct Worker {
     protector: Arc<dyn KeyProtector>,
     id: [u8; 16],
     state: State,
+    /// The account message operations last validated, kept while its stored bytes stay the
+    /// same (`migration::load_cached`). Dropped when the storage closes, is suspended, or is
+    /// locked; kept across the connection iOS closes after every operation.
+    validated: Option<Box<migration::Validated>>,
     pending_message: Option<messages::PendingMessage>,
     counts: Arc<Counts>,
     /// `<snapshot_dir>/push` while the device receives APNs pushes (`push_configure`): the
@@ -129,10 +133,11 @@ impl Worker {
         let push_dir = self.push_dir.clone();
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         let (kind, started, mut validate_ns) = (op.kind(), std::time::Instant::now(), 0);
+        let mut validated = self.validated.take();
         let result = self.operation(|c| {
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             let validating = std::time::Instant::now();
-            let (_, state) = migration::load_validated(c, &db_id)?.ok_or_else(|| {
+            let state = migration::load_cached(c, &db_id, &mut validated)?.ok_or_else(|| {
                 CoreError::new(ErrorCode::AccountRestricted, "active_account_required")
             })?;
             #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -158,11 +163,11 @@ impl Worker {
                     messages::reconcile(c, key)?;
                 }
                 reconciled = true;
-                messages::authorize(c,&local,&op)?;
+                messages::authorize(c,local,&op)?;
                 messages::execute(
                     c,
                     identity,
-                    &local,
+                    local,
                     op,
                     #[cfg(all(feature = "test-hooks", debug_assertions))]
                     fault,
@@ -172,10 +177,11 @@ impl Worker {
             if let Some(dir) = &push_dir
                 && !result.as_ref().is_err_and(|e| e.code == ErrorCode::StorageUncertain)
             {
-                ios_state::refresh(&IosStateSource { c, local: &local }, dir, &changes);
+                ios_state::refresh(&IosStateSource { c, local }, dir, &changes);
             }
             result
         });
+        self.validated = validated;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         if let Ok(mut kinds) = self.counts.messages.lock() {
             let entry = kinds.entry(kind).or_default();
@@ -265,6 +271,7 @@ impl Worker {
         result
     }
     fn close(&mut self, uncertain: bool) {
+        self.validated = None;
         let previous = std::mem::replace(
             &mut self.state,
             if uncertain {
@@ -472,6 +479,7 @@ impl StorageHandle {
             protector,
             id,
             state: conn.map(State::Open).unwrap_or(State::Closed),
+            validated: None,
             pending_message: None,
             counts: counts.clone(),
             push_dir: None,
@@ -587,6 +595,10 @@ impl StorageHandle {
 }
 fn run(mut w: Worker, mut rx: mpsc::Receiver<Request>, fence: Arc<Mutex<Fence>>) {
     while let Some(request) = rx.blocking_recv() {
+        // Locked storage keeps no validated account in memory.
+        if fence.lock().is_ok_and(|f| f.blocked) {
+            w.validated = None;
+        }
         let valid = || {
             !request.cancellation.is_cancelled()
                 && fence.lock().is_ok_and(|f| f.ticket == request.ticket)
