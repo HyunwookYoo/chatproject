@@ -849,7 +849,7 @@ impl Manager {
             pause,
         })
     }
-    fn message_storage_failure(&mut self, code: ErrorCode, request: Request) {
+    pub(super) fn message_storage_failure(&mut self, code: ErrorCode, request: Request) {
         if code == ErrorCode::StorageUncertain && self.current(request) {
             self.close_auth();
             let ticket = self.shared.network.block();

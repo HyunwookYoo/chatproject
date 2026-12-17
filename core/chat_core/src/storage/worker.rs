@@ -321,7 +321,12 @@ impl Worker {
                 "account_snapshot_too_large",
             ));
         }
-        let new_binding = binding(Some(&state))?;
+        let decoded = AccountState::decode(&state)?;
+        let new_binding = migration::binding_decoded(Some((&state, &decoded)));
+        let local = match &decoded {
+            AccountState::Active(local) => Some(&**local),
+            _ => None,
+        };
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         let action = self.next_commit_action();
         #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -366,6 +371,8 @@ impl Worker {
                 params![new_binding],
             )
             .map_err(|_| uncertain())?;
+            // The relays of devices this account no longer keeps go with the commit that drops them.
+            crate::message::relay_store::prune(&tx, local).map_err(|_| uncertain())?;
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             if fault == Some(CommitFault::BeforeCommit) {
                 return Err(uncertain());

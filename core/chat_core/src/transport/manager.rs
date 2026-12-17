@@ -76,6 +76,10 @@ pub(crate) struct Gate {
     /// The relay the bound endpoint is homed on, as its address names it (`Note::Bound`,
     /// `Note::OwnAddress`); none while it is stopped or has none yet.
     home_relay: Mutex<Option<iroh::RelayUrl>>,
+    /// The relay each device the account keeps was last reached through, as it stored them
+    /// (`NetworkHandle::stored_relays`). Not capped as `RELAY_HINTS` caps the hints of invites:
+    /// the account keeps at most its contacts' devices and its own.
+    stored_relays: Mutex<BTreeMap<iroh::EndpointId, iroh::RelayUrl>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     fail_bind: std::sync::atomic::AtomicBool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -160,6 +164,12 @@ impl NetworkHandle {
     /// with the address lookup beside it. Held in memory, at most `RELAY_HINTS` of them.
     pub(crate) fn hint_relay(&self, id: iroh::EndpointId, relay: iroh::RelayUrl) {
         let _ = self.controls.try_send(Control::RelayHint { id, relay });
+    }
+    /// Dials to one of `relays`' endpoints that name no address go to its relay as well, with
+    /// the address lookup beside it; replaces the relays given before. The account gives the
+    /// ones it stored for the devices it keeps, at each load and change.
+    pub(crate) fn stored_relays(&self, relays: BTreeMap<iroh::EndpointId, iroh::RelayUrl>) {
+        *self.gate.stored_relays.lock().unwrap() = relays;
     }
     /// The phone got a new address, as `Note::OwnAddress` reports it.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -471,10 +481,14 @@ impl Manager {
                 let target=self.account_targets.get(&target.id).cloned().unwrap_or(target);
                 // A dial with a relay goes through it at once, and the endpoint still runs its
                 // address lookup beside it while no path is selected (iroh 1.3.0
-                // RemoteStateActor::handle_msg_resolve_remote).
-                let target = match self.relay_hints.get(&target.id) {
-                    Some(relay) if target.is_empty() => target.with_relay_url(relay.clone()),
-                    _ => target,
+                // RemoteStateActor::handle_msg_resolve_remote). A relay the device left costs a
+                // first try that reaches nothing; the paths the lookup finds are tried as they come.
+                let target = if target.is_empty() {
+                    let stored = self.gate.stored_relays.lock().unwrap().get(&target.id).cloned();
+                    let hinted = self.relay_hints.get(&target.id).cloned();
+                    hinted.into_iter().chain(stored).fold(target, EndpointAddr::with_relay_url)
+                } else {
+                    target
                 };
                 let cancel=self.cancel.clone();
                 let gate=self.gate.clone();

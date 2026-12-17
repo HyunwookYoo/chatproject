@@ -889,7 +889,7 @@ pub(crate) fn binding(state: Option<&StoredPlaintext>) -> R<Vec<u8>> {
     let decoded = state.map(AccountState::decode).transpose()?;
     Ok(binding_decoded(state.zip(decoded.as_ref())))
 }
-fn binding_decoded(state: Option<(&StoredPlaintext, &AccountState)>) -> Vec<u8> {
+pub(crate) fn binding_decoded(state: Option<(&StoredPlaintext, &AccountState)>) -> Vec<u8> {
     let mut e = minicbor::Encoder::new(Vec::new());
     match state {
         None => {

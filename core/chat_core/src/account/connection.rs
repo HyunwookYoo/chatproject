@@ -186,6 +186,8 @@ pub(crate) enum Input {
     Push(super::manager::push::PushEvent),
     /// A queue server reply (M8).
     Queue(super::manager::queue::QueueEvent),
+    /// A read or write of the relays stored for the devices this account keeps.
+    Relay(super::manager::relays::RelayEvent),
     Incoming(Connection),
     /// The preface of an incoming handshake and, unless the peer is this account, the lookup
     /// of its record.
@@ -587,6 +589,9 @@ pub(crate) struct Runtime {
     /// (`Manager::next_connect`).
     pub(crate) connecting: Option<Connecting>,
     pub(crate) connects: std::collections::VecDeque<Connecting>,
+    /// The relay stored for each device this account keeps, as the database holds them but for
+    /// a write still out (`Manager::relay_seen`); the transport dials by a copy.
+    pub(crate) relays: BTreeMap<iroh::EndpointId, iroh::RelayUrl>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -601,6 +606,7 @@ impl Default for Runtime {
             strangers: Vec::new(),
             connecting: None,
             connects: Default::default(),
+            relays: BTreeMap::new(),
         }
     }
 }
