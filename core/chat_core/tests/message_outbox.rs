@@ -1439,3 +1439,137 @@ async fn completed_proof_queued_behind_new_local_record_closes_before_payload() 
     );
     assert_eq!(a.account.message_test_write_starts().await.unwrap().0, 1);
 }
+
+/// A text with id byte `id` from `a` to `b`, as `enqueue` queues one.
+async fn enqueue_id(a: &Fixture, b: &Fixture, id: u8) -> chat_core::storage_fixture::MessageView {
+    let messages = a.account.storage_test_fixture().messages().await.unwrap();
+    let view = messages
+        .enqueue(b.peer, MessageId([id; 16]), "private text".into(), NOW * 1000)
+        .await
+        .unwrap();
+    messages.m4_encode(view.key).await.unwrap();
+    view
+}
+
+/// How many times `f` reported its session with `peer`'s `installation` not ready.
+fn not_ready(f: &Fixture, peer: PeerId, installation: chat_core::account::InstallationId) -> usize {
+    let (peer, installation) = (peer.to_string(), installation.to_string());
+    f.events
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            matches!(e, CoreEvent::AccountAuthChanged { peer_id, installation_id, ready: false }
+                if *peer_id == peer && *installation_id == installation)
+        })
+        .count()
+}
+
+/// Contacts A and B after a first text, which has each look the other's record up and store
+/// it, with A's session with B's device (returned) closed since.
+async fn stored_records() -> (Fixture, Fixture, Arc<Backend>, chat_core::account::InstallationId) {
+    let (a, b, backend) = pair().await;
+    contacts(&a, &b).await;
+    contacts(&b, &a).await;
+    let first = enqueue(&a, &b).await;
+    wait_state(&a, first.key, DeliveryState::Delivered).await;
+    let ib = b.view().await.installation.unwrap();
+    let closed = not_ready(&a, b.peer, ib);
+    a.account.mls_test_close_session(ib).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while not_ready(&a, b.peer, ib) == closed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("A kept its session with B");
+    (a, b, backend, ib)
+}
+
+/// Holds every lookup of `peer`'s record from now on, counting from an empty start list.
+fn hold_lookups(backend: &Backend, peer: PeerId) -> Arc<tokio::sync::Notify> {
+    backend.lookup_starts.lock().unwrap().clear();
+    let hold = Arc::new(tokio::sync::Notify::new());
+    backend.lookup_holds.lock().unwrap().insert(peer, hold.clone());
+    hold
+}
+
+/// A text to a peer whose record this device holds goes out under that record at once (spec
+/// 2.5, 14.1): A's lookup of B's record is held, and the text is delivered meanwhile. When the
+/// held lookup then returns a newer record of B without the device the session was made with,
+/// A takes it as it takes that record from any lookup: held as a conflict, the session with
+/// that device ended, and the next text to B blocked.
+#[tokio::test]
+async fn held_lookup_leaves_a_text_under_the_stored_record_delivered() {
+    let (a, b, backend, ib) = stored_records().await;
+    let hold = hold_lookups(&backend, b.peer);
+    let second = enqueue_id(&a, &b, 10).await;
+    wait_state(&a, second.key, DeliveryState::Delivered).await;
+    assert!(
+        backend.lookup_starts.lock().unwrap().contains(&b.peer),
+        "A did not look B's record up beside the dial"
+    );
+    // B's other device took the place of the one A's session is with.
+    let removed = packet(2, &[13], 2, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+    backend.packets.lock().unwrap().insert(b.peer, removed);
+    let ended = not_ready(&a, b.peer, ib);
+    backend.lookup_holds.lock().unwrap().clear();
+    hold.notify_waiters();
+    hold.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while not_ready(&a, b.peer, ib) == ended {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("A kept its session with the removed device");
+    let view = a.view().await;
+    let record = view.remote_records.iter().find(|r| r.peer == b.peer).unwrap();
+    assert!(record.conflict_hash.is_some(), "the newer record was not held as a conflict");
+    assert_eq!(
+        a.account.refresh_record(b.peer).await.unwrap_err().code,
+        ErrorCode::RecordConflict
+    );
+    let third = enqueue_id(&a, &b, 11).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rows = a
+                .account
+                .storage_test_fixture()
+                .messages()
+                .await
+                .unwrap()
+                .load_messages(third.key.conversation, None, 50)
+                .await
+                .unwrap();
+            if rows.items.iter().any(|m| {
+                m.key == third.key
+                    && m.state == DeliveryState::Blocked
+                    && m.block == Some(BlockReason::Account)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a text to the account in conflict was not blocked");
+}
+
+/// The record A holds for B is older than the one B shows: B renewed it since (each device
+/// renews its record about daily). A's lookup of B's record is held, and the text is still
+/// delivered without a retry being due: A takes the renewal B showed and authenticates again
+/// under it.
+#[tokio::test]
+async fn held_lookup_leaves_a_text_to_a_renewed_record_delivered() {
+    let (a, b, backend, _) = stored_records().await;
+    let renewed = packet(2, &[12], 2, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+    backend.packets.lock().unwrap().insert(b.peer, renewed);
+    b.account.refresh_record(b.peer).await.unwrap();
+    let hold = hold_lookups(&backend, b.peer);
+    let second = enqueue_id(&a, &b, 10).await;
+    wait_state(&a, second.key, DeliveryState::Delivered).await;
+    backend.lookup_holds.lock().unwrap().clear();
+    hold.notify_waiters();
+}
