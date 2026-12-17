@@ -440,3 +440,28 @@ async fn lost_ack_after_restart_is_not_taken_for_an_m4_refusal() {
         DeliveryState::SentDirect
     );
 }
+
+/// A queued text starts its first attempt at once: with the actor's 100 ms tick held, nothing
+/// but the send itself can start it, and it still reaches the network and is delivered.
+#[tokio::test]
+async fn queued_text_goes_out_without_waiting_for_the_tick() {
+    let (a, b, _net, conv) = setup(&[B1]).await;
+    grouped(&a, &b, conv).await;
+    a.account.message_test_hold_tick(true).await.unwrap();
+    let mut pause = a
+        .account
+        .message_test_pause(MessagePoint::Prelaunch)
+        .await
+        .unwrap();
+    let m = send(&a, &b, 9, "private text").await;
+    tokio::time::timeout(Duration::from_secs(10), pause.wait_entered())
+        .await
+        .expect("the first attempt waited for the tick");
+    pause.release();
+    // No clock moves here: the poll a clock change wakes does not run either.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while delivery(&a, m.key).await != DeliveryState::Delivered {
+        assert!(tokio::time::Instant::now() < deadline, "not delivered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
