@@ -163,6 +163,58 @@ mod tests {
         });
     }
 
+    const WAIT_DIR: &str = "CHAT_CHILD_WAIT_DIR";
+
+    /// A child test runs as long as it likes (the DHT one about 9 s) while other tests open
+    /// accounts, so the spawn guard must not outlast the child's start.
+    #[test]
+    fn an_account_opens_while_a_spawned_child_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let spawner = std::thread::spawn(move || {
+            child::output(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "account::storage::ownership::tests::child_waits_for_an_open",
+                        "--nocapture",
+                    ])
+                    .env(WAIT_DIR, path),
+            )
+        });
+        while !dir.path().join("started").exists() {
+            assert!(!spawner.is_finished(), "the child ended before it started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(Ownership::open(&dir.path().join("account")).unwrap());
+        fs::write(dir.path().join("opened"), b"").unwrap();
+        let output = spawner.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Run by `an_account_opens_while_a_spawned_child_runs`; nothing on its own.
+    #[test]
+    fn child_waits_for_an_open() {
+        let Some(dir) = std::env::var_os(WAIT_DIR).map(PathBuf::from) else {
+            return;
+        };
+        fs::write(dir.join("started"), b"").unwrap();
+        // Only bounds a parent that never opens; an open takes milliseconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !dir.join("opened").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parent did not open an account while this child ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn ios_policy_simulation_releases_between_operations_and_during_suspend() {
         let dir = tempfile::tempdir().unwrap();
