@@ -2174,6 +2174,34 @@ impl Manager {
             // authority without observing the old packet or persisting changes.
             return Err(unavailable(ErrorCode::RecordUnavailable));
         }
+        if matches!(action, Action::Refresh)
+            && matches!(lookup, Ok(super::Lookup::CompletedAbsent))
+            && local.records.pending.is_empty()
+            && Self::local_authorized_at(local, now)
+            && let Some(accepted) = &local.records.accepted
+            && now < accepted.record.issued_at.saturating_add(super::publication::RENEW_AFTER_SECONDS)
+            && local.records.can_publish(&accepted.record, local)
+        {
+            // A completed lookup that finds nothing is no proof the record is gone (M3 5.1): the
+            // accepted packet is put again, as the keep-alive puts it, not renewed at a new seq.
+            // A refused or unanswered put ends as an unanswered lookup does.
+            let (packet, hash) = (accepted.packet.clone(), accepted.hash);
+            let backend = self.services.backend()?;
+            let put = self.service(request, backend.publish(&packet)).await;
+            let mut records = self.local()?.records.clone();
+            records.state = if put.is_ok() {
+                PublicationState::Observed
+            } else {
+                PublicationState::LocalBlocked
+            };
+            self.commit_records(records, request).await?;
+            if put.is_err() {
+                return Err(unavailable(ErrorCode::RecordUnavailable));
+            }
+            self.publish_retry
+                .kept(hash, now, publish_retry::keep_alive_delay());
+            return Ok(());
+        }
         let mut records = self.local()?.records.clone();
         let result = match lookup {
             Ok(lookup) => records.reconcile(
