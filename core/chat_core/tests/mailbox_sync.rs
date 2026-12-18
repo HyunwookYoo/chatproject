@@ -861,6 +861,47 @@ async fn two_devices_renewing_at_once_end_on_one_record() {
     }
 }
 
+/// Both devices renew at once and both puts land. A2's lookup returns A1's renewal (the lower
+/// seq) while A2's own waits, so A2 takes A1's and drops its own, though its own put had already
+/// landed. The next lookup returns A2's former renewal (the higher seq, the one the network
+/// keeps), no longer pending: A2 takes it, and so does A1. Both end on one record, with no
+/// conflict and no further renewal.
+#[tokio::test]
+async fn a_dropped_renewal_of_mine_found_later_is_taken() {
+    use chat_core::account::{AccountPhase, PublicationState, record_hash};
+    let (mut a, _b1, net, _conv) =
+        accounts_with(&[A1, A2], renewal_age_record(&[A1, A2]), record(B, &[B1], 0)).await;
+    let a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    a1.clock.advance_seconds(120);
+    a2.clock.advance_seconds(121);
+    a1.account.refresh_record(a1.peer).await.unwrap();
+    let first = net.packets.lock().unwrap().remove(&peer_of(A)).unwrap();
+    a2.account.refresh_record(a2.peer).await.unwrap();
+    let second = net.packets.lock().unwrap()[&peer_of(A)].clone();
+    assert_ne!(first, second);
+    assert_eq!(a2.view().await.publication.state, PublicationState::Pending, "A2 renewed");
+
+    net.packets.lock().unwrap().insert(peer_of(A), first.clone());
+    a2.account.refresh_record(a2.peer).await.unwrap();
+    let v2 = a2.view().await.publication;
+    assert_eq!(v2.accepted_hash, Some(record_hash(&first)), "A2 took A1's renewal");
+    assert_eq!(v2.pending_count, 0, "and dropped its own");
+
+    net.packets.lock().unwrap().insert(peer_of(A), second.clone());
+    a2.account.refresh_record(a2.peer).await.unwrap();
+    a1.account.refresh_record(a1.peer).await.unwrap();
+    for device in [&a1, &a2] {
+        let view = device.view().await;
+        assert_eq!(view.phase, AccountPhase::Active);
+        assert_eq!(view.publication.state, PublicationState::Observed);
+        assert!(view.publication.conflict.is_none());
+        assert_eq!(view.publication.pending_count, 0);
+        assert_eq!(view.publication.accepted_hash, Some(record_hash(&second)));
+    }
+    assert_eq!(net.packets.lock().unwrap()[&peer_of(A)], second, "no further renewal");
+}
+
 /// Ruling R30 (re-review of final fix D): A1 renews (its record reached the renewal age) and has
 /// not observed its renewal yet, so it still holds the old record; A2 takes the renewal by lookup
 /// while they have no session. When they authenticate next, A1 shows the old record: same
@@ -984,6 +1025,55 @@ async fn own_records_with_equal_seq_and_another_hash_never_authenticate() {
             "A2 dials {a2_dials}: {d:?} {acc:?}"
         );
     }
+}
+
+/// Ruling R35 with fix B (5c4b306): A2 renewed the record and took its renewal; A1 renewed too,
+/// and its renewal waits, ready to put (its put did not land). A1 dials A2, which shows its
+/// renewal: A1 takes it as the dialer (`take_own_renewal`) and drops its own renewal, with no
+/// conflict. A lookup cannot do it for A1 here: the network shows A1 only the old record.
+#[tokio::test]
+async fn a_waiting_renewal_yields_to_the_renewal_shown_when_dialing() {
+    use chat_core::account::{AccountPhase, PublicationState, record_hash};
+    let (mut a, _b1, net, _conv) =
+        accounts_with(&[A1, A2], renewal_age_record(&[A1, A2]), record(B, &[B1], 0)).await;
+    let a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    let old = net.packets.lock().unwrap()[&peer_of(A)].clone();
+    // A2 dials nobody, and A1 is off while A2 renews: nothing hands A1 the renewal but its dial.
+    a2.account.mls_test_hold_dials(true).await.unwrap();
+    a1.slot.network().unwrap().execute(NetworkOp::Stop).await.unwrap();
+    settle!([&a1, &a2], !own_session(&a2, &a1).await);
+    a2.clock.advance_seconds(121);
+    a2.account.refresh_record(a2.peer).await.unwrap();
+    a2.account.refresh_record(a2.peer).await.unwrap();
+    let shown = net.packets.lock().unwrap().insert(peer_of(A), old).unwrap();
+    let v2 = a2.view().await.publication;
+    assert_eq!(v2.state, PublicationState::Observed);
+    assert_eq!(v2.accepted_hash, Some(record_hash(&shown)), "A2 took its renewal");
+
+    *net.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
+    a1.clock.advance_seconds(120);
+    a1.account.refresh_record(a1.peer).await.unwrap_err();
+    let v1 = a1.view().await.publication;
+    assert_eq!((v1.state, v1.pending_count), (PublicationState::Pending, 1), "A1's renewal waits");
+
+    online(&a1).await;
+    link(&a1, &a2).await;
+    let was = a1.account.mailbox_test_sync_trace().await.unwrap();
+    settle!([&a1, &a2], {
+        let _ = a1.account.mailbox_sync_now().await;
+        own_session(&a1, &a2).await
+    });
+    let view = a1.view().await;
+    assert_eq!(view.publication.accepted_hash, Some(record_hash(&shown)), "A1 took it");
+    assert_eq!(view.publication.pending_count, 0, "and dropped its own");
+    assert_eq!(view.publication.state, PublicationState::Observed);
+    assert!(view.publication.conflict.is_none());
+    assert_eq!(view.phase, AccountPhase::Active);
+    let t = a1.account.mailbox_test_sync_trace().await.unwrap();
+    assert_eq!(t.accepts_ok, was.accepts_ok, "A1 dialed, it accepted nothing");
+    assert!(t.dials_ok > was.dials_ok);
+    *net.publish_error.lock().unwrap() = None;
 }
 
 /// The e2e facts of nightly m6/m7/m8 `first_text` and m4 `retransmit_delivered` deadlines: a
