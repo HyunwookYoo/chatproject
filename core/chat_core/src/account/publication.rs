@@ -670,6 +670,8 @@ impl RecordState {
             self.pending.last_mut().unwrap().recipients = recipients;
             return Ok(());
         }
+        // The lookup found the accepted record itself: the network holds it.
+        let mut holds_accepted = false;
         if let Some(found) = found {
             let exact = self
                 .pending
@@ -688,6 +690,7 @@ impl RecordState {
                 self.state = PublicationState::Observed;
             } else if self.accepted.as_ref().is_some_and(|a| a.hash == found.hash) {
                 self.observed_seq = self.observed_seq.max(found.seq);
+                holds_accepted = true;
             } else if self.is_renewal(&found, now) {
                 self.observed_seq = found.seq;
                 self.accepted = Some(found);
@@ -786,10 +789,13 @@ impl RecordState {
                     self.state = PublicationState::LocalBlocked;
                     return Err(blocked());
                 }
+                // Nothing to put. A record an unanswered lookup left blocked is observed
+                // again once the network shows it holds it; that is no reason to renew.
                 if !absent
                     && now < base.record.issued_at.saturating_add(RENEW_AFTER_SECONDS)
-                    && self.state == PublicationState::Observed
+                    && (holds_accepted || self.state == PublicationState::Observed)
                 {
+                    self.state = PublicationState::Observed;
                     return Ok(());
                 }
                 (base.record.clone(), PacketOperation::Renew)
