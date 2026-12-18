@@ -374,7 +374,7 @@ async fn delete_before_any_group_sends_no_group_frames() {
 }
 
 /// Spec 13.2 step 3: B1 asked A1 for the conversation's group, and the answers are still on
-/// their way when B1 deletes A. They find no setup to continue: B1 makes no group with A and
+/// their way when B1 deletes A (B1 holds them until the delete is done). They find no setup to continue: B1 makes no group with A and
 /// sends it no group frames.
 #[tokio::test]
 async fn delete_while_group_setup_is_out_makes_no_group() {
@@ -382,9 +382,11 @@ async fn delete_while_group_setup_is_out_makes_no_group() {
     befriended(&a1, &b1).await;
     let conv = conversation(&b1, &a1).await;
     let ia1 = installation(&a1).await;
+    b1.account.mls_test_hold_answers(true).await.unwrap();
     assert_eq!(ensure(&b1, a1.peer).await, GroupState::WaitingForPeer);
     b1.account.delete_contact(a1.peer).await.unwrap();
     let before = b1.account.mls_test_sent_frames_to(ia1).await.unwrap().len();
+    b1.account.mls_test_hold_answers(false).await.unwrap();
     idle(&[&a1, &b1], 30).await;
     assert_eq!(state(&b1, conv).await.group_epoch, None);
     let sent = b1.account.mls_test_sent_frames_to(ia1).await.unwrap();
@@ -458,5 +460,80 @@ async fn delete_keeps_record_of_a_conversation_with_a_group() {
     b1.account.delete_contact(a1.peer).await.unwrap();
     assert_eq!(records(&b1).await, vec![a1.peer]);
     let b1 = start_as(B, stop(b1), net.clone()).await;
+    assert_eq!(records(&b1).await, vec![a1.peer]);
+}
+
+/// Spec 13.4: B1 made the group a moment before the delete, and A1 has not taken its Welcome
+/// (it is still queued). The delete drops the group: B1 sends A1 no Welcome or other group frame
+/// after it, A1 asks B1 nothing about it, and A's record goes as for a contact without a group.
+#[tokio::test]
+async fn delete_drops_a_group_the_contact_never_joined() {
+    let (a1, b1, _net) = strangers().await;
+    befriended(&a1, &b1).await;
+    let conv = conversation(&b1, &a1).await;
+    let (ia1, ib1) = (installation(&a1).await, installation(&b1).await);
+    b1.account.mls_test_hold_delivery(true).await.unwrap();
+    assert_eq!(ensure(&b1, a1.peer).await, GroupState::WaitingForPeer);
+    settle!([&a1, &b1], state(&b1, conv).await.group_epoch == Some(1));
+    let b_before = b1.account.mls_test_sent_frames_to(ia1).await.unwrap().len();
+    let a_before = a1.account.mls_test_sent_frames_to(ib1).await.unwrap().len();
+
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    b1.account.mls_test_hold_delivery(false).await.unwrap();
+    idle(&[&a1, &b1], 30).await;
+
+    assert_eq!(state(&b1, conv).await.group_epoch, None);
+    assert_eq!(state(&a1, conv).await.group_epoch, None);
+    let sent = b1.account.mls_test_sent_frames_to(ia1).await.unwrap();
+    assert!(
+        !sent[b_before..].iter().any(|l| l == "welcome"
+            || l == "group_query"
+            || l == "key_package_request"
+            || l == "join_request"
+            || l.starts_with("commit:")),
+        "{:?}",
+        &sent[b_before..]
+    );
+    let asked = a1.account.mls_test_sent_frames_to(ib1).await.unwrap();
+    assert!(
+        !asked[a_before..].iter().any(|l| l == "group_query"),
+        "{:?}",
+        &asked[a_before..]
+    );
+    assert!(records(&b1).await.is_empty(), "kept a deleted contact's record");
+
+    // Added back by hand, the conversation gets one new group both hold.
+    let a_invite = a1.account.create_invite(None).await.unwrap();
+    b1.account
+        .accept_invite(a_invite, "에이".into(), None)
+        .await
+        .unwrap();
+    let text = send(&b1, &a1, 1, "again").await;
+    settle!(
+        [&a1, &b1],
+        delivery(&b1, text.key).await == DeliveryState::Delivered
+    );
+    assert!(agreed(&a1, &b1, conv).await);
+    assert_eq!(state(&b1, conv).await.group_epoch, Some(1));
+}
+
+/// Spec 13.4: B1 made the group and A1 took its Welcome. The delete keeps the group and A's
+/// record.
+#[tokio::test]
+async fn delete_keeps_a_group_the_contact_joined() {
+    let (a1, b1, _net) = strangers().await;
+    befriended(&a1, &b1).await;
+    let conv = conversation(&b1, &a1).await;
+    let ia1 = installation(&a1).await;
+    assert_eq!(ensure(&b1, a1.peer).await, GroupState::WaitingForPeer);
+    settle!(
+        [&a1, &b1],
+        agreed(&a1, &b1, conv).await && state(&b1, conv).await.deliveries.is_empty()
+    );
+    let sent = b1.account.mls_test_sent_frames_to(ia1).await.unwrap();
+    assert!(sent.iter().any(|l| l == "welcome"), "{sent:?}");
+
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    assert_eq!(state(&b1, conv).await.group_epoch, Some(1));
     assert_eq!(records(&b1).await, vec![a1.peer]);
 }

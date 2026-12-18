@@ -173,6 +173,9 @@ pub(crate) enum GroupOp {
     Members,
     /// Forgets the group: its row, `mls_kv` rows, deliveries and holds.
     Drop,
+    /// `Drop`, if no device of account `peer` has taken the group: each of them still has its
+    /// Welcome queued here (none acknowledged it). `Flag(true)` when the group was dropped.
+    DropUnjoined { peer: PeerId },
 }
 
 impl GroupOp {
@@ -904,6 +907,15 @@ pub(super) fn group_op(
             forget(&tx, conversation)?;
             finish(tx, fault)?;
             GroupReply::Done
+        }
+        GroupOp::DropUnjoined { peer } => {
+            let tx = c.transaction().map_err(sql)?;
+            let unjoined = unjoined(&tx, conversation, peer)?;
+            if unjoined {
+                forget(&tx, conversation)?;
+            }
+            finish(tx, fault)?;
+            GroupReply::Flag(unjoined)
         }
     };
     Ok(MessageDbReply::Group(reply))
@@ -1747,6 +1759,32 @@ fn group_members(c: &Connection, conversation: ConversationId) -> R<Vec<Installa
     };
     let provider = MlsProvider::new(KvStore::load_scope(c, conversation.0)?);
     membership::group_installations(&provider, &row.group_id)
+}
+
+/// Whether the conversation has a group that no device of account `peer` has taken: each of
+/// its leaves still has its Welcome queued, as nothing acknowledged it.
+fn unjoined(tx: &Transaction<'_>, conversation: ConversationId, peer: PeerId) -> R<bool> {
+    let Some(row) = group_row(tx, conversation)? else {
+        return Ok(false);
+    };
+    let provider = MlsProvider::new(KvStore::load_scope(tx, conversation.0)?);
+    for installation in membership::peer_installations(&provider, &row.group_id, peer)? {
+        let queued: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?3)",
+                params![
+                    conversation.0.as_slice(),
+                    installation.0.as_slice(),
+                    DELIVER_WELCOME
+                ],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if !queued {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// At most this many queued deliveries go ahead of one application message.

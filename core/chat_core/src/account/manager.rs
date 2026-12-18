@@ -4431,10 +4431,11 @@ impl Manager {
         self.add_contact(contact, request).await
     }
     /// The one place a contact is deleted (spec 13.2). Its texts still waiting are cancelled
-    /// first, then one commit drops the contact (its pending introduction with it), and its
-    /// record unless their conversation has a group (its members are still synced, spec 13.4),
-    /// and records the account as removed. Stopped in between, the contact stays and deleting
-    /// again ends the same. Not a contact: nothing to do.
+    /// first, and a group none of its devices has taken goes (spec 13.4). Then one commit drops
+    /// the contact (its pending introduction with it), and its record unless their conversation
+    /// still has a group (its members are still synced, spec 13.4), and records the account as
+    /// removed. Stopped in between, the contact stays and deleting again ends the same. Not a
+    /// contact: nothing to do.
     async fn delete_contact(&mut self, peer: PeerId) -> Result<(), CoreError> {
         let request = self.ready()?;
         let local = self.local()?;
@@ -4445,6 +4446,8 @@ impl Manager {
         let cancel =
             crate::message::store::MessageDbOp::CancelPeer(peer, self.services.clock.wall_ms());
         self.message_db(cancel, request).await?;
+        // Kept, its Welcome would be resent to the removed account for ever.
+        self.drop_unjoined_group(conversation, peer, request).await?;
         let grouped = self.group_peers(request).await?.contains(&peer);
         let record = (!grouped)
             .then(|| self.local().ok()?.remote.iter().find(|r| r.peer == peer).cloned())
