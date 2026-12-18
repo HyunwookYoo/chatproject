@@ -46,11 +46,12 @@ class MessageModel extends ChangeNotifier {
   ConversationCursor? _conversationFirstNext;
   bool _opening = false;
   bool _commandBusy = false;
-  List<MessageView> _messages = [];
-  List<ConversationView> _conversations = [];
+  // Replaced, never mutated: the getters hand out the stored unmodifiable lists.
+  List<MessageView> _messages = const [];
+  List<ConversationView> _conversations = const [];
 
-  List<MessageView> get messages => List.unmodifiable(_messages);
-  List<ConversationView> get conversations => List.unmodifiable(_conversations);
+  List<MessageView> get messages => _messages;
+  List<ConversationView> get conversations => _conversations;
   BigInt? revision;
   ConversationView? currentConversation;
   MessageKey? scrollAnchor;
@@ -86,8 +87,8 @@ class MessageModel extends ChangeNotifier {
       ++_generation;
       _ready = allowed;
       _identity = identity;
-      _messages = [];
-      _conversations = [];
+      _messages = const [];
+      _conversations = const [];
       currentConversation = null;
       scrollAnchor = null;
       _peer = null;
@@ -111,12 +112,20 @@ class MessageModel extends ChangeNotifier {
 
   void _event(rust.ChatEvent event) {
     if (!ready) return;
-    final next = switch (event) {
-      rust.ChatEvent_MessagesChanged(:final revision) => revision,
-      rust.ChatEvent_MessageStateChanged(:final revision) => revision,
-      _ => null,
+    final (next, conversation) = switch (event) {
+      rust.ChatEvent_MessagesChanged(:final revision, :final conversation) => (
+        revision,
+        conversation,
+      ),
+      rust.ChatEvent_MessageStateChanged(:final revision, :final key) => (
+        revision,
+        key.conversation,
+      ),
+      _ => (null, null),
     };
+    final room = currentConversation?.id;
     if (next == null ||
+        (room != null && !listEquals(conversation, room)) ||
         next <= _seenRevision ||
         (revision != null && next <= revision!)) {
       return;
@@ -134,7 +143,7 @@ class MessageModel extends ChangeNotifier {
     saving = false;
     _commandBusy = false;
     _opening = true;
-    _messages = [];
+    _messages = const [];
     currentConversation = null;
     scrollAnchor = null;
     _messagePages = 1;
@@ -146,7 +155,7 @@ class MessageModel extends ChangeNotifier {
       final view = await client.openDm(peer: List.of(peer));
       if (!_current(generation)) return;
       // open_dm has no global revision envelope: use only selection identity.
-      // Last/unread come from the revision-checked conversation pages.
+      // A room shows no last/unread, so it never reads them.
       currentConversation = ConversationView(
         id: Uint8List.fromList(view.id),
         peer: Uint8List.fromList(view.peer),
@@ -231,7 +240,8 @@ class MessageModel extends ChangeNotifier {
         ConversationCursor? conversationFirstNext;
         MessageCursor? messageFirstNext;
         var stale = false;
-        for (var i = 0; i < _conversationPages; i++) {
+        // A room shows only its own messages, so it reads no conversation page.
+        for (var i = 0; selected == null && i < _conversationPages; i++) {
           final ConversationPage page;
           try {
             page = await client.listConversations(
@@ -291,6 +301,7 @@ class MessageModel extends ChangeNotifier {
               _dirty = true;
               break;
             }
+            passRevision = page.revision;
             for (final row in page.items) {
               messages[_key(row.key)] = row;
             }
@@ -300,8 +311,8 @@ class MessageModel extends ChangeNotifier {
           }
         }
         if (stale || !_current(generation)) continue;
-        _conversations = conversations.values.take(150).toList();
-        _messages = messages.values.take(150).toList();
+        _conversations = List.unmodifiable(conversations.values.take(150));
+        _messages = List.unmodifiable(messages.values.take(150));
         for (final row in _messages.where((row) => row.cancelRequested)) {
           _retirePendingSend(_key(row.key));
         }
@@ -309,9 +320,6 @@ class MessageModel extends ChangeNotifier {
         _messageNext = messageCursor;
         _conversationFirstNext = conversationFirstNext;
         _messageFirstNext = messageFirstNext;
-        if (selected != null) {
-          currentConversation = conversations[_bytes(selected.id)] ?? selected;
-        }
         if (scrollAnchor != null &&
             !messages.containsKey(_key(scrollAnchor!))) {
           scrollAnchor = null;
@@ -366,10 +374,10 @@ class MessageModel extends ChangeNotifier {
     int generation,
   ) async {
     try {
-      await client.sendText(peer: peer, id: id, body: body);
+      final row = await client.sendText(peer: peer, id: id, body: body);
       if (!_current(generation)) return false;
       _pendingSend = null;
-      unawaited(reload());
+      _showSaved(row);
       return true;
     } catch (failure) {
       if (_current(generation)) _failure(failure);
@@ -381,6 +389,22 @@ class MessageModel extends ChangeNotifier {
         notifyListeners();
       }
     }
+  }
+
+  /// Shows the row the core saved in the latest window without a re-read; the
+  /// change event the save publishes refreshes it. A row already shown came
+  /// from a page read after the save, so it stays.
+  void _showSaved(MessageView row) {
+    final id = _key(row.key);
+    if (_messageStart != null || _messages.any((m) => _key(m.key) == id)) {
+      return;
+    }
+    var at = _messages.indexWhere((m) => m.lamport < row.lamport);
+    if (at < 0) {
+      if (_messageNext != null) return; // Older than the window.
+      at = _messages.length;
+    }
+    _messages = List.unmodifiable(([..._messages]..insert(at, row)).take(150));
   }
 
   Future<bool> _command(
@@ -483,8 +507,8 @@ class MessageModel extends ChangeNotifier {
     ++_generation;
     account.removeListener(_accountChanged);
     unawaited(_subscription.cancel());
-    _messages = [];
-    _conversations = [];
+    _messages = const [];
+    _conversations = const [];
     currentConversation = null;
     scrollAnchor = null;
     _pendingSend = null;
