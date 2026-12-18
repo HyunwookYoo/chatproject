@@ -194,7 +194,9 @@ async fn one_send_covers_every_unreached_device() {
     off(&a2, &[&b1]).await;
     let key = send(&b1, &a1, 1, "to both").await.key;
     settle!([&b1], server.held(q1) == 1 && server.held(q2) == 1);
-    settle!([&b1], outbox(&b1, key).await.attempts >= 4);
+    // One retry, not the three `unreached_device_with_queue_gets_one_send` waits for: an
+    // attempt dials the two devices in turn and each dial takes 8 s of real time to give up.
+    settle!([&b1], outbox(&b1, key).await.attempts >= 2);
     quiet(&[&b1]).await;
     let sends = server.sends(&b1);
     assert_eq!(sends.len(), 1);
@@ -728,6 +730,66 @@ async fn rotated_queue_reaches_a_peer_that_is_off() {
 
     online(&a1).await;
     settle!([&a1], message(&a1, key).await.is_some());
+}
+
+/// The same week passes for B1 while it is off, so it replaces its own queue too when it comes
+/// on. It tells A1 of its new queue before it has read A1's `QueueRef`, and that goes into the
+/// queue A1 is retiring. Its text then goes into A1's new queue once, with the `QueueRef` A1
+/// has not confirmed ahead of it. A1, coming on with B1 off, stores the text and keeps B1's new
+/// queue.
+#[tokio::test]
+async fn rotated_queue_reaches_a_peer_that_rotated_too() {
+    let (a1, b1, _net, conv, server) = announced().await;
+    let (old, qb) = (
+        active(&a1).await.remove(0),
+        active(&b1).await.remove(0).queue_id,
+    );
+    off(&b1, &[&a1]).await;
+    let later = (old.created_at_ms + ROTATE_MS) / 1_000 + 1;
+    a1.clock.set_unix_seconds(later);
+    b1.clock.set_unix_seconds(later);
+    settle!([&a1], {
+        let now = active(&a1).await;
+        now.len() == 1 && now[0].queue_id != old.queue_id && server.held(qb) == 1
+    });
+    let new = active(&a1).await.remove(0);
+    off(&a1, &[]).await;
+
+    online(&b1).await;
+    settle!(
+        [&b1],
+        peer_queue(&b1, conv, &a1).await.flatten().map(|q| q.1) == Some(new.queue_id)
+    );
+    let key = send(&b1, &a1, 1, "to the new queue").await.key;
+    settle!(
+        [&b1],
+        outbox(&b1, key).await.attempts >= 1 && server.held(new.queue_id) >= 1
+    );
+    let wire = outbox(&b1, key).await.wire;
+    let texts = |queue: &QueueOwnRow| {
+        entries_in(&server, queue)
+            .iter()
+            .filter(|e| e.frame == wire)
+            .count()
+    };
+    assert_eq!((texts(&new), texts(&old)), (1, 0));
+    let (b1_id, b1_new) = (
+        installation(&b1).await,
+        active(&b1).await.remove(0).queue_id,
+    );
+    assert_ne!(b1_new, qb);
+    let _b1 = stop(b1);
+
+    online(&a1).await;
+    settle!(
+        [&a1],
+        message(&a1, key).await.is_some()
+            && peer_row(&a1, conv, b1_id)
+                .await
+                .and_then(|r| r.queue)
+                .map(|q| q.1)
+                == Some(b1_new)
+    );
 }
 
 /// Review I2 (spec 7.1): my other devices send in the conversation too. A1 is off and A2 sends:
