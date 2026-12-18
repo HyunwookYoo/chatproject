@@ -666,3 +666,59 @@ async fn thousand_entries_transfer() {
         notify_count(&a1),
     );
 }
+
+/// An entry a device logs around a simultaneous dial it wins still reaches my other device. X
+/// (the smaller installation id) dialed Y; X logs a text while it sends no `Notify` (held); Y
+/// dials X again and loses: Y closes its dial without taking it as a session, while X keeps it
+/// beside its own (Ruling 21) and takes it as one. Y pulls nothing for that dial, so X must
+/// still tell Y about the entry once it runs again (the churn run stalled on this).
+#[tokio::test]
+async fn an_entry_logged_around_a_lost_simultaneous_dial_reaches_the_other_device() {
+    let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (i0, i1) = (installation(&a[0]).await, installation(&a[1]).await);
+    let (x, y, xi, yi) = if i0 < i1 {
+        (&a[0], &a[1], i0, i1)
+    } else {
+        (&a[1], &a[0], i1, i0)
+    };
+    let all = [x, y, &b1];
+    let (_, sessions) = x.account.mls_test_sessions().await.unwrap();
+    assert!(
+        sessions.iter().any(|(i, dialed)| *i == yi && *dialed),
+        "X dialed the session it has with Y: {sessions:?}"
+    );
+    assert!(caught_up(y, x).await, "Y has X's log");
+    x.account.mailbox_test_hold(true).await.unwrap();
+    let before = mailbox(x).await.entries.last().map(|e| e.seq);
+    send(x, &b1, 201, "logged while X sends no Notify").await;
+    settle!(
+        all.iter().copied(),
+        mailbox(x).await.entries.last().map(|e| e.seq) > before
+    );
+    assert!(!caught_up(y, x).await, "Y has not pulled the new entry yet");
+    let lost = y
+        .account
+        .mailbox_test_sync_trace()
+        .await
+        .unwrap()
+        .own
+        .simultaneous;
+    assert!(y.account.mls_test_dial(x.peer, xi).await.unwrap());
+    settle!(
+        all.iter().copied(),
+        y.account
+            .mailbox_test_sync_trace()
+            .await
+            .unwrap()
+            .own
+            .simultaneous
+            > lost
+    );
+    quiet(&all).await;
+    x.account.mailbox_test_hold(false).await.unwrap();
+    quiet(&all).await;
+    assert!(
+        caught_up(y, x).await,
+        "Y pulls the entry X logged before Y's dial lost"
+    );
+}
