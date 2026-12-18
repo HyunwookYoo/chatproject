@@ -499,6 +499,20 @@ async fn delete_drops_a_group_the_contact_never_joined() {
         &asked[a_before..]
     );
     assert!(records(&b1).await.is_empty(), "kept a deleted contact's record");
+
+    // Added back by hand, the conversation gets one new group both hold.
+    let a_invite = a1.account.create_invite(None).await.unwrap();
+    b1.account
+        .accept_invite(a_invite, "에이".into(), None)
+        .await
+        .unwrap();
+    let text = send(&b1, &a1, 1, "again").await;
+    settle!(
+        [&a1, &b1],
+        delivery(&b1, text.key).await == DeliveryState::Delivered
+    );
+    assert!(agreed(&a1, &b1, conv).await);
+    assert_eq!(state(&b1, conv).await.group_epoch, Some(1));
 }
 
 /// Spec 13.4: B1 made the group and A1 took its Welcome. The delete keeps the group and A's

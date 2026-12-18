@@ -17,7 +17,7 @@ use super::group::{
     checked_key_package, classify, fail, group_id_of, verify_leaf_node,
 };
 use super::identity::MlsCredential;
-use crate::account::{IdentityRecord, InstallationId};
+use crate::account::{IdentityRecord, InstallationId, PeerId};
 use crate::{CoreError, ErrorCode};
 
 type R<T> = Result<T, CoreError>;
@@ -55,6 +55,25 @@ pub(crate) fn group_installations(p: &MlsProvider, group_id: &[u8]) -> R<Vec<Ins
             installation_of(&member.credential).ok_or_else(|| invalid("invalid mls credential"))
         })
         .collect()
+}
+
+/// The installations of account `peer` that hold a leaf in the group.
+pub(crate) fn peer_installations(
+    p: &MlsProvider,
+    group_id: &[u8],
+    peer: PeerId,
+) -> R<Vec<InstallationId>> {
+    let mut installations = Vec::new();
+    for member in load_group(p, group_id)?.members() {
+        let credential = BasicCredential::try_from(member.credential)
+            .ok()
+            .and_then(|basic| MlsCredential::decode(basic.identity()).ok())
+            .ok_or_else(|| invalid("invalid mls credential"))?;
+        if credential.peer == peer {
+            installations.push(credential.installation);
+        }
+    }
+    Ok(installations)
 }
 
 /// The epoch the stored group is at.

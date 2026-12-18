@@ -1237,6 +1237,19 @@ impl Manager {
         self.messages.mls.phases.remove(&conversation);
     }
 
+    /// Drops the conversation's group if no device of `peer` has taken it: each one's Welcome
+    /// is still queued.
+    pub(super) async fn drop_unjoined_group(
+        &mut self,
+        conversation: ConversationId,
+        peer: PeerId,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        self.group_db(conversation, GroupOp::DropUnjoined { peer }, request)
+            .await
+            .map(|_| ())
+    }
+
     /// The user retried a text of the conversation: a group setup that is backing off asks
     /// again at the text's next attempt instead of after the back-off.
     pub(super) fn retry_group_now(&mut self, conversation: ConversationId) {
