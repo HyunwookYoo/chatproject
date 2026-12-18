@@ -1351,7 +1351,10 @@ impl Manager {
         mut requests: watch::Receiver<Request>,
     ) {
         let initial = *requests.borrow_and_update();
-        let result = self.lifecycle(initial).await;
+        // Where the store keeps its writer lock for its whole life, nothing wrote the account
+        // since `open` read it. On iOS the lock is released between operations, so there the
+        // first lifecycle reads the account again like every later one.
+        let result = self.lifecycle_from(initial, !cfg!(target_os = "ios")).await;
         let loaded = result.is_ok();
         self.complete(initial, result);
         if loaded {
@@ -1539,6 +1542,12 @@ impl Manager {
         Ok(())
     }
     async fn lifecycle(&mut self, request: Request) -> Result<(), CoreError> {
+        self.lifecycle_from(request, false).await
+    }
+    /// `opened`: `self.state` is the account `open` read, and no write has reached the store
+    /// since (this process's writes wait for this lifecycle, and the store's lock keeps other
+    /// processes out), so it is not read again.
+    async fn lifecycle_from(&mut self, request: Request, opened: bool) -> Result<(), CoreError> {
         self.pair.current=None;
         self.auth.cancel.cancel();
         self.close_auth();
@@ -1564,21 +1573,23 @@ impl Manager {
         self.store.resume().await?;
         if !self.current(request) { return Err(unavailable(ErrorCode::StorageLocked)); }
         if self.cleanup_pending{return Err(unavailable(ErrorCode::StorageLocked));}
-        let loaded = self
-            .store
-            .load_account().await
-            .and_then(|state| state.as_ref().map(AccountState::decode).transpose());
-        match loaded {
-            Ok(state) => {
-                if !self.current(request) { return Err(unavailable(ErrorCode::StorageLocked)); }
-                if let Some(AccountState::Active(local)) = &state {
-                    self.revision = self.revision.max(local.revision);
+        if !opened {
+            let loaded = self
+                .store
+                .load_account().await
+                .and_then(|state| state.as_ref().map(AccountState::decode).transpose());
+            match loaded {
+                Ok(state) => {
+                    if !self.current(request) { return Err(unavailable(ErrorCode::StorageLocked)); }
+                    if let Some(AccountState::Active(local)) = &state {
+                        self.revision = self.revision.max(local.revision);
+                    }
+                    self.state = state;
                 }
-                self.state = state;
-            }
-            Err(error) => {
-                if self.current(request) { self.store.suspend().await?; }
-                return Err(error);
+                Err(error) => {
+                    if self.current(request) { self.store.suspend().await?; }
+                    return Err(error);
+                }
             }
         }
         self.reset_unlaunched(request).await?;

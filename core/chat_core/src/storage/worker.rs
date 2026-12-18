@@ -37,6 +37,9 @@ struct Fence {
 pub(crate) struct Counts {
     pub live: std::sync::atomic::AtomicUsize,
     pub opens: std::sync::atomic::AtomicUsize,
+    /// How many times the account was read for the account actor (`load_account`).
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub loads: std::sync::atomic::AtomicUsize,
     /// Per kind of message operation: how many ran on the writer thread, the nanoseconds they
     /// took there, and the part of those spent reading and validating the account.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -634,6 +637,8 @@ fn run(mut w: Worker, mut rx: mpsc::Receiver<Request>, fence: Arc<Mutex<Fence>>)
                 let _ = reply.send(if valid() { result } else { Err(locked()) });
             }
             DbOp::Load(reply) => {
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                w.counts.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let id = w.id;
                 let result = if valid() {
                     w.operation(|c| load(c, &id))
