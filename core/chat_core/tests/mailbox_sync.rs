@@ -731,6 +731,83 @@ async fn own_device_renewal_found_by_lookup_keeps_the_account_active() {
     assert_eq!(changed.code, ErrorCode::RecordConflict);
 }
 
+/// A lookup of my record that gets no answer, then one that finds the record this device
+/// accepted: the network holds it, so nothing is put and the record is observed again. Before,
+/// the unanswered lookup left the record blocked and the next lookup renewed it at a new seq,
+/// on every device of the account that had the same bad moment.
+#[tokio::test]
+async fn an_unanswered_lookup_does_not_renew_the_record() {
+    use chat_core::account::{AccountPhase, PublicationState};
+    let (mut a, _b1, net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let _a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    let accepted = a1.view().await.publication.accepted_hash;
+    let published = net.publishes.lock().unwrap().len();
+    net.offline.store(true, Ordering::SeqCst);
+    let unanswered = a1.account.refresh_record(a1.peer).await.unwrap_err();
+    assert_eq!(unanswered.code, ErrorCode::RecordUnavailable);
+    net.offline.store(false, Ordering::SeqCst);
+    a1.account.refresh_record(a1.peer).await.unwrap();
+    assert_eq!(net.publishes.lock().unwrap().len(), published, "nothing was put");
+    let view = a1.view().await;
+    assert_eq!(view.phase, AccountPhase::Active);
+    assert_eq!(view.publication.state, PublicationState::Observed);
+    assert_eq!(view.publication.accepted_hash, accepted);
+}
+
+/// Both devices renew the record at once (each one's lookup came back empty before the other's
+/// put landed): two packets of the same generation and devices at two seqs. Each device then
+/// finds the other's renewal while its own is still unobserved. Neither holds it as a list
+/// conflict: both stay Active and end on one record, whichever renewal a lookup returns.
+/// Before, the device that found the other's renewal went to Conflict until the user confirmed
+/// a device list that had not changed.
+#[tokio::test]
+async fn two_devices_renewing_at_once_end_on_one_record() {
+    use chat_core::account::{AccountPhase, PublicationState};
+    for found_is_newer in [true, false] {
+        let (mut a, _b1, net, _conv) = accounts(&[A1, A2], &[B1]).await;
+        let a2 = a.pop().unwrap();
+        let a1 = a.pop().unwrap();
+        let old = a1.view().await.publication.accepted_hash;
+        net.packets.lock().unwrap().remove(&peer_of(A));
+        a1.account.refresh_record(a1.peer).await.unwrap();
+        let first = net.packets.lock().unwrap().remove(&peer_of(A)).unwrap();
+        // A second later on A2, so its renewal is another packet at a higher seq.
+        a2.clock.advance_seconds(1);
+        a2.account.refresh_record(a2.peer).await.unwrap();
+        for device in [&a1, &a2] {
+            let view = device.view().await;
+            assert_eq!(view.publication.state, PublicationState::Pending, "renewed, unobserved");
+            assert_eq!(view.publication.accepted_hash, old);
+        }
+        // The lookup returns A2's renewal (the newer one) to A1, or A1's (the older) to A2.
+        let finder = if found_is_newer {
+            &a1
+        } else {
+            net.packets.lock().unwrap().insert(peer_of(A), first);
+            &a2
+        };
+        finder
+            .account
+            .refresh_record(finder.peer)
+            .await
+            .unwrap_or_else(|e| panic!("found is newer {found_is_newer}: {e:?}"));
+        let found = net.packets.lock().unwrap()[&peer_of(A)].clone();
+        a1.account.refresh_record(a1.peer).await.unwrap();
+        a2.account.refresh_record(a2.peer).await.unwrap();
+        assert_eq!(net.packets.lock().unwrap()[&peer_of(A)], found, "no further renewal");
+        let (v1, v2) = (a1.view().await, a2.view().await);
+        for view in [&v1, &v2] {
+            assert_eq!(view.phase, AccountPhase::Active, "found is newer {found_is_newer}");
+            assert_eq!(view.publication.state, PublicationState::Observed);
+            assert!(view.publication.conflict.is_none());
+            assert_eq!(view.publication.pending_count, 0);
+        }
+        assert_ne!(v1.publication.accepted_hash, old);
+        assert_eq!(v1.publication.accepted_hash, v2.publication.accepted_hash);
+    }
+}
+
 /// Ruling R30 (re-review of final fix D): A1 renews (its lookup came back empty) and has not
 /// observed its renewal yet, so it still holds the old record; A2 takes the renewal by lookup
 /// while they have no session. When they authenticate next, A1 shows the old record: same
