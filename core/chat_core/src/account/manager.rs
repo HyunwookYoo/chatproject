@@ -1356,6 +1356,7 @@ impl Manager {
         self.complete(initial, result);
         if loaded {
             self.prune_remote().await;
+            self.relays_load();
         }
         self.publish_attempt(None);
         self.publish_view();
@@ -1385,6 +1386,7 @@ impl Manager {
                     self.complete(request, result);
                     if loaded {
                         self.prune_remote().await;
+                        self.relays_load();
                     }
                     self.publish_retry.reset();
                     self.publish_attempt(None);
@@ -1733,6 +1735,7 @@ impl Manager {
             }
             return Err(error);
         }
+        self.relays_committed(state);
         self.ensure_ready(request)
     }
     fn local(&self) -> Result<&super::storage::schema::LocalAccount, CoreError> {
@@ -3835,6 +3838,9 @@ impl Manager {
             installation_id: grant.installation.to_string(),
             ready: true,
         });
+        if dialed {
+            self.relay_seen(&conn);
+        }
         super::connection::reader(
             conn,
             self.auth.send.clone(),
@@ -3865,6 +3871,7 @@ impl Manager {
             Input::Mailbox(event)=>self.mailbox_event(event).await,
             Input::Push(event)=>self.push_event(event).await,
             Input::Queue(event)=>self.queue_event(event).await,
+            Input::Relay(event) => self.relay_event(event),
             Input::Incoming(conn) => self.incoming(conn),
             Input::IncomingLookup(handshake, result) => {
                 self.incoming_lookup(handshake, result).await
@@ -4985,5 +4992,6 @@ mod publish_retry;
 pub(super) mod mailbox;
 pub(super) mod push;
 pub(super) mod queue;
+pub(super) mod relays;
 #[cfg(all(feature="test-hooks",debug_assertions))]
 pub use mailbox::MailboxCounters;

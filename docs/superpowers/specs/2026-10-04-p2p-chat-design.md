@@ -285,6 +285,7 @@ Invite {
   - [옵션] 자체 DNS 조회 (배치 시 <10 ms)
 - n0 preset은 `dns.iroh.link` 조회까지 켠다. 최소 구성(Minimal)에서 직접 조립하고 `dns.iroh.link`는 쓰지 않는다(실측 258 ms, 독일).
 - pkarr 레코드에는 기본값대로 **홈 릴레이 URL만** 게시한다(`AddrFilter::relay_only`). IP를 공개 DHT에 올리지 않는다.
+- 기기는 자기 계정의 다른 기기와 연락처의 기기마다, 마지막으로 그 기기에 연결했을 때 거친 릴레이의 호스트 이름을 암호화된 DB에 저장한다(`device_relay`, 스키마 v6). 앱을 다시 켠 뒤 첫 dial은 주소 조회를 기다리지 않고 그 릴레이로 바로 간다. 조회는 동시에 돌기 때문에 저장한 릴레이가 낡았어도 연결은 조회 결과로 성립한다. IP와 직접 주소는 저장하지 않는다. 연락처가 아닌 계정의 기기는 저장하지 않고, 연락처를 지우거나 기기가 레코드에서 빠지면 같은 트랜잭션에서 그 행을 지운다(2026-12-17 추가, `message/relay_store.rs`, `account/manager/relays.rs`).
 - 연결은 먼저 릴레이를 거쳐 성립하고, 홀펀칭에 성공하면 직접 경로로 올라간다. 그래서 릴레이 거리는 모든 새 연결의 성립 시간에 붙는다. 스파이크 A 도구로 같은 PC에서 잰 값은 싱가포르 릴레이 경유 연결 162–169 ms, 직접 경로 전환까지 344–356 ms였다(릴레이 URL만으로 dial, 실제 조회 방식과 같음).
 
 **iOS 주의**
@@ -601,6 +602,7 @@ message(id PK, conversation_id, sender_peer_id, sender_installation, msg_id,
         lamport, prev_hash, sent_at, recv_at, content_json, state)
   INDEX (conversation_id, lamport, sender_installation, msg_id)
 processed_ct(hash PK, seen_at)                           -- 복호 전 중복 제거 (6.3절)
+device_relay(transport PK, relay)                        -- 내 다른 기기·연락처 기기의 마지막 릴레이 호스트 (5.1절)
 outbox(id PK, conversation_id, target, payload, attempts, next_retry_at, created_at)
 mailbox_store(id PK AUTOINCREMENT, conversation_id, envelope, for_installation, received_at)
 push_handle(installation_id, conversation_id, handle,

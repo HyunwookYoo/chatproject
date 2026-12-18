@@ -1,6 +1,6 @@
 CREATE TABLE storage_meta (
     singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton = 1),
-    schema_version INTEGER NOT NULL CHECK(schema_version = 5),
+    schema_version INTEGER NOT NULL CHECK(schema_version = 6),
     db_id BLOB NOT NULL CHECK(length(db_id) = 16),
     binding BLOB NOT NULL,
     legacy_hash BLOB CHECK(legacy_hash IS NULL OR length(legacy_hash) = 32),
@@ -342,3 +342,10 @@ CREATE TABLE queue_delivery (
     PRIMARY KEY(recipient_install,frame_hash)
 ) STRICT;
 CREATE INDEX queue_delivery_due ON queue_delivery(expires_at_ms);
+
+-- The relay each device this account keeps (its own other devices, its contacts') was last
+-- reached through, by transport key: the URL an invite may carry (HTTPS, a host name, no IP).
+CREATE TABLE device_relay (
+    transport BLOB PRIMARY KEY NOT NULL CHECK(length(transport)=32),
+    relay TEXT NOT NULL CHECK(length(CAST(relay AS BLOB)) BETWEEN 9 AND 256 AND substr(relay,1,8)='https://')
+) STRICT;

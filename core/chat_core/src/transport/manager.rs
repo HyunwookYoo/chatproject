@@ -76,6 +76,10 @@ pub(crate) struct Gate {
     /// The relay the bound endpoint is homed on, as its address names it (`Note::Bound`,
     /// `Note::OwnAddress`); none while it is stopped or has none yet.
     home_relay: Mutex<Option<iroh::RelayUrl>>,
+    /// The relay each device the account keeps was last reached through, as it stored them
+    /// (`NetworkHandle::stored_relays`). Not capped as `RELAY_HINTS` caps the hints of invites:
+    /// the account keeps at most its contacts' devices and its own.
+    stored_relays: Mutex<BTreeMap<iroh::EndpointId, iroh::RelayUrl>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     fail_bind: std::sync::atomic::AtomicBool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -87,6 +91,9 @@ pub(crate) struct Gate {
     /// The endpoint id of every account dial asked for (`dial_account`), in order.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     account_dials: Mutex<Vec<[u8; 32]>>,
+    /// The address lookup each endpoint bound from now on has (`address_lookup_for_test`).
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    address_lookup: Mutex<Option<Arc<super::endpoint::TestLookup>>>,
     /// Public-safe timing of each connection attempt (e2e `network_trace`).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     trace: super::trace::Trace,
@@ -158,6 +165,12 @@ impl NetworkHandle {
     pub(crate) fn hint_relay(&self, id: iroh::EndpointId, relay: iroh::RelayUrl) {
         let _ = self.controls.try_send(Control::RelayHint { id, relay });
     }
+    /// Dials to one of `relays`' endpoints that name no address go to its relay as well, with
+    /// the address lookup beside it; replaces the relays given before. The account gives the
+    /// ones it stored for the devices it keeps, at each load and change.
+    pub(crate) fn stored_relays(&self, relays: BTreeMap<iroh::EndpointId, iroh::RelayUrl>) {
+        *self.gate.stored_relays.lock().unwrap() = relays;
+    }
     /// The phone got a new address, as `Note::OwnAddress` reports it.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub fn simulate_address_change(&self) { self.gate.address_changed.notify_one(); }
@@ -192,6 +205,16 @@ impl NetworkHandle {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub fn account_dials_for_test(&self, transport: [u8; 32]) -> usize {
         self.gate.account_dials.lock().unwrap().iter().filter(|id| **id == transport).count()
+    }
+    /// Each endpoint this network binds from now on has an address lookup (the local profile has
+    /// none) that finds `ticket`'s endpoint at the ticket's address once the returned sender
+    /// sends `true`, and finds no other.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub fn address_lookup_for_test(&self, ticket: &str) -> Result<tokio::sync::watch::Sender<bool>, CoreError> {
+        let addr = parse_target(ticket)?;
+        let (release, released) = tokio::sync::watch::channel(false);
+        *self.gate.address_lookup.lock().unwrap() = Some(Arc::new(super::endpoint::TestLookup { addr, released }));
+        Ok(release)
     }
     /// Fixed kinds, counts and milliseconds of this network's binds and connection attempts.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -458,10 +481,14 @@ impl Manager {
                 let target=self.account_targets.get(&target.id).cloned().unwrap_or(target);
                 // A dial with a relay goes through it at once, and the endpoint still runs its
                 // address lookup beside it while no path is selected (iroh 1.3.0
-                // RemoteStateActor::handle_msg_resolve_remote).
-                let target = match self.relay_hints.get(&target.id) {
-                    Some(relay) if target.is_empty() => target.with_relay_url(relay.clone()),
-                    _ => target,
+                // RemoteStateActor::handle_msg_resolve_remote). A relay the device left costs a
+                // first try that reaches nothing; the paths the lookup finds are tried as they come.
+                let target = if target.is_empty() {
+                    let stored = self.gate.stored_relays.lock().unwrap().get(&target.id).cloned();
+                    let hinted = self.relay_hints.get(&target.id).cloned();
+                    hinted.into_iter().chain(stored).fold(target, EndpointAddr::with_relay_url)
+                } else {
+                    target
                 };
                 let cancel=self.cancel.clone();
                 let gate=self.gate.clone();
@@ -997,6 +1024,12 @@ impl Manager {
                 let completion = result.as_ref().map(|_| ()).map_err(Clone::clone);
                 match result {
                     Ok(endpoint) => {
+                        #[cfg(all(feature = "test-hooks", debug_assertions))]
+                        if let Some(lookup) = self.gate.address_lookup.lock().unwrap().clone()
+                            && let Ok(lookups) = endpoint.address_lookup()
+                        {
+                            lookups.add(lookup);
+                        }
                         self.info.endpoint_id = Some(endpoint.id().to_string());
                         self.info.ticket = Some(endpoint_ticket(&endpoint, &self.profile));
                         self.sample_home_relay(&endpoint);

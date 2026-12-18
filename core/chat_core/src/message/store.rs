@@ -39,6 +39,8 @@ pub(crate) struct OpenFrom {
     /// into the sender's queue).
     pub delivered_receipt: bool,
 }
+/// The relay stored for each device, by its transport key (`device_relay`).
+pub(crate) type DeviceRelays = Vec<([u8; 32], String)>;
 pub(crate) enum MessageDbOp {
     Observed(Box<MessageDbOp>),
     /// The user saw these received messages: conversation, keys, scheduler time (receipt jobs)
@@ -111,6 +113,11 @@ pub(crate) enum MessageDbOp {
     NotifyItems(Vec<MessageKey>, Vec<ConversationId>),
     Messages(ConversationId, Option<MessageCursor>, u32),
     Conversations(Option<ConversationCursor>, u32),
+    /// Every relay stored for a device this account keeps (`relay_store`).
+    Relays,
+    /// Stores the relay (as an invite carries it) of the device with this transport key, if the
+    /// account keeps it. Replies `RelayStored`.
+    RelaySeen([u8; 32], String),
 }
 
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -156,6 +163,8 @@ impl MessageDbOp {
             Self::NotifyItems(..) => "NotifyItems",
             Self::Messages(..) => "Messages",
             Self::Conversations(..) => "Conversations",
+            Self::Relays => "Relays",
+            Self::RelaySeen(..) => "RelaySeen",
         }
     }
 }
@@ -702,6 +711,10 @@ pub(crate) fn execute(
         MessageDbOp::Mailbox(op) => super::mailbox_store::mailbox_op(c, identity, op, mls_fault!(fault)),
         MessageDbOp::Push(op) => super::push_store::push_op(c, identity, local, op, mls_fault!(fault)),
         MessageDbOp::Queue(op) => super::queue_store::queue_op(c, identity, local, op, mls_fault!(fault)),
+        MessageDbOp::Relays => super::relay_store::load(c).map(MessageDbReply::Relays),
+        MessageDbOp::RelaySeen(transport, relay) => {
+            super::relay_store::store(c, local, transport, &relay).map(MessageDbReply::RelayStored)
+        }
         MessageDbOp::NotifyItems(keys, read) => {
             let tx = c.transaction().map_err(sql_error)?;
             let items = notify_items(&tx, &keys, &read)?;
@@ -960,6 +973,8 @@ pub(crate) enum FixtureOp {
     PushState(tokio::sync::oneshot::Sender<R<super::push_store::PushState>>),
     /// The `queue_own` and `queue_peer` rows.
     QueueTables(tokio::sync::oneshot::Sender<R<super::queue_store::QueueTables>>),
+    /// The `device_relay` rows, in transport key order.
+    DeviceRelays(tokio::sync::oneshot::Sender<R<DeviceRelays>>),
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) fn fixture(c: &mut Connection, op: FixtureOp) {
@@ -1118,6 +1133,9 @@ pub(crate) fn fixture(c: &mut Connection, op: FixtureOp) {
         }
         FixtureOp::QueueTables(reply) => {
             let _ = reply.send(super::queue_store::fixture_state(c));
+        }
+        FixtureOp::DeviceRelays(reply) => {
+            let _ = reply.send(super::relay_store::load(c));
         }
         FixtureOp::DropMessage(k, reply) => {
             let result = ["receipt_job", "mls_receipt", "outbox", "message"].iter().try_for_each(|table| {
@@ -1284,6 +1302,9 @@ pub(crate) enum MessageDbReply {
     Message(MessageView),
     Messages(MessagePage),
     Conversations(ConversationPage),
+    Relays(DeviceRelays),
+    /// `RelaySeen`: whether the relay was stored (`false`: no device this account keeps).
+    RelayStored(bool),
     /// Test-hook builds: an MLS ciphertext a fixture sealed.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     Ciphertext(Vec<u8>),
