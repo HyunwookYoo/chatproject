@@ -218,6 +218,19 @@ impl Fixture {
         protector: Arc<dyn KeyProtector>,
         relay: Option<iroh::RelayUrl>,
     ) -> Self {
+        Self::seeded(seed, device_seed, signed, backend, protector, relay, 0).await
+    }
+    /// As `with_protector`, with `contacts` more contacts in the stored account, each with a
+    /// current record (`storage_fixture::with_contacts`).
+    async fn seeded(
+        seed: u8,
+        device_seed: u8,
+        signed: &SignedPacket,
+        backend: Arc<Backend>,
+        protector: Arc<dyn KeyProtector>,
+        relay: Option<iroh::RelayUrl>,
+        contacts: u32,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
         let peer = keys.peer_id();
@@ -278,13 +291,15 @@ impl Fixture {
             .bytes(&[0x83, 1, 0x80, 0xf6])
             .unwrap();
         {
+            let mut stored = StoredPlaintext {
+                installation: device.installation_id().0,
+                payload: Zeroizing::new(payload.into_writer()),
+            };
+            if contacts > 0 {
+                stored = chat_core::storage_fixture::with_contacts(&stored, contacts, NOW);
+            }
             let mut store = Store::open(dir.path(), protector.clone()).unwrap();
-            store
-                .commit(&StoredPlaintext {
-                    installation: device.installation_id().0,
-                    payload: Zeroizing::new(payload.into_writer()),
-                })
-                .unwrap();
+            store.commit(&stored).unwrap();
         }
         let slot = CoreSlot::new();
         let bus = EventBus::new();

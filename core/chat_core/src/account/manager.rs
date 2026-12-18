@@ -110,6 +110,8 @@ enum Command {
     #[cfg(all(feature="test-hooks",debug_assertions))]
     MessageHoldScheduler(bool,oneshot::Sender<Result<(),CoreError>>),
     #[cfg(all(feature="test-hooks",debug_assertions))]
+    MessageHoldTick(bool,oneshot::Sender<Result<(),CoreError>>),
+    #[cfg(all(feature="test-hooks",debug_assertions))]
     MessagePause(messages::MessagePoint,oneshot::Sender<Result<messages::MessagePause,CoreError>>),
     #[cfg(all(feature="test-hooks",debug_assertions))]
     MessageAckPause(crate::MessageKey,oneshot::Sender<Result<(messages::MessagePause,messages::MessagePause),CoreError>>),
@@ -210,6 +212,8 @@ impl Command {
             Self::MessageOutbox(_,reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
             Self::MessageHoldScheduler(_,reply)=>{let _=reply.send(Err(error));}
+            #[cfg(all(feature="test-hooks",debug_assertions))]
+            Self::MessageHoldTick(_,reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
             Self::MessagePause(_,reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
@@ -1360,6 +1364,10 @@ impl Manager {
         let message_wake = self.services.clock.wake().unwrap_or_default();
         let network = self.shared.network.clone();
         loop {
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            let ticking = !self.messages.tick_held;
+            #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
+            let ticking = true;
             tokio::select! { biased;
                 changed = requests.changed() => {
                     if changed.is_err() { break; }
@@ -1382,7 +1390,7 @@ impl Manager {
                     self.publish_attempt(None);
                 }
                 // Coalesce overdue maintenance: a slow SQL turn must leave commands a ready window.
-                _ = expiry.tick() => { self.restrict_grants(); self.expire_pair(); self.poll_messages().await; expiry.reset(); }
+                _ = expiry.tick(), if ticking => { self.restrict_grants(); self.expire_pair(); self.poll_messages().await; expiry.reset(); }
                 _ = message_wake.notified() => { self.restrict_grants(); self.expire_pair(); self.poll_messages().await; }
                 _ = import_poll.tick(), if self.pair.current.is_some() && matches!(self.state,Some(AccountState::PendingImport(_))) => {let _=self.refresh_import().await;}
                 Some(input)=self.pair.input.recv()=>{self.pair_input(input).await;}
@@ -1395,7 +1403,13 @@ impl Manager {
                         continue;
                     }
                     match queued.command {
-                        Command::Message(operation, reply) => { let result = self.message_request(operation).await; let _ = reply.send(result); }
+                        Command::Message(operation, reply) => {
+                            // A queued text goes out at the next turn, not at the next tick.
+                            let queued = matches!(operation, crate::message::service::MessageRequest::Send(..));
+                            let result = self.message_request(operation).await;
+                            if queued && result.is_ok() { message_wake.notify_one(); }
+                            let _ = reply.send(result);
+                        }
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::MessageProofWriteStarts(reply)=>{let _=reply.send(Ok(self.message_proof_write_starts()));}
                         #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -1404,6 +1418,8 @@ impl Manager {
                         Command::MessageOutbox(key,reply)=>{let _=reply.send(Ok(self.message_outbox(key)));}
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::MessageHoldScheduler(hold,reply)=>{self.message_hold_scheduler(hold);let _=reply.send(Ok(()));}
+                        #[cfg(all(feature="test-hooks",debug_assertions))]
+                        Command::MessageHoldTick(hold,reply)=>{self.messages.tick_held=hold;let _=reply.send(Ok(()));}
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::MessagePause(response,reply)=>{let _=reply.send(Ok(self.message_pause(response)));}
                         #[cfg(all(feature="test-hooks",debug_assertions))]

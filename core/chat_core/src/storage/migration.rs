@@ -875,6 +875,41 @@ pub(crate) fn load_validated(
     conn: &Connection,
     id: &[u8; 16],
 ) -> R<Option<(StoredPlaintext, AccountState)>> {
+    let (binding, state) = read(conn, id)?;
+    validate(&binding, state)
+}
+/// An account `load_cached` validated, with the stored binding and row it was validated from.
+pub(crate) struct Validated {
+    binding: Vec<u8>,
+    stored: StoredPlaintext,
+    state: AccountState,
+}
+/// As `load_validated`, but the account is decoded and verified only when the stored binding
+/// or account row differs, byte for byte, from the ones `cache` was validated from. Both are
+/// read on every call, and validation depends on them alone (no clock, no other row), so a
+/// reused account is what validating again would return, whoever wrote the row last.
+pub(crate) fn load_cached<'a>(
+    conn: &Connection,
+    id: &[u8; 16],
+    cache: &'a mut Option<Box<Validated>>,
+) -> R<Option<&'a AccountState>> {
+    let (binding, state) = read(conn, id)?;
+    let unchanged = |v: &Validated| {
+        state.as_ref().is_some_and(|s| {
+            v.binding == binding
+                && v.stored.installation == s.installation
+                && *v.stored.payload == *s.payload
+        })
+    };
+    if !cache.as_deref().is_some_and(unchanged) {
+        *cache = None;
+        *cache = validate(&binding, state)?
+            .map(|(stored, account)| Box::new(Validated { binding, stored, state: account }));
+    }
+    Ok(cache.as_deref().map(|v| &v.state))
+}
+/// The stored binding and account row, after checking the schema version and database id.
+fn read(conn: &Connection, id: &[u8; 16]) -> R<(Vec<u8>, Option<StoredPlaintext>)> {
     let (version, db, stored_binding): (i64, Vec<u8>, Vec<u8>) = conn
         .query_row(
             "SELECT schema_version,db_id,binding FROM storage_meta WHERE singleton=1",
@@ -905,8 +940,15 @@ pub(crate) fn load_validated(
             })
         })
         .transpose()?;
+    Ok((stored_binding, state))
+}
+/// `state` decoded, and checked against the stored `binding`.
+fn validate(
+    binding: &[u8],
+    state: Option<StoredPlaintext>,
+) -> R<Option<(StoredPlaintext, AccountState)>> {
     let decoded = state.as_ref().map(AccountState::decode).transpose()?;
-    if binding_decoded(state.as_ref().zip(decoded.as_ref())) != stored_binding {
+    if binding_decoded(state.as_ref().zip(decoded.as_ref())) != binding {
         return Err(corrupt());
     }
     Ok(state.zip(decoded))

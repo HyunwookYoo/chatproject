@@ -37,6 +37,10 @@ struct Fence {
 pub(crate) struct Counts {
     pub live: std::sync::atomic::AtomicUsize,
     pub opens: std::sync::atomic::AtomicUsize,
+    /// Per kind of message operation: how many ran on the writer thread, the nanoseconds they
+    /// took there, and the part of those spent reading and validating the account.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub messages: Mutex<std::collections::BTreeMap<&'static str, [u64; 3]>>,
 }
 impl Counts {
     fn opened(&self) {
@@ -57,6 +61,10 @@ struct Worker {
     protector: Arc<dyn KeyProtector>,
     id: [u8; 16],
     state: State,
+    /// The account message operations last validated, kept while its stored bytes stay the
+    /// same (`migration::load_cached`). Dropped when the storage closes, is suspended, or is
+    /// locked; kept across the connection iOS closes after every operation.
+    validated: Option<Box<migration::Validated>>,
     pending_message: Option<messages::PendingMessage>,
     counts: Arc<Counts>,
     /// `<snapshot_dir>/push` while the device receives APNs pushes (`push_configure`): the
@@ -123,10 +131,19 @@ impl Worker {
         #[cfg(all(feature="test-hooks",debug_assertions))]
         let clock=if key.is_some() || op.opens_app() {self.message_clock.take()} else {None};
         let push_dir = self.push_dir.clone();
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let (kind, started, mut validate_ns) = (op.kind(), std::time::Instant::now(), 0);
+        let mut validated = self.validated.take();
         let result = self.operation(|c| {
-            let (_, state) = migration::load_validated(c, &db_id)?.ok_or_else(|| {
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            let validating = std::time::Instant::now();
+            let state = migration::load_cached(c, &db_id, &mut validated)?.ok_or_else(|| {
                 CoreError::new(ErrorCode::AccountRestricted, "active_account_required")
             })?;
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            {
+                validate_ns = validating.elapsed().as_nanos() as u64;
+            }
             let AccountState::Active(local) = state else {
                 return Err(CoreError::new(
                     ErrorCode::AccountRestricted,
@@ -146,11 +163,11 @@ impl Worker {
                     messages::reconcile(c, key)?;
                 }
                 reconciled = true;
-                messages::authorize(c,&local,&op)?;
+                messages::authorize(c,local,&op)?;
                 messages::execute(
                     c,
                     identity,
-                    &local,
+                    local,
                     op,
                     #[cfg(all(feature = "test-hooks", debug_assertions))]
                     fault,
@@ -160,10 +177,18 @@ impl Worker {
             if let Some(dir) = &push_dir
                 && !result.as_ref().is_err_and(|e| e.code == ErrorCode::StorageUncertain)
             {
-                ios_state::refresh(&IosStateSource { c, local: &local }, dir, &changes);
+                ios_state::refresh(&IosStateSource { c, local }, dir, &changes);
             }
             result
         });
+        self.validated = validated;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if let Ok(mut kinds) = self.counts.messages.lock() {
+            let entry = kinds.entry(kind).or_default();
+            entry[0] += 1;
+            entry[1] += started.elapsed().as_nanos() as u64;
+            entry[2] += validate_ns;
+        }
         #[cfg(all(feature="test-hooks",debug_assertions))]
         if key.is_some() && let Some((entered,release))=self.message_reply_pause.take() {let _=entered.send(());let _=release.recv();}
         #[cfg(all(feature="test-hooks",debug_assertions))]
@@ -246,6 +271,7 @@ impl Worker {
         result
     }
     fn close(&mut self, uncertain: bool) {
+        self.validated = None;
         let previous = std::mem::replace(
             &mut self.state,
             if uncertain {
@@ -453,6 +479,7 @@ impl StorageHandle {
             protector,
             id,
             state: conn.map(State::Open).unwrap_or(State::Closed),
+            validated: None,
             pending_message: None,
             counts: counts.clone(),
             push_dir: None,
@@ -568,6 +595,10 @@ impl StorageHandle {
 }
 fn run(mut w: Worker, mut rx: mpsc::Receiver<Request>, fence: Arc<Mutex<Fence>>) {
     while let Some(request) = rx.blocking_recv() {
+        // Locked storage keeps no validated account in memory.
+        if fence.lock().is_ok_and(|f| f.blocked) {
+            w.validated = None;
+        }
         let valid = || {
             !request.cancellation.is_cancelled()
                 && fence.lock().is_ok_and(|f| f.ticket == request.ticket)
@@ -673,6 +704,23 @@ fn run(mut w: Worker, mut rx: mpsc::Receiver<Request>, fence: Arc<Mutex<Fence>>)
                     });
                     let _ = reply.send(result);
                 }
+                #[cfg(test)]
+                TestOp::Decodes(reply) => {
+                    let decodes = crate::account::storage::schema::DECODES.with(|n| n.get());
+                    let _ = reply.send(decodes);
+                }
+                #[cfg(test)]
+                TestOp::AccountPayload(stored, reply) => {
+                    let result = w.operation(|c| {
+                        c.execute(
+                            "UPDATE account_state SET payload=?1 WHERE singleton=1",
+                            params![stored.payload.as_slice()],
+                        )
+                        .map(|_| ())
+                        .map_err(|_| corrupt())
+                    });
+                    let _ = reply.send(result);
+                }
                 TestOp::Message(op) => {
                     let _ = w.operation(|c| {
                         messages::fixture(c, op);
@@ -738,6 +786,12 @@ pub(crate) enum CommitAction {
 pub(crate) enum TestOp {
     #[cfg(test)]
     MessageCounts(oneshot::Sender<R<(i64, i64, i64, i64)>>),
+    /// Accounts decoded on the writer thread so far.
+    #[cfg(test)]
+    Decodes(oneshot::Sender<u64>),
+    /// Writes the account row's payload directly, as another process holding the lock may.
+    #[cfg(test)]
+    AccountPayload(StoredPlaintext, oneshot::Sender<R<()>>),
     Message(messages::FixtureOp),
     MessageFault(CommitFault, Option<crate::message::types::MessageKey>, oneshot::Sender<()>),
     MessageOpenFault(usize, CommitFault, oneshot::Sender<()>),
@@ -821,6 +875,16 @@ mod tests {
             let (tx, rx) = oneshot::channel();
             self.handle.test(TestOp::MessageCounts(tx)).await;
             rx.await.unwrap().unwrap()
+        }
+        async fn decodes(&self) -> u64 {
+            let (tx, rx) = oneshot::channel();
+            self.handle.test(TestOp::Decodes(tx)).await;
+            rx.await.unwrap()
+        }
+        async fn write_payload(&self, stored: StoredPlaintext) {
+            let (tx, rx) = oneshot::channel();
+            self.handle.test(TestOp::AccountPayload(stored, tx)).await;
+            rx.await.unwrap().unwrap();
         }
     }
 
@@ -1189,6 +1253,149 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// The account is decoded once while its stored bytes stay the same, and a row written
+    /// underneath the worker (as another process, holding the lock in turn, writes it on iOS)
+    /// is seen by the very next message operation: a device revoked, then a contact removed.
+    #[tokio::test]
+    async fn message_operations_decode_the_account_once_per_content() {
+        use crate::account::storage::migration_fixtures::mls_account;
+        let store = OwnedStore::open().await;
+        let account = mls_account((40, 41), (42, 43));
+        let identity = Identity {
+            peer: account.peer,
+            installation: account.installation,
+        };
+        let AccountState::Active(local) = AccountState::decode(&account.state).unwrap() else {
+            unreachable!()
+        };
+        let peer = local.contacts[0].peer;
+        let device = local.remote[0].accepted.record.devices[0].installation_id;
+        store.handle.commit_account(account.state).await.unwrap();
+        let enqueue = MessageDbOp::Enqueue(peer, MessageId([1; 16]), "text".into(), 1_000_000);
+        let Ok(MessageDbReply::Message(text)) = store.handle.message(identity, enqueue).await else {
+            panic!("not enqueued")
+        };
+        let code = async |op| store.handle.message(identity, op).await.err().map(|e| e.code);
+        let prepare = || {
+            let (_, transition) = messages::PrepareToken::new();
+            let at = 1_000_000;
+            MessageDbOp::Prepare(text.key, device, false, at, at, transition)
+        };
+        let release = || MessageDbOp::ReleasePeer(peer, 1_000_000);
+        let decodes = store.decodes().await;
+        for _ in 0..3 {
+            // Authorized for the contact's device; the text is not sealed yet.
+            assert_eq!(code(prepare()).await, Some(ErrorCode::NotAvailable));
+        }
+        assert_eq!(code(release()).await, None);
+        assert_eq!(store.decodes().await, decodes, "an unchanged account was decoded again");
+
+        // The contact revokes that device: its record now lists another one.
+        let revoked = mls_account((40, 41), (42, 44)).state;
+        let mut state = AccountState::decode(&revoked).unwrap();
+        store.write_payload(revoked).await;
+        assert_eq!(code(prepare()).await, Some(ErrorCode::AccountRestricted));
+        assert_eq!(code(release()).await, None);
+        assert_eq!(store.decodes().await, decodes + 1);
+
+        // The contact is removed.
+        let AccountState::Active(local) = &mut state else {
+            unreachable!()
+        };
+        local.contacts.clear();
+        store.write_payload(state.encode()).await;
+        assert_eq!(code(release()).await, Some(ErrorCode::ContactRequired));
+    }
+
+    /// Median, 95th percentile and range of `samples`, in microseconds.
+    fn spread(samples: &mut [std::time::Duration]) -> String {
+        samples.sort();
+        let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
+        let at = |q: f64| us(samples[((samples.len() - 1) as f64 * q).round() as usize]);
+        format!(
+            "median={:.0} p95={:.0} min={:.0} max={:.0}",
+            at(0.5),
+            at(0.95),
+            us(samples[0]),
+            us(samples[samples.len() - 1])
+        )
+    }
+
+    /// Measurement A: one 50-message page read and one send enqueue through the worker, with
+    /// 1, 100 and 1000 contacts that each have an accepted record, and the part of each
+    /// operation the worker spent reading and validating the account. Run on an optimised
+    /// build with `--ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "measurement"]
+    async fn measure_message_operations_by_contacts() {
+        use crate::account::{AccountKeys, storage::migration_fixtures::{mls_account, with_contacts}};
+        const ROUNDS: usize = 100;
+        for contacts in [1u32, 100, 1000] {
+            let store = OwnedStore::open().await;
+            let account = mls_account((40, 41), (42, 43));
+            let stored = with_contacts(&account.state, contacts - 1, 1000);
+            let size = stored.payload.len();
+            store.handle.commit_account(stored).await.unwrap();
+            let identity = Identity {
+                peer: account.peer,
+                installation: account.installation,
+            };
+            let peer = AccountKeys::from_identity(Secret32::from([42; 32])).peer_id();
+            let conversation = messages::conversation_id(identity.peer, peer).unwrap();
+            let mut next_id = 0u32;
+            let mut enqueue = || {
+                next_id += 1;
+                let mut id = [0; 16];
+                id[..4].copy_from_slice(&next_id.to_be_bytes());
+                MessageDbOp::Enqueue(peer, MessageId(id), format!("text {next_id}"), 1_000)
+            };
+            for _ in 0..100 {
+                store.handle.message(identity, enqueue()).await.unwrap();
+            }
+            let counters = || -> [u64; 3] {
+                let kinds = store.handle.counts.messages.lock().unwrap();
+                std::array::from_fn(|i| kinds.values().map(|k| k[i]).sum())
+            };
+            for name in ["page", "enqueue"] {
+                let (mut round_trips, mut ok) = (Vec::with_capacity(ROUNDS), 0);
+                let mut before = counters();
+                for round in 0..ROUNDS + 10 {
+                    if round == 10 {
+                        before = counters();
+                    }
+                    let (op, page) = if name == "page" {
+                        (MessageDbOp::Messages(conversation, None, 50), true)
+                    } else {
+                        (enqueue(), false)
+                    };
+                    let started = std::time::Instant::now();
+                    let reply = store.handle.message(identity, op).await.unwrap();
+                    let took = started.elapsed();
+                    ok += usize::from(match reply {
+                        MessageDbReply::Messages(p) => page && p.items.len() == 50 && p.next.is_some(),
+                        MessageDbReply::Message(v) => !page && v.key.sender == identity.peer,
+                        _ => false,
+                    });
+                    if round >= 10 {
+                        round_trips.push(took);
+                    }
+                }
+                let after = counters();
+                let [n, run, validate] = std::array::from_fn(|i| after[i] - before[i]);
+                assert_eq!((n, ok), (ROUNDS as u64, ROUNDS + 10), "{name}: operations or results");
+                println!(
+                    "A contacts={contacts} account_bytes={size} op={name} n={ROUNDS} round_trip_us {} | worker_us mean={:.0} validate_us mean={:.0} validate_share={:.1}%",
+                    spread(&mut round_trips),
+                    run as f64 / n as f64 / 1e3,
+                    validate as f64 / n as f64 / 1e3,
+                    validate as f64 * 100.0 / run as f64
+                );
+            }
+            // Every enqueue above stored its text.
+            assert_eq!(store.counts().await.1, 100 + ROUNDS as i64 + 10);
+        }
     }
 
     #[tokio::test]

@@ -328,3 +328,49 @@ pub fn mls_account(own: (u8, u8), other: (u8, u8)) -> MlsAccount {
         installation,
     }
 }
+
+/// `stored`, an active account, with `n` more contacts, each with an accepted record of one
+/// device issued at `issued_at` (seconds) and valid for a day.
+pub fn with_contacts(stored: &StoredPlaintext, n: u32, issued_at: u64) -> StoredPlaintext {
+    let AccountState::Active(mut local) = AccountState::decode(stored).unwrap() else {
+        panic!("not an active account");
+    };
+    let seq = issued_at * 1_000_000;
+    for i in 0..n {
+        let mut seed = [0x5a; 32];
+        seed[..4].copy_from_slice(&i.to_be_bytes());
+        let keys = AccountKeys::from_identity(Secret32::from(seed));
+        seed[4] = 0xa5;
+        let device = derive_device(Secret32::from(seed)).unwrap();
+        let record = IdentityRecord {
+            generation: Generation([20; 16]),
+            issued_at,
+            expires_at: issued_at + 86400,
+            devices: vec![RecordDevice {
+                installation_id: device.installation_id(),
+                transport_public_key: device.transport_public_key(),
+                kind: DeviceKind::Desktop,
+            }],
+        };
+        let packet = record_packet(&keys, &record, seq).unwrap();
+        local.remote.push(RemoteRecord {
+            peer: keys.peer_id(),
+            accepted: SignedRecord::new(packet, keys.peer_id()).unwrap(),
+            floor: seq,
+            conflict: None,
+        });
+        local.contacts.push(Contact {
+            peer: keys.peer_id(),
+            alias: format!("contact {i}"),
+            verified_digest: None,
+            known_installation: Some(device.installation_id()),
+            new_device: false,
+            intro: None,
+        });
+    }
+    local.remote.sort_by_key(|r| r.peer);
+    local.contacts.sort_by_key(|c| c.peer);
+    let state = AccountState::Active(local).encode();
+    assert!(AccountState::decode(&state).is_ok(), "invalid contacts fixture");
+    state
+}

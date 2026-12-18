@@ -257,6 +257,9 @@ async fn late_query_cannot_restore_locked_view() {
 #[tokio::test]
 async fn page_event_race_converges_without_duplicates() {
     let (a, b, _) = pair().await;
+    // B is no contact: a text's first attempt, which starts as soon as it is queued, would
+    // block it while the pages below are read.
+    a.account.message_test_hold_scheduler(true).await.unwrap();
     let service = a.account.messages();
     let sink = Arc::new(Events::default());
     a.bus.subscribe(sink.clone());

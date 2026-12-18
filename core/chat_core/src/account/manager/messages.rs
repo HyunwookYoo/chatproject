@@ -108,6 +108,9 @@ pub(super) struct Runtime {
     write_pause: Option<TestPause>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     scheduler_held: bool,
+    /// The actor's 100 ms tick is held (`message_test_hold_tick`).
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(super) tick_held: bool,
     /// Messages whose re-encryption found an attempt in flight: re-encrypted once it settles
     /// (`true`: counted against the re-encryption budget).
     reencrypt_after: BTreeMap<MessageKey, bool>,
@@ -291,6 +294,14 @@ impl AccountHandle {
     pub async fn message_test_hold_scheduler(&self, hold: bool) -> Result<(), CoreError> {
         self.send(|reply| Command::MessageHoldScheduler(hold, reply))
             .await
+    }
+
+    /// Holds the account actor's 100 ms tick (grant and pairing expiry, and the message poll it
+    /// runs), or lets it run again. Unlike `message_test_hold_scheduler`, a poll something else
+    /// wakes still runs.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub async fn message_test_hold_tick(&self, hold: bool) -> Result<(), CoreError> {
+        self.send(|reply| Command::MessageHoldTick(hold, reply)).await
     }
 }
 struct Authority {
