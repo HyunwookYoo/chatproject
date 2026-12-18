@@ -60,6 +60,9 @@ http-body-util = "=0.1.5"
 mainline = "=8.0.1"
 # Tests only: the real record relay router on 127.0.0.1, for `RecordRoutes` (first-publish 4.1 C).
 record_relay = { path = "../../server/record_relay" }
+# Tests only: an iroh relay serving TLS for `localhost`, whose URL an invite or a pairing QR may
+# carry (the version iroh uses, the features tools/chat_node already builds it with).
+iroh-relay = { version = "=1.3.0", default-features = false, features = ["server", "test-utils"] }
 [features]
 default = ["push-http"]
 test-hooks = ["dep:tokio-tungstenite", "dep:serde_json", "iroh/metrics"]

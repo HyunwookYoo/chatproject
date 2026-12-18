@@ -52,6 +52,7 @@ enum Control {
     PairRegister(mpsc::Sender<crate::account::pair::session::Input>),
     AccountRegister(mpsc::Sender<crate::account::connection::Input>),
     AccountDial { target: EndpointAddr, alpn: &'static [u8], reply: oneshot::Sender<Result<iroh::endpoint::Connection, CoreError>> },
+    RelayHint { id: iroh::EndpointId, relay: iroh::RelayUrl },
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     AccountTarget { target: EndpointAddr, reply: oneshot::Sender<Result<(),CoreError>> },
     Activate { key: Box<SecretKey>, start: bool, ticket: u64, reply: oneshot::Sender<Result<(), CoreError>> },
@@ -72,6 +73,9 @@ pub(crate) struct Gate {
     /// This device's own address changed in the current epoch (`Note::OwnAddress`). One stored
     /// wake covers a burst; the account actor tries an unobserved record again on it.
     address_changed: tokio::sync::Notify,
+    /// The relay the bound endpoint is homed on, as its address names it (`Note::Bound`,
+    /// `Note::OwnAddress`); none while it is stopped or has none yet.
+    home_relay: Mutex<Option<iroh::RelayUrl>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     fail_bind: std::sync::atomic::AtomicBool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -147,6 +151,13 @@ impl NetworkHandle {
     pub(crate) fn lifecycle_gate(&self, suspend: bool) { self.gate.lifecycle(suspend); }
     /// Returns after this device's own address changed (a network change, spec 4.2).
     pub(crate) async fn address_changed(&self) { self.gate.address_changed.notified().await }
+    /// The relay this device's endpoint is homed on now, if it is bound and has one.
+    pub(crate) fn home_relay(&self) -> Option<iroh::RelayUrl> { self.gate.home_relay.lock().unwrap().clone() }
+    /// Dials to `id` that name no address go to `relay` as well (an invite's endpoint hint),
+    /// with the address lookup beside it. Held in memory, at most `RELAY_HINTS` of them.
+    pub(crate) fn hint_relay(&self, id: iroh::EndpointId, relay: iroh::RelayUrl) {
+        let _ = self.controls.try_send(Control::RelayHint { id, relay });
+    }
     /// The phone got a new address, as `Note::OwnAddress` reports it.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub fn simulate_address_change(&self) { self.gate.address_changed.notify_one(); }
@@ -342,11 +353,15 @@ struct Peer {
 /// How long a retired session is still read. The peer settles the same duplicate pair the
 /// same way once its side of the newer session is ready.
 const RETIRED_GRACE: Duration = Duration::from_secs(5);
+/// How many relay hints (`NetworkHandle::hint_relay`) are held at most; one more drops one.
+const RELAY_HINTS: usize = 64;
 struct Manager {
     account_input: Option<mpsc::Sender<crate::account::connection::Input>>,
     pair_input: Option<mpsc::Sender<crate::account::pair::session::Input>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     account_targets: BTreeMap<iroh::EndpointId, EndpointAddr>,
+    /// The relay to dial each endpoint by when a dial names no address (`hint_relay`).
+    relay_hints: BTreeMap<iroh::EndpointId, iroh::RelayUrl>,
     controls: Option<mpsc::Receiver<Control>>,
     gate: Arc<Gate>,
     activation: Option<(u64, oneshot::Sender<Result<(), CoreError>>)>,
@@ -379,6 +394,7 @@ impl Manager {
             pair_input: None,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             account_targets: BTreeMap::new(),
+            relay_hints: BTreeMap::new(),
             gate: Arc::default(),
             activation: None,
             profile,
@@ -422,6 +438,12 @@ impl Manager {
     }
     async fn control(&mut self, control: Control) {
         match control {
+            Control::RelayHint { id, relay } => {
+                if self.relay_hints.len() >= RELAY_HINTS && !self.relay_hints.contains_key(&id) {
+                    self.relay_hints.pop_first();
+                }
+                self.relay_hints.insert(id, relay);
+            }
             Control::PairRegister(input) => { self.pair_input=Some(input); }
             Control::AccountRegister(input) => { self.account_input=Some(input); }
             #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -434,6 +456,13 @@ impl Manager {
                 let Some(endpoint)=self.endpoint.clone() else {let _=reply.send(Err(err(ErrorCode::NetworkNotStarted)));return;};
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 let target=self.account_targets.get(&target.id).cloned().unwrap_or(target);
+                // A dial with a relay goes through it at once, and the endpoint still runs its
+                // address lookup beside it while no path is selected (iroh 1.3.0
+                // RemoteStateActor::handle_msg_resolve_remote).
+                let target = match self.relay_hints.get(&target.id) {
+                    Some(relay) if target.is_empty() => target.with_relay_url(relay.clone()),
+                    _ => target,
+                };
                 let cancel=self.cancel.clone();
                 let gate=self.gate.clone();
                 self.tasks.spawn(async move {
@@ -536,7 +565,15 @@ impl Manager {
             }
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             NetworkOp::ConfigureLocal { relay } => {
+                // Besides the harness relay, a test's own TLS relay by the name `localhost`,
+                // which resolves to loopback without a query (RFC 6761).
+                let tls_localhost = |url: &iroh::RelayUrl| {
+                    url.scheme() == "https"
+                        && url.host_str() == Some("localhost")
+                        && url.path() == "/"
+                };
                 if let Some(url) = &relay
+                    && !tls_localhost(url)
                     && let Err(error) = crate::puppet::protocol::validate_relay(url.as_str()) {
                     let _ = reply.send(Err(error));
                     return;
@@ -735,6 +772,10 @@ impl Manager {
                         session::notify(&notes, &cancel, Note::Bound { epoch, result }).await;
                     });
         }
+    }
+    /// Takes the relay `endpoint`'s address names as its home relay now.
+    fn sample_home_relay(&self, endpoint: &Endpoint) {
+        *self.gate.home_relay.lock().unwrap() = endpoint.addr().relay_urls().next().cloned();
     }
     fn has_unknown_before(&self, cutoff: u64) -> bool {
         self.received_incoming < cutoff
@@ -958,6 +999,7 @@ impl Manager {
                     Ok(endpoint) => {
                         self.info.endpoint_id = Some(endpoint.id().to_string());
                         self.info.ticket = Some(endpoint_ticket(&endpoint, &self.profile));
+                        self.sample_home_relay(&endpoint);
                         self.info.state = NetworkState::Online;
                         let mut addresses = endpoint.watch_addr().stream();
                         let cancel = self.cancel.child_token();
@@ -1016,6 +1058,7 @@ impl Manager {
                 if epoch == self.epoch && self.info.state == NetworkState::Online =>
             {
                 if let Some(endpoint) = &self.endpoint {
+                    self.sample_home_relay(endpoint);
                     // Resample so queued notifications cannot restore an older address.
                     let ticket = endpoint_ticket(endpoint, &self.profile);
                     if self.info.ticket.as_ref() != Some(&ticket) {
@@ -1374,6 +1417,7 @@ impl Manager {
         if self.info.state != NetworkState::Stopped {
             self.info.state = NetworkState::Stopped;
             self.info.ticket = None;
+            *self.gate.home_relay.lock().unwrap() = None;
             let ids: Vec<String> = self.peers.keys().cloned().collect();
             self.publish_peers(&ids.iter().map(String::as_str).collect::<Vec<_>>());
         } else {

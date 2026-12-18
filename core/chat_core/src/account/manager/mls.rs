@@ -2108,8 +2108,24 @@ impl Manager {
             (Ok(()), Ok((conn, grant, _))) => self.install_grant(conn, grant, None).await,
             (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
         };
+        // A connect dials under the record this device holds, which may be older than the one
+        // the account shows now: when the record held changed since the dial went out (the
+        // renewal the device showed, or the lookup beside it) and still lists the device, it
+        // is dialed again under that one, once per connect.
+        let renewed = result.is_err()
+            && self.auth.connecting.as_ref().is_some_and(|c| {
+                !c.renewed
+                    && self.held_record(peer).is_some_and(|r| {
+                        r.hash != c.under
+                            && r.record.devices.iter().any(|d| d.installation_id == installation)
+                    })
+            });
         if let Some(c) = self.auth.connecting.as_mut() {
             c.dialing = None;
+            if renewed {
+                c.renewed = true;
+                c.tried -= 1;
+            }
             if let Err(error) = result {
                 c.last = error;
             }

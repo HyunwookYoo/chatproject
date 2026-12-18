@@ -686,6 +686,7 @@ dependencies = [
  "http-body-util",
  "iroh",
  "iroh-mainline-address-lookup",
+ "iroh-relay",
  "iroh-tickets",
  "libc",
  "libsqlite3-sys",

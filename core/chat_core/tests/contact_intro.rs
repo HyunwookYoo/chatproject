@@ -8,6 +8,7 @@
 //! sends the introduction on its own, a text waits for it instead of being held, and each way it
 //! can end (answered, expired, device gone, no answer) is shown.
 include!("support/mls_messaging.rs");
+include!("support/local_relay.rs");
 
 use chat_core::storage_fixture::IntroResult;
 
@@ -310,6 +311,33 @@ async fn intro_without_session_dials_after_its_own_lookup() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(added(&b1), vec![(a1.peer, "에이".to_string())]);
+}
+
+/// An invite made with the network up carries the inviting device's home relay by its name, no
+/// IP. A, which accepts it, finds that device through it: both devices are on a relay of their
+/// own with no route between them, and the local network has no address lookup, so a dial by
+/// bare id finds nothing. B adds A as it would after any introduction.
+#[tokio::test]
+async fn invite_with_the_home_relay_reaches_the_inviter_without_address_lookup() {
+    let relay = local_relay().await;
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = Fixture::on_relay(A, A1, &ra, net.clone(), &relay.url).await;
+    let b1 = Fixture::on_relay(B, B1, &rb, net.clone(), &relay.url).await;
+    let invite = b1.account.create_invite(None).await.unwrap();
+    let hint = chat_core::account::parse_invite(&invite, NOW)
+        .unwrap()
+        .endpoint_hint;
+    let carried = hint.relay_url.as_deref().map(|u| u.parse::<iroh::RelayUrl>().unwrap());
+    assert_eq!(carried.as_ref(), Some(&relay.url), "the invite does not carry the home relay");
+    let host = relay.url.host_str().unwrap();
+    assert!(host.parse::<std::net::IpAddr>().is_err());
+    a1.account
+        .accept_invite(invite, "비".into(), Some("에이".into()))
+        .await
+        .unwrap();
+    settle!([&a1, &b1], !b1.account.contacts().await.unwrap().is_empty());
     assert_eq!(added(&b1), vec![(a1.peer, "에이".to_string())]);
 }
 

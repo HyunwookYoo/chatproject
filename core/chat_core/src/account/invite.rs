@@ -46,6 +46,16 @@ fn validate_hint(hint: &EndpointHint) -> Result<(), CoreError> {
     }
     Ok(())
 }
+/// The relay URL an invite or a pairing QR carries for this device's home relay `relay`: one an
+/// invite's parser accepts (`validate_hint`: HTTPS, a host name, no IP, spec 5.1), else none.
+pub(crate) fn relay_hint(relay: Option<iroh::RelayUrl>) -> Option<String> {
+    let hint = EndpointHint {
+        transport_public_key: [0; 32],
+        relay_url: Some(relay?.to_string()),
+    };
+    validate_hint(&hint).ok()?;
+    hint.relay_url
+}
 impl Invite {
     fn encode(&self, signed: bool) -> Vec<u8> {
         let p = &self.preview;
@@ -178,10 +188,12 @@ fn parse_validated(input: &str, now: u64) -> Result<(InvitePreview, [u8; 16]), C
     }
     Ok((invite.preview, invite.nonce))
 }
+/// An invite from this device (`cert`) that names `relay` (`relay_hint`) as where to reach it.
 pub(crate) fn create(
     keys: &AccountKeys,
     cert: &InstallationCert,
     name: Option<String>,
+    relay: Option<String>,
     now: u64,
 ) -> Result<(String, IssuedInvite), CoreError> {
     if let Some(name) = &name {
@@ -195,7 +207,7 @@ pub(crate) fn create(
             issuing_cert: cert.clone(),
             endpoint_hint: EndpointHint {
                 transport_public_key: cert.transport_public_key,
-                relay_url: None,
+                relay_url: relay,
             },
             display_name: name,
             issued_at: now,
@@ -219,4 +231,29 @@ pub(crate) fn create(
         ),
         issued,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relay_hint;
+
+    /// Only an HTTPS relay named by host is handed over: never an IP (spec 5.1), never one an
+    /// invite's parser would refuse.
+    #[test]
+    fn relay_hint_names_an_https_host_only() {
+        let hint = |url: &str| relay_hint(Some(url.parse().unwrap()));
+        assert_eq!(
+            hint("https://aps1-1.relay.n0.iroh.link./").as_deref(),
+            Some("https://aps1-1.relay.n0.iroh.link./")
+        );
+        for refused in [
+            "https://127.0.0.1:443/",
+            "https://[::1]:443/",
+            "http://relay.example/",
+            "https://user@relay.example/",
+        ] {
+            assert_eq!(hint(refused), None, "{refused}");
+        }
+        assert_eq!(relay_hint(None), None);
+    }
 }
