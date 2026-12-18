@@ -99,6 +99,33 @@ async fn sql_pending_import_receipt_survives_restart() {
     assert!(Store::open(dir.path(), support::protector()).is_err());
 }
 
+/// A launch reads the stored account once, at open; a later resume reads it again.
+#[tokio::test]
+async fn launch_reads_the_account_once_and_a_resume_reads_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let pending = migration_states().remove(3).unwrap();
+    Store::open(dir.path(), support::protector())
+        .unwrap()
+        .commit(&pending)
+        .unwrap();
+    // The first launch migrates the store; the one measured is the launch after it.
+    let (slot, account) = open(dir.path()).await;
+    account.request_suspend();
+    settled(&account).await;
+    drop(account);
+    drop(slot);
+    let (_slot, account) = open(dir.path()).await;
+    let storage = account.storage_test_fixture();
+    assert_eq!(account.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+    assert_eq!(storage.loads(), 0, "the launch read the account again after its open");
+    account.request_suspend();
+    settled(&account).await;
+    account.request_resume();
+    settled(&account).await;
+    assert_eq!(storage.loads(), 1, "a resume reads the account again");
+    assert_eq!(account.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+}
+
 #[tokio::test]
 async fn account_open_errors_still_reach_locked_ui() {
     let dir = tempfile::tempdir().unwrap();

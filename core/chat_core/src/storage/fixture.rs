@@ -1691,6 +1691,9 @@ impl Fixture {
     pub fn opens(&self) -> usize {
         self.handle.0.counts.opens.load(Ordering::SeqCst)
     }
+    pub fn loads(&self) -> usize {
+        self.handle.0.counts.loads.load(Ordering::SeqCst)
+    }
     /// Per kind of message operation this worker ran: how many, the nanoseconds they took on
     /// its thread, and the part of those spent reading and validating the account.
     pub fn message_timing(&self) -> std::collections::BTreeMap<&'static str, [u64; 3]> {
