@@ -397,12 +397,22 @@ impl RecordState {
     pub(crate) fn same_shape(&self, found: &SignedRecord, base: &SignedRecord) -> bool {
         same_shape(found, base, &self.tombstones)
     }
-    /// Another of my devices renewed the accepted record: nothing of mine is pending, no
-    /// conflict is held, and `found` is current, newer than anything observed, and of the
-    /// accepted shape (`same_shape`). The same rule whether it came with that device's
-    /// authentication or from a lookup (Ruling R28: a lookup used to hold it as a list conflict).
+    /// Nothing of mine waits but renewals of the accepted record, ready to put. A renewal
+    /// carries no change to the list, so one that another device's renewal overtakes is
+    /// dropped, not held. A renewal the network refused is held (`reconcile_publication`) and
+    /// does not count: that conflict stays for the user.
+    fn only_renewals_pending(&self) -> bool {
+        self.pending
+            .iter()
+            .all(|p| p.operation == PacketOperation::Renew && p.status == PacketStatus::Ready)
+    }
+    /// Another of my devices renewed the accepted record: no change of mine is pending
+    /// (`only_renewals_pending`), no conflict is held, and `found` is current, newer than
+    /// anything observed, and of the accepted shape (`same_shape`). The same rule whether it
+    /// came with that device's authentication or from a lookup (Ruling R28: a lookup used to
+    /// hold it as a list conflict). Whoever takes it drops the renewals of its own that wait.
     pub(crate) fn is_renewal(&self, found: &SignedRecord, now: u64) -> bool {
-        self.pending.is_empty()
+        self.only_renewals_pending()
             && self.conflict.is_none()
             && found.seq > self.observed_seq
             && found.current(now)
@@ -439,8 +449,9 @@ impl RecordState {
         }
         self.observed_seq = signed.seq;
         self.accepted = Some(signed.clone());
-        if let Some(index) = exact {
-            self.pending.remove(index);
+        match exact {
+            Some(index) => drop(self.pending.remove(index)),
+            None => self.pending.clear(),
         }
         self.state = if self.pending.is_empty() {
             PublicationState::Observed
@@ -670,6 +681,8 @@ impl RecordState {
             self.pending.last_mut().unwrap().recipients = recipients;
             return Ok(());
         }
+        // The lookup found the accepted record itself: the network holds it.
+        let mut holds_accepted = false;
         if let Some(found) = found {
             let exact = self
                 .pending
@@ -688,9 +701,11 @@ impl RecordState {
                 self.state = PublicationState::Observed;
             } else if self.accepted.as_ref().is_some_and(|a| a.hash == found.hash) {
                 self.observed_seq = self.observed_seq.max(found.seq);
+                holds_accepted = true;
             } else if self.is_renewal(&found, now) {
                 self.observed_seq = found.seq;
                 self.accepted = Some(found);
+                self.pending.clear();
                 self.state = PublicationState::Observed;
             } else if self.accepted.is_none()
                 && self.pending.is_empty()
@@ -786,10 +801,13 @@ impl RecordState {
                     self.state = PublicationState::LocalBlocked;
                     return Err(blocked());
                 }
+                // Nothing to put. A record an unanswered lookup left blocked is observed
+                // again once the network shows it holds it; that is no reason to renew.
                 if !absent
                     && now < base.record.issued_at.saturating_add(RENEW_AFTER_SECONDS)
-                    && self.state == PublicationState::Observed
+                    && (holds_accepted || self.state == PublicationState::Observed)
                 {
+                    self.state = PublicationState::Observed;
                     return Ok(());
                 }
                 (base.record.clone(), PacketOperation::Renew)
@@ -1468,6 +1486,53 @@ mod tests {
         );
         assert_eq!(restored.allocated_seq, allocated);
         assert_eq!(restored.tombstones, tombstones);
+    }
+    /// Another device's renewal shown at authentication, while a packet of mine waits: my own
+    /// renewal is dropped for it, and a change to the list is not (it stays, and a lookup that
+    /// finds the renewal holds it as before).
+    #[test]
+    fn a_waiting_renewal_yields_to_another_renewal_and_a_waiting_change_does_not() {
+        let local = local();
+        let mut records = local.records.clone();
+        let mut record = records.first_record(&local);
+        record.issued_at = 1000;
+        record.expires_at = 2000;
+        let signed = |record: &IdentityRecord, seq| {
+            SignedRecord::new(record_packet(&local.keys, record, seq).unwrap(), local.keys.peer_id()).unwrap()
+        };
+        records.accepted = Some(signed(&record, 1_000_000_000));
+        records.observed_seq = 1_000_000_000;
+        records.allocated_seq = 1_000_000_000;
+        records.state = PublicationState::Observed;
+        let mut other = record.clone();
+        other.issued_at = 1002;
+        other.expires_at = 2002;
+        let renewal = signed(&other, 1_002_000_000);
+
+        let mut renewing = records.clone();
+        renewing
+            .allocate(&local, record.clone(), PacketOperation::Renew, None, 1001)
+            .unwrap();
+        assert!(renewing.accept_own(&renewal, 1003));
+        assert!(renewing.pending.is_empty());
+        assert_eq!(renewing.state, PublicationState::Observed);
+        assert_eq!(renewing.accepted.as_ref().unwrap().hash, renewal.hash);
+
+        let mut changing = records.clone();
+        changing
+            .allocate(&local, record, PacketOperation::Add, None, 1001)
+            .unwrap();
+        let before = changing.encode();
+        assert!(!changing.accept_own(&renewal, 1003));
+        assert_eq!(changing.encode(), before);
+        assert_eq!(
+            changing
+                .reconcile(Lookup::Found(renewal.packet.clone()), &local, 1003, Action::Refresh)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecordConflict
+        );
+        assert_eq!(changing.pending.len(), 1);
     }
     #[test]
     fn tombstone_256_and_pending_32_preserve_old_state() {
