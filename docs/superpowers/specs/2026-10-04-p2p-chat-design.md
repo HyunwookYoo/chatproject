@@ -225,21 +225,24 @@ PushHandle     불투명    기기·대화별로 발급 (8절)
 
 ```
 Invite {
-  version: 2
-  peer_id:       [u8;32]        // IdentityKey 공개키
-  endpoint_hint: EndpointAddr    // iroh 주소 힌트 (만료 가능)
-  key_package:   MlsKeyPackage   // last-resort로 표시
-  push_handle:   Option<PushHandle>
-  display_name:  Option<String>  // 선택. UTF-8 64바이트 이하
+  version: 1
+  peer_id:       [u8;32]           // IdentityKey 공개키
+  issuing_cert:  InstallationCert  // 만든 기기의 인증서
+  endpoint_hint: EndpointHint      // 인증서의 EndpointId + 홈 릴레이 URL (IP 없음)
+  nonce:         [u8;16]           // 만든 기기가 자기 발급 목록과 대조한다
+  display_name:  Option<String>    // 선택. UTF-8 64바이트 이하
+  issued_at:     u64
   expires_at:    u64
   sig:           [u8;64]
 }
 ```
 
+초대장은 위 순서의 CBOR 배열을 base64url(패딩 없음)로 적고 앞에 `chatproject:identity-invite/1/`을 붙인다(2026-12-17 정정: 이전 구조는 version 2였고 `key_package`와 `push_handle`이 있었으며 `issuing_cert`, `nonce`, `issued_at`이 없었다. 코드는 위와 같다, `account/invite.rs`의 `Invite::encode`, `parse_validated`).
+
 - QR / 딥링크 / 복붙으로 전달한다. 이후 **안전번호**(양쪽 IdentityKey 해시) 대조로 MITM을 검증한다.
 - 초대장과 기기 연결 QR의 주소 힌트는 만든 기기의 홈 릴레이 호스트 이름뿐이다. IP는 담지 않는다(`invite.rs`의 `relay_hint`). 초대장을 가진 사람은 만든 사람의 PeerId, 만든 기기의 인증서(EndpointId, 종류, 만든 시각), 홈 릴레이, 표시 이름을 안다. 초대를 받아들인 기기는 초대장이 적은 릴레이로 바로 연결하므로, 그 릴레이는 받아들인 기기의 IP와 EndpointId, 시각을 본다. 릴레이 이름은 초대장을 만든 사람이 정하므로 자기 서버를 적을 수 있다(inferred).
 - `display_name`은 보내는 사람이 정한 표시 이름이다. 받는 쪽은 연락처를 추가할 때 이 값을 기본값으로 보여 주고 바꿀 수 있게 한다. 이름은 받는 쪽의 `contact.display_name`에만 저장한다(2026-10-04 UI 목업 결정).
-- KeyPackage는 원칙적으로 1회용인데 초대장은 여러 사람이 쓸 수 있다. 그래서 초대장의 KeyPackage는 last-resort로 표시하고, 첫 연결 때 상대의 기기마다 새 KeyPackage를 받는다.
+- KeyPackage는 원칙적으로 1회용인데 초대장은 여러 사람이 쓸 수 있다. 그래서 초대장에는 KeyPackage를 담지 않는다. 대화의 그룹을 만드는 기기가 연결된 기기마다 새 KeyPackage를 받아 만든다(2026-12-17 정정: 이전 문장은 초대장이 last-resort KeyPackage를 담는다고 했다. 초대장에는 KeyPackage가 없다, `account/invite.rs`의 `Invite::encode`, `account/manager/mls.rs`의 `ensure_group`).
 
 ### 4.5 기기 연결·해제·복구
 
@@ -456,7 +459,7 @@ PushHandle = base64( AEAD_encrypt(proxy_key, {
 - 받는 기기가 대화마다 handle을 발급해 MLS 채널로 보낸다. 기기마다 따로 발급하므로 푸시 팬아웃은 받는 기기 수다.
 - 보내는 쪽은 `POST /push { handles: [...], payload }` 한 요청에 여러 handle을 묶는다.
 - 프록시는 handle을 복호해 APNs·FCM으로 전달하고 **아무것도 저장하지 않는다.**
-- handle 만료는 30일이다. 받는 기기는 발급 7일 뒤에, 그리고 토큰이 바뀔 때 새 handle을 보낸다(2026-12-17 정정: 이전 문장은 만료를 7일이라 했다. M7 설계 2절이 30일로 바꿨고 코드도 30일이다, `push_wire`의 `HANDLE_LIFETIME_MS`, `RENEW_AFTER_MS`). APNs·FCM이 토큰 무효를 알리면 프록시가 보낸 쪽에 알려 그 handle을 버리게 한다.
+- handle 만료는 30일이다. 받는 기기는 발급 7일 뒤에, 그리고 토큰이 바뀔 때 새 handle을 보낸다(2026-12-17 정정: 이전 문장은 만료를 7일이라 했다. M7 설계 2절이 30일로 바꿨고 코드도 30일이다, `push_wire`의 `HANDLE_LIFETIME_MS`, `RENEW_AFTER_MS`). 프록시는 `/push` 요청에 APNs·FCM으로 보내기 전에 답한다. 그래서 APNs·FCM이 토큰 무효(APNs 410, FCM `UNREGISTERED`)를 알려도 보낸 쪽에 전하지 않고 로그에 세기만 한다. 프록시가 보낸 쪽에 `gone`으로 답하는 것은 handle을 열 수 없거나 handle이 만료된 때뿐이고, 보낸 쪽은 그 handle을 버린다(2026-12-17 정정: 이전 문장은 프록시가 토큰 무효를 보낸 쪽에 알린다고 했다. `push_proxy`의 `app.rs` `push`, `decide`와 `upstream.rs`의 `TokenGone`).
 - 남용 방지: 무상태라 개별 handle을 만료 전에 폐기할 수 없다. 옛 handle을 가진 사람은 만료까지 최대 30일 동안 푸시를 보낼 수 있다. 만료와 handle별 rate limit으로 제한한다. 프록시 인스턴스가 하나이므로 프로세스 메모리 카운터로 정확히 셀 수 있다. 카운터는 재시작하면 사라져도 되는 값이라 "무상태" 원칙에 어긋나지 않는다.
 - **프록시가 아는 것**: 보낸 사람 IP, 받는 기기 토큰, 대화 태그(같은 대화끼리 묶을 수 있음), 시각. 내용과 보낸 사람의 PeerId는 모른다.
 
@@ -576,7 +579,7 @@ SQLite + **SQLCipher** (`rusqlite`, bundled-sqlcipher). DB 키는 OS 보안 저�
 |---|---|
 | Windows | DPAPI |
 | Android | Keystore (하드웨어 지원 시 StrongBox) |
-| iOS | Keychain (`kSecAttrAccessibleAfterFirstUnlock`, 공유 그룹) |
+| iOS | Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, 앱만 가진 접근 그룹. NSE는 이 그룹을 받지 않는다) (2026-12-17 정정: 이전 값은 `kSecAttrAccessibleAfterFirstUnlock`과 공유 그룹이었다, `app/ios/Runner/AccountKeyStore.swift`) |
 
 **iOS App Group**
 
@@ -675,8 +678,8 @@ iOS NSE(Swift)와 Android 푸시 수신기(Kotlin)는 Flutter 없이 Rust 코어
 
 **iOS NSE 처리 순서**
 
-1. 푸시의 암호문 해시가 `processed_ct`에 있으면 알림만 띄우고 끝낸다.
-2. NSE용 StorageProvider는 메인 DB에서 읽기만 하고, 쓰기는 메모리에만 한 뒤 버린다. 즉 복호는 하되 **그룹 상태를 바꾸지 않는다.**
+1. NSE는 중복을 거르지 않는다. 메인 DB를 열지 않으므로 `processed_ct`를 볼 수 없다. 이미 저장한 암호문은 앱이 inbox를 처리할 때 건너뛴다(2026-12-17 정정: 이전 문장은 NSE가 `processed_ct`를 본다고 했다, `chat_nse`의 `nse_open`, `account/manager/push.rs`의 `push_ingest_inbox`).
+2. NSE는 푸시의 대화 태그(`t`)가 가리키는 상태 파일(앱이 App Group의 `push/`에 쓴 그 대화의 MLS 상태 snapshot)을 읽기만 한다. 복호 중 OpenMLS의 쓰기는 메모리에만 한 뒤 버린다. 즉 복호는 하되 **그룹 상태를 바꾸지 않는다.** (2026-12-17 정정: 이전 문장은 NSE가 메인 DB에서 읽는다고 했다. `chat_nse`의 `nse_open`, `mls/nse.rs`의 `decrypt_readonly`.)
 3. 암호문을 inbox 파일로 쓰고 알림 문구를 만든다.
 4. 앱은 실행될 때 inbox를 순서대로 처리한다(6.3절). 이때 비로소 그룹 상태가 바뀐다.
 
