@@ -863,3 +863,25 @@ async fn inviter_other_device_learns_contact_through_own_welcome() {
     assert_eq!(added(&b1), vec![(a1.peer, String::new())]);
     assert!(b2.introduced().is_empty());
 }
+
+/// The accounts whose records `f` keeps in its account state.
+async fn records(f: &Fixture) -> Vec<PeerId> {
+    f.view().await.remote_records.iter().map(|r| r.peer).collect()
+}
+
+/// An account B does not know authenticates and introduces itself with B's invite as before.
+/// Its record enters B's state only once it is a contact, and stays there across a restart.
+#[tokio::test]
+async fn introduced_account_record_is_kept_from_the_introduction() {
+    let (a1, b1, net) = strangers().await;
+    let invite = b1.account.create_invite(None).await.unwrap();
+    assert!(records(&b1).await.is_empty(), "stored before the account was a contact");
+
+    assert_eq!(intro(&a1, &invite, None).await, Some(IntroResult::Added));
+    assert_eq!(records(&b1).await, vec![a1.peer]);
+    let b1 = start_as(B, stop(b1), net.clone()).await;
+    assert_eq!(records(&b1).await, vec![a1.peer]);
+    let contacts = b1.account.contacts().await.unwrap();
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].peer_id, a1.peer);
+}

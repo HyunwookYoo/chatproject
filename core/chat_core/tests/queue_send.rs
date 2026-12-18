@@ -698,12 +698,16 @@ async fn receipt_goes_into_the_senders_queue() {
 /// where A1 finds it.
 #[tokio::test]
 async fn rotated_queue_reaches_a_peer_that_is_off() {
-    let (a1, b1, _net, conv, server) = announced().await;
+    let (a1, b1, net, conv, server) = announced().await;
     let (old, qb) = (
         active(&a1).await.remove(0),
         active(&b1).await.remove(0).queue_id,
     );
     off(&b1, &[&a1]).await;
+    // A1 renews its record on its own once 23 hours have passed. That renewal stays off the
+    // record network here: B1's clock stays behind, and it would hold a record issued a week
+    // ahead of it as a conflict.
+    *net.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
     a1.clock
         .set_unix_seconds((old.created_at_ms + ROTATE_MS) / 1_000 + 1);
     settle!([&a1], {

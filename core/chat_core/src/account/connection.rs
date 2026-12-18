@@ -43,6 +43,15 @@ struct RemoteRecordComparison {
     time_valid: bool,
 }
 impl RemoteRecord {
+    /// The entry of an account first seen with `found`, held back as a conflict unless current.
+    pub(crate) fn first(peer: PeerId, found: SignedRecord, now: u64) -> Self {
+        Self {
+            peer,
+            floor: found.seq,
+            conflict: (!found.current(now)).then(|| found.clone()),
+            accepted: found,
+        }
+    }
     pub(crate) fn observe(&mut self, found: SignedRecord, now: u64) -> Result<(), CoreError> {
         let comparison = RemoteRecordComparison {
             retained_before: self.conflict.is_some(),
@@ -161,6 +170,14 @@ pub(crate) struct Response {
 pub(crate) enum Input {
     MessageAttempt(super::manager::messages::AttemptResult),
     MessageLookup(crate::message::types::MessageKey,u64,Result<super::Lookup,CoreError>),
+    /// The lookup of my record for the publication that is out, and the ticket it ran under.
+    PublicationLookup(u64, Result<super::Lookup, CoreError>),
+    /// The put that keeps my accepted record in the DHT (`Manager::keep_alive`) and the ticket it
+    /// ran under.
+    KeepAlive(u64, Result<(), CoreError>),
+    /// A lookup of another account's record that this device started
+    /// (`Manager::start_remote_lookup`): the ticket it ran under, the account, and what for.
+    RemoteLookup(u64, PeerId, LookupFor, Result<super::Lookup, CoreError>),
     MessageProof(super::manager::messages::ProofResult),
     Mls(super::manager::mls::MlsEvent),
     /// A page (or failure) of an own-device sync request (M6).
@@ -170,12 +187,74 @@ pub(crate) enum Input {
     /// A queue server reply (M8).
     Queue(super::manager::queue::QueueEvent),
     Incoming(Connection),
+    /// The preface of an incoming handshake and, unless the peer is this account, the lookup
+    /// of its record.
+    IncomingLookup(
+        Handshake,
+        Result<(auth::Preface, Option<Result<super::Lookup, CoreError>>), CoreError>,
+    ),
+    /// The exchange of an incoming handshake with the account and installation its preface
+    /// named, and the record the peer showed in it.
+    IncomingProof(
+        Handshake,
+        (PeerId, super::InstallationId),
+        Option<SignedRecord>,
+        Result<AuthGrant, CoreError>,
+    ),
     Control {
         connection: Connection,
         body: Vec<u8>,
         reply: oneshot::Sender<Result<Response, CoreError>>,
     },
     Closed(usize),
+}
+/// A connection that came in, while its handshake is out (`Manager::incoming`).
+pub(crate) struct Handshake {
+    pub(crate) conn: Connection,
+    /// The lifecycle ticket it came in under.
+    pub(crate) ticket: u64,
+    /// When it must have authenticated by.
+    pub(crate) deadline: tokio::time::Instant,
+}
+/// What a lookup of another account's record that this device started is for.
+pub(crate) enum LookupFor {
+    /// A Refresh of that account, answered with how the lookup was taken.
+    Refresh(oneshot::Sender<Result<(), CoreError>>),
+    /// The connect that is out (`Runtime::connecting`), which dials the account's devices next.
+    Connect,
+}
+/// The connect that is out (`Manager::connect`): the lookup of its account's record, then a
+/// dial of each of its devices in turn.
+pub(crate) struct Connecting {
+    pub(crate) peer: PeerId,
+    /// The lifecycle ticket it runs under.
+    pub(crate) ticket: u64,
+    pub(crate) reply: oneshot::Sender<Result<(), CoreError>>,
+    /// The devices to connect, in the record's order, once the record is taken.
+    pub(crate) devices: Vec<super::InstallationId>,
+    /// How many of `devices` were tried.
+    pub(crate) tried: usize,
+    /// The device whose dial is out.
+    pub(crate) dialing: Option<super::InstallationId>,
+    /// How the last device that failed ended.
+    pub(crate) last: CoreError,
+}
+impl Connecting {
+    pub(crate) fn new(
+        peer: PeerId,
+        ticket: u64,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    ) -> Self {
+        Self {
+            peer,
+            ticket,
+            reply,
+            devices: Vec::new(),
+            tried: 0,
+            dialing: None,
+            last: CoreError::new(ErrorCode::AccountRestricted, "Account operation unavailable"),
+        }
+    }
 }
 #[derive(Clone)]
 pub(crate) struct Session {
@@ -206,7 +285,8 @@ impl SessionTrace {
     }
 }
 /// Fixed names and counts only: `reader` loops that ended and why the last one did, the
-/// `Input::Closed` notifications a full channel dropped, sessions taken out of the registry and
+/// `Input::Closed` notifications a full channel dropped (none since the reader waits for room;
+/// the count stays for the e2e facts), sessions taken out of the registry and
 /// how the last one went (`close_name`, `restricted` or `replaced`), and this side's dials
 /// closed as the loser of a simultaneous dial.
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -427,13 +507,16 @@ pub(crate) fn reader(
                     .await
                     .map_err(|_| "read")?;
                 let (reply, result) = oneshot::channel();
+                // A full channel means a busy actor, not a bad peer: the frame waits for room
+                // within the frame's time limit.
                 input
-                    .try_send(Input::Control {
+                    .send(Input::Control {
                         connection: conn.clone(),
                         body,
                         reply,
                     })
-                    .map_err(|_| "queue_full")?;
+                    .await
+                    .map_err(|_| "reply")?;
                 let response = result.await.map_err(|_| "reply")?.map_err(|_| "reply")?;
                 #[cfg(all(feature="test-hooks",debug_assertions))]
                 let mut response=response;
@@ -458,21 +541,26 @@ pub(crate) fn reader(
             }
         };
         conn.close(0u32.into(), b"account stream ended");
-        let lost = matches!(
-            input.try_send(Input::Closed(conn.stable_id())),
-            Err(mpsc::error::TrySendError::Full(_))
-        );
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             let mut trace = trace.lock().unwrap();
             let ends = trace.side(own);
             ends.reader_ends += 1;
             ends.reader_end = Some(end);
-            ends.closed_lost += u64::from(lost);
         }
         #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
-        let _ = (end, lost);
+        let _ = end;
+        let _ = input.send(Input::Closed(conn.stable_id())).await;
     });
+}
+/// An incoming handshake out, from `Manager::incoming` until `Manager::incoming_ended`.
+pub(crate) struct Slot {
+    /// Its connection's `stable_id`.
+    pub(crate) connection: usize,
+    /// Whether the connection comes from a device of a known account (`Manager::known_device`).
+    pub(crate) known: bool,
+    /// The account its preface named, once read.
+    pub(crate) peer: Option<PeerId>,
 }
 pub(crate) struct Runtime {
     pub(crate) cached_lookups: std::collections::BTreeSet<PeerId>,
@@ -480,6 +568,15 @@ pub(crate) struct Runtime {
     pub(crate) input: mpsc::Receiver<Input>,
     pub(crate) send: mpsc::Sender<Input>,
     pub(crate) cancel: CancellationToken,
+    pub(crate) handshakes: Vec<Slot>,
+    /// The records of accounts that are not known (`Manager::known`), only while a handshake
+    /// or session with one of their devices needs them (`Manager::prune_strangers`). They never
+    /// go into account state unless the account becomes known.
+    pub(crate) strangers: Vec<RemoteRecord>,
+    /// The connect that is out, and the connects that came meanwhile, oldest first
+    /// (`Manager::next_connect`).
+    pub(crate) connecting: Option<Connecting>,
+    pub(crate) connects: std::collections::VecDeque<Connecting>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -490,6 +587,10 @@ impl Default for Runtime {
             input,
             send,
             cancel: CancellationToken::new(),
+            handshakes: Vec::new(),
+            strangers: Vec::new(),
+            connecting: None,
+            connects: Default::default(),
         }
     }
 }

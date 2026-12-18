@@ -423,3 +423,40 @@ async fn failed_delete_commit_retries_to_the_same_end() {
     let b1 = start_as(B, stop(b1), net.clone()).await;
     assert!(peers(&b1).await.is_empty());
 }
+
+/// The accounts whose records `f` keeps in its account state.
+async fn records(f: &Fixture) -> Vec<PeerId> {
+    f.view().await.remote_records.iter().map(|r| r.peer).collect()
+}
+
+/// Deleting a contact with no conversation group drops its record from this device's state, and
+/// it stays out after a restart.
+#[tokio::test]
+async fn delete_drops_record_without_a_group() {
+    let (a1, b1, net) = strangers().await;
+    let x = b1.account.create_invite(None).await.unwrap();
+    assert_eq!(intro(&a1, &x, None).await, Some(IntroResult::Added));
+    assert_eq!(records(&b1).await, vec![a1.peer]);
+
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    assert!(records(&b1).await.is_empty(), "kept a deleted contact's record");
+    let b1 = start_as(B, stop(b1), net.clone()).await;
+    assert!(records(&b1).await.is_empty(), "kept a deleted contact's record after a restart");
+}
+
+/// Spec 13.4: the group stays after a delete and its members are still synced, so the deleted
+/// account's record stays too, across a restart.
+#[tokio::test]
+async fn delete_keeps_record_of_a_conversation_with_a_group() {
+    let (a1, b1, net) = strangers().await;
+    befriended(&a1, &b1).await;
+    let one = send(&a1, &b1, 1, "1").await;
+    settle!(
+        [&a1, &b1],
+        delivery(&a1, one.key).await == DeliveryState::Delivered
+    );
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    assert_eq!(records(&b1).await, vec![a1.peer]);
+    let b1 = start_as(B, stop(b1), net.clone()).await;
+    assert_eq!(records(&b1).await, vec![a1.peer]);
+}

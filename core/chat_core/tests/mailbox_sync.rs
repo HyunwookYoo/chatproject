@@ -684,10 +684,11 @@ async fn own_device_renewal_found_by_lookup_keeps_the_account_active() {
     let (mut a, _b1, net, _conv) = accounts(&[A1, A2], &[B1]).await;
     let a2 = a.pop().unwrap();
     let a1 = a.pop().unwrap();
-    for f in [&a1, &a2] {
-        f.clock.advance_seconds(23 * 3600 + 60);
-    }
+    // A device renews its record on its own once 23 hours have passed. A2 stays a minute short
+    // of that, so the only renewal is A1's; both at once would each renew.
+    a2.clock.advance_seconds(23 * 3600 - 60);
     let published = net.publishes.lock().unwrap().len();
+    a1.clock.advance_seconds(23 * 3600 + 60);
     a1.account.refresh_record(a1.peer).await.unwrap();
     assert_eq!(net.publishes.lock().unwrap().len(), published + 1, "A1 renewed");
     // A1 observes its own renewal; A2 finds the same one.

@@ -34,10 +34,27 @@ struct Backend {
     observed: Mutex<Vec<Vec<chat_core::account::RevokeIntent>>>,
     publish_error: Mutex<Option<ErrorCode>>,
     publishes: Mutex<Vec<SignedPacket>>,
+    hold: Mutex<Option<Arc<Held>>>,
+}
+/// Lookups of `peer`'s record notify `entered`, then wait until `release` is notified.
+struct Held {
+    peer: PeerId,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 impl RecordBackend for Backend {
     fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
         Box::pin(async move {
+            let held = self
+                .hold
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|held| held.peer == peer);
+            if let Some(held) = held {
+                held.entered.notify_one();
+                held.release.notified().await;
+            }
             if self.offline.load(Ordering::SeqCst) {
                 return Err(CoreError::new(
                     ErrorCode::RecordUnavailable,
@@ -383,6 +400,8 @@ async fn handshake_changed_signed_record_restricts_live_grant_durably() {
 #[tokio::test]
 async fn cached_unexpired_allows_new_proof_but_not_mutation() {
     let (a, b, backend) = pair().await;
+    // B keeps A's record past a session only for a contact.
+    b.account.contact_test_add(a.peer).await.unwrap();
     a.account.connect_account(b.peer).await.unwrap();
     backend.offline.store(true, Ordering::SeqCst);
     // `connect_account` dials only devices without a ready session: close B's for a new proof.
@@ -1425,6 +1444,9 @@ async fn durable_remote(receiver: &Fixture, peer: PeerId) -> Option<(Vec<u8>, u6
 #[tokio::test]
 async fn different_accounts_exchange_expired_public_records_durably_before_fresh_proof() {
     let (a, b, backend) = pair().await;
+    // Only a known account's record is kept in account state.
+    a.account.contact_test_add(b.peer).await.unwrap();
+    b.account.contact_test_add(a.peer).await.unwrap();
     a.account.connect_account(b.peer).await.unwrap();
     let ready = |fixture: &Fixture| {
         fixture
@@ -1635,6 +1657,450 @@ async fn invited_current_installation_proof_does_not_report_new_device() {
     b.clock.set_unix_seconds(NOW + 601);
     a.clock.set_unix_seconds(NOW + 601);
     assert!(a.account.contacts().await.unwrap()[0].device_unverified);
+}
+
+/// A and B as `pair` makes them, but each with its own record network, so what A's holds back
+/// leaves B's lookups alone. Returns A's.
+async fn apart() -> (Fixture, Fixture, Arc<Backend>) {
+    let (a, b, a_backend, _) = apart_backends().await;
+    (a, b, a_backend)
+}
+/// As `apart`, returning A's record network and B's.
+async fn apart_backends() -> (Fixture, Fixture, Arc<Backend>, Arc<Backend>) {
+    let packets = [
+        (1, packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000)),
+        (2, packet(2, &[12], 2, NOW, NOW + 600, NOW * 1_000_000)),
+    ];
+    let backend = || {
+        let backend = Arc::new(Backend::default());
+        for (seed, p) in &packets {
+            let peer = derive_account(&Secret32::from([*seed; 32]))
+                .unwrap()
+                .peer_id();
+            backend.packets.lock().unwrap().insert(peer, p.clone());
+        }
+        backend
+    };
+    let (a_backend, b_backend) = (backend(), backend());
+    let a = Fixture::new(1, 11, &packets[0].1, a_backend.clone()).await;
+    let b = Fixture::new(2, 12, &packets[1].1, b_backend.clone()).await;
+    a.route(&b).await;
+    b.route(&a).await;
+    (a, b, a_backend, b_backend)
+}
+/// A connection to `to` with the account ALPN, from an endpoint of no account, that sends
+/// nothing.
+async fn silent(to: &Fixture) -> (iroh::Endpoint, iroh::endpoint::Connection) {
+    silent_with(to, None).await
+}
+/// As `silent`, from the endpoint of the device with seed `device_seed` (its transport key).
+async fn silent_from(to: &Fixture, device_seed: u8) -> (iroh::Endpoint, iroh::endpoint::Connection) {
+    let key = derive_seed(device_seed, b"ChatProject/device-keys/v1", b"transport-ed25519");
+    silent_with(to, Some(iroh::SecretKey::from_bytes(&key))).await
+}
+async fn silent_with(
+    to: &Fixture,
+    key: Option<iroh::SecretKey>,
+) -> (iroh::Endpoint, iroh::endpoint::Connection) {
+    let NetworkReply::Info(info) = to
+        .slot
+        .network()
+        .unwrap()
+        .execute(NetworkOp::Info)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let ticket: iroh_tickets::endpoint::EndpointTicket = info.ticket.unwrap().parse().unwrap();
+    let mut builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal);
+    if let Some(key) = key {
+        builder = builder.secret_key(key);
+    }
+    let endpoint = builder
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let conn = endpoint
+        .connect(ticket.endpoint_addr().clone(), b"chatproject/account/1")
+        .await
+        .unwrap();
+    (endpoint, conn)
+}
+/// For about a second, a snapshot and a conversation list each answer within 2 s.
+async fn reads_answer(account: &AccountHandle) {
+    for _ in 0..5 {
+        tokio::time::timeout(Duration::from_secs(2), account.snapshot())
+            .await
+            .expect("a snapshot waited on the network")
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            account.messages().list_conversations(None, 50),
+        )
+        .await
+        .expect("a conversation list waited on the network")
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+/// Waits up to 5 s for `of` to report a ready session with a device of `peer`.
+async fn ready_with(of: &Fixture, peer: PeerId) {
+    let peer = peer.to_string();
+    let ready = |e: &CoreEvent| match e {
+        CoreEvent::AccountAuthChanged { peer_id, ready, .. } => *ready && *peer_id == peer,
+        _ => false,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !of.events.0.lock().unwrap().iter().any(ready) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no ready session with the peer");
+}
+/// The account does not wait for the peer of a connection that came in: one with the account
+/// ALPN that sends nothing leaves reads answering.
+#[tokio::test]
+async fn silent_incoming_connection_leaves_reads_answering() {
+    let (a, _b, _) = pair().await;
+    let (_endpoint, _conn) = silent(&a).await;
+    reads_answer(&a.account).await;
+}
+/// The account does not wait for the lookup of an incoming peer's record: reads answer while it
+/// is out, and once it returns the peer authenticates.
+#[tokio::test]
+async fn held_incoming_lookup_leaves_reads_answering() {
+    let (a, b, backend) = apart().await;
+    let held = Arc::new(Held {
+        peer: b.peer,
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    *backend.hold.lock().unwrap() = Some(held.clone());
+    let connect = tokio::spawn({
+        let account = b.account.clone();
+        let peer = a.peer;
+        async move { account.connect_account(peer).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), held.entered.notified())
+        .await
+        .expect("A did not look up B's record");
+    reads_answer(&a.account).await;
+    *backend.hold.lock().unwrap() = None;
+    held.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), connect)
+        .await
+        .expect("B did not authenticate once the lookup returned")
+        .unwrap()
+        .unwrap();
+    ready_with(&a, b.peer).await;
+}
+/// Incoming handshakes that have not authenticated are capped at 8: a contact still
+/// authenticates beside silent connections up to the cap (4 from endpoints of no account, the
+/// rest from devices of another contact), one over it is closed at once, and the handshake's
+/// time limit closes each silent one and frees its slot.
+#[tokio::test]
+async fn incoming_handshakes_are_capped_and_time_limited() {
+    use iroh::endpoint::ConnectionError::ApplicationClosed;
+    let (a, b, backend) = pair().await;
+    // Contact C's devices may take the slots the endpoints of no account leave.
+    let c_peer = derive_account(&Secret32::from([3; 32])).unwrap().peer_id();
+    let c_packet = packet(3, &[13, 14, 15, 16, 17], 3, NOW, NOW + 600, NOW * 1_000_000);
+    backend.packets.lock().unwrap().insert(c_peer, c_packet);
+    for peer in [b.peer, c_peer] {
+        a.account.contact_test_add(peer).await.unwrap();
+        a.account.refresh_record(peer).await.unwrap();
+    }
+    let mut silent_ones = vec![];
+    for _ in 0..4 {
+        silent_ones.push(silent(&a).await);
+    }
+    for seed in [13, 14, 15] {
+        silent_ones.push(silent_from(&a, seed).await);
+    }
+    tokio::time::timeout(Duration::from_secs(5), b.account.connect_account(a.peer))
+        .await
+        .expect("B waited behind silent connections")
+        .unwrap();
+    ready_with(&a, b.peer).await;
+    silent_ones.push(silent_from(&a, 16).await);
+    let (_endpoint, over) = silent_from(&a, 17).await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), over.closed())
+        .await
+        .expect("a connection over the cap stayed open");
+    assert!(matches!(closed, ApplicationClosed(_)), "{closed:?}");
+    assert!(
+        silent_ones
+            .iter()
+            .all(|(_, conn)| conn.close_reason().is_none()),
+        "a connection within the cap was closed"
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for (_, conn) in &silent_ones {
+            let closed = conn.closed().await;
+            assert!(matches!(closed, ApplicationClosed(_)), "{closed:?}");
+        }
+    })
+    .await
+    .expect("a silent connection outlived the handshake time limit");
+    let installation = a.view().await.installation.unwrap();
+    b.account
+        .mls_test_close_session(installation)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), b.account.connect_account(a.peer))
+        .await
+        .expect("B found no free slot after the time limit")
+        .unwrap();
+}
+/// Waits up to 5 s for `of` to report `peer`'s session no longer ready.
+async fn ended_with(of: &Fixture, peer: PeerId) {
+    let peer = peer.to_string();
+    let ended = |e: &CoreEvent| match e {
+        CoreEvent::AccountAuthChanged { peer_id, ready, .. } => !*ready && *peer_id == peer,
+        _ => false,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !of.events.0.lock().unwrap().iter().any(ended) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the session with the peer did not end");
+}
+/// An account that is neither this one, a contact nor the peer of a conversation authenticates
+/// as before, but nothing of it goes into this account's state: not while its session is up,
+/// not after it ends, and not after a restart.
+#[tokio::test]
+async fn stranger_session_leaves_no_record() {
+    let (a, b, _) = pair().await;
+    b.account.connect_account(a.peer).await.unwrap();
+    ready_with(&a, b.peer).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored while the session was up");
+    assert!(a.view().await.remote_records.is_empty());
+
+    let installation = a.view().await.installation.unwrap();
+    b.account.mls_test_close_session(installation).await.unwrap();
+    ended_with(&a, b.peer).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored once the session ended");
+    reload(&a).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored after a restart");
+    assert!(a.view().await.remote_records.is_empty());
+}
+/// A handshake that fails after A looked up the record of an account that is not known (it does
+/// not list the device that came in) leaves that record out of A's state, before and after a
+/// restart.
+#[tokio::test]
+async fn failed_stranger_handshake_leaves_no_record() {
+    let (a, b, a_backend) = apart().await;
+    let other_device = packet(2, &[13], 2, NOW, NOW + 600, NOW * 1_000_000);
+    a_backend.packets.lock().unwrap().insert(b.peer, other_device);
+    assert!(b.account.connect_account(a.peer).await.is_err());
+    // A has ended the handshake, after taking what its exchange showed.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while a.account.mls_test_sessions().await.unwrap().0 == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("A never ended the handshake");
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored by a failed handshake");
+    reload(&a).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "stored after a restart");
+    assert!(a.view().await.remote_records.is_empty());
+}
+/// A record held for an account that is not known (here one this device looked up itself) is
+/// dropped when the account loads; a contact's stays.
+#[tokio::test]
+async fn record_of_account_not_known_is_dropped_at_load() {
+    let (a, b, backend) = pair().await;
+    let c_packet = packet(3, &[14], 3, NOW, NOW + 600, NOW * 1_000_000);
+    let c_peer = derive_account(&Secret32::from([3; 32])).unwrap().peer_id();
+    backend.packets.lock().unwrap().insert(c_peer, c_packet.clone());
+    a.account.contact_test_add(c_peer).await.unwrap();
+    for peer in [b.peer, c_peer] {
+        a.account.refresh_record(peer).await.unwrap();
+        assert!(durable_remote(&a, peer).await.is_some());
+    }
+
+    reload(&a).await;
+    assert_eq!(durable_remote(&a, b.peer).await, None, "kept a record of no known account");
+    let (kept, _) = durable_remote(&a, c_peer).await.expect("dropped a contact's record");
+    assert_eq!(kept.as_slice(), c_packet.as_bytes().as_ref());
+    let listed: Vec<PeerId> = a.view().await.remote_records.iter().map(|r| r.peer).collect();
+    assert_eq!(listed, vec![c_peer]);
+}
+/// Connections from no device of a known account hold at most half of the incoming handshake
+/// slots: eight silent ones leave room for a contact's device, which authenticates beside them,
+/// and the four over their share are closed at once.
+#[tokio::test]
+async fn strangers_leave_handshake_slots_for_known_devices() {
+    use iroh::endpoint::ConnectionError::ApplicationClosed;
+    let (a, b, _) = pair().await;
+    a.account.contact_test_add(b.peer).await.unwrap();
+    a.account.refresh_record(b.peer).await.unwrap();
+    let mut silent_ones = vec![];
+    for _ in 0..8 {
+        silent_ones.push(silent(&a).await);
+    }
+    tokio::time::timeout(Duration::from_secs(5), b.account.connect_account(a.peer))
+        .await
+        .expect("B waited behind silent connections")
+        .expect("B found no slot beside silent connections");
+    ready_with(&a, b.peer).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let closed: Vec<_> = silent_ones
+        .iter()
+        .filter_map(|(_, conn)| conn.close_reason())
+        .collect();
+    assert_eq!(closed.len(), 4, "{closed:?}");
+    assert!(closed.iter().all(|c| matches!(c, ApplicationClosed(_))), "{closed:?}");
+}
+/// A (device 11), and B's device 12 as a raw peer with a session A dialed (`raw_peer`), and B's
+/// record.
+async fn raw_session() -> (Fixture, iroh::Endpoint, iroh::endpoint::Connection, SignedPacket) {
+    let own = packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000);
+    let remote = packet(2, &[12], 2, NOW, NOW + 600, NOW * 1_000_000);
+    let backend = Arc::new(Backend::default());
+    for (seed, p) in [(1, &own), (2, &remote)] {
+        let peer = derive_account(&Secret32::from([seed; 32])).unwrap().peer_id();
+        backend.packets.lock().unwrap().insert(peer, p.clone());
+    }
+    let a = Fixture::new(1, 11, &own, backend).await;
+    let (raw, conn) = raw_peer(&a, 2, 12, remote.clone()).await;
+    (a, raw, conn, remote)
+}
+/// Holds A's actor in a read that waits for A's store, then opens connections to A until its
+/// input channel is full: the transport refuses one with "account busy". The actor goes on once
+/// the pause is released.
+async fn hold_full(
+    a: &Fixture,
+) -> (chat_core::storage_fixture::Pause, Vec<(iroh::Endpoint, iroh::endpoint::Connection)>) {
+    use iroh::endpoint::ConnectionError::ApplicationClosed;
+    let pause = a.account.storage_test_fixture().pause().await;
+    pause.wait_entered().await;
+    let account = a.account.clone();
+    tokio::spawn(async move { account.messages().list_conversations(None, 50).await });
+    let mut queued = vec![];
+    for _ in 0..40 {
+        queued.push(silent(a).await);
+    }
+    let busy = |conn: &iroh::endpoint::Connection| {
+        matches!(conn.close_reason(), Some(ApplicationClosed(close)) if close.reason.as_ref() == b"account busy")
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !queued.iter().any(|(_, conn)| busy(conn)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A's input channel never filled");
+    (pause, queued)
+}
+/// A busy account does not close a healthy session: with A's actor held and its input channel
+/// full, a control frame from B waits, is answered once the actor goes on, and the session
+/// still carries frames after it.
+#[tokio::test]
+async fn full_queue_waits_to_answer_a_peer_frame() {
+    let (a, _raw, conn, remote) = raw_session().await;
+    let (pause, _queued) = hold_full(&a).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send_control(&mut send, &control(2, remote.as_bytes())).await;
+    send.finish().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), conn.closed()).await.is_err(),
+        "a full queue closed the session: {:?}",
+        conn.close_reason()
+    );
+    pause.release();
+    tokio::time::timeout(Duration::from_secs(5), read_control(&mut recv))
+        .await
+        .expect("the frame was not answered once the actor went on");
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send_control(&mut send, &control(2, remote.as_bytes())).await;
+    send.finish().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), read_control(&mut recv))
+        .await
+        .expect("the session stopped answering");
+    assert!(conn.close_reason().is_none(), "{:?}", conn.close_reason());
+}
+/// A session that ends while A's actor is held and its input channel full is reported closed
+/// once the actor goes on.
+#[tokio::test]
+async fn session_ended_while_queue_full_is_reported_closed() {
+    let (a, _raw, conn, _) = raw_session().await;
+    let b_peer = derive_account(&Secret32::from([2; 32])).unwrap().peer_id();
+    ready_with(&a, b_peer).await;
+    let (pause, _queued) = hold_full(&a).await;
+    conn.close(0u32.into(), b"done");
+    // Time for A's side of the session to see the close while the channel is full.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    pause.release();
+    ended_with(&a, b_peer).await;
+}
+/// A connect spawned on its own, so the test reads A while it is out.
+fn connect_out(
+    from: &Fixture,
+    to: PeerId,
+) -> tokio::task::JoinHandle<Result<(), CoreError>> {
+    let account = from.account.clone();
+    tokio::spawn(async move { account.connect_account(to).await })
+}
+/// The account does not wait for the lookup a connect starts: reads answer while A's record
+/// network holds the lookup of B's record, and once it returns the connect ends as before, with
+/// a ready session with B.
+#[tokio::test]
+async fn held_connect_lookup_leaves_reads_answering() {
+    let (a, b, a_backend) = apart().await;
+    let held = Arc::new(Held {
+        peer: b.peer,
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    *a_backend.hold.lock().unwrap() = Some(held.clone());
+    let connect = connect_out(&a, b.peer);
+    tokio::time::timeout(Duration::from_secs(5), held.entered.notified())
+        .await
+        .expect("A did not look up B's record");
+    reads_answer(&a.account).await;
+    assert!(!connect.is_finished(), "the connect ended while the lookup was held");
+    *a_backend.hold.lock().unwrap() = None;
+    held.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), connect)
+        .await
+        .expect("the connect did not end once the lookup returned")
+        .unwrap()
+        .unwrap();
+    ready_with(&a, b.peer).await;
+}
+/// The account does not wait for the dial and exchange a connect starts: B answers A's dial only
+/// once B's own lookup of A's record returns, which B's record network holds. Reads on A answer
+/// meanwhile, and once B answers the connect ends as before.
+#[tokio::test]
+async fn held_connect_dial_leaves_reads_answering() {
+    let (a, b, _, b_backend) = apart_backends().await;
+    let held = Arc::new(Held {
+        peer: a.peer,
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    *b_backend.hold.lock().unwrap() = Some(held.clone());
+    let connect = connect_out(&a, b.peer);
+    tokio::time::timeout(Duration::from_secs(5), held.entered.notified())
+        .await
+        .expect("A's dial did not reach B");
+    reads_answer(&a.account).await;
+    assert!(!connect.is_finished(), "the connect ended while B held its answer");
+    *b_backend.hold.lock().unwrap() = None;
+    held.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), connect)
+        .await
+        .expect("the connect did not end once B answered")
+        .unwrap()
+        .unwrap();
+    ready_with(&a, b.peer).await;
 }
 
 #[path = "support/sql_account_store.rs"]

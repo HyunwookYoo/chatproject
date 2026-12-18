@@ -254,9 +254,10 @@ async fn seen_on_auth_and_announce() {
     assert!(wants(&queue(&a1).await));
 
     // A2 back but silent (it sends no `Announce` while held): the session alone is a sighting.
-    let a2 = start(a2_dir, net.clone()).await;
+    // Its clock went on as A1's did: A1 renewed the record on its own after 23 hours, and a
+    // record issued 25 hours ahead of A2's clock would be held as a conflict.
+    let a2 = start_as_at(A, a2_dir, net.clone(), a1.clock.unix_seconds()).await;
     a2.account.mailbox_test_hold(true).await.unwrap();
-    a2.clock.advance_seconds(25 * 3_600).unwrap();
     // A2 dials.
     link(&a1, &a2).await;
     a2.account.mailbox_sync_now().await.unwrap();

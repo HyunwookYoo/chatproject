@@ -15,6 +15,9 @@ use pkarr::SignedPacket;
 use std::cmp::Ordering;
 use std::sync::{Arc, atomic::AtomicBool};
 
+/// A refresh of my observed record renews it once it was issued this long ago.
+pub(crate) const RENEW_AFTER_SECONDS: u64 = 23 * 3600;
+
 pub struct AccountServices {
     pub(crate) backend: Option<Arc<dyn RecordBackend>>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -784,7 +787,7 @@ impl RecordState {
                     return Err(blocked());
                 }
                 if !absent
-                    && now < base.record.issued_at.saturating_add(23 * 3600)
+                    && now < base.record.issued_at.saturating_add(RENEW_AFTER_SECONDS)
                     && self.state == PublicationState::Observed
                 {
                     return Ok(());

@@ -41,6 +41,9 @@ pub struct PkarrBackend {
     build: Build,
     clock: Arc<dyn Clock>,
     state: Mutex<DhtState>,
+    /// Held through a publish: mainline refuses a second put of a key while one is out
+    /// (`ConflictRisk`), and pkarr reports that as `NotMostRecent`, a conflict no node answered.
+    publishing: tokio::sync::Mutex<()>,
 }
 
 struct DhtState {
@@ -106,6 +109,7 @@ impl PkarrBackend {
             build,
             clock,
             state: Mutex::new(state),
+            publishing: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -201,6 +205,7 @@ impl RecordBackend for PkarrBackend {
     fn publish<'a>(&'a self, packet: &'a SignedPacket) -> RecordFuture<'a, ()> {
         Box::pin(async move {
             check_packet_size(packet)?;
+            let _one = self.publishing.lock().await;
             let (client, call) = self.begin();
             emit(&mut std::io::stderr().lock(), format_args!("account_dht publish started"));
             let stored = client.publish(packet).await;
@@ -708,6 +713,57 @@ mod tests {
         assert!(within(first).await.is_ok());
         assert!(backend.healthy());
         assert_eq!(backend.builds(), 1);
+    }
+
+    fn packet_at(seed: u8, seq: u64) -> SignedPacket {
+        SignedPacket::builder()
+            .txt(
+                "_account".try_into().unwrap(),
+                format!("seq-{seq}").as_str().try_into().unwrap(),
+                30,
+            )
+            .timestamp(pkarr::Timestamp::from(seq))
+            .sign(&pkarr::Keypair::from_secret_key(&[seed; 32]))
+            .unwrap()
+    }
+
+    /// The keep-alive put of my record: the same signed packet again is stored again, and an
+    /// older one after a newer is the network's `RecordConflict` (mainline `rpc/server.rs`
+    /// 345-358, `rpc/put_query.rs` 120-129).
+    #[tokio::test]
+    async fn the_same_packet_again_is_stored_and_an_older_one_is_a_conflict() {
+        let net = healthy_net();
+        let (backend, _, _) = on(&net.bootstrap);
+        let old = packet_at(17, 1_000);
+        within(backend.publish(&old)).await.unwrap();
+        within(backend.publish(&old)).await.unwrap();
+        within(backend.publish(&packet_at(17, 2_000))).await.unwrap();
+        assert_eq!(
+            within(backend.publish(&old)).await.unwrap_err().code,
+            ErrorCode::RecordConflict
+        );
+    }
+
+    /// mainline refuses a second put of one key while one is out (`rpc.rs` 288-311,
+    /// `ConflictRisk`), and pkarr reports that as `NotMostRecent`: a publish that overlaps
+    /// another must wait for it, not come back as a conflict the network never answered.
+    #[tokio::test]
+    async fn overlapping_publishes_of_one_key_both_store() {
+        let net = healthy_net();
+        let (backend, _, _) = on(&net.bootstrap);
+        let (older, newer) = (packet_at(18, 1_000), packet_at(18, 2_000));
+        let mut first = backend.publish(&older);
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(first.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(pending);
+        let (first, second) = tokio::join!(within(first), within(backend.publish(&newer)));
+        first.unwrap();
+        second.unwrap();
+        let Lookup::Found(found) = within(backend.lookup(owner(&newer))).await.unwrap() else {
+            panic!("the newer packet was not found");
+        };
+        assert_eq!(found.as_bytes(), newer.as_bytes());
     }
 
     #[tokio::test]

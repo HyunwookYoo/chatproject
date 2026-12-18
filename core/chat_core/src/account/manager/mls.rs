@@ -260,9 +260,10 @@ pub(super) enum Task {
     Lookup {
         peer: PeerId,
     },
-    /// A spawned dial of `installation` (`start_dial`).
+    /// A spawned dial of `installation` (`spawn_dial`), for the connect that is out or not.
     Dial {
         installation: InstallationId,
+        connect: bool,
     },
     /// The pending introduction to `peer`'s inviting installation (`manager/intro.rs`), with
     /// its nonce: the answer is for that introduction only.
@@ -281,10 +282,13 @@ type DialedAccount = (
 enum Answer {
     Reply(Result<MlsReply, ErrorCode>),
     Lookup(Result<Lookup, CoreError>),
-    /// A dial run outside the actor (`dial_unreachable`): the connection and its proof.
-    /// The connection and grant, with my own record the grant was made on when my other device
-    /// showed a renewal of it this device has not taken yet (Ruling R35).
-    Dial(Result<DialedAccount, CoreError>),
+    /// A dial run outside the actor (`spawn_dial`): the record the device showed in the exchange,
+    /// if it got that far, and the connection and grant, with my own record the grant was made
+    /// on when my other device showed a renewal of it this device has not taken yet (Ruling R35).
+    Dial(
+        Option<Box<crate::account::publication::SignedRecord>>,
+        Result<DialedAccount, CoreError>,
+    ),
 }
 
 /// Who made a received kind 17 request: the account and installation that sent it (its MLS
@@ -1142,6 +1146,14 @@ impl Manager {
         Ok(Ok(peer))
     }
 
+    /// The accounts this device has a conversation with a group with.
+    pub(super) async fn group_peers(&mut self, request: Request) -> Result<Vec<PeerId>, CoreError> {
+        match self.group_db(NO_CONVERSATION, GroupOp::Groups, request).await? {
+            GroupReply::Groups(groups) => Ok(groups.into_iter().map(|(_, peer)| peer).collect()),
+            _ => Err(unavailable(ErrorCode::InvalidMessage)),
+        }
+    }
+
     fn mls_trusted(&self, sender: PeerId) -> bool {
         self.local().is_ok_and(|local| {
             sender == local.keys.peer_id() || local.contacts.iter().any(|c| c.peer == sender)
@@ -1719,7 +1731,7 @@ impl Manager {
             }
         } else {
             let found = matches!(lookup, Ok(Lookup::Found(_)));
-            self.finish_remote_record(peer, lookup, request)
+            self.finish_remote_record(peer, lookup, request, true)
                 .await
                 .is_ok()
                 && found
@@ -1917,6 +1929,18 @@ impl Manager {
         installation: InstallationId,
         request: Request,
     ) -> bool {
+        self.spawn_dial(peer, installation, request, false)
+    }
+
+    /// `start_dial`, or with `connect` the dial of the connect that is out, whose answer goes
+    /// back to it (`connect_dialed`).
+    pub(super) fn spawn_dial(
+        &mut self,
+        peer: PeerId,
+        installation: InstallationId,
+        request: Request,
+        connect: bool,
+    ) -> bool {
         if !self.local_authorized() {
             return false;
         }
@@ -1946,6 +1970,7 @@ impl Manager {
                 _ = hold.wait_for(|held| !*held) => {},
             }
             let mut conn = None;
+            let mut evidence = None;
             let work = async {
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));
@@ -1962,8 +1987,8 @@ impl Manager {
                 // record it showed is not observed here: record changes belong to the lookup
                 // and record-review flows (a lagging device must not raise a conflict). One
                 // exception (Ruling R35): my other device's renewal of my record, which the
-                // grant was made on; the actor takes it only as a renewal (`dialed`).
-                let mut evidence = None;
+                // grant was made on; the actor takes it only as a renewal (`dialed`). A
+                // connect observes what it showed, as it always did (`connect_dialed`).
                 let grant = auth::authenticate(
                     connected.clone(),
                     peer,
@@ -1975,6 +2000,7 @@ impl Manager {
                 )
                 .await?;
                 let renewal = evidence
+                    .clone()
                     .filter(|e| grant.record_hash != record.hash && e.hash == grant.record_hash)
                     .map(Box::new);
                 Ok((connected, grant, renewal))
@@ -1994,8 +2020,11 @@ impl Manager {
                     ticket,
                     peer,
                     installation: None,
-                    task: Task::Dial { installation },
-                    answer: Answer::Dial(result),
+                    task: Task::Dial {
+                        installation,
+                        connect,
+                    },
+                    answer: Answer::Dial(evidence.map(Box::new), result),
                 }))
                 .await;
         });
@@ -2046,6 +2075,46 @@ impl Manager {
         self.trace_own_dial(peer, &installed);
         #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
         let _ = (peer, installed);
+    }
+
+    /// The dial of the connect that is out came back (`connect_next`): the record the device
+    /// showed is observed, as a connect's dials always did, the session installed, and the next
+    /// device dialed. One whose connect a new lifecycle ticket ended is dropped.
+    async fn connect_dialed(
+        &mut self,
+        ticket: u64,
+        peer: PeerId,
+        installation: InstallationId,
+        evidence: Option<Box<crate::account::publication::SignedRecord>>,
+        dialed: Result<DialedAccount, CoreError>,
+    ) {
+        if !self.auth.connecting.as_ref().is_some_and(|c| {
+            c.ticket == ticket && c.peer == peer && c.dialing == Some(installation)
+        }) {
+            return;
+        }
+        let observed = match evidence {
+            Some(signed) => match self.ready() {
+                Ok(request) => self.observe_auth_record(peer, *signed, request, true).await,
+                Err(error) => Err(error),
+            },
+            None => Ok(()),
+        };
+        let result = match (observed, dialed) {
+            (Err(error), Ok((conn, ..))) => {
+                conn.close(0u32.into(), b"account record changed");
+                Err(error)
+            }
+            (Ok(()), Ok((conn, grant, _))) => self.install_grant(conn, grant, None).await,
+            (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
+        };
+        if let Some(c) = self.auth.connecting.as_mut() {
+            c.dialing = None;
+            if let Err(error) = result {
+                c.last = error;
+            }
+        }
+        self.connect_next();
     }
 
     /// Takes my own record `signed` that my other device showed while this one dialed it, by
@@ -2261,7 +2330,7 @@ impl Manager {
                     .remove(&(conversation, installation));
             }
             Task::Intro { peer, nonce } => self.intro_sent(peer, nonce),
-            Task::Dial { installation } => {
+            Task::Dial { installation, .. } => {
                 let dialing = &mut self.messages.mls.dialing;
                 if let Some(at) = dialing.iter().position(|d| *d == installation) {
                     dialing.swap_remove(at);
@@ -2269,6 +2338,16 @@ impl Manager {
             }
             _ => {}
         }
+        // The connect that is out takes its dial's answer whatever the account's state is now:
+        // it must answer its caller (`connect_dialed`).
+        let answer = match (task, answer) {
+            (Task::Dial { installation, connect: true }, Answer::Dial(evidence, dialed)) => {
+                return self
+                    .connect_dialed(ticket, answered, installation, evidence, dialed)
+                    .await;
+            }
+            (_, answer) => answer,
+        };
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
             return;
         };
@@ -2278,7 +2357,7 @@ impl Manager {
                 self.looked_up(peer, lookup, request).await;
                 self.intro_looked_up(peer, found, request).await;
             }
-            (_, Answer::Dial(dialed)) => self.dialed(answered, dialed).await,
+            (_, Answer::Dial(_, dialed)) => self.dialed(answered, dialed).await,
             (task, Answer::Reply(result)) => {
                 let _ = self.mls_answer(task, result, request).await;
             }

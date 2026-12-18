@@ -1083,6 +1083,9 @@ impl Manager {
                     }
                     return;
                 }
+                // Refused, not waited for: this actor never waits on the account actor, and a
+                // connection that has not authenticated has no session to lose; its dialer tries
+                // again. The account actor closes one over its own handshake cap the same way.
                 match &self.account_input {
                     Some(input)=>if let Err(error)=input.try_send(crate::account::connection::Input::Incoming(connection))
                         && let crate::account::connection::Input::Incoming(conn)=error.into_inner(){conn.close(0u32.into(),b"account busy");},
