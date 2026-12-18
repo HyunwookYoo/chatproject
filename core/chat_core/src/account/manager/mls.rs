@@ -182,6 +182,12 @@ pub(crate) struct Runtime {
     issued: BTreeMap<InstallationId, (std::collections::VecDeque<Vec<u8>>, u64)>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) hold_delivery: bool,
+    /// While true, the answers to this device's group setup requests (`GroupQuery`, and
+    /// `KeyPackageRequest` to create a group) wait in `held_answers` until it is false again.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    hold_answers: bool,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    held_answers: Vec<MlsEvent>,
     /// The M4-peer fixture: this core behaves like a released M4 app (kind 16 only).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) m4_peer: bool,
@@ -429,6 +435,7 @@ pub(crate) enum MlsTest {
     Ensure(PeerId),
     Rejoin(PeerId),
     HoldDelivery(bool),
+    HoldAnswers(bool),
     Sent,
     SentTo(InstallationId),
     CloseSession(InstallationId),
@@ -483,6 +490,11 @@ impl AccountHandle {
     /// Stops (or restarts) sending queued Commits and Welcomes.
     pub async fn mls_test_hold_delivery(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldDelivery(hold)).await.map(|_| ())
+    }
+    /// Holds the answers to this device's group setup requests (`GroupQuery`, and
+    /// `KeyPackageRequest` to create a group), or handles the held ones and stops holding.
+    pub async fn mls_test_hold_answers(&self, hold: bool) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::HoldAnswers(hold)).await.map(|_| ())
     }
     /// Every kind 17 frame this actor sent, as `op` or `op:content type`.
     pub async fn mls_test_sent_frames(&self) -> Result<Vec<String>, CoreError> {
@@ -645,6 +657,15 @@ impl Manager {
             }
             MlsTest::HoldDelivery(hold) => {
                 self.messages.mls.hold_delivery = hold;
+                MlsTestReply::Done
+            }
+            MlsTest::HoldAnswers(hold) => {
+                self.messages.mls.hold_answers = hold;
+                if !hold {
+                    for event in std::mem::take(&mut self.messages.mls.held_answers) {
+                        self.mls_event(event).await;
+                    }
+                }
                 MlsTestReply::Done
             }
             MlsTest::Sent => MlsTestReply::Sent(
@@ -2307,6 +2328,16 @@ impl Manager {
     }
 
     pub(super) async fn mls_event(&mut self, event: MlsEvent) {
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if self.messages.mls.hold_answers
+            && matches!(
+                event.task,
+                Task::Query { .. } | Task::KeyPackage { sync: false, .. }
+            )
+        {
+            self.messages.mls.held_answers.push(event);
+            return;
+        }
         let MlsEvent {
             ticket,
             peer: answered,

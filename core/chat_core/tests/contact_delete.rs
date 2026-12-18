@@ -374,7 +374,7 @@ async fn delete_before_any_group_sends_no_group_frames() {
 }
 
 /// Spec 13.2 step 3: B1 asked A1 for the conversation's group, and the answers are still on
-/// their way when B1 deletes A. They find no setup to continue: B1 makes no group with A and
+/// their way when B1 deletes A (B1 holds them until the delete is done). They find no setup to continue: B1 makes no group with A and
 /// sends it no group frames.
 #[tokio::test]
 async fn delete_while_group_setup_is_out_makes_no_group() {
@@ -382,9 +382,11 @@ async fn delete_while_group_setup_is_out_makes_no_group() {
     befriended(&a1, &b1).await;
     let conv = conversation(&b1, &a1).await;
     let ia1 = installation(&a1).await;
+    b1.account.mls_test_hold_answers(true).await.unwrap();
     assert_eq!(ensure(&b1, a1.peer).await, GroupState::WaitingForPeer);
     b1.account.delete_contact(a1.peer).await.unwrap();
     let before = b1.account.mls_test_sent_frames_to(ia1).await.unwrap().len();
+    b1.account.mls_test_hold_answers(false).await.unwrap();
     idle(&[&a1, &b1], 30).await;
     assert_eq!(state(&b1, conv).await.group_epoch, None);
     let sent = b1.account.mls_test_sent_frames_to(ia1).await.unwrap();
