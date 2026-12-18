@@ -166,6 +166,9 @@ async fn open_services(
     assert_eq!(account.lifecycle_status(), 0);
     (slot, account)
 }
+/// A minute past the renewal age (`RENEW_AFTER_SECONDS`, 23 h) of the record `published` puts at
+/// the fixture's start: a refresh renews it.
+const RENEWAL_AGE: u64 = 1_800_000_000 + 23 * 3600 + 60;
 /// The first snapshot within 5 s that `done` accepts.
 async fn until(account: &AccountHandle, done: impl Fn(&AccountView) -> bool) -> AccountView {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -380,6 +383,7 @@ async fn future_competitor_holds_ready_pending_across_absence() {
     let f = Fixture::new().await;
     f.recover().await;
     let accepted = f.published().await;
+    f.clock.set_unix_seconds(RENEWAL_AGE);
     f.backend.answer(Answer::Absent);
     f.refresh().await.unwrap();
     let before = f.view().await;
@@ -387,9 +391,9 @@ async fn future_competitor_holds_ready_pending_across_absence() {
     let keys = derive_account(&Secret32::from([0; 32])).unwrap();
     let mut competing = parse_record(&accepted, keys.peer_id(), 1_800_000_000).unwrap();
     competing.generation = Generation([8; 16]);
-    competing.issued_at = 1_800_000_600;
-    competing.expires_at = 1_800_605_400;
-    let future = record_packet(&keys, &competing, 1_800_000_600_000_000).unwrap();
+    competing.issued_at = RENEWAL_AGE + 600;
+    competing.expires_at = RENEWAL_AGE + 605_400;
+    let future = record_packet(&keys, &competing, (RENEWAL_AGE + 600) * 1_000_000).unwrap();
     f.backend.answer(Answer::Found(future.clone()));
     assert_eq!(
         f.refresh().await.unwrap_err().code,
@@ -462,14 +466,15 @@ async fn future_same_sequence_conflict_and_pending_hold_survive_restart() {
     let f = Fixture::new().await;
     f.recover().await;
     let accepted = f.published().await;
+    f.clock.set_unix_seconds(RENEWAL_AGE);
     f.backend.answer(Answer::Absent);
     f.refresh().await.unwrap();
     let before = f.view().await;
     let sent = f.backend.sent.lock().unwrap().len();
     let keys = derive_account(&Secret32::from([0; 32])).unwrap();
     let mut competing = parse_record(&accepted, keys.peer_id(), 1_800_000_000).unwrap();
-    competing.issued_at = 1_800_000_600;
-    competing.expires_at = 1_800_605_400;
+    competing.issued_at = RENEWAL_AGE + 600;
+    competing.expires_at = RENEWAL_AGE + 605_400;
     let future = record_packet(&keys, &competing, before.publication.observed_seq).unwrap();
     f.backend.answer(Answer::Found(future.clone()));
     assert_eq!(
@@ -491,7 +496,7 @@ async fn future_same_sequence_conflict_and_pending_hold_survive_restart() {
     drop(account);
     drop(slot);
     drop(_sql);
-    clock.set_unix_seconds(1_800_000_600);
+    clock.set_unix_seconds(RENEWAL_AGE + 600);
     backend.answer(Answer::Absent);
     let (_slot, account) = open(dir.path(), backend.clone(), clock).await;
     let _sql = sql_store::Store::from_fixture(account.storage_test_fixture());
@@ -760,16 +765,19 @@ async fn concurrent_add_revoke_recovery_no_silent_merge() {
     );
 }
 
+/// A completed lookup that finds nothing is no proof the record is gone (M3 5.1): the accepted
+/// packet, current and not due for renewal, is put again as it is, and stays observed.
 #[tokio::test]
-async fn completed_absence_republishes_a_known_base_without_claiming_observed() {
+async fn completed_absence_puts_the_accepted_packet_again() {
     let f = Fixture::new().await;
     f.recover().await;
     let first = f.published().await;
+    let allocated = f.view().await.publication.allocated_seq;
     f.backend.answer(Answer::Absent);
     f.refresh().await.unwrap();
-    assert_eq!(f.view().await.publication.state, PublicationState::Pending);
-    assert_ne!(f.backend.last().as_bytes(), first.as_bytes());
-    assert!(f.view().await.publication.allocated_seq > 1_800_000_000_000_000);
+    assert_eq!(f.view().await.publication.state, PublicationState::Observed);
+    assert_eq!(f.backend.last().as_bytes(), first.as_bytes());
+    assert_eq!(f.view().await.publication.allocated_seq, allocated);
 }
 
 #[tokio::test]
