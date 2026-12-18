@@ -115,22 +115,48 @@ impl Ownership {
 /// already released, so a concurrent test that reacquires its account lock
 /// sees WriterBusy. `spawn()` returning does not end that window (the parent
 /// resumes before exec has closed the copies), so the guard is held until the
-/// child has exited, and `acquire` waits for it.
+/// child has run its own code, and `acquire` waits for it.
 #[cfg(test)]
 pub(crate) mod child {
-    use std::process::{Command, Output};
+    use std::io::Read;
+    use std::process::{Command, Output, Stdio};
     use std::sync::{RwLock, RwLockWriteGuard};
 
     pub(super) static SPAWNING: RwLock<()> = RwLock::new(());
 
-    /// Hold until every child spawned under it has been waited for.
+    /// Hold until every child spawned under it has started or been waited for.
     pub(crate) fn spawning() -> RwLockWriteGuard<'static, ()> {
         SPAWNING.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// `Command::output`, holding `spawning()` only until the child writes to stdout or exits.
+    /// A child that writes has run its own code, so exec has closed the copies. Children are
+    /// test binaries, which print before their test runs; a test may then run for seconds.
     pub(crate) fn output(command: &mut Command) -> Output {
-        let _spawning = spawning();
-        command.output().unwrap()
+        let spawning = spawning();
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let stderr = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let mut stdout = child.stdout.take().unwrap();
+        let mut bytes = vec![0];
+        let first = stdout.read(&mut bytes).unwrap();
+        drop(spawning);
+        bytes.truncate(first);
+        stdout.read_to_end(&mut bytes).unwrap();
+        Output {
+            status: child.wait().unwrap(),
+            stdout: bytes,
+            stderr: stderr.join().unwrap(),
+        }
     }
 }
 
@@ -161,6 +187,58 @@ mod tests {
                 drop(acquire(dir.path()).unwrap());
             }
         });
+    }
+
+    const WAIT_DIR: &str = "CHAT_CHILD_WAIT_DIR";
+
+    /// A child test runs as long as it likes (the DHT one about 9 s) while other tests open
+    /// accounts, so the spawn guard must not outlast the child's start.
+    #[test]
+    fn an_account_opens_while_a_spawned_child_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let spawner = std::thread::spawn(move || {
+            child::output(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "account::storage::ownership::tests::child_waits_for_an_open",
+                        "--nocapture",
+                    ])
+                    .env(WAIT_DIR, path),
+            )
+        });
+        while !dir.path().join("started").exists() {
+            assert!(!spawner.is_finished(), "the child ended before it started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(Ownership::open(&dir.path().join("account")).unwrap());
+        fs::write(dir.path().join("opened"), b"").unwrap();
+        let output = spawner.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Run by `an_account_opens_while_a_spawned_child_runs`; nothing on its own.
+    #[test]
+    fn child_waits_for_an_open() {
+        let Some(dir) = std::env::var_os(WAIT_DIR).map(PathBuf::from) else {
+            return;
+        };
+        fs::write(dir.join("started"), b"").unwrap();
+        // Only bounds a parent that never opens; an open takes milliseconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !dir.join("opened").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parent did not open an account while this child ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

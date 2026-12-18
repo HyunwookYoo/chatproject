@@ -2,7 +2,8 @@
 //! (`message::relay_store`), so the first dial to it after a restart goes there at once. Read
 //! back after each lifecycle that loaded the account, and written when a session this device
 //! dialed runs through a relay other than the one stored for its device. Both run in spawned
-//! tasks whose results come back as `RelayEvent`s under the lifecycle ticket.
+//! tasks whose results come back as `RelayEvent`s. The rows are a cache that sessions rebuild,
+//! so a failed read or write leaves out what it could not read or write and locks nothing.
 //!
 //! The relay is learned only from a session this device dialed: iroh names a path by the relay
 //! that carries it, and the dialer sends to the relay its peer is homed on. A session that came
@@ -18,9 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) enum RelayEvent {
     /// The stored relays, by transport key, read under the ticket.
     Loaded(u64, Result<Vec<([u8; 32], String)>, CoreError>),
-    /// The relay of a device written under the ticket (`true`), or not as no device this
-    /// account keeps (`false`).
-    Stored(u64, EndpointId, RelayUrl, Result<bool, CoreError>),
+    /// The relay of a device written (`true`), or not as no device this account keeps (`false`).
+    Stored(EndpointId, RelayUrl, Result<bool, CoreError>),
 }
 
 /// The relay among `paths` (a session's open paths), if an invite could carry it
@@ -71,8 +71,7 @@ impl Manager {
         if self.auth.relays.get(&id) == Some(&relay) {
             return;
         }
-        let (Ok(request), Ok(local), Ok(repo)) = (self.ready(), self.local(), self.message_repo())
-        else {
+        let (Ok(_), Ok(local), Ok(repo)) = (self.ready(), self.local(), self.message_repo()) else {
             return;
         };
         if !relay_store::kept(local).any(|key| key == *id.as_bytes()) {
@@ -88,7 +87,7 @@ impl Manager {
                 _ => Err(unavailable(ErrorCode::InvalidMessage)),
             });
             let _ = input
-                .send(Input::Relay(RelayEvent::Stored(request.ticket, id, relay, result)))
+                .send(Input::Relay(RelayEvent::Stored(id, relay, result)))
                 .await;
         });
     }
@@ -102,11 +101,10 @@ impl Manager {
                 if request.ticket != ticket {
                     return;
                 }
-                let rows = match result {
-                    Ok(rows) => rows,
-                    Err(error) => return self.message_storage_failure(error.code, request),
-                };
-                let mut relays: BTreeMap<EndpointId, RelayUrl> = rows
+                // A failed read leaves the dials to the address lookup, as before any row was
+                // stored; the next operation on account or message data reports a broken database.
+                let mut relays: BTreeMap<EndpointId, RelayUrl> = result
+                    .unwrap_or_default()
                     .into_iter()
                     .filter_map(|(key, relay)| {
                         Some((EndpointId::from_bytes(&key).ok()?, relay.parse().ok()?))
@@ -119,16 +117,12 @@ impl Manager {
                 self.auth.relays = relays;
                 self.relays_publish();
             }
-            RelayEvent::Stored(ticket, id, relay, result) => {
-                // Not stored: the next session with the device writes it again.
+            RelayEvent::Stored(id, relay, result) => {
+                // Not stored: the next session with the device writes it again. A failed write
+                // is not reported: nothing depends on the row.
                 if !matches!(result, Ok(true)) && self.auth.relays.get(&id) == Some(&relay) {
                     self.auth.relays.remove(&id);
                     self.relays_publish();
-                }
-                if let (Err(error), Ok(request)) = (result, self.ready())
-                    && request.ticket == ticket
-                {
-                    self.message_storage_failure(error.code, request);
                 }
             }
         }
@@ -180,5 +174,53 @@ mod tests {
         ] {
             assert_eq!(host(refused.clone()), None, "{refused:?}");
         }
+    }
+
+    /// The relay a session names is the one the peer's device is homed on, so the peer picks it.
+    /// Every one `session_relay` takes is a row `device_relay` holds (its CHECK: `https://`, 9 to
+    /// 256 bytes) and reads back as the same URL, so no relay a contact picks makes the write
+    /// fail: at the 256-byte bound, with a trailing dot, a port, upper case, a non-ASCII or
+    /// punycode host, a query.
+    #[test]
+    fn every_relay_a_session_names_is_a_row_the_table_holds() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../../storage/schema.sql")).unwrap();
+        // "https://relay.example/" and a path that brings the URL to `len` bytes.
+        let long = |len: usize| format!("https://relay.example/{}", "p".repeat(len - 22));
+        let labels = |len: usize| {
+            let host = vec!["a".repeat(49); 5].join(".");
+            format!("https://{}/", &host[..len - 9])
+        };
+        let mut urls: Vec<String> = [
+            "https://a",
+            "HTTPS://RELAY.EXAMPLE/",
+            "https://relay.example./",
+            "https://relay.example:4443/",
+            "https://relay.example:443/",
+            "https://릴레이.example/",
+            "https://xn--ox6bz9h1ra.example/",
+            "https://relay.example/경로?x=y z",
+        ]
+        .map(String::from)
+        .into();
+        urls.extend((250..=258).flat_map(|len| [long(len), labels(len)]));
+        urls.push(format!("https://{}.example/", "릴".repeat(300)));
+        let mut kept = Vec::new();
+        for (n, url) in urls.iter().enumerate() {
+            let Some(taken) = session_relay(vec![relay(url)]) else {
+                continue;
+            };
+            let (key, row) = ([n as u8; 32], taken.to_string());
+            c.execute("INSERT INTO device_relay VALUES(?1,?2)", rusqlite::params![key.as_slice(), row])
+                .unwrap_or_else(|e| panic!("{url} as {row}: {e}"));
+            let read: String = c
+                .query_row("SELECT relay FROM device_relay WHERE transport=?1", [key.as_slice()], |r| r.get(0))
+                .unwrap();
+            assert_eq!(read.parse::<RelayUrl>().unwrap(), taken, "{url}");
+            kept.push(row.len());
+        }
+        // Only the URLs past 256 bytes, and the non-ASCII host whose punycode is, were refused.
+        assert_eq!(kept.len(), urls.len() - 2 * 2 - 1, "{kept:?}");
+        assert_eq!(kept.iter().max(), Some(&256));
     }
 }

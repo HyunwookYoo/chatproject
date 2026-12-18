@@ -122,7 +122,7 @@ mod tests {
     use super::*;
     use crate::ErrorCode;
     use crate::account::clock::FakeClock;
-    use crate::account::pkarr_backend::tests::{WEAK_FOUND, retry_lost, tiny};
+    use crate::account::pkarr_backend::tests::{Net, WEAK_FOUND, WEAK_PUBLISHED, awake, tiny};
 
     const SEED: u8 = 21;
 
@@ -210,8 +210,8 @@ mod tests {
         (socket, vec![address])
     }
 
-    fn healthy() -> mainline::Testnet {
-        mainline::Testnet::builder(30).build().unwrap()
+    fn healthy() -> Net {
+        awake(30)
     }
 
     async fn within<T>(call: impl Future<Output = T>) -> T {
@@ -297,13 +297,9 @@ mod tests {
         let net = tiny();
         let refused = packet_at(SEED + 6, 1_000);
         let routes_refused = routes(dht(&net.bootstrap), &FakeRelay::new(None, false));
-        let (via, packet) = (&routes_refused, &refused);
-        let answer = retry_lost(|| async move {
-            let published = within(via.publish(packet)).await;
-            assert_eq!(published.unwrap_err().code, ErrorCode::RecordUnavailable);
-            within(via.dht.lookup(owner(packet))).await
-        })
-        .await;
+        let published = within(routes_refused.publish(&refused)).await;
+        assert_eq!(published.unwrap_err().detail, WEAK_PUBLISHED);
+        let answer = within(routes_refused.dht.lookup(owner(&refused))).await;
         assert_eq!(answer.unwrap_err().detail, WEAK_FOUND);
         // The relay takes it: the publish succeeds and the DHT's own answer is an observation.
         let net = tiny();
@@ -314,13 +310,7 @@ mod tests {
         assert_eq!(seen_while_the_dht_runs(&mut publish, &relay).await, 0);
         within(publish).await.unwrap();
         assert_eq!(relay.requests(), 1);
-        // Each try puts it again, through the relay as well: a lost put leaves nothing to find.
-        let (via, packet) = (&routes_stored, &stored);
-        let answer = retry_lost(|| async move {
-            within(via.publish(packet)).await.unwrap();
-            within(via.dht.lookup(owner(packet))).await
-        })
-        .await;
+        let answer = within(routes_stored.dht.lookup(owner(&stored))).await;
         assert_eq!(found(answer).as_bytes(), stored.as_bytes());
     }
 

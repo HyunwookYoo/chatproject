@@ -1243,6 +1243,26 @@ impl Fixture {
         self.handle.0.test(TestOp::Message(FixtureOp::DeviceRelays(tx))).await;
         rx.await.unwrap()
     }
+    /// Deletes every `device_relay` row.
+    pub async fn drop_device_relays(&self) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.0.test(TestOp::Message(FixtureOp::DropDeviceRelays(tx))).await;
+        rx.await.unwrap()
+    }
+    /// `true`: every row written to `device_relay` is refused, also after the database is
+    /// reopened, until `false`. The deletes of an account commit (`relay_store::prune`) still run.
+    pub async fn device_relay_write_fault(&self, on: bool) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.0.test(TestOp::Message(FixtureOp::DeviceRelayWriteFault(on, tx))).await;
+        rx.await.unwrap()
+    }
+    /// `true`: every read and write of `device_relay` fails, also after the database is reopened,
+    /// until `false`. An account commit reads it too (`relay_store::prune`), so it fails as well.
+    pub async fn device_relay_read_fault(&self, on: bool) -> Result<(), CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.0.test(TestOp::Message(FixtureOp::DeviceRelayReadFault(on, tx))).await;
+        rx.await.unwrap()
+    }
     /// This device's push setting, handles and their queued deliveries.
     pub async fn push_state(&self) -> Result<PushState, CoreError> {
         let (tx, rx) = oneshot::channel();

@@ -554,37 +554,67 @@ pub(crate) mod tests {
         (socket, vec![address])
     }
 
-    /// Too few nodes for a strong publish, but more than one, so one lost datagram is not the
-    /// whole answer.
-    pub(crate) fn tiny() -> mainline::Testnet {
-        mainline::Testnet::builder(MIN_STORED_NODES as usize - 1)
-            .build()
-            .unwrap()
+    /// A testnet whose nodes never sit idle. mainline reads its socket with a 50 ms timeout
+    /// (`rpc/socket.rs` `READ_TIMEOUT`), and on Windows a datagram that reaches a socket as that
+    /// timeout fires is lost, so a loaded runner loses requests sent to idle nodes. A datagram
+    /// every 10 ms keeps each node's read from timing out. mainline drops it as invalid bencode.
+    pub(crate) struct Net {
+        net: mainline::Testnet,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        nudger: Option<std::thread::JoinHandle<()>>,
     }
 
+    impl std::ops::Deref for Net {
+        type Target = mainline::Testnet;
+
+        fn deref(&self) -> &mainline::Testnet {
+            &self.net
+        }
+    }
+
+    impl Drop for Net {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(nudger) = self.nudger.take() {
+                let _ = nudger.join();
+            }
+        }
+    }
+
+    pub(crate) fn awake(nodes: usize) -> Net {
+        let net = mainline::Testnet::builder(nodes).build().unwrap();
+        let addresses: Vec<std::net::SocketAddr> =
+            net.bootstrap.iter().map(|a| a.parse().unwrap()).collect();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nudger = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for address in &addresses {
+                        let _ = socket.send_to(b"x", address);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        });
+        Net {
+            net,
+            stop,
+            nudger: Some(nudger),
+        }
+    }
+
+    /// The most nodes a publish can reach and still be weak.
+    pub(crate) fn tiny() -> Net {
+        awake(MIN_STORED_NODES as usize - 1)
+    }
+
+    pub(crate) const WEAK_PUBLISHED: &str = "account DHT publication reached too few nodes";
     pub(crate) const WEAK_FOUND: &str = "account DHT lookup found a weak publication";
 
-    /// Repeats `attempt` while its lookup says nothing about the packet, up to 5 times. A loaded
-    /// Windows runner loses loopback datagrams: mainline receives with a 50 ms read timeout, and
-    /// a datagram that arrives as it fires is gone. A lost put leaves nothing to find
-    /// (`CompletedAbsent`); lost answers fail the lookup.
-    pub(crate) async fn retry_lost<F: Future<Output = Result<Lookup, CoreError>>>(
-        mut attempt: impl FnMut() -> F,
-    ) -> Result<Lookup, CoreError> {
-        let mut answer = attempt().await;
-        for _ in 1..5 {
-            match &answer {
-                Ok(Lookup::CompletedAbsent) => {}
-                Err(error) if error.detail == "account DHT lookup failed" => {}
-                _ => break,
-            }
-            answer = attempt().await;
-        }
-        answer
-    }
-
-    fn healthy_net() -> mainline::Testnet {
-        mainline::Testnet::builder(30).build().unwrap()
+    fn healthy_net() -> Net {
+        awake(30)
     }
 
     fn on(bootstrap: &[String]) -> (PkarrBackend, Arc<Mutex<Vec<String>>>, Arc<FakeClock>) {
@@ -618,19 +648,14 @@ pub(crate) mod tests {
         let net = tiny();
         let (backend, _, _) = on(&net.bootstrap);
         let packet = packet(11);
-        let (backend, packet) = (&backend, &packet);
-        let found = retry_lost(|| async move {
-            let published = within(backend.publish(packet)).await;
-            assert_eq!(published.unwrap_err().code, ErrorCode::RecordUnavailable);
-            within(backend.lookup(owner(packet))).await
-        })
-        .await;
+        let published = within(backend.publish(&packet)).await;
+        assert_eq!(published.unwrap_err().detail, WEAK_PUBLISHED);
+        let found = within(backend.lookup(owner(&packet))).await;
         assert_eq!(found.unwrap_err().detail, WEAK_FOUND);
         assert!(!backend.healthy());
         // The nodes do hold it: once forgotten (a relay accepted it), the same answer is Found.
-        backend.forget_weak(packet);
-        let found = retry_lost(|| within(backend.lookup(owner(packet)))).await;
-        let Lookup::Found(found) = found.unwrap() else {
+        backend.forget_weak(&packet);
+        let Lookup::Found(found) = within(backend.lookup(owner(&packet))).await.unwrap() else {
             panic!("the forgotten packet was not found");
         };
         assert_eq!(found.as_bytes(), packet.as_bytes());
@@ -801,7 +826,10 @@ pub(crate) mod tests {
         let small = tiny();
         let (backend, list, clock) = on(&small.bootstrap);
         let packet = packet(15);
-        assert!(within(backend.publish(&packet)).await.is_err());
+        assert_eq!(
+            within(backend.publish(&packet)).await.unwrap_err().detail,
+            WEAK_PUBLISHED
+        );
         let net = healthy_net();
         *list.lock().unwrap() = net.bootstrap.clone();
         clock.advance_monotonic_ms(RENEW_MIN_INTERVAL_MS);

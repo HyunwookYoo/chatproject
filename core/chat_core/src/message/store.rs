@@ -975,6 +975,14 @@ pub(crate) enum FixtureOp {
     QueueTables(tokio::sync::oneshot::Sender<R<super::queue_store::QueueTables>>),
     /// The `device_relay` rows, in transport key order.
     DeviceRelays(tokio::sync::oneshot::Sender<R<DeviceRelays>>),
+    /// Deletes every `device_relay` row.
+    DropDeviceRelays(tokio::sync::oneshot::Sender<R<()>>),
+    /// `true`: every row written to `device_relay` is refused, also across reopens, until
+    /// `false`. Deletes still run.
+    DeviceRelayWriteFault(bool, tokio::sync::oneshot::Sender<R<()>>),
+    /// `true`: `device_relay` is moved aside and a view that fails every read and write takes
+    /// its name, also across reopens; `false` puts the table back.
+    DeviceRelayReadFault(bool, tokio::sync::oneshot::Sender<R<()>>),
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) fn fixture(c: &mut Connection, op: FixtureOp) {
@@ -1136,6 +1144,31 @@ pub(crate) fn fixture(c: &mut Connection, op: FixtureOp) {
         }
         FixtureOp::DeviceRelays(reply) => {
             let _ = reply.send(super::relay_store::load(c));
+        }
+        FixtureOp::DropDeviceRelays(reply) => {
+            let _ = reply.send(c.execute("DELETE FROM device_relay", []).map(|_| ()).map_err(sql_error));
+        }
+        FixtureOp::DeviceRelayWriteFault(on, reply) => {
+            let sql = if on {
+                "CREATE TRIGGER device_relay_insert_fault BEFORE INSERT ON device_relay
+                     BEGIN SELECT RAISE(ABORT, 'device_relay_fault'); END;
+                 CREATE TRIGGER device_relay_update_fault BEFORE UPDATE ON device_relay
+                     BEGIN SELECT RAISE(ABORT, 'device_relay_fault'); END"
+            } else {
+                "DROP TRIGGER device_relay_insert_fault; DROP TRIGGER device_relay_update_fault"
+            };
+            let _ = reply.send(c.execute_batch(sql).map_err(sql_error));
+        }
+        FixtureOp::DeviceRelayReadFault(on, reply) => {
+            // abs() of the smallest integer is an integer overflow, raised when the view is read.
+            let sql = if on {
+                "ALTER TABLE device_relay RENAME TO device_relay_aside;
+                 CREATE VIEW device_relay(transport,relay) AS
+                     SELECT NULL,NULL WHERE abs(-9223372036854775807-1)"
+            } else {
+                "DROP VIEW device_relay; ALTER TABLE device_relay_aside RENAME TO device_relay"
+            };
+            let _ = reply.send(c.execute_batch(sql).map_err(sql_error));
         }
         FixtureOp::DropMessage(k, reply) => {
             let result = ["receipt_job", "mls_receipt", "outbox", "message"].iter().try_for_each(|table| {
