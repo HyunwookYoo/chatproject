@@ -5,7 +5,7 @@ use super::{
     PublicationView, RecoveryDisplay,
     creation::Creation,
     derive_device,
-    publication::{Action, PacketStatus, RecordState},
+    publication::{Action, PacketOperation, PacketStatus, RecordState},
     random_secret, recovery,
     storage::{KeyProtector, schema::AccountState},
 };
@@ -2295,6 +2295,13 @@ impl Manager {
                         pending.status = PacketStatus::Held;
                     }
                     records.state = PublicationState::Conflict;
+                    // Only renewals refused, and no signed record behind it: look again soon,
+                    // once. A lookup that finds another device's renewal ends the Conflict.
+                    if records.conflict.is_none()
+                        && records.pending.iter().all(|p| p.operation == PacketOperation::Renew)
+                    {
+                        self.publish_retry.recheck();
+                    }
                     self.commit_records(records, request).await?;
                 }
                 return Err(error);
