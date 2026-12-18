@@ -1363,12 +1363,16 @@ async fn invalid_remote_signature_blocks_automatic_acquisition() {
 
 #[tokio::test]
 async fn completed_proof_queued_behind_new_local_record_closes_before_payload() {
-    let (a, b, backend) = pair().await;
+    // A's record is a minute short of the renewal age (23 h).
+    let issued = NOW - 23 * 3600 + 60;
+    let (a, b, backend) =
+        pair_with(packet(1, &[11], 1, issued, NOW + 600, issued * 1_000_000)).await;
     contacts(&a, &b).await;
     contacts(&b, &a).await;
-    // Stage a normal renewal after completed absence, but keep the accepted
+    // Stage a normal renewal once the record reaches the renewal age, but keep the accepted
     // packet visible until the completed old proof has reached its handoff.
     let old = backend.packets.lock().unwrap().remove(&a.peer).unwrap();
+    a.clock.advance_seconds(120);
     a.account.refresh_record(a.peer).await.unwrap();
     let renewed = backend.packets.lock().unwrap().insert(a.peer, old).unwrap();
     let mut pause = a

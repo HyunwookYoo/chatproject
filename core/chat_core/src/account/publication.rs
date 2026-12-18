@@ -400,20 +400,35 @@ impl RecordState {
     /// Nothing of mine waits but renewals of the accepted record, ready to put. A renewal
     /// carries no change to the list, so one that another device's renewal overtakes is
     /// dropped, not held. A renewal the network refused is held (`reconcile_publication`) and
-    /// does not count: that conflict stays for the user.
+    /// does not count here: only a lookup takes another renewal over it
+    /// (`only_refused_renewals`).
     fn only_renewals_pending(&self) -> bool {
         self.pending
             .iter()
             .all(|p| p.operation == PacketOperation::Renew && p.status == PacketStatus::Ready)
     }
+    /// All that waits of mine is renewals the network refused as not the most recent: held, in
+    /// Conflict, with no signed record behind it (`reconcile_publication`).
+    fn only_refused_renewals(&self) -> bool {
+        self.state == PublicationState::Conflict
+            && !self.pending.is_empty()
+            && self
+                .pending
+                .iter()
+                .all(|p| p.operation == PacketOperation::Renew && p.status == PacketStatus::Held)
+    }
     /// Another of my devices renewed the accepted record: no change of mine is pending
-    /// (`only_renewals_pending`), no conflict is held, and `found` is current, newer than
-    /// anything observed, and of the accepted shape (`same_shape`). The same rule whether it
-    /// came with that device's authentication or from a lookup (Ruling R28: a lookup used to
-    /// hold it as a list conflict). Whoever takes it drops the renewals of its own that wait.
+    /// (`only_renewals_pending`) and `found` renews the accepted record (`renews_accepted`).
+    /// The same rule whether it came with that device's authentication or from a lookup
+    /// (Ruling R28: a lookup used to hold it as a list conflict). Whoever takes it drops the
+    /// renewals of its own that wait.
     pub(crate) fn is_renewal(&self, found: &SignedRecord, now: u64) -> bool {
-        self.only_renewals_pending()
-            && self.conflict.is_none()
+        self.only_renewals_pending() && self.renews_accepted(found, now)
+    }
+    /// No conflict is held, and `found` is current, newer than anything observed, and of the
+    /// accepted shape (`same_shape`).
+    fn renews_accepted(&self, found: &SignedRecord, now: u64) -> bool {
+        self.conflict.is_none()
             && found.seq > self.observed_seq
             && found.current(now)
             && self
@@ -702,7 +717,9 @@ impl RecordState {
             } else if self.accepted.as_ref().is_some_and(|a| a.hash == found.hash) {
                 self.observed_seq = self.observed_seq.max(found.seq);
                 holds_accepted = true;
-            } else if self.is_renewal(&found, now) {
+            } else if (self.only_renewals_pending() || self.only_refused_renewals())
+                && self.renews_accepted(&found, now)
+            {
                 self.observed_seq = found.seq;
                 self.accepted = Some(found);
                 self.pending.clear();

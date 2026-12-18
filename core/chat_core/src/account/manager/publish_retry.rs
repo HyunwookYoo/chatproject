@@ -30,7 +30,8 @@ pub(super) enum Attempt {
     /// This device may not publish now (the clock, membership).
     Blocked,
     /// My record is in conflict. `reconcile` holds every lookup while it is, so only the user's
-    /// `Resolve` or `RepublishAccepted` ends it.
+    /// `Resolve` or `RepublishAccepted` ends it, or, after a refused renewal with no signed
+    /// record behind it (`PublishRetry::recheck`), a lookup that finds another device's renewal.
     Conflict,
     Published,
     Observed,
@@ -60,6 +61,8 @@ pub(super) struct PublishRetry {
     ended: Option<tokio::time::Instant>,
     /// The packet this device last put, and when it is put again.
     kept: Option<Kept>,
+    /// The attempt that ends next follows a refused renewal (`recheck`).
+    recheck: bool,
 }
 impl PublishRetry {
     pub(super) fn start(&mut self, now: u64) {
@@ -67,7 +70,8 @@ impl PublishRetry {
     }
     /// How long until the next attempt after one that ended as `attempt`; `None` once my record
     /// is observed, which is put again (`keep_alive`) and never looked up on a schedule.
-    /// `quiet` is the wait in conflict (`keep_alive_delay`).
+    /// `quiet` is the wait in conflict (`keep_alive_delay`), but for the first fast delay right
+    /// after `recheck`.
     pub(super) fn finish(
         &mut self,
         attempt: Attempt,
@@ -76,12 +80,14 @@ impl PublishRetry {
         quiet: Duration,
     ) -> Option<Duration> {
         self.ended = Some(ended);
+        let recheck = std::mem::take(&mut self.recheck);
         let step = match attempt {
             Attempt::Observed | Attempt::Blocked | Attempt::Conflict => {
                 self.streak = None;
                 self.done = 0;
                 return match attempt {
                     Attempt::Observed => None,
+                    Attempt::Conflict if recheck => Some(Duration::from_secs(FAST_DELAYS_S[0])),
                     Attempt::Conflict => Some(quiet),
                     _ => Some(Duration::from_secs(STEADY_DELAY_S)),
                 };
@@ -99,6 +105,12 @@ impl PublishRetry {
     /// The next delays start fast again; the streak keeps its start and count.
     pub(super) fn reset(&mut self) {
         self.done = 0;
+    }
+    /// The network refused my renewal as not the most recent: if the attempt that ends next
+    /// ends in conflict, my record is looked up again after the first fast delay. Once: the
+    /// conflict wait after that is `quiet` again.
+    pub(super) fn recheck(&mut self) {
+        self.recheck = true;
     }
     /// This device put the packet `hash` at `now`, or set out to: it is put again `delay` later.
     pub(super) fn kept(&mut self, hash: [u8; 32], now: u64, delay: Duration) {

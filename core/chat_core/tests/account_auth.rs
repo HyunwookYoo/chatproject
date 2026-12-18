@@ -35,6 +35,8 @@ struct Backend {
     publish_error: Mutex<Option<ErrorCode>>,
     publishes: Mutex<Vec<SignedPacket>>,
     hold: Mutex<Option<Arc<Held>>>,
+    /// The peers looked up, in order.
+    lookups: Mutex<Vec<PeerId>>,
 }
 /// Lookups of `peer`'s record notify `entered`, then wait until `release` is notified.
 struct Held {
@@ -44,6 +46,7 @@ struct Held {
 }
 impl RecordBackend for Backend {
     fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
+        self.lookups.lock().unwrap().push(peer);
         Box::pin(async move {
             let held = self
                 .hold
@@ -301,7 +304,10 @@ impl Fixture {
     }
 }
 async fn pair() -> (Fixture, Fixture, Arc<Backend>) {
-    let a = packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000);
+    pair_with(packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000)).await
+}
+/// `pair` with A's record `a`.
+async fn pair_with(a: SignedPacket) -> (Fixture, Fixture, Arc<Backend>) {
     let b = packet(2, &[12], 2, NOW, NOW + 600, NOW * 1_000_000);
     let backend = Arc::new(Backend {
         packets: Mutex::new(BTreeMap::new()),
@@ -1299,7 +1305,7 @@ async fn received_own_removal_stops_ready_publication_after_reload() {
     received_revoke_with_pending(true).await;
 }
 async fn received_revoke_with_pending(removes_receiver: bool) {
-    let signed = packet(6, &[51, 52, 53], 6, NOW, NOW + 600, NOW * 1_000_000);
+    let signed = packet(6, &[51, 52, 53], 6, NEARLY_DUE, NOW + 600, NEARLY_DUE * 1_000_000);
     let peer = derive_account(&Secret32::from([6; 32])).unwrap().peer_id();
     let backend = Arc::new(Backend {
         packets: Mutex::new(BTreeMap::from([(peer, signed.clone())])),
@@ -1309,6 +1315,7 @@ async fn received_revoke_with_pending(removes_receiver: bool) {
     let (raw, conn) = raw_peer(&receiver, 6, 52, signed.clone()).await;
     backend.packets.lock().unwrap().remove(&peer);
     *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
+    receiver.clock.advance_seconds(120);
     assert!(receiver.account.refresh_record(peer).await.is_err());
     assert_eq!(receiver.view().await.publication.pending_count, 1);
     assert_eq!(backend.publishes.lock().unwrap().len(), 1);
@@ -1350,10 +1357,12 @@ async fn received_revoke_with_pending(removes_receiver: bool) {
 
 #[tokio::test]
 async fn publish_conflict_without_signed_evidence_closes_and_denies_account_grants() {
-    let (a, b, backend) = pair().await;
+    let (a, b, backend) =
+        pair_with(packet(1, &[11], 1, NEARLY_DUE, NOW + 600, NEARLY_DUE * 1_000_000)).await;
     a.account.connect_account(b.peer).await.unwrap();
     let accepted = backend.packets.lock().unwrap().remove(&a.peer).unwrap();
     *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordConflict);
+    a.clock.advance_seconds(120);
     assert_eq!(
         a.account.refresh_record(a.peer).await.unwrap_err().code,
         ErrorCode::RecordConflict
@@ -1397,7 +1406,7 @@ async fn publish_conflict_without_signed_evidence_closes_and_denies_account_gran
     );
     backend.offline.store(false, Ordering::SeqCst);
     backend.packets.lock().unwrap().insert(a.peer, accepted);
-    a.clock.set_unix_seconds(NOW - 600);
+    a.clock.set_unix_seconds(NEARLY_DUE - 600);
     assert!(a.account.refresh_record(a.peer).await.is_err());
     assert_eq!(
         a.view().await.publication.state,
@@ -1406,7 +1415,8 @@ async fn publish_conflict_without_signed_evidence_closes_and_denies_account_gran
     );
     a.clock.set_unix_seconds(NOW);
     *backend.publish_error.lock().unwrap() = None;
-    let competing = packet(1, &[11], 1, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+    // Another device list: a renewal of the accepted list would be taken, not held.
+    let competing = packet(1, &[11, 13], 1, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
     backend
         .packets
         .lock()
@@ -1420,6 +1430,87 @@ async fn publish_conflict_without_signed_evidence_closes_and_denies_account_gran
     a.account.refresh_record(a.peer).await.unwrap();
     a.account.connect_account(b.peer).await.unwrap();
 }
+
+/// A renewal the network refuses as not the most recent, with no signed record to show for it:
+/// the record goes to Conflict at once, as before, and is looked up again soon (the first fast
+/// delay), once. That lookup finds the accepted record again, which leaves the Conflict, and no
+/// fast lookups follow; the hourly wait applies. Before, the next lookup was an hour away.
+#[tokio::test]
+async fn a_refused_renewal_is_looked_up_again_soon_once() {
+    use chat_core::account::PublicationState;
+    let signed = packet(1, &[11], 1, NEARLY_DUE, NOW + 600, NEARLY_DUE * 1_000_000);
+    let peer = derive_account(&Secret32::from([1; 32])).unwrap().peer_id();
+    let backend = Arc::new(Backend {
+        packets: Mutex::new(BTreeMap::from([(peer, signed.clone())])),
+        ..Default::default()
+    });
+    let a = Fixture::new(1, 11, &signed, backend.clone()).await;
+    *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordConflict);
+    a.clock.advance_seconds(120);
+    assert_eq!(
+        a.account.refresh_record(peer).await.unwrap_err().code,
+        ErrorCode::RecordConflict
+    );
+    let lookups = || backend.lookups.lock().unwrap().iter().filter(|p| **p == peer).count();
+    let refused = lookups();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lookups() == refused {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no lookup soon after the refused renewal");
+    let view = a.view().await;
+    assert_eq!(view.publication.state, PublicationState::Conflict);
+    assert!(view.publication.conflict.is_none());
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(lookups(), refused + 1, "one lookup, not a run of fast ones");
+}
+
+/// A renewal the network refused as not the most recent, held in Conflict with no signed
+/// record: the lookup soon after finds another device's renewal of the accepted list at a
+/// higher seq, takes it, drops the refused renewal, and the account is Active again with no
+/// user action. Before, that renewal was held as a list conflict the user had to confirm.
+#[tokio::test]
+async fn a_refused_renewal_yields_to_another_devices_renewal() {
+    use chat_core::account::{AccountPhase, PublicationState, record_hash};
+    let (a, b, backend) =
+        pair_with(packet(1, &[11], 1, NEARLY_DUE, NOW + 600, NEARLY_DUE * 1_000_000)).await;
+    a.account.connect_account(b.peer).await.unwrap();
+    *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordConflict);
+    a.clock.advance_seconds(120);
+    assert_eq!(
+        a.account.refresh_record(a.peer).await.unwrap_err().code,
+        ErrorCode::RecordConflict
+    );
+    assert_eq!(a.view().await.phase, AccountPhase::Conflict);
+    let published = backend.publishes.lock().unwrap().len();
+    let renewal = packet(1, &[11], 1, NOW + 121, NOW + 721, (NOW + 121) * 1_000_000);
+    backend.packets.lock().unwrap().insert(a.peer, renewal.clone());
+    *backend.publish_error.lock().unwrap() = None;
+    let view = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let view = a.view().await;
+            if view.phase != AccountPhase::Conflict {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("still in conflict");
+    assert_eq!(view.phase, AccountPhase::Active);
+    assert_eq!(view.publication.state, PublicationState::Observed);
+    assert_eq!(view.publication.accepted_hash, Some(record_hash(&renewal)));
+    assert!(view.publication.conflict.is_none());
+    assert_eq!(view.publication.pending_count, 0);
+    assert_eq!(backend.publishes.lock().unwrap().len(), published, "nothing put");
+    a.account.connect_account(b.peer).await.unwrap();
+}
+
+/// Issued a minute short of the renewal age (`RENEW_AFTER_SECONDS`, 23 h) at `NOW`: two minutes
+/// on, a refresh renews a record issued then, unexpired, and no hourly keep-alive is due yet.
+const NEARLY_DUE: u64 = NOW - 23 * 3600 + 60;
 
 async fn durable_remote(receiver: &Fixture, peer: PeerId) -> Option<(Vec<u8>, u64)> {
     let state = durable_snapshot(&receiver.account.storage_test_fixture().handle).await;

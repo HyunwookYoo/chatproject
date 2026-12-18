@@ -396,7 +396,10 @@ impl Fixture {
     }
 }
 async fn pair() -> (Fixture, Fixture, Arc<Backend>) {
-    let a = packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000);
+    pair_with(packet(1, &[11], 1, NOW, NOW + 600, NOW * 1_000_000)).await
+}
+/// `pair` with A's record `a`.
+async fn pair_with(a: SignedPacket) -> (Fixture, Fixture, Arc<Backend>) {
     let b = packet(2, &[12], 2, NOW, NOW + 600, NOW * 1_000_000);
     let backend = Arc::new(Backend {
         packets: Mutex::new(BTreeMap::new()),

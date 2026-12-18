@@ -695,7 +695,7 @@ async fn stale_lookup_revalidates_time_after_lookup_await() {
 async fn stale_lookup_exact_accepted_and_completed_absence_keep_distinct_paths() {
     let local = local_fixture(1);
     let packet = local.records.accepted.as_ref().unwrap().packet.clone();
-    let mut h = Harness::new(local, Some(packet)).await;
+    let mut h = Harness::new(local, Some(packet.clone())).await;
     let before = h.bytes();
     h.manager.publication(Action::Refresh).await.unwrap();
     assert_eq!(h.bytes(), before);
@@ -722,11 +722,18 @@ async fn stale_lookup_exact_accepted_and_completed_absence_keep_distinct_paths()
     *h.backend.lookup.lock().unwrap() = None;
     h.manager.publication(Action::Refresh).await.unwrap();
     assert_eq!(
-        h.backend.published.load(Ordering::SeqCst),
-        1,
-        "completed absence keeps existing renewal policy"
+        *h.backend.published_bytes.lock().unwrap(),
+        [packet.as_bytes().to_vec()],
+        "completed absence puts the accepted packet again"
     );
-    assert!(h.manager.local().unwrap().records.allocated_seq > ACCEPTED_SEQ + 20);
+    assert_eq!(
+        h.manager.local().unwrap().records.allocated_seq,
+        ACCEPTED_SEQ + 20
+    );
+    assert_eq!(
+        h.manager.local().unwrap().records.state,
+        PublicationState::Observed
+    );
 
     let mut local = local_fixture(1);
     let remote = local_fixture(2);
