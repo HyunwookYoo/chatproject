@@ -68,6 +68,7 @@ rev.2는 서버 의존도를 앱 전체의 설정(구성 P/R)으로 두었다. r
 | 푸시 프록시 | APNs·FCM 발송 대행 (인증키 보관) | 없음 | 푸시를 받는 모든 모바일 기기 |
 | 릴레이 | 첫 연결 중개, 직접 연결이 안 될 때 중계 | 없음 | 모든 기기. 베타 동안은 n0 공개 릴레이를 쓴다 |
 | 큐 서버 | 오프라인 메시지 보관, 그룹 커밋 순서 부여 | 암호문 24–48시간 | 메일박스 기기가 없는 사용자 |
+| 레코드 릴레이 (`server/record_relay`, 큐 서버와 같은 VPS) | 기기의 IdentityRecord 게시·조회가 DHT에서 실패한 때만 그 호출을 대신 DHT에 한다 | 없음 | 큐 설정이 "서버 사용 안 함"이 아닌 모든 기기 |
 
 푸시 프록시와 큐 서버는 베타부터 같은 서울 VPS 1대에 둔다. 공개 출시 전 릴레이를 교체할 때 같은 VPS에 올릴 수 있다.
 
@@ -236,6 +237,7 @@ Invite {
 ```
 
 - QR / 딥링크 / 복붙으로 전달한다. 이후 **안전번호**(양쪽 IdentityKey 해시) 대조로 MITM을 검증한다.
+- 초대장과 기기 연결 QR의 주소 힌트는 만든 기기의 홈 릴레이 호스트 이름뿐이다. IP는 담지 않는다(`invite.rs`의 `relay_hint`). 초대장을 가진 사람은 만든 사람의 PeerId, 만든 기기의 인증서(EndpointId, 종류, 만든 시각), 홈 릴레이, 표시 이름을 안다. 초대를 받아들인 기기는 초대장이 적은 릴레이로 바로 연결하므로, 그 릴레이는 받아들인 기기의 IP와 EndpointId, 시각을 본다. 릴레이 이름은 초대장을 만든 사람이 정하므로 자기 서버를 적을 수 있다(inferred).
 - `display_name`은 보내는 사람이 정한 표시 이름이다. 받는 쪽은 연락처를 추가할 때 이 값을 기본값으로 보여 주고 바꿀 수 있게 한다. 이름은 받는 쪽의 `contact.display_name`에만 저장한다(2026-10-04 UI 목업 결정).
 - KeyPackage는 원칙적으로 1회용인데 초대장은 여러 사람이 쓸 수 있다. 그래서 초대장의 KeyPackage는 last-resort로 표시하고, 첫 연결 때 상대의 기기마다 새 KeyPackage를 받는다.
 
@@ -454,8 +456,8 @@ PushHandle = base64( AEAD_encrypt(proxy_key, {
 - 받는 기기가 대화마다 handle을 발급해 MLS 채널로 보낸다. 기기마다 따로 발급하므로 푸시 팬아웃은 받는 기기 수다.
 - 보내는 쪽은 `POST /push { handles: [...], payload }` 한 요청에 여러 handle을 묶는다.
 - 프록시는 handle을 복호해 APNs·FCM으로 전달하고 **아무것도 저장하지 않는다.**
-- handle 만료는 7일이다. 받는 기기는 만료 전에, 그리고 토큰이 바뀔 때 새 handle을 보낸다. APNs·FCM이 토큰 무효를 알리면 프록시가 보낸 쪽에 알려 그 handle을 버리게 한다.
-- 남용 방지: 무상태라 개별 handle을 즉시 폐기할 수 없다. 짧은 만료와 handle별 rate limit으로 제한한다. 프록시 인스턴스가 하나이므로 프로세스 메모리 카운터로 정확히 셀 수 있다. 카운터는 재시작하면 사라져도 되는 값이라 "무상태" 원칙에 어긋나지 않는다.
+- handle 만료는 30일이다. 받는 기기는 발급 7일 뒤에, 그리고 토큰이 바뀔 때 새 handle을 보낸다(2026-12-17 정정: 이전 문장은 만료를 7일이라 했다. M7 설계 2절이 30일로 바꿨고 코드도 30일이다, `push_wire`의 `HANDLE_LIFETIME_MS`, `RENEW_AFTER_MS`). APNs·FCM이 토큰 무효를 알리면 프록시가 보낸 쪽에 알려 그 handle을 버리게 한다.
+- 남용 방지: 무상태라 개별 handle을 만료 전에 폐기할 수 없다. 옛 handle을 가진 사람은 만료까지 최대 30일 동안 푸시를 보낼 수 있다. 만료와 handle별 rate limit으로 제한한다. 프록시 인스턴스가 하나이므로 프로세스 메모리 카운터로 정확히 셀 수 있다. 카운터는 재시작하면 사라져도 되는 값이라 "무상태" 원칙에 어긋나지 않는다.
 - **프록시가 아는 것**: 보낸 사람 IP, 받는 기기 토큰, 대화 태그(같은 대화끼리 묶을 수 있음), 시각. 내용과 보낸 사람의 PeerId는 모른다.
 
 **호스팅**: 큐 서버와 같은 서울 VPS에서 돈다. APNs는 HTTP/2 클라이언트로 직접 호출한다. rev.3 초안의 Cloudflare Workers 안은 APNs용 HTTP/2 발송이 문서화되지 않은 동작이라 버렸다(2026-10-04 사용자 결정).
@@ -539,7 +541,7 @@ COMMIT_APPEND { group_queue_id, commit_ct }       → { seq }        (6.1절 시
 
 ### 9.4 큐 로테이션
 
-대화마다 큐를 주기적으로 교체한다. 새 `QueueRef`는 **기존 MLS 채널 안에서** 전달하므로 큐 서버는 교체 사실을 알 수 없다.
+대화마다 큐를 주기적으로 교체한다. 새 `QueueRef`는 **기존 MLS 채널 안에서** 전달한다. 그래도 큐 서버는 새 큐를 옛 큐와 이을 수 있다. 기기는 자기 큐 전부(`Active`와 `Retiring`)를 `RECV` 요청 하나로 묻고(`queue/fetch.rs`의 `queue_fetch_round`, 요청당 100개까지), 요청은 모두 같은 IP에서 온다. 두 큐를 함께 묻는 첫 요청에서 이어진다. 요청을 나눠도 IP가 같으므로 숨겨지지 않는다(2026-12-17 정정: 이전 문장은 "큐 서버는 교체 사실을 알 수 없다"였다. 코드의 가져오기 요청이 위와 같다).
 
 ---
 
@@ -547,12 +549,15 @@ COMMIT_APPEND { group_queue_id, commit_ct }       → { seq }        (6.1절 시
 
 | 관찰자 | 아는 것 |
 |---|---|
-| 푸시 프록시 | 보낸 사람 IP, 받는 기기 토큰, 대화 태그(같은 대화끼리 묶기 가능), 시각 |
-| APNs · FCM · UnifiedPush 서버 | 암호문 크기(버킷)·빈도. 기기가 꺼져 있는 동안 암호문을 잠시 보관 (APNs 앱당 1개·30일, FCM 기기당 100개·28일, ntfy 12시간) |
+| 푸시 프록시 | 보낸 사람 IP, 받는 기기 토큰, 대화 태그(같은 대화끼리 묶기 가능), 시각. 대화 태그는 받는 기기가 대화마다 한 번 만들고 바꾸지 않는다(`push_store.rs`의 `push_tag`). 그래서 그 대화의 모든 푸시가 묶인다 |
+| APNs · FCM · UnifiedPush 서버 | 암호문 크기(버킷)·빈도. 기기가 꺼져 있는 동안 암호문을 잠시 보관 (APNs 앱당 1개·30일, FCM 기기당 100개·28일, ntfy 12시간). APNs·FCM은 푸시마다 같은 대화 태그(`t`)도 본다 |
 | 릴레이 | 양쪽 IP, 시각, 바이트 수 (저장 없음). 베타 동안은 n0가 운영 |
-| 큐 서버 (메일박스 없는 사용자만) | 큐별 트래픽 타이밍·크기, 큐↔기기 매핑(푸시 등록 시), 클라이언트 IP |
-| DHT 관찰자 | EndpointId별 홈 릴레이 URL, IdentityRecord의 기기 수 (IP는 게시하지 않음) |
+| 큐 서버 (메일박스 없는 사용자만) | 큐별 트래픽 타이밍·크기, 큐↔기기 매핑(푸시 등록 시), 클라이언트 IP. 한 기기의 큐 전부를 서로 이을 수 있다(교체 전후 포함, 9.4절). 보낸 사람이 큐에 넣는 IP와 자기 큐를 가져가는 IP가 같으면 대화의 두 끝도 이을 수 있다 |
+| 레코드 릴레이 (IdentityRecord의 DHT 호출이 실패한 때만. 큐 설정이 "서버 사용 안 함"이면 쓰지 않음) | 클라이언트 IP와 함께 게시하거나 찾는 계정 키(연락처의 키 포함), 시각 |
+| DHT 관찰자 | EndpointId별 홈 릴레이 URL, IdentityRecord의 기기 수와 기기마다 installation id·종류(desktop·mobile) (IP는 게시하지 않음). 키에 가까운 DHT 노드는 레코드를 넣거나 찾는 기기의 IP도 본다. 관측된 기기는 앱이 도는 동안 IdentityRecord를 50–60분마다 다시 넣고(`publish_retry.rs`의 `KEEP_ALIVE_S`), iroh는 기기마다 EndpointId 레코드를 한 시간마다 다시 넣는다 |
 | 연결한 상대 | 서로의 IP (P2P에 내재) |
+| 대화 상대 | 내가 메시지를 언제 읽었는지. 메시지가 화면에 보이면 읽음 receipt가 자동으로 가고, 끄는 설정은 없다(`conversation_screen.dart`의 `markVisibleRead`) |
+| 공개 id를 아는 사람 (연락처가 아닌 계정, 삭제한 연락처 포함) | 인증 전에 기기에 dial해 온라인인지 안다. 홀펀칭이 되면 IP도 안다(inferred). 기기는 그 계정의 IdentityRecord를 DHT에서 찾는다. 연락처도 공유 대화도 없는 계정은 기기에 아무것도 남기지 않고, 동시 handshake 8개 중 4개까지만 쓴다(`manager.rs`의 `INCOMING_HANDSHAKES`, `STRANGER_HANDSHAKES`). 연락처 삭제는 차단이 아니다 |
 | 네트워크 관찰자 | 트래픽 존재·타이밍 |
 
 - **메일박스가 있는 사용자의 프라이버시가 더 강하다.** 큐 서버라는 상시 관찰 지점을 거치지 않기 때문이다.
@@ -575,9 +580,9 @@ SQLite + **SQLCipher** (`rusqlite`, bundled-sqlcipher). DB 키는 OS 보안 저�
 
 **iOS App Group**
 
-- NSE가 읽을 수 있도록 메인 DB를 App Group 컨테이너에 둔다.
+- 메인 DB를 App Group 컨테이너에 둔다.
 - 앱이 suspend 중에 파일 잠금을 쥐고 있으면 iOS가 종료시킨다(0xdead10cc). iOS는 평문 헤더를 보고 WAL 모드 SQLite를 알아보고 예외로 처리하는데, SQLCipher는 헤더까지 암호화하므로 이 예외를 받지 못한다. 그래서 `PRAGMA cipher_plaintext_header_size = 32`로 헤더를 평문으로 두고 salt는 Keychain에 따로 보관한다.
-- 메인 DB에 쓰는 것은 앱뿐이다. NSE는 메인 DB를 읽기만 하고, 받은 암호문은 inbox 디렉터리에 메시지마다 파일 하나로 쓴다(잠금 불필요).
+- 메인 DB를 여는 것은 앱뿐이다. NSE는 계정 키를 받지 않는다. 앱이 App Group의 `push/`에 대화마다 쓴 상태 파일(그 대화의 MLS epoch 비밀을 담은 snapshot과 연락처 별칭)을 NSE가 읽고, 받은 암호문은 `push/inbox.jsonl`에 한 줄씩 덧붙인다(잠금 불필요). 이 파일들은 SQLCipher 밖에 있고 OS 파일 보호 등급(`NSFileProtectionCompleteUntilFirstUserAuthentication`)으로만 보호된다. 켠 뒤 한 번 잠금 해제한 기기에서는 잠겨 있어도 읽힌다(`push/ios_state.rs`, M7 설계 5.6절). (2026-12-17 정정: 이전 문장은 NSE가 메인 DB를 읽는다고 했다. M7 설계 5.6절이 상태 파일로 바꿨다.)
 
 ### 11.2 스키마 (요약)
 
@@ -682,6 +687,8 @@ iOS NSE(Swift)와 Android 푸시 수신기(Kotlin)는 Flutter 없이 Rust 코어
 ## 13. 확장 지점 (요구사항 4 + 블록체인 대비)
 
 전부 **trait로 추상화**하고 기본 구현을 꽂아둔다.
+
+2026-12-17 기록: 아래 네 trait(`IdentityResolver`, `NameRegistry`, `CommitOrderer`, `Anchor`)는 아직 `core/chat_core/src`에 없다. 두 번째 구현이 필요해질 때 만든다.
 
 ### 13.1 `IdentityResolver` — PeerId → 기기 → 주소
 
@@ -802,13 +809,16 @@ struct IdentityBinding {
 | 푸시 프록시 | 발송 관찰(보낸 사람 IP·받는 기기·대화 태그), 발송 거부 | 평문 열람, 보낸 사람 PeerId 확인 |
 | 릴레이 | IP·타이밍·바이트 수 관찰, 드롭 | 평문 열람, 위조 |
 | 악의적 큐 서버 | 드롭, 순서 조작 시도, 큐↔기기 매핑, IP 관찰 | 평문 열람, 위조, 순서 조작을 들키지 않기 |
+| 레코드 릴레이 | DHT 호출이 실패한 때의 게시·조회 관찰(클라이언트 IP, 계정 키), 숨기기 | 레코드 위조 (기기가 서명을 다시 검사한다) |
 | 네트워크 관찰자 | 트래픽 존재·타이밍·버킷 크기 | 내용 (QUIC+TLS+MLS 이중) |
 | 기기 탈취 (잠금 해제) | 전부. IdentityKey 포함 → 아이덴티티 사칭 | — 대응: 4.5절 해제 + 아이덴티티 교체 |
-| 기기 탈취 (잠금) | — | DB (SQLCipher + OS 키저장소) |
+| 기기 탈취 (켠 뒤 한 번도 잠금 해제하지 않음) | — | DB (SQLCipher + OS 키저장소) |
 | 분실 기기 (해제 전) | 제거 커밋 전까지 새 메시지 복호 | 제거 커밋 이후 메시지 |
 | 복구 문구 유출 | 아이덴티티 완전 탈취 | — 대응: 아이덴티티 교체 |
 | 과거 그룹 멤버 | 재직 중 epoch | 제거 이후 epoch (MLS PCS) |
 | 악의적 커미터 | 멤버 변경 거부/지연, 원치 않는 멤버 추가 시도 | 추가를 은폐 — 모든 멤버가 Commit을 검증한다 |
+
+**잠긴 기기**: 켠 뒤 한 번 잠금 해제한 기기는 잠겨 있어도 DB 키를 꺼낼 수 있다. 잠긴 화면에서도 푸시 수신기와 handle 갱신 같은 백그라운드 작업이 DB를 열어야 하므로, iOS Keychain 항목은 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`이고 Android Keystore 키는 잠금 해제를 요구하지 않는다(`app/ios/Runner/AccountKeyStore.swift`, `app/android/app/src/main/kotlin/dev/chatproject/chat_app/AccountKeyStore.kt`). 그런 기기에서 잠금 화면을 우회하거나 코드를 실행하는 공격자는 DB를 열 수 있다(inferred). iOS NSE의 상태 파일도 같은 조건에서 읽힌다(11.1절). (2026-12-17 정정: 이전 행은 "기기 탈취 (잠금)"이었다.)
 
 **forward secrecy 트레이드오프**: 지연 수신을 받아내려고 과거 epoch 5개와 발신자별 200개 범위의 키를 보관한다(6.3절). 기기를 탈취당하면 이 범위에서 아직 처리하지 않은 메시지까지 복호될 수 있다.
 
