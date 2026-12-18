@@ -1551,6 +1551,45 @@ mod tests {
         );
         assert_eq!(changing.pending.len(), 1);
     }
+    /// A renewal of mine the network refused (held, in Conflict, no signed record behind it)
+    /// yields to another device's renewal shown at authentication, as it does to one a lookup
+    /// finds. A refused change to the list does not.
+    #[test]
+    fn a_refused_renewal_yields_to_a_renewal_shown_at_authentication() {
+        let local = local();
+        let mut records = local.records.clone();
+        let mut record = records.first_record(&local);
+        record.issued_at = 1000;
+        record.expires_at = 2000;
+        let signed = |record: &IdentityRecord, seq| {
+            SignedRecord::new(record_packet(&local.keys, record, seq).unwrap(), local.keys.peer_id()).unwrap()
+        };
+        records.accepted = Some(signed(&record, 1_000_000_000));
+        records.observed_seq = 1_000_000_000;
+        records.allocated_seq = 1_000_000_000;
+        let mut other = record.clone();
+        other.issued_at = 1002;
+        other.expires_at = 2002;
+        let renewal = signed(&other, 1_002_000_000);
+        let refused = |operation| {
+            let mut refused = records.clone();
+            refused.allocate(&local, record.clone(), operation, None, 1001).unwrap();
+            refused.pending[0].status = PacketStatus::Held;
+            refused.state = PublicationState::Conflict;
+            refused
+        };
+
+        let mut renewing = refused(PacketOperation::Renew);
+        assert!(renewing.accept_own(&renewal, 1003));
+        assert!(renewing.pending.is_empty());
+        assert_eq!(renewing.state, PublicationState::Observed);
+        assert_eq!(renewing.accepted.as_ref().unwrap().hash, renewal.hash);
+
+        let mut changing = refused(PacketOperation::Add);
+        let before = changing.encode();
+        assert!(!changing.accept_own(&renewal, 1003));
+        assert_eq!(changing.encode(), before);
+    }
     #[test]
     fn tombstone_256_and_pending_32_preserve_old_state() {
         let local = local();
