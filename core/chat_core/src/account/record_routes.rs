@@ -122,6 +122,7 @@ mod tests {
     use super::*;
     use crate::ErrorCode;
     use crate::account::clock::FakeClock;
+    use crate::account::pkarr_backend::tests::{WEAK_FOUND, retry_lost, tiny};
 
     const SEED: u8 = 21;
 
@@ -293,41 +294,33 @@ mod tests {
     #[tokio::test]
     async fn a_weak_publish_goes_to_the_relay_after_it_and_clears_weak_memory() {
         // The relay refuses: the weak publish fails and its packet found again is no observation.
-        let tiny = mainline::Testnet::builder(1).seeded(false).build().unwrap();
+        let net = tiny();
         let refused = packet_at(SEED + 6, 1_000);
-        let routes_refused = routes(dht(&tiny.bootstrap), &FakeRelay::new(None, false));
-        assert_eq!(
-            within(routes_refused.publish(&refused))
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::RecordUnavailable
-        );
-        assert_eq!(
-            within(routes_refused.dht.lookup(owner(&refused)))
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::RecordUnavailable
-        );
+        let routes_refused = routes(dht(&net.bootstrap), &FakeRelay::new(None, false));
+        let (via, packet) = (&routes_refused, &refused);
+        let answer = retry_lost(|| async move {
+            let published = within(via.publish(packet)).await;
+            assert_eq!(published.unwrap_err().code, ErrorCode::RecordUnavailable);
+            within(via.dht.lookup(owner(packet))).await
+        })
+        .await;
+        assert_eq!(answer.unwrap_err().detail, WEAK_FOUND);
         // The relay takes it: the publish succeeds and the DHT's own answer is an observation.
-        // Its own node, and a few tries: a loaded runner can miss the one node's reply, but a
-        // packet still remembered as weak is never Found.
-        let tiny = mainline::Testnet::builder(1).seeded(false).build().unwrap();
+        let net = tiny();
         let stored = packet_at(SEED + 7, 1_000);
         let relay = FakeRelay::new(None, true);
-        let routes_stored = routes(dht(&tiny.bootstrap), &relay);
+        let routes_stored = routes(dht(&net.bootstrap), &relay);
         let mut publish = routes_stored.publish(&stored);
         assert_eq!(seen_while_the_dht_runs(&mut publish, &relay).await, 0);
         within(publish).await.unwrap();
         assert_eq!(relay.requests(), 1);
-        let mut answer = Err(CoreError::new(ErrorCode::RecordUnavailable, "not asked"));
-        for _ in 0..3 {
-            answer = within(routes_stored.dht.lookup(owner(&stored))).await;
-            if answer.is_ok() {
-                break;
-            }
-        }
+        // Each try puts it again, through the relay as well: a lost put leaves nothing to find.
+        let (via, packet) = (&routes_stored, &stored);
+        let answer = retry_lost(|| async move {
+            within(via.publish(packet)).await.unwrap();
+            within(via.dht.lookup(owner(packet))).await
+        })
+        .await;
         assert_eq!(found(answer).as_bytes(), stored.as_bytes());
     }
 
