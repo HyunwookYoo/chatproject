@@ -1351,7 +1351,10 @@ impl Manager {
         mut requests: watch::Receiver<Request>,
     ) {
         let initial = *requests.borrow_and_update();
-        let result = self.lifecycle_from(initial, true).await;
+        // Where the store keeps its writer lock for its whole life, nothing wrote the account
+        // since `open` read it. On iOS the lock is released between operations, so there the
+        // first lifecycle reads the account again like every later one.
+        let result = self.lifecycle_from(initial, !cfg!(target_os = "ios")).await;
         let loaded = result.is_ok();
         self.complete(initial, result);
         if loaded {
@@ -1542,7 +1545,8 @@ impl Manager {
         self.lifecycle_from(request, false).await
     }
     /// `opened`: `self.state` is the account `open` read, and no write has reached the store
-    /// since (writes wait for this lifecycle), so it is not read again.
+    /// since (this process's writes wait for this lifecycle, and the store's lock keeps other
+    /// processes out), so it is not read again.
     async fn lifecycle_from(&mut self, request: Request, opened: bool) -> Result<(), CoreError> {
         self.pair.current=None;
         self.auth.cancel.cancel();
