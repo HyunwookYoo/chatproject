@@ -63,15 +63,33 @@ pub(crate) async fn bind_endpoint(
     profile: &NetworkProfile,
     key: SecretKey,
 ) -> Result<Endpoint, CoreError> {
-    bind_endpoint_on(profile, key, None).await
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    let loopback = test_loopback();
+    #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
+    let loopback = None;
+    bind_endpoint_on(profile, key, loopback).await
 }
 
+/// `CHAT_TEST_LOOPBACK`: an address in 127.0.0.0/8 that local endpoints of this process bind
+/// alone. Copies of one test binary share device keys; given different addresses, a dial to
+/// an old address of one copy's device cannot reach another copy's.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+fn test_loopback() -> Option<std::net::Ipv4Addr> {
+    let value = std::env::var("CHAT_TEST_LOOPBACK").ok()?;
+    match value.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) if ip.is_loopback() => Some(ip),
+        _ => panic!("CHAT_TEST_LOOPBACK={value:?} is not an address in 127.0.0.0/8"),
+    }
+}
+
+/// A local endpoint given `loopback` binds one IPv4 socket there and no other, so its
+/// addresses and ticket name that address alone.
 pub(crate) async fn bind_endpoint_on(
     profile: &NetworkProfile,
     key: SecretKey,
     loopback: Option<std::net::Ipv4Addr>,
 ) -> Result<Endpoint, CoreError> {
-    let _ = loopback;
+    let bind_failed = || CoreError::new(ErrorCode::TransportFailed, "endpoint bind failed");
     let builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(key)
         .alpns(vec![
@@ -100,13 +118,18 @@ pub(crate) async fn bind_endpoint_on(
                 Some(roots) => builder.ca_tls_config(roots),
                 None => builder,
             };
-            builder
+            match loopback {
+                Some(ip) => builder
+                    .clear_ip_transports()
+                    .bind_addr((ip, 0))
+                    .map_err(|_| bind_failed())?,
+                None => builder,
+            }
         }
     };
-    builder
-        .bind()
-        .await
-        .map_err(|_| CoreError::new(ErrorCode::TransportFailed, "endpoint bind failed"))
+    #[cfg(not(any(test, all(feature = "test-hooks", debug_assertions))))]
+    let _ = loopback;
+    builder.bind().await.map_err(|_| bind_failed())
 }
 
 pub(crate) fn endpoint_ticket(endpoint: &Endpoint, profile: &NetworkProfile) -> String {
