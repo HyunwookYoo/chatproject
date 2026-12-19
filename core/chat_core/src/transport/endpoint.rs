@@ -63,6 +63,33 @@ pub(crate) async fn bind_endpoint(
     profile: &NetworkProfile,
     key: SecretKey,
 ) -> Result<Endpoint, CoreError> {
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    let loopback = test_loopback();
+    #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
+    let loopback = None;
+    bind_endpoint_on(profile, key, loopback).await
+}
+
+/// `CHAT_TEST_LOOPBACK`: an address in 127.0.0.0/8 that local endpoints of this process bind
+/// alone. Copies of one test binary share device keys; given different addresses, a dial to
+/// an old address of one copy's device cannot reach another copy's.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+fn test_loopback() -> Option<std::net::Ipv4Addr> {
+    let value = std::env::var("CHAT_TEST_LOOPBACK").ok()?;
+    match value.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) if ip.is_loopback() => Some(ip),
+        _ => panic!("CHAT_TEST_LOOPBACK={value:?} is not an address in 127.0.0.0/8"),
+    }
+}
+
+/// A local endpoint given `loopback` binds one IPv4 socket there and no other, so its
+/// addresses and ticket name that address alone.
+pub(crate) async fn bind_endpoint_on(
+    profile: &NetworkProfile,
+    key: SecretKey,
+    loopback: Option<std::net::Ipv4Addr>,
+) -> Result<Endpoint, CoreError> {
+    let bind_failed = || CoreError::new(ErrorCode::TransportFailed, "endpoint bind failed");
     let builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(key)
         .alpns(vec![
@@ -91,13 +118,18 @@ pub(crate) async fn bind_endpoint(
                 Some(roots) => builder.ca_tls_config(roots),
                 None => builder,
             };
-            builder
+            match loopback {
+                Some(ip) => builder
+                    .clear_ip_transports()
+                    .bind_addr((ip, 0))
+                    .map_err(|_| bind_failed())?,
+                None => builder,
+            }
         }
     };
-    builder
-        .bind()
-        .await
-        .map_err(|_| CoreError::new(ErrorCode::TransportFailed, "endpoint bind failed"))
+    #[cfg(not(any(test, all(feature = "test-hooks", debug_assertions))))]
+    let _ = loopback;
+    builder.bind().await.map_err(|_| bind_failed())
 }
 
 pub(crate) fn endpoint_ticket(endpoint: &Endpoint, profile: &NetworkProfile) -> String {
@@ -175,6 +207,39 @@ mod tests {
         assert_eq!(addr.id, endpoint.id());
         assert_eq!(addr.relay_urls().collect::<Vec<_>>(), [&relay]);
         assert_eq!(addr.ip_addrs().count(), 0);
+        endpoint.close().await;
+    }
+    /// Copies of one test binary given different loopback addresses cannot reach each other:
+    /// a local ticket names the given address alone, at the port the endpoint answers on.
+    /// Without one, it names the loopback addresses as before.
+    #[tokio::test]
+    async fn local_ticket_names_only_the_given_loopback() {
+        let profile = NetworkProfile::Local { relay: None };
+        let ip = std::net::Ipv4Addr::new(127, 0, 0, 9);
+        let a = bind_endpoint_on(&profile, SecretKey::generate(), Some(ip))
+            .await
+            .unwrap();
+        let b = bind_endpoint_on(&profile, SecretKey::generate(), Some(ip))
+            .await
+            .unwrap();
+        let target = parse_target(&endpoint_ticket(&b, &profile)).unwrap();
+        let ips: Vec<_> = target.ip_addrs().copied().collect();
+        assert!(matches!(ips[..], [only] if only.ip() == ip), "{ips:?}");
+        assert_eq!(target.relay_urls().count(), 0);
+        let (outgoing, incoming) = tokio::join!(a.connect(target, ALPN), async {
+            b.accept().await.unwrap().await.unwrap()
+        });
+        assert_eq!(outgoing.unwrap().remote_id(), b.id());
+        assert_eq!(incoming.remote_id(), a.id());
+        a.close().await;
+        b.close().await;
+
+        let endpoint = bind_endpoint_on(&profile, SecretKey::generate(), None)
+            .await
+            .unwrap();
+        let addr = parse_target(&endpoint_ticket(&endpoint, &profile)).unwrap();
+        assert!(addr.ip_addrs().any(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST));
+        assert!(addr.ip_addrs().all(|a| a.ip().is_loopback()));
         endpoint.close().await;
     }
 }
