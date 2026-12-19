@@ -722,3 +722,28 @@ async fn an_entry_logged_around_a_lost_simultaneous_dial_reaches_the_other_devic
         "Y pulls the entry X logged before Y's dial lost"
     );
 }
+
+/// A `Notify` my other device does not take is sent again. R answers every request `Busy`
+/// (held) while S logs a text, so each `Notify` S sends then is not taken; nothing else makes R
+/// pull S's log (no new session, no pull due, no later entry). Once R takes requests again, S
+/// tells it again and R pulls the entry.
+#[tokio::test]
+async fn a_notify_answered_busy_is_sent_again_until_the_other_device_takes_it() {
+    let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (s, r) = (&a[0], &a[1]);
+    let all = [s, r, &b1];
+    quiet(&all).await;
+    assert!(caught_up(r, s).await, "R has S's log");
+    r.account.mailbox_test_hold(true).await.unwrap();
+    let before = mailbox(s).await.entries.last().map(|e| e.seq);
+    send(s, &b1, 202, "logged while R answers Busy").await;
+    settle!(
+        all.iter().copied(),
+        mailbox(s).await.entries.last().map(|e| e.seq) > before
+    );
+    // Long enough for S to send `Notify` and get `Busy`, and for the text's receipts to land.
+    quiet(&all).await;
+    assert!(!caught_up(r, s).await, "R has not pulled the new entry yet");
+    r.account.mailbox_test_hold(false).await.unwrap();
+    settle!(all.iter().copied(), caught_up(r, s).await);
+}
