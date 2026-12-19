@@ -747,3 +747,108 @@ async fn a_notify_answered_busy_is_sent_again_until_the_other_device_takes_it() 
     r.account.mailbox_test_hold(false).await.unwrap();
     settle!(all.iter().copied(), caught_up(r, s).await);
 }
+
+/// A session between two devices of A that both stay on ends (the transport closes it, as an
+/// idle timeout after a long stall does) while no pull runs between them. Y then logs a text:
+/// X dials Y again and pulls it.
+#[tokio::test]
+async fn an_own_session_lost_while_both_devices_stay_on_is_dialed_again() {
+    let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (x, y) = (&a[0], &a[1]);
+    let all = [x, y, &b1];
+    quiet(&all).await;
+    assert!(caught_up(x, y).await && caught_up(y, x).await);
+    x.account
+        .mls_test_close_session(installation(y).await)
+        .await
+        .unwrap();
+    quiet(&all).await;
+    send(y, &b1, 201, "logged by Y after the session was lost").await;
+    settle!(all.iter().copied(), caught_up(x, y).await);
+}
+
+/// Y holds its answer to the copy of X's text (kind 17 over the X-Y session) past the reader's
+/// 10 s limit per request: Y's reader closes the connection and both ends drop the session.
+/// X's sync is held meanwhile, so no pull from Y is out to fail and leave a retry behind. Y
+/// then logs a text: X dials Y again and pulls it.
+#[tokio::test]
+async fn an_own_session_ended_by_a_slow_answer_is_dialed_again() {
+    let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (x, y) = (&a[0], &a[1]);
+    let all = [x, y, &b1];
+    quiet(&all).await;
+    assert!(caught_up(x, y).await && caught_up(y, x).await);
+    let mut pause = y
+        .account
+        .message_test_pause(chat_core::account::MessagePoint::Response)
+        .await
+        .unwrap();
+    x.account.mailbox_test_hold(true).await.unwrap();
+    send(x, &b1, 201, "copied to Y, whose answer waits").await;
+    {
+        let mut entered = std::pin::pin!(pause.wait_entered());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            tokio::select! {
+                _ = &mut entered => break,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    assert!(tokio::time::Instant::now() < deadline, "Y answers no copy");
+                    for d in all {
+                        d.clock.advance_monotonic_ms(1_000);
+                    }
+                }
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    pause.release();
+    settle!(
+        all.iter().copied(),
+        x.account.mailbox_test_own_sessions().await.unwrap().is_empty()
+            && y.account.mailbox_test_own_sessions().await.unwrap().is_empty()
+    );
+    x.account.mailbox_test_hold(false).await.unwrap();
+    send(y, &b1, 202, "logged by Y after the session ended").await;
+    settle!(all.iter().copied(), caught_up(x, y).await);
+}
+
+/// A simultaneous dial between two devices of A leaves X (the smaller installation id) with two
+/// sessions with Y, its own dial and Y's; Y closes its dial, the loser. X drops the loser and
+/// keeps its own, so X's last word on Y must still be that it is ready.
+#[tokio::test]
+async fn a_lost_simultaneous_dial_leaves_the_other_device_ready() {
+    let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (i0, i1) = (installation(&a[0]).await, installation(&a[1]).await);
+    let (x, y, xi, yi) = if i0 < i1 {
+        (&a[0], &a[1], i0, i1)
+    } else {
+        (&a[1], &a[0], i1, i0)
+    };
+    let all = [x, y, &b1];
+    quiet(&all).await;
+    assert!(own_session(x, y).await, "X has a ready session with Y");
+    let lost = y
+        .account
+        .mailbox_test_sync_trace()
+        .await
+        .unwrap()
+        .own
+        .simultaneous;
+    assert!(y.account.mls_test_dial(x.peer, xi).await.unwrap());
+    settle!(
+        all.iter().copied(),
+        y.account
+            .mailbox_test_sync_trace()
+            .await
+            .unwrap()
+            .own
+            .simultaneous
+            > lost
+    );
+    quiet(&all).await;
+    assert!(
+        x.account.mailbox_test_own_sessions().await.unwrap().contains(&yi),
+        "X keeps its own dial"
+    );
+    assert!(own_session(x, y).await, "X still says Y is ready");
+}

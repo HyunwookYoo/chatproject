@@ -3355,6 +3355,11 @@ impl Manager {
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             self.local().ok().map(|local| local.keys.peer_id()),
         ) {
+            // As `Input::Closed`: another ready session with the device may be left (the
+            // winner of a simultaneous dial, `install_grant`); it stays ready.
+            if self.ready_session(grant.peer, grant.installation) {
+                continue;
+            }
             self.bus.publish(crate::CoreEvent::AccountAuthChanged {
                 peer_id: grant.peer.to_string(),
                 installation_id: grant.installation.to_string(),
