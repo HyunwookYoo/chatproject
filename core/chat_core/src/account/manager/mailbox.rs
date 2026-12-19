@@ -853,9 +853,10 @@ impl Manager {
     }
 
     /// A session became ready (`install_grant`): with another own device, this device pulls its
-    /// log, and that device (doing the same) needs no `Notify` for what is logged so far; it is
-    /// told whether this device is a mailbox (spec 8.4); then what this device has not delivered
-    /// is handed over if it is a mailbox (spec 7). With another account, what was handed over to
+    /// log; that device is still sent `Notify` for what it was not told, since it may not take
+    /// this session as ready (the dial it lost to this device's own, which it closes); it is told
+    /// whether this device is a mailbox (spec 8.4); then what this device has not delivered is
+    /// handed over if it is a mailbox (spec 7). With another account, what was handed over to
     /// this device for it is due at once.
     pub(super) fn mailbox_session_ready(&mut self, grant: &auth::AuthGrant) {
         let Ok(local) = self.local() else { return };
@@ -866,11 +867,7 @@ impl Manager {
             self.messages.mailbox.woken.insert(grant.peer);
             return;
         }
-        let now = self.schedule_now();
         let mailbox = &mut self.messages.mailbox;
-        mailbox
-            .notified
-            .insert(grant.installation, (mailbox.head, now));
         mailbox.schedule(grant.installation);
         // A new session: that device is told again whether this one is a mailbox.
         mailbox.told.remove(&grant.installation);
