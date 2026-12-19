@@ -74,7 +74,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// Another own device is told about new log entries at most this often.
+/// Another own device is told about new log entries at most this often. A `Notify` it did not
+/// take (no answer, `Busy`, `Refused`) is sent again after this long, doubling with each such
+/// answer in a row up to `PULL_RETRY_MAX_MS`.
 const NOTIFY_GAP_MS: u64 = 200;
 /// The log is pruned at least this often (Ruling 11), on every device.
 const PRUNE_EVERY_MS: u64 = 3_600_000;
@@ -128,8 +130,8 @@ pub(crate) struct Runtime {
     stop_delay: BTreeMap<InstallationId, u64>,
     /// The log's head (largest seq handed out) after the last storage operation.
     pub(super) head: u64,
-    /// Per own device: the head it was last told about, and when (scheduler time).
-    notified: BTreeMap<InstallationId, (u64, u64)>,
+    /// Per own device: the head it took from a `Notify`, and the next `Notify` to it.
+    notified: BTreeMap<InstallationId, Notified>,
     /// The other own devices last given to the store (`Devices`).
     devices: Option<Vec<InstallationId>>,
     /// Scheduler time of the next prune.
@@ -297,6 +299,19 @@ impl Runtime {
     }
 }
 
+/// What another own device was told of this log's head.
+#[derive(Default)]
+struct Notified {
+    /// The largest head it answered `Ok` to.
+    told: u64,
+    /// A `Notify` is on its way to it: no other is sent until it is answered.
+    sending: bool,
+    /// Scheduler time the next `Notify` may be sent.
+    at: u64,
+    /// The last wait after a `Notify` it did not take (0: its last answer was `Ok`).
+    delay: u64,
+}
+
 struct Pull {
     /// The session's connection.
     conn: usize,
@@ -329,6 +344,11 @@ enum Step {
     /// The answer of my other device (the event's `holder`) to an `Announce` saying `told`.
     Announced {
         told: Told,
+        answer: Result<MailboxReply, ErrorCode>,
+    },
+    /// The answer of my other device (the event's `holder`) to a `Notify` saying `head`.
+    Notified {
+        head: u64,
         answer: Result<MailboxReply, ErrorCode>,
     },
     /// The peer's answer to one attempt of a handed-off ciphertext (`grant`: the session it
@@ -1075,6 +1095,38 @@ impl Manager {
         }
     }
 
+    /// My other device's answer to a `Notify` saying `head`: `Ok`, it was told `head`; anything
+    /// else (no answer, `Busy`, `Refused`: it does not take the session as ready) is not taken,
+    /// and it is told again after a back-off, `NOTIFY_GAP_MS` doubling with each such answer in
+    /// a row up to `PULL_RETRY_MAX_MS`.
+    fn notify_answered(
+        &mut self,
+        ticket: u64,
+        installation: InstallationId,
+        head: u64,
+        answer: Result<MailboxReply, ErrorCode>,
+    ) {
+        let current = self.ready().is_ok_and(|r| r.ticket == ticket);
+        let now = self.schedule_now();
+        let Some(notified) = self.messages.mailbox.notified.get_mut(&installation) else {
+            return;
+        };
+        notified.sending = false;
+        if !current {
+            return;
+        }
+        if let Ok(MailboxReply::Ok) = answer {
+            notified.told = notified.told.max(head);
+            notified.delay = 0;
+        } else {
+            notified.delay = notified
+                .delay
+                .saturating_mul(2)
+                .clamp(NOTIFY_GAP_MS, PULL_RETRY_MAX_MS);
+            notified.at = now.saturating_add(notified.delay);
+        }
+    }
+
     /// The app goes to the background or exits (spec 7): hands what this device has not
     /// delivered to its mailbox devices now. Returns the rows handed over.
     pub(super) async fn mailbox_background(&mut self) -> Result<u32, CoreError> {
@@ -1537,20 +1589,26 @@ impl Manager {
         let head = mailbox.head;
         for session in &usable {
             let installation = session.grant.installation;
-            let (told, at) = mailbox
-                .notified
-                .get(&installation)
-                .copied()
-                .unwrap_or_default();
-            if head <= told || now < at.saturating_add(NOTIFY_GAP_MS) {
+            let notified = mailbox.notified.entry(installation).or_default();
+            if head <= notified.told || notified.sending || now < notified.at {
                 continue;
             }
-            mailbox.notified.insert(installation, (head, now));
+            notified.sending = true;
+            notified.at = now.saturating_add(NOTIFY_GAP_MS);
             let body = MailboxFrame::Notify { head_seq: head }.encode();
             let session = session.clone();
-            // Nothing to do with the answer: the device pulls, or it pulls when it can.
+            let send = self.auth.send.clone();
+            let ticket = request.ticket;
             tokio::spawn(async move {
-                let _ = exchange(&session, &body).await;
+                let answer = exchange(&session, &body).await;
+                let _ = send
+                    .send(Input::Mailbox(MailboxEvent {
+                        ticket,
+                        holder: installation,
+                        conn: session.conn.stable_id(),
+                        step: Step::Notified { head, answer },
+                    }))
+                    .await;
             });
         }
         let mailbox = &mut self.messages.mailbox;
@@ -1942,6 +2000,10 @@ impl Manager {
                 self.announce_answered(ticket, holder, told, answer);
                 return;
             }
+            Step::Notified { head, answer } => {
+                self.notify_answered(ticket, holder, head, answer);
+                return;
+            }
             Step::Handoff {
                 key,
                 ct_hash,
@@ -2028,7 +2090,9 @@ impl Manager {
                 }
                 (page.next_seq, page.more)
             }
-            Step::Handoff { .. } | Step::Announced { .. } => unreachable!("taken above"),
+            Step::Handoff { .. } | Step::Announced { .. } | Step::Notified { .. } => {
+                unreachable!("taken above")
+            }
         };
         let pulled = MailboxDbOp::Pulled { holder, next_seq };
         if self.mailbox_db(pulled, request).await.is_err() {
