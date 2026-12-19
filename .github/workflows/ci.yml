@@ -67,6 +67,26 @@ jobs:
       - run: cargo test --manifest-path vendor/iroh-dns/Cargo.toml --locked --lib dns::ios::tests --features tls-ring
       # Keep feature-unified controller builds out of the ordinary/Release checks.
       - run: cargo test --locked -p chat_core --features test-hooks
+      # Copies reuse device keys. Give each its own loopback so a redial to a
+      # recycled port cannot reach the other copy's device.
+      - name: Run mailbox churn in parallel on separate loopback addresses
+        shell: bash
+        run: |
+          run_copy() {
+            local log="$RUNNER_TEMP/mailbox-$1.log"
+            CHAT_TEST_LOOPBACK="127.0.1.$1" cargo test --locked -p chat_core --features test-hooks \
+              --test mailbox_resilience -- --exact churning_devices_converge_in_order_with_one_notification_per_unread_text \
+              | tee "$log"
+            grep -q '^test result: ok. 1 passed;' "$log"
+          }
+          run_copy 1 &
+          first=$!
+          run_copy 2 &
+          second=$!
+          status=0
+          wait "$first" || status=1
+          wait "$second" || status=1
+          exit "$status"
       - run: cargo test --locked -p chat_ffi --features test-hooks
       - run: cargo test --locked -p chat_node --features harness
       - run: cargo clippy --workspace --all-targets -- -D warnings
