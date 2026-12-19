@@ -811,3 +811,44 @@ async fn an_own_session_ended_by_a_slow_answer_is_dialed_again() {
     send(y, &b1, 202, "logged by Y after the session ended").await;
     settle!(all.iter().copied(), caught_up(x, y).await);
 }
+
+/// A simultaneous dial between two devices of A leaves X (the smaller installation id) with two
+/// sessions with Y, its own dial and Y's; Y closes its dial, the loser. X drops the loser and
+/// keeps its own, so X's last word on Y must still be that it is ready.
+#[tokio::test]
+async fn a_lost_simultaneous_dial_leaves_the_other_device_ready() {
+    let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (i0, i1) = (installation(&a[0]).await, installation(&a[1]).await);
+    let (x, y, xi, yi) = if i0 < i1 {
+        (&a[0], &a[1], i0, i1)
+    } else {
+        (&a[1], &a[0], i1, i0)
+    };
+    let all = [x, y, &b1];
+    quiet(&all).await;
+    assert!(own_session(x, y).await, "X has a ready session with Y");
+    let lost = y
+        .account
+        .mailbox_test_sync_trace()
+        .await
+        .unwrap()
+        .own
+        .simultaneous;
+    assert!(y.account.mls_test_dial(x.peer, xi).await.unwrap());
+    settle!(
+        all.iter().copied(),
+        y.account
+            .mailbox_test_sync_trace()
+            .await
+            .unwrap()
+            .own
+            .simultaneous
+            > lost
+    );
+    quiet(&all).await;
+    assert!(
+        x.account.mailbox_test_own_sessions().await.unwrap().contains(&yi),
+        "X keeps its own dial"
+    );
+    assert!(own_session(x, y).await, "X still says Y is ready");
+}
