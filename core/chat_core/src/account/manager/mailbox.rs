@@ -118,9 +118,9 @@ pub(crate) struct Runtime {
     due: BTreeSet<InstallationId>,
     /// Pulls running, by the device whose log is pulled.
     pulls: BTreeMap<InstallationId, Pull>,
-    /// The lifecycle ticket and the network's start count at the last poll, and my other
+    /// The lifecycle ticket and bound endpoint's epoch at the last poll, and my other
     /// devices with a ready session then.
-    ready: (u64, u64, BTreeSet<InstallationId>),
+    ready: (u64, Option<u64>, BTreeSet<InstallationId>),
     /// Own devices whose last pull or dial failed: the scheduler time it is tried again
     /// (`u64::MAX`: it was), and the back-off that wait was (0: none yet). Gone once a pull from
     /// it gets to the end.
@@ -1472,21 +1472,19 @@ impl Manager {
         if self.mailbox_role(request).await.is_err() {
             return;
         }
+        let epoch = self.shared.network.online_epoch();
         let sessions = self.own_sessions();
-        let (online, starts) = (self.shared.network.online(), self.shared.network.starts());
         let mailbox = &mut self.messages.mailbox;
-        // A device whose session was ready at the last poll of this lifecycle and is not now
-        // (closed, timed out), and that nothing pulls from, waits for or dials (no pull, no
-        // back-off, not due), is dialed again after a back-off, then at each back-off until a
-        // session is ready (below), as after a failed dial. Only while this device's network
-        // stayed up since that poll (up now, no start asked for since): a session its own
-        // network stop ended is left to what the next start does (M7: a start alone does not
-        // dial my devices).
+        // A local network stop must not schedule a new retry for the sessions it closed (M7).
         let ready: BTreeSet<InstallationId> =
             sessions.iter().map(|s| s.grant.installation).collect();
-        let (ticket, started, before) =
-            std::mem::replace(&mut mailbox.ready, (request.ticket, starts, ready.clone()));
-        if ticket == request.ticket && online && started == starts {
+        let (ticket, previous_epoch, before) =
+            std::mem::replace(&mut mailbox.ready, (request.ticket, epoch, ready.clone()));
+        if ticket == request.ticket
+            && epoch.is_some()
+            && previous_epoch == epoch
+            && self.shared.network.online_epoch() == epoch
+        {
             for installation in before.difference(&ready) {
                 if !mailbox.pulls.contains_key(installation)
                     && !mailbox.retry.contains_key(installation)
