@@ -767,6 +767,50 @@ async fn an_own_session_lost_while_both_devices_stay_on_is_dialed_again() {
     settle!(all.iter().copied(), caught_up(x, y).await);
 }
 
+#[tokio::test]
+async fn starting_an_online_network_does_not_hide_a_lost_own_session() {
+    let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (x, y) = (&a[0], &a[1]);
+    let all = [x, y, &b1];
+    quiet(&all).await;
+    assert!(caught_up(x, y).await && caught_up(y, x).await);
+    for device in [x, y] {
+        device.account.mailbox_test_hold(true).await.unwrap();
+        online(device).await;
+    }
+    x.account
+        .mls_test_close_session(installation(y).await)
+        .await
+        .unwrap();
+    for device in [x, y] {
+        device.account.mailbox_test_hold(false).await.unwrap();
+    }
+    quiet(&all).await;
+    send(y, &b1, 201, "logged after redundant starts").await;
+    settle!(all.iter().copied(), caught_up(x, y).await);
+}
+
+#[tokio::test]
+async fn a_local_restart_between_polls_does_not_redial_the_old_session() {
+    let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (x, y) = (&a[0], &a[1]);
+    let all = [x, y, &b1];
+    quiet(&all).await;
+    assert!(own_session(x, y).await);
+    y.account.mailbox_test_hold(true).await.unwrap();
+    x.account.mailbox_test_hold(true).await.unwrap();
+    let before = x.account.mailbox_test_sync_trace().await.unwrap();
+    let network = x.slot.network().unwrap();
+    network.execute(NetworkOp::Stop).await.unwrap();
+    online(x).await;
+    x.account.mailbox_test_hold(false).await.unwrap();
+    quiet(&all).await;
+    let after = x.account.mailbox_test_sync_trace().await.unwrap();
+    assert_eq!(after.dials_ok, before.dials_ok);
+    assert_eq!(after.dials_failed, before.dials_failed);
+    assert!(x.account.mailbox_test_own_sessions().await.unwrap().is_empty());
+}
+
 /// Y holds its answer to the copy of X's text (kind 17 over the X-Y session) past the reader's
 /// 10 s limit per request: Y's reader closes the connection and both ends drop the session.
 /// X's sync is held meanwhile, so no pull from Y is out to fail and leave a retry behind. Y
