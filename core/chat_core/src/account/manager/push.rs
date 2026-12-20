@@ -105,8 +105,6 @@ const RENEW_DELIVERY: Duration = Duration::from_secs(10);
 pub(super) struct Shared {
     /// The latest `push_configure`.
     config: ConfigSlot,
-    /// The network as received pushes use it.
-    network: tokio::sync::Mutex<NetworkLease>,
     /// Each fetch of a received push (`wake`, read clear): whether the network was online in
     /// time, and whether what it waited for came in time.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -131,16 +129,6 @@ impl Shared {
             let _ = pause.resume.await;
         }
     }
-}
-
-/// Received pushes fetching now, and whether they started the network: the last of them to end
-/// stops it, unless a start was asked for since by anyone else (the app came to the foreground,
-/// pairing): `starts` is the network's start count right after the push's own start.
-#[derive(Default)]
-struct NetworkLease {
-    users: u32,
-    started: bool,
-    starts: u64,
 }
 
 /// The latest `push_configure` and its version, for the actor to take.
@@ -1696,39 +1684,16 @@ impl Manager {
     }
 }
 
-/// One received push's use of the network: it starts the network if it is off and nobody else
-/// uses it, and the last use to end stops what a push started, unless another start was asked
-/// for meanwhile (the network is the app's then). A use dropped before it ended (its task
-/// cancelled) ends in a task of its own.
 struct NetworkUse {
     shared: Option<Arc<super::Shared>>,
 }
 
 impl NetworkUse {
     async fn acquire(shared: Arc<super::Shared>) -> Self {
-        {
-            let mut lease = shared.push.network.lock().await;
-            if lease.users == 0 {
-                let off = matches!(
-                    shared.network.execute(NetworkOp::Info).await,
-                    Ok(NetworkReply::Info(info))
-                        if matches!(info.state, NetworkState::Stopped | NetworkState::Failed)
-                );
-                lease.started = false;
-                if off {
-                    #[cfg(all(feature = "test-hooks", debug_assertions))]
-                    shared.push.before_network_change(false).await;
-                    let before = shared.network.starts();
-                    let started = shared.network.execute(NetworkOp::Start).await.is_ok();
-                    lease.starts = shared.network.starts();
-                    // Another start at the same moment: the network is not only the push's.
-                    lease.started = started && lease.starts == before + 1;
-                }
-            }
-            lease.users = lease.users.saturating_add(1);
-        }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        shared.push.before_network_change(false).await;
         Self {
-            shared: Some(shared),
+            shared: shared.network.begin_push().then_some(shared),
         }
     }
 
@@ -1754,8 +1719,12 @@ impl NetworkUse {
     }
 
     async fn release(mut self) {
-        if let Some(shared) = self.shared.take() {
-            end_network_use(&shared).await;
+        if let Some(shared) = &self.shared {
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            shared.push.before_network_change(true).await;
+            let finished = shared.network.enqueue_push_end().await;
+            self.shared = None;
+            let _ = finished.await;
         }
     }
 }
@@ -1765,20 +1734,9 @@ impl Drop for NetworkUse {
         if let Some(shared) = self.shared.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn(async move { end_network_use(&shared).await });
-        }
-    }
-}
-
-async fn end_network_use(shared: &super::Shared) {
-    let mut lease = shared.push.network.lock().await;
-    lease.users = lease.users.saturating_sub(1);
-    if lease.users == 0 && lease.started {
-        lease.started = false;
-        if shared.network.starts() == lease.starts {
-            #[cfg(all(feature = "test-hooks", debug_assertions))]
-            shared.push.before_network_change(true).await;
-            let _ = shared.network.execute(NetworkOp::Stop).await;
+            runtime.spawn(async move {
+                drop(shared.network.enqueue_push_end().await);
+            });
         }
     }
 }

@@ -978,6 +978,29 @@ async fn app_start_just_before_push_stop_keeps_network_online() {
     app_starts_at_push_boundary(true).await;
 }
 
+#[tokio::test]
+async fn only_the_last_push_releases_the_network_even_when_cancelled() {
+    let (a1, b1, conv, _net, _proxy) = offline_receiver().await;
+    let _a = stop(a1);
+    let tag = own_tag(&b1, conv).await;
+    let (entered, _resume) = b1.account.push_test_pause_network(true);
+    let account = b1.account.clone();
+    let first = tokio::spawn(async move {
+        account.push_received(ReceivedPush::Wake { tag }, Duration::from_secs(2)).await
+    });
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let second = b1.account.push_received(ReceivedPush::Wake { tag }, Duration::from_secs(1)).await;
+    assert_eq!(second.unwrap(), PushOutcome::Notified);
+    assert_eq!(network_state(&b1).await, NetworkState::Online);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(WAIT, async {
+        while network_state(&b1).await != NetworkState::Stopped {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+}
+
 /// Final review 1: the text a wake's generic notification stood for takes its place without
 /// alerting (`silenced`: Kotlin shows it also when the user dismissed the generic one), and ends
 /// it: the next text of the conversation alerts again.
