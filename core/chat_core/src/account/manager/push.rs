@@ -111,6 +111,26 @@ pub(super) struct Shared {
     /// time, and whether what it waited for came in time.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     fetches: std::sync::Mutex<Vec<(bool, bool)>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    network_pause: std::sync::Mutex<Option<NetworkPause>>,
+}
+
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+struct NetworkPause {
+    releasing: bool,
+    entered: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+impl Shared {
+    async fn before_network_change(&self, releasing: bool) {
+        let pause = self.network_pause.lock().unwrap().take_if(|p| p.releasing == releasing);
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.resume.await;
+        }
+    }
 }
 
 /// Received pushes fetching now, and whether they started the network: the last of them to end
@@ -437,6 +457,14 @@ impl AccountHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub fn push_test_pause_network(&self, releasing: bool) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *self.shared.push.network_pause.lock().unwrap() =
+            Some(NetworkPause { releasing, entered, resume: resumed });
+        (wait, resume)
     }
     /// Issues the handles due at `now_ms` (wall time) and seals them for the peers; returns
     /// once that renewal ended (the background renewal of Android and iOS).
@@ -1688,6 +1716,8 @@ impl NetworkUse {
                 );
                 lease.started = false;
                 if off {
+                    #[cfg(all(feature = "test-hooks", debug_assertions))]
+                    shared.push.before_network_change(false).await;
                     let before = shared.network.starts();
                     let started = shared.network.execute(NetworkOp::Start).await.is_ok();
                     lease.starts = shared.network.starts();
@@ -1746,6 +1776,8 @@ async fn end_network_use(shared: &super::Shared) {
     if lease.users == 0 && lease.started {
         lease.started = false;
         if shared.network.starts() == lease.starts {
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            shared.push.before_network_change(true).await;
             let _ = shared.network.execute(NetworkOp::Stop).await;
         }
     }

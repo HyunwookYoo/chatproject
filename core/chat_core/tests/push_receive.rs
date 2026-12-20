@@ -952,6 +952,32 @@ async fn network_started_by_the_app_meanwhile_stays_on() {
     assert_eq!(network_state(&b1).await, NetworkState::Online);
 }
 
+async fn app_starts_at_push_boundary(releasing: bool) {
+    let (a1, b1, conv, _net, _proxy) = offline_receiver().await;
+    let _a = stop(a1);
+    let push = ReceivedPush::Wake { tag: own_tag(&b1, conv).await };
+    let (entered, resume) = b1.account.push_test_pause_network(releasing);
+    let account = b1.account.clone();
+    let task = tokio::spawn(async move {
+        account.push_received(push, Duration::from_secs(2)).await
+    });
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    online(&b1).await;
+    resume.send(()).unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), PushOutcome::Notified);
+    assert_eq!(network_state(&b1).await, NetworkState::Online);
+}
+
+#[tokio::test]
+async fn app_start_just_before_push_start_keeps_network_online() {
+    app_starts_at_push_boundary(false).await;
+}
+
+#[tokio::test]
+async fn app_start_just_before_push_stop_keeps_network_online() {
+    app_starts_at_push_boundary(true).await;
+}
+
 /// Final review 1: the text a wake's generic notification stood for takes its place without
 /// alerting (`silenced`: Kotlin shows it also when the user dismissed the generic one), and ends
 /// it: the next text of the conversation alerts again.
