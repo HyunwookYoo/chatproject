@@ -2012,19 +2012,38 @@ impl Manager {
         Ok(())
     }
     pub(super) async fn poll_messages(&mut self) {
+        // Test builds can report elapsed time including awaits, without account identifiers.
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        static TIMING: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("CHAT_TEST_POLL_TIMING").is_some());
+        macro_rules! stage {
+            ($method:ident) => {{
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                let start = (*TIMING).then(std::time::Instant::now);
+                self.$method().await;
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                if let Some(start) = start {
+                    eprintln!("account_poll {} {}", stringify!($method), start.elapsed().as_micros());
+                }
+            }};
+        }
         // Pending invite introductions (`manager/intro.rs`): before group upkeep, which waits
         // for them.
-        self.poll_intro().await;
+        stage!(poll_intro);
         // MLS group upkeep and its Commit/Welcome deliveries share this tick.
-        self.poll_mls().await;
-        self.poll_epoch_waits().await;
+        stage!(poll_mls);
+        stage!(poll_epoch_waits);
         // Push handles (`manager/push.rs`): before own-device sync, whose `Announce` carries the
         // own-device handle.
-        self.poll_push().await;
+        stage!(poll_push);
         // Own-device sync: device list, retention, pulls and `Notify`s (`manager/mailbox.rs`).
-        self.poll_mailbox().await;
+        stage!(poll_mailbox);
         // Server queues (`manager/queue/`): after the verdict `poll_mailbox` works out.
-        self.poll_queue().await;
+        stage!(poll_queue);
+        stage!(poll_outbox);
+    }
+
+    async fn poll_outbox(&mut self) {
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         if self.messages.scheduler_held {
             return;

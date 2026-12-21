@@ -52,6 +52,8 @@
 //! `Announce` or a session says of a device in a way that counts (`changes_verdict`). The
 //! hourly run first sees again my devices whose session is still open, so a long session keeps
 //! its device counted. A changed qualification is announced like a changed role.
+mod retry;
+
 use super::mls::{Origin, Via};
 use super::*;
 use crate::account::{
@@ -121,10 +123,8 @@ pub(crate) struct Runtime {
     /// The lifecycle ticket and bound endpoint's epoch at the last poll, and my other
     /// devices ready then or lost while their pull is still running.
     ready: (u64, Option<u64>, BTreeSet<InstallationId>),
-    /// Own devices whose last pull or dial failed: the scheduler time it is tried again
-    /// (`u64::MAX`: it was), and the back-off that wait was (0: none yet). Gone once a pull from
-    /// it gets to the end.
-    retry: BTreeMap<InstallationId, (u64, u64)>,
+    /// Last back-off and pending timer, cleared after a complete pull.
+    retry: BTreeMap<InstallationId, retry::Retry>,
     /// Connections (`stable_id`) this device stopped syncing over for now (`Refused`, or a page
     /// that broke the order rules): the device, and the scheduler time it is pulled from again.
     stopped: BTreeMap<usize, (InstallationId, u64)>,
@@ -228,47 +228,6 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    /// Pulls from `installation` at the next poll, or again once its running pull ends.
-    fn schedule(&mut self, installation: InstallationId) {
-        match self.pulls.get_mut(&installation) {
-            Some(pull) => pull.again = true,
-            None => {
-                self.due.insert(installation);
-            }
-        }
-    }
-    /// A pull from `installation` failed: it is tried again after a back-off twice the last one
-    /// (`PULL_RETRY_MIN_MS` the first time), at most `PULL_RETRY_MAX_MS`.
-    fn back_off(&mut self, installation: InstallationId, now: u64) {
-        let delay = self
-            .retry
-            .get(&installation)
-            .map_or(PULL_RETRY_MIN_MS, |(_, last)| {
-                last.saturating_mul(2).clamp(PULL_RETRY_MIN_MS, PULL_RETRY_MAX_MS)
-            });
-        self.retry
-            .insert(installation, (now.saturating_add(delay), delay));
-    }
-    /// `installation` is dialed at the first poll with the network up, without waiting for a
-    /// back-off first; the back-off it had stays for the next failure.
-    fn dial_when_online(&mut self, installation: InstallationId) {
-        self.retry.entry(installation).or_insert((u64::MAX, 0)).0 = u64::MAX;
-        self.due.insert(installation);
-    }
-    /// Sync over connection `conn` with `installation` stops for now (`Refused`, or a page out
-    /// of order): that device is pulled from again after a back-off twice the last one
-    /// (`STOPPED_RETRY_MIN_MS` the first time), at most `STOPPED_RETRY_MAX_MS`.
-    fn stop(&mut self, conn: usize, installation: InstallationId, now: u64) {
-        let delay = self
-            .stop_delay
-            .get(&installation)
-            .map_or(STOPPED_RETRY_MIN_MS, |last| {
-                last.saturating_mul(2).min(STOPPED_RETRY_MAX_MS)
-            });
-        self.stop_delay.insert(installation, delay);
-        self.stopped
-            .insert(conn, (installation, now.saturating_add(delay)));
-    }
     /// The `Announce` saying `told` was not taken by `installation`: it is told again after a
     /// back-off twice the last one for the same value (`ANNOUNCE_RETRY_MIN_MS` the first time),
     /// at most `ANNOUNCE_RETRY_MAX_MS`.
@@ -1493,42 +1452,14 @@ impl Manager {
         // A local network stop must not schedule a new retry for the sessions it closed (M7).
         let ready: BTreeSet<InstallationId> =
             sessions.iter().map(|s| s.grant.installation).collect();
-        let (ticket, previous_epoch, before) =
-            std::mem::replace(&mut mailbox.ready, (request.ticket, epoch, ready.clone()));
-        if ticket == request.ticket
-            && epoch.is_some()
-            && previous_epoch == epoch
-            && self.shared.network.online_epoch() == epoch
-        {
-            for installation in before.difference(&ready) {
-                // The answer may still finish the pull successfully or with Refused.
-                // Recheck the loss next poll, under the same lifecycle and network epoch.
-                if mailbox.pulls.contains_key(installation) {
-                    mailbox.ready.2.insert(*installation);
-                    continue;
-                }
-                // A retry spent during a Refused wait keeps its delay but has no timer.
-                let scheduled = mailbox
-                    .retry
-                    .get(installation)
-                    .is_some_and(|(at, _)| *at != u64::MAX);
-                if !scheduled && !mailbox.due.contains(installation) {
-                    mailbox.back_off(*installation, now);
-                }
-            }
-        }
-        let Runtime { stopped, due, .. } = mailbox;
-        // A stopped session whose wait is over is synced over again: its device is due.
-        stopped.retain(|id, (installation, until)| {
-            if !sessions.iter().any(|s| s.conn.stable_id() == *id) {
-                return false;
-            }
-            if now >= *until {
-                due.insert(*installation);
-                return false;
-            }
-            true
-        });
+        mailbox.observe_sessions(
+            request.ticket,
+            epoch,
+            self.shared.network.online_epoch() == epoch,
+            ready,
+            |id| sessions.iter().any(|s| s.conn.stable_id() == id),
+            now,
+        );
         let usable: Vec<Session> = sessions
             .into_iter()
             .filter(|s| !mailbox.stopped.contains_key(&s.conn.stable_id()))
@@ -1569,15 +1500,8 @@ impl Manager {
             self.announce(session, want.clone(), request.ticket);
         }
         let mailbox = &mut self.messages.mailbox;
-        // Failed pulls whose back-off is over are due again.
-        for (installation, (at, _)) in mailbox.retry.iter_mut() {
-            if now >= *at {
-                *at = u64::MAX;
-                mailbox.due.insert(*installation);
-            }
-        }
         let mut offline = Vec::new();
-        for installation in std::mem::take(&mut mailbox.due) {
+        for installation in mailbox.take_due(now) {
             if let Some(session) = usable.iter().find(|s| s.grant.installation == installation) {
                 let session = session.clone();
                 if self.pull_from(session, request).await.is_err() {
@@ -1595,12 +1519,7 @@ impl Manager {
                 // a session is ready, which pulls. A session that just closed waits one back-off
                 // first, so a device that keeps closing is not dialed at every poll. Not beside
                 // a dial still on its way: the later one replaces the session it makes.
-                let waited = self
-                    .messages
-                    .mailbox
-                    .retry
-                    .get(&installation)
-                    .is_some_and(|(at, _)| *at == u64::MAX);
+                let waited = self.messages.mailbox.waited(installation);
                 let dialing = self.messages.mls.dialing.contains(&installation)
                     || self.proof_dialing(own, installation);
                 if !waited || dialing || self.start_dial(own, installation, request) {
@@ -2524,17 +2443,7 @@ impl Manager {
             Ended::Failed => mailbox.trace.pulls_failed += 1,
             Ended::Stopped => mailbox.trace.pulls_stopped += 1,
         }
-        match ended {
-            Ended::Done => {
-                mailbox.retry.remove(&holder);
-                mailbox.stop_delay.remove(&holder);
-            }
-            Ended::Failed => mailbox.back_off(holder, now),
-            Ended::Stopped => {}
-        }
-        if pull.again {
-            mailbox.due.insert(holder);
-        }
+        mailbox.finish_pull(holder, ended, pull.again, now);
         let op = MailboxDbOp::TakeNotify {
             holder: Some(holder),
             running: Vec::new(),
