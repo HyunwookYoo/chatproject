@@ -35,6 +35,7 @@ void main() {
     (tester) async {
       await mount(tester);
       expect(switchOn(tester), isTrue);
+      expect(find.textContaining('기기 토큰'), findsOneWidget);
       expect(find.text('휴대폰 설정에서 알림이 꺼져 있어요'), findsNothing);
       client.calls.clear();
       await tester.tap(find.text('푸시 알림'));

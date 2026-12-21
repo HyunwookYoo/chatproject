@@ -292,6 +292,8 @@ void main() {
     testWidgets('each choice sets the mode in the core', (tester) async {
       final client = FakeMailboxClient()..firstLinkShown = true;
       await _settings(tester, client, FakeMailboxPlatform());
+      expect(find.textContaining('기존 항목은 만료 전까지 남을 수 있어요'), findsOneWidget);
+      expect(find.textContaining('연결 중계와 푸시 알림은 별도'), findsOneWidget);
       for (final mode in [QueueMode.always, QueueMode.never, QueueMode.auto]) {
         await tester.ensureVisible(find.text(_choices[mode]!));
         await tester.tap(find.text(_choices[mode]!));
@@ -404,8 +406,8 @@ void main() {
 const _offline = '오프라인 메시지';
 const _choices = {
   QueueMode.auto: '자동',
-  QueueMode.always: '항상 서버 사용',
-  QueueMode.never: '서버 사용 안 함',
+  QueueMode.always: '항상 서버 큐 사용',
+  QueueMode.never: '서버 큐 사용 안 함',
 };
 
 QueueMode? _chosen(WidgetTester tester) =>

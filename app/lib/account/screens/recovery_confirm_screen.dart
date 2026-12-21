@@ -50,6 +50,11 @@ class _RecoveryConfirmScreenState extends State<RecoveryConfirmScreen> {
                 : TextInputAction.next,
           ),
         ),
+      const Text(
+        '다른 사람이 내 계정을 찾을 수 있도록 공개키와 기기 목록을 공개 네트워크에 게시해요. '
+        '기기 목록에는 기기별 식별자, 전송용 공개키와 기기 종류가 포함돼요.',
+      ),
+      const SizedBox(height: 12),
       FilledButton(
         onPressed: widget.busy
             ? null

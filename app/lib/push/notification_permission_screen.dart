@@ -28,6 +28,11 @@ class NotificationPermissionScreen extends StatelessWidget {
           '새 메시지를 알림으로 알려 드릴까요?',
           style: Theme.of(context).textTheme.headlineSmall,
         ),
+        const SizedBox(height: 12),
+        const Text(
+          '알림 전달 서버와 Apple 또는 Google이 기기 토큰을 처리해요. '
+          '알림에는 암호화된 메시지나 동기화 신호가 포함될 수 있어요.',
+        ),
         const SizedBox(height: 24),
         if (model.error case final String error)
           Semantics(liveRegion: true, child: Text(error)),

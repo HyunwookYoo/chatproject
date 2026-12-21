@@ -48,6 +48,7 @@ void main() {
     (tester) async {
       final (model, done) = await mountScreen(tester);
       expect(find.text(_question), findsOneWidget);
+      expect(find.textContaining('기기 토큰'), findsOneWidget);
       expect(find.text('나중에'), findsOneWidget);
       client.calls.clear();
       await tester.tap(find.text('알림 켜기'));
