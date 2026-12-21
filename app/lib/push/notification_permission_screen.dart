@@ -14,9 +14,8 @@ class NotificationPermissionScreen extends StatelessWidget {
   final PushModel model;
   final VoidCallback onDone;
 
-  Future<void> _answer(Future<void> Function() answer) async {
-    await answer();
-    onDone();
+  Future<void> _answer(Future<bool> Function() answer) async {
+    if (await answer()) onDone();
   }
 
   @override
@@ -30,6 +29,8 @@ class NotificationPermissionScreen extends StatelessWidget {
           style: Theme.of(context).textTheme.headlineSmall,
         ),
         const SizedBox(height: 24),
+        if (model.error case final String error)
+          Semantics(liveRegion: true, child: Text(error)),
         FilledButton(
           onPressed: model.busy ? null : () => _answer(model.allow),
           child: const Text('알림 켜기'),
