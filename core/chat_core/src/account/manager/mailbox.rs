@@ -217,6 +217,8 @@ pub(crate) struct Runtime {
     /// Page requests still to fail as timed out, without being sent.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     fail_pulls: u32,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pause_page: Option<oneshot::Sender<oneshot::Sender<()>>>,
     /// Page requests from my other devices still to answer `Refused`.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     refuse_pulls: u32,
@@ -504,6 +506,7 @@ pub(crate) enum MailboxTest {
     Hold(bool),
     /// The next this many page requests of pulls fail as timed out, without being sent.
     FailPulls(u32),
+    PausePage(oneshot::Sender<oneshot::Sender<()>>),
     /// The next this many page requests from my other devices are answered `Refused`.
     RefusePulls(u32),
     Counters,
@@ -652,6 +655,14 @@ impl AccountHandle {
             .await
             .map(|_| ())
     }
+    /// Hold the next page answer before the actor sees it, until the returned sender is dropped.
+    pub async fn mailbox_test_pause_page(
+        &self,
+    ) -> Result<oneshot::Receiver<oneshot::Sender<()>>, CoreError> {
+        let (entered, waiting) = oneshot::channel();
+        self.mailbox_test(MailboxTest::PausePage(entered)).await?;
+        Ok(waiting)
+    }
     /// The next `requests` page requests from my other devices are answered `Refused`.
     pub async fn mailbox_test_refuse_pulls(&self, requests: u32) -> Result<(), CoreError> {
         self.mailbox_test(MailboxTest::RefusePulls(requests))
@@ -747,6 +758,10 @@ impl Manager {
             }
             MailboxTest::Hold(hold) => {
                 self.messages.mailbox.held = hold;
+                MailboxTestReply::Done
+            }
+            MailboxTest::PausePage(entered) => {
+                self.messages.mailbox.pause_page = Some(entered);
                 MailboxTestReply::Done
             }
             MailboxTest::FailPulls(requests) => {
@@ -1997,12 +2012,20 @@ impl Manager {
         };
         #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
         let fail = false;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let pause = self.messages.mailbox.pause_page.take();
         tokio::spawn(async move {
             let answer = if fail {
                 Err(ErrorCode::NetworkTimeout)
             } else {
                 exchange(&session, &body).await
             };
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            if let Some(entered) = pause {
+                let (release, wait) = oneshot::channel();
+                let _ = entered.send(release);
+                let _ = wait.await;
+            }
             let _ = mailbox
                 .send(Input::Mailbox(MailboxEvent {
                     ticket,
