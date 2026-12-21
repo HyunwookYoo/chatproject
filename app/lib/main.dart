@@ -82,7 +82,7 @@ class _ChatAppState extends State<ChatApp> {
     if (widget.push case final PushClient push) {
       _push = PushModel(push, widget.pushHost, proxyUrl: widget.pushUrl)
         ..onOpen = (conversation) =>
-            unawaited(_openNotification(notificationId(conversation)));
+            unawaited(_openNotification(conversationId: conversation));
     }
     final client = widget.mailbox;
     if (client == null) return;
@@ -92,24 +92,18 @@ class _ChatAppState extends State<ChatApp> {
     // Android's notifications are Kotlin's, with or without Flutter (M7 spec
     // 5.5); posting from Dart too would alert twice.
     if (messages != null && !MailboxModel.android) {
-      _notifier =
-          Notifier(
-              events: messages.events(),
-              platform: platform,
-              aliasOf: (peer) => account.snapshot?.contacts
-                  .where((c) => listEquals(c.peerId, peer))
-                  .firstOrNull
-                  ?.alias,
-              findPeer: (id) => conversationPeer(messages, id),
-            )
-            ..onOpen = (peer) {
-              final context = _navigator.currentContext;
-              if (context != null) unawaited(_openConversation(context, peer));
-            };
+      _notifier = Notifier(
+        events: messages.events(),
+        platform: platform,
+        aliasOf: (peer) => account.snapshot?.contacts
+            .where((c) => listEquals(c.peerId, peer))
+            .firstOrNull
+            ?.alias,
+      );
     }
     platform.listen(
       onExitRequested: mailbox.exit,
-      onOpenConversation: (id) => unawaited(_openNotification(id)),
+      onOpenConversation: (id) => unawaited(_openNotification(platformId: id)),
     );
   }
 
@@ -121,13 +115,18 @@ class _ChatAppState extends State<ChatApp> {
     super.dispose();
   }
 
-  /// A tapped notification's conversation (its notification id, untrusted).
-  Future<void> _openNotification(int id) async {
-    final notifier = _notifier;
-    if (notifier != null) return notifier.open(id);
+  Future<void> _openNotification({
+    List<int>? conversationId,
+    int? platformId,
+  }) async {
     final messages = widget.messages;
     if (messages == null) return;
-    final peer = await conversationPeer(messages, id);
+    final peer = await conversationPeer(
+      messages,
+      conversationId: conversationId,
+      platformId: platformId,
+      notifier: _notifier,
+    );
     final context = _navigator.currentContext;
     if (peer != null && context != null && context.mounted) {
       await _openConversation(context, peer);

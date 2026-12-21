@@ -44,23 +44,14 @@ void main() {
   late FakeMailboxPlatform platform;
   late Notifier notifier;
   var lifecycle = AppLifecycleState.resumed;
-  final lookups = <int>[];
-  List<int>? found;
-
   setUp(() {
     bus = StreamController<r.ChatEvent>.broadcast(sync: true);
     platform = FakeMailboxPlatform();
     lifecycle = AppLifecycleState.resumed;
-    lookups.clear();
-    found = null;
     notifier = Notifier(
       events: bus.stream,
       platform: platform,
       aliasOf: (peer) => peer.first == 101 ? 'Alice' : null,
-      findPeer: (id) async {
-        lookups.add(id);
-        return found;
-      },
       lifecycle: () => lifecycle,
     );
   });
@@ -137,10 +128,8 @@ void main() {
     ]);
   });
 
-  test('contact introduced posts one notification and a tap opens that '
-      'peer', () async {
-    final opened = <List<int>>[];
-    notifier.onOpen = opened.add;
+  test('a contact notification opens before the first message unless its '
+      'short ID is ambiguous', () async {
     // Shown also while that conversation is open: it says who was added.
     notifier.openPeer = _bytes(7);
     bus.add(
@@ -166,9 +155,16 @@ void main() {
       ),
     );
     expect(platform.notifications.last.body, '내 초대로 새 연락처가 추가됐어요');
-    await notifier.open(_id1);
-    expect(opened, [_bytes(7)]);
-    expect(lookups, isEmpty);
+    final messages = m.FakeMessageClient()..conversations = [];
+    addTearDown(messages.controller.close);
+    Future<List<int>?> tap() =>
+        conversationPeer(messages, platformId: _id1, notifier: notifier);
+    expect(await tap(), _bytes(7));
+    messages.conversations = [m.conversation(1)];
+    expect(await tap(), isNull);
+    messages.conversations = [];
+    notify([_item(1, 1, 1)]);
+    expect(await tap(), isNull);
   });
 
   test('the channel sends update with every notify', () async {
@@ -228,22 +224,23 @@ void main() {
     expect(notificationId([0, 0, 1, 0]), 256);
   });
 
-  test('a tapped notification opens its conversation; unknown ids only look '
-      'up and are ignored', () async {
-    final opened = <List<int>>[];
-    notifier.onOpen = opened.add;
-    notify([_item(1, 1, 1)]);
-    await notifier.open(_id1);
-    expect(opened, [_bytes(101)]);
-    expect(lookups, isEmpty);
-
-    await notifier.open(77);
-    expect(lookups, [77]);
-    expect(opened, hasLength(1));
-
-    found = _bytes(105);
-    await notifier.open(0x05050505);
-    expect(opened.last, _bytes(105));
+  test('a short ID must be unique across pages', () async {
+    final messages = m.FakeMessageClient()
+      ..conversations = [
+        for (var i = 1; i <= 50; i++) m.conversation(i, revision: 52 - i),
+      ];
+    expect(await conversationPeer(messages, platformId: _id1), _bytes(2));
+    expect(await conversationPeer(messages, platformId: 77), isNull);
+    final unknown = _bytes(1)..last = 99;
+    expect(await conversationPeer(messages, conversationId: unknown), isNull);
+    final other = m.conversation(51)..id.setRange(0, 4, _bytes(1));
+    messages.conversations.add(other);
+    expect(await conversationPeer(messages, platformId: _id1), isNull);
+    expect(
+      await conversationPeer(messages, conversationId: other.id),
+      other.peer,
+    );
+    await messages.controller.close();
   });
 
   testWidgets('the app notifies, opens a tapped conversation it looks up, '

@@ -15,18 +15,38 @@ int notificationId(List<int> conversation) => ByteData.sublistView(
   Uint8List.fromList(conversation.take(4).toList()),
 ).getInt32(0);
 
-/// The peer of the conversation whose notification id is [id], from the
-/// conversation list; null when there is none.
-Future<List<int>?> conversationPeer(MessageClient messages, int id) async {
+Future<List<int>?> conversationPeer(
+  MessageClient messages, {
+  List<int>? conversationId,
+  int? platformId,
+  Notifier? notifier,
+}) async {
+  assert((conversationId == null) != (platformId == null));
   try {
+    List<int>? match;
     ConversationCursor? before;
     do {
       final page = await messages.listConversations(before: before, limit: 50);
       for (final conversation in page.items) {
-        if (notificationId(conversation.id) == id) return conversation.peer;
+        if (conversationId != null) {
+          if (listEquals(conversation.id, conversationId)) {
+            return conversation.peer;
+          }
+        } else if (notificationId(conversation.id) == platformId) {
+          if (match != null) return null;
+          match = conversation.peer;
+        }
       }
       before = page.next;
     } while (before != null);
+    if (platformId != null &&
+        notifier != null &&
+        notifier._shown.containsKey(platformId)) {
+      final shown = notifier._shown[platformId];
+      if (match != null && !listEquals(match, shown)) return null;
+      return shown;
+    }
+    return match;
   } catch (error) {
     debugPrint(
       'ChatProject conversation lookup failed: '
@@ -45,7 +65,6 @@ class Notifier {
     required Stream<rust.ChatEvent> events,
     required this.platform,
     required this.aliasOf,
-    required this.findPeer,
     AppLifecycleState? Function()? lifecycle,
   }) : _lifecycle =
            lifecycle ?? (() => WidgetsBinding.instance.lifecycleState) {
@@ -66,18 +85,18 @@ class Notifier {
 
   final MailboxPlatform platform;
   final String? Function(List<int> peer) aliasOf;
-  final Future<List<int>?> Function(int id) findPeer;
   final AppLifecycleState? Function() _lifecycle;
   late final StreamSubscription<rust.ChatEvent> _subscription;
 
   /// The peer of the conversation on screen, if any.
   List<int>? openPeer;
 
-  /// Opens a conversation of a tapped notification.
-  ValueChanged<List<int>>? onOpen;
+  final _shown = <int, List<int>?>{};
 
-  /// The notifications this run posted: id -> peer.
-  final _shown = <int, List<int>>{};
+  void _remember(int id, List<int> peer) {
+    final previous = _shown.putIfAbsent(id, () => List.of(peer));
+    if (!listEquals(previous, peer)) _shown[id] = null;
+  }
 
   void _item(rust.NotifyItem item) {
     final id = notificationId(item.conversation);
@@ -98,7 +117,7 @@ class Notifier {
         listEquals(openPeer, item.peer)) {
       return;
     }
-    _shown[id] = List.of(item.peer);
+    _remember(id, item.peer);
     final alias = aliasOf(item.peer);
     unawaited(
       platform.notify(
@@ -114,7 +133,7 @@ class Notifier {
   /// first message from them replaces it (same id).
   void _introduced(List<int> peer, List<int> conversation, String alias) {
     final id = notificationId(conversation);
-    _shown[id] = List.of(peer);
+    _remember(id, peer);
     unawaited(
       platform.notify(
         id: id,
@@ -125,13 +144,6 @@ class Notifier {
         update: false,
       ),
     );
-  }
-
-  /// A tapped notification. The id comes from the platform and is untrusted:
-  /// an id without a conversation is ignored.
-  Future<void> open(int id) async {
-    final peer = _shown[id] ?? await findPeer(id);
-    if (peer != null) onOpen?.call(peer);
   }
 
   Future<void> dispose() => _subscription.cancel();
