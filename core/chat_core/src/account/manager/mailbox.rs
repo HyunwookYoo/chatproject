@@ -119,7 +119,7 @@ pub(crate) struct Runtime {
     /// Pulls running, by the device whose log is pulled.
     pulls: BTreeMap<InstallationId, Pull>,
     /// The lifecycle ticket and bound endpoint's epoch at the last poll, and my other
-    /// devices with a ready session then.
+    /// devices ready then or lost while their pull is still running.
     ready: (u64, Option<u64>, BTreeSet<InstallationId>),
     /// Own devices whose last pull or dial failed: the scheduler time it is tried again
     /// (`u64::MAX`: it was), and the back-off that wait was (0: none yet). Gone once a pull from
@@ -1501,15 +1501,18 @@ impl Manager {
             && self.shared.network.online_epoch() == epoch
         {
             for installation in before.difference(&ready) {
+                // The answer may still finish the pull successfully or with Refused.
+                // Recheck the loss next poll, under the same lifecycle and network epoch.
+                if mailbox.pulls.contains_key(installation) {
+                    mailbox.ready.2.insert(*installation);
+                    continue;
+                }
                 // A retry spent during a Refused wait keeps its delay but has no timer.
                 let scheduled = mailbox
                     .retry
                     .get(installation)
                     .is_some_and(|(at, _)| *at != u64::MAX);
-                if !mailbox.pulls.contains_key(installation)
-                    && !scheduled
-                    && !mailbox.due.contains(installation)
-                {
+                if !scheduled && !mailbox.due.contains(installation) {
                     mailbox.back_off(*installation, now);
                 }
             }

@@ -567,7 +567,7 @@ async fn a_session_lost_during_a_refused_pull_wait_is_dialed_again() {
 }
 
 /// The reply has arrived, but the session disappears before the pull processes it.
-async fn lose_session_with_pending_page(refuse: bool) {
+async fn lose_session_with_pending_page(refuse: bool, restart: bool) {
     let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
     let (x, y) = (&a[0], &a[1]);
     quiet(&[x, y, &b1]).await;
@@ -582,6 +582,16 @@ async fn lose_session_with_pending_page(refuse: bool) {
     x.account.mls_test_close_session(installation(y).await).await.unwrap();
     quiet(&[x, y]).await;
     assert_eq!(x.account.mailbox_test_sync_trace().await.unwrap().dials_ok, before.dials_ok);
+    if restart {
+        x.slot.network().unwrap().execute(NetworkOp::Stop).await.unwrap();
+        online(x).await;
+        drop(release);
+        quiet(&[x, y]).await;
+        let after = x.account.mailbox_test_sync_trace().await.unwrap();
+        assert_eq!(after.pulls_done, before.pulls_done + 1);
+        assert_eq!((after.dials_ok, after.dials_failed), (before.dials_ok, before.dials_failed));
+        return;
+    }
     drop(release);
     settle!([x, y], {
         let now = x.account.mailbox_test_sync_trace().await.unwrap();
@@ -593,12 +603,17 @@ async fn lose_session_with_pending_page(refuse: bool) {
 
 #[tokio::test]
 async fn lost_session_with_pending_page_is_dialed_again() {
-    lose_session_with_pending_page(false).await;
+    lose_session_with_pending_page(false, false).await;
 }
 
 #[tokio::test]
 async fn lost_session_with_pending_page_refusal_is_dialed_again() {
-    lose_session_with_pending_page(true).await;
+    lose_session_with_pending_page(true, false).await;
+}
+
+#[tokio::test]
+async fn restarting_while_a_pending_page_waits_cancels_the_redial() {
+    lose_session_with_pending_page(false, true).await;
 }
 
 /// Spec 11 (both ways): A2 is off while A1 and B1 talk. A2 comes back and has the six texts in
