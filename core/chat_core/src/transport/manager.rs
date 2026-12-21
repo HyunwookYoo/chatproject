@@ -48,6 +48,11 @@ struct Envelope {
     op: NetworkOp,
     reply: Reply,
 }
+enum Command {
+    Network(Envelope),
+    BeginPush,
+    EndPush(oneshot::Sender<()>),
+}
 enum Control {
     PairRegister(mpsc::Sender<crate::account::pair::session::Input>),
     AccountRegister(mpsc::Sender<crate::account::connection::Input>),
@@ -65,11 +70,10 @@ pub(crate) struct Gate {
     account_opened: AtomicBool,
     revision: AtomicU64,
     cancel: Mutex<CancellationToken>,
-    /// Starts asked for (`NetworkOp::Start`, a key installed with start): a received push that
-    /// started the network stops it only if nobody else asked for a start since (M7).
+    /// Start requests that wake the queue fetcher, including a push starting an idle network.
     starts: AtomicU64,
-    /// The endpoint is bound: an account dial can run (`NetworkState::Online`).
-    online: AtomicBool,
+    /// Bound endpoint's epoch plus one, or zero while offline.
+    online_epoch: AtomicU64,
     /// This device's own address changed in the current epoch (`Note::OwnAddress`). One stored
     /// wake covers a burst; the account actor tries an unobserved record again on it.
     address_changed: tokio::sync::Notify,
@@ -121,7 +125,7 @@ impl Gate {
 }
 #[derive(Clone)]
 pub struct NetworkHandle {
-    commands: mpsc::Sender<Envelope>,
+    commands: mpsc::Sender<Command>,
     controls: mpsc::Sender<Control>,
     gate: Arc<Gate>,
 }
@@ -154,7 +158,10 @@ impl NetworkHandle {
     /// How many starts were asked for so far.
     pub(crate) fn starts(&self) -> u64 { self.gate.starts.load(Ordering::Acquire) }
     /// Whether an account dial can run now; without a bound endpoint it fails `NetworkNotStarted`.
-    pub(crate) fn online(&self) -> bool { self.gate.online.load(Ordering::Acquire) }
+    pub(crate) fn online(&self) -> bool { self.online_epoch().is_some() }
+    pub(crate) fn online_epoch(&self) -> Option<u64> {
+        self.gate.online_epoch.load(Ordering::Acquire).checked_sub(1)
+    }
     pub(crate) fn lifecycle_gate(&self, suspend: bool) { self.gate.lifecycle(suspend); }
     /// Returns after this device's own address changed (a network change, spec 4.2).
     pub(crate) async fn address_changed(&self) { self.gate.address_changed.notified().await }
@@ -278,12 +285,20 @@ impl NetworkHandle {
             _ => Err(err(ErrorCode::TransportFailed)),
         }
     }
+    pub(crate) fn begin_push(&self) -> bool {
+        !self.gate.blocked() && self.commands.try_send(Command::BeginPush).is_ok()
+    }
+    pub(crate) async fn enqueue_push_end(&self) -> oneshot::Receiver<()> {
+        let (reply, received) = oneshot::channel();
+        let _ = self.commands.send(Command::EndPush(reply)).await;
+        received
+    }
     pub async fn execute(&self, op: NetworkOp) -> Result<NetworkReply, CoreError> {
         if self.gate.blocked() && !matches!(op, NetworkOp::Info) { return Err(err(ErrorCode::Busy)); }
         if matches!(op, NetworkOp::Start) { self.gate.starts.fetch_add(1, Ordering::AcqRel); }
         let (reply, received) = oneshot::channel();
         self.commands
-            .try_send(Envelope { op, reply })
+            .try_send(Command::Network(Envelope { op, reply }))
             .map_err(|error| {
                 err(match error {
                     mpsc::error::TrySendError::Full(_) => ErrorCode::Busy,
@@ -393,6 +408,8 @@ struct Manager {
     key: SecretKey,
     endpoint: Option<Endpoint>,
     info: NetworkInfo,
+    push_users: u32,
+    push_owned: bool,
     epoch: u64,
     generation: u64,
     peers: BTreeMap<String, Peer>,
@@ -431,6 +448,8 @@ impl Manager {
                 ticket: None,
                 peers: vec![],
             },
+            push_users: 0,
+            push_owned: false,
             epoch: 0,
             generation: 0,
             peers: BTreeMap::new(),
@@ -447,13 +466,36 @@ impl Manager {
             offline_targets: BTreeMap::new(),
         }
     }
-    async fn run(mut self, mut commands: mpsc::Receiver<Envelope>) {
+    async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         let mut controls = self.controls.take().unwrap();
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled(), if self.activation.is_some() => self.stop().await,
                 Some(control) = controls.recv() => self.control(control).await,
-                command = commands.recv() => match command { Some(command) => self.command(command).await, None => { if self.info.state != NetworkState::Stopped { self.stop().await; } break; } },
+                command = commands.recv() => match command {
+                    Some(Command::Network(envelope)) => self.command(envelope).await,
+                    Some(Command::BeginPush) => {
+                        self.push_users += 1;
+                        if self.push_users == 1 && !self.gate.blocked()
+                            && matches!(self.info.state, NetworkState::Stopped | NetworkState::Failed)
+                        {
+                            self.gate.starts.fetch_add(1, Ordering::AcqRel);
+                            self.push_owned = true;
+                            self.start();
+                        }
+                    }
+                    Some(Command::EndPush(reply)) => {
+                        self.push_users -= 1;
+                        if self.push_users == 0 && self.push_owned {
+                            self.stop().await;
+                        }
+                        let _ = reply.send(());
+                    }
+                    None => {
+                        if self.info.state != NetworkState::Stopped { self.stop().await; }
+                        break;
+                    }
+                },
                 Some(note) = self.received.recv() => self.note(note).await,
                 Some(_) = self.tasks.join_next(), if !self.tasks.is_empty() => {},
             }
@@ -587,6 +629,7 @@ impl Manager {
         let result = match op {
             NetworkOp::Info => Ok(NetworkReply::Info(self.info.clone())),
             NetworkOp::Start => {
+                self.push_owned = false;
                 self.start();
                 Ok(NetworkReply::Info(self.info.clone()))
             }
@@ -1060,7 +1103,7 @@ impl Manager {
                             session::notify(&notes, &cancel, Note::Incoming { epoch, incoming, sequence: accepted.fetch_add(1, Ordering::AcqRel) + 1 }).await;
                         }});
                         self.endpoint = Some(endpoint);
-                        self.gate.online.store(true, Ordering::Release);
+                        self.gate.online_epoch.store(epoch + 1, Ordering::Release);
                         #[cfg(all(feature = "test-hooks", debug_assertions))]
                         for (id, target) in std::mem::take(&mut self.offline_targets) {
                             let tag = self.tag(id.clone());
@@ -1420,6 +1463,8 @@ impl Manager {
         });
     }
     async fn stop(&mut self) {
+        self.push_owned = false;
+        self.gate.online_epoch.store(0, Ordering::Release);
         self.finish_activation(Err(err(ErrorCode::Busy)));
         self.cancel.cancel();
         self.epoch += 1;
@@ -1436,7 +1481,6 @@ impl Manager {
             peer.info.phase = PeerPhase::Disconnected;
             peer.info.path = PeerPath::Unknown;
         }
-        self.gate.online.store(false, Ordering::Release);
         if let Some(endpoint) = self.endpoint.take() {
             endpoint.close().await;
         }
