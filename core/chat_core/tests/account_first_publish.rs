@@ -536,7 +536,7 @@ async fn recovered(dht: &Arc<Dht>) -> Recovered {
 }
 
 /// Waits up to `seconds` for `done`, then fails with `what`.
-async fn until(seconds: u64, what: &str, done: impl Fn() -> bool) {
+async fn until(seconds: u64, what: &str, mut done: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(seconds), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -678,8 +678,22 @@ async fn a_failed_keep_alive_put_skips_the_relay_in_mode_never() {
         d.counting.lookups.load(Ordering::SeqCst),
         d.counting.puts.load(Ordering::SeqCst),
     );
-    // Every node of the device's DHT goes away.
+    // Dropping the testnet signals its workers asynchronously. Take over their UDP
+    // ports before the put so neither a retiring node nor a later test can answer.
+    let ports = net.bootstrap.clone();
     drop(net);
+    let mut silent = Vec::new();
+    until(5, "the testnet did not release its ports", || {
+        while let Some(addr) = ports.get(silent.len()) {
+            match UdpSocket::bind(addr) {
+                Ok(socket) => silent.push(socket),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return false,
+                Err(e) => panic!("cannot bind {addr}: {e}"),
+            }
+        }
+        true
+    })
+    .await;
     d.clock.advance_seconds(3600);
     until(10, "the keep-alive put was not made", || {
         d.counting.puts.load(Ordering::SeqCst) > puts

@@ -150,8 +150,14 @@ async fn intro_after_inviter_restart_is_added() {
     let invite = b1.account.create_invite(None).await.unwrap();
     let b1 = start_as(B, stop(b1), net.clone()).await;
     link(&a1, &b1).await;
-    // The restarted device dials: A1 replaces its dead connection with the new one.
+    let id = installation(&b1).await;
+    // B1 finishes dialing before A1 necessarily installs the new inbound session.
+    // The old outbound session can still look ready after the restart.
     b1.account.connect_account(a1.peer).await.unwrap();
+    settle!([&a1, &b1], {
+        let (_, sessions) = a1.account.mls_test_sessions().await.unwrap();
+        sessions.contains(&(id, false))
+    });
 
     assert_eq!(intro(&a1, &invite, None).await, Some(IntroResult::Added));
     let contacts = b1.account.contacts().await.unwrap();
