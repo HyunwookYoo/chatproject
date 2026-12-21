@@ -1486,8 +1486,13 @@ impl Manager {
             && self.shared.network.online_epoch() == epoch
         {
             for installation in before.difference(&ready) {
+                // A retry spent during a Refused wait keeps its delay but has no timer.
+                let scheduled = mailbox
+                    .retry
+                    .get(installation)
+                    .is_some_and(|(at, _)| *at != u64::MAX);
                 if !mailbox.pulls.contains_key(installation)
-                    && !mailbox.retry.contains_key(installation)
+                    && !scheduled
                     && !mailbox.due.contains(installation)
                 {
                     mailbox.back_off(*installation, now);

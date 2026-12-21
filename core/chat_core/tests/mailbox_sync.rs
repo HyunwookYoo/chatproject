@@ -541,6 +541,31 @@ async fn refused_pull_is_tried_again_over_the_same_session() {
     assert_eq!((trace.dials_ok, trace.accepts_ok), sessions_at_stop, "{trace:?}");
 }
 
+/// The dial back-off elapses while the session is stopped after Refused. Losing
+/// that session must still lead to another dial without a new foreground sync.
+#[tokio::test]
+async fn a_session_lost_during_a_refused_pull_wait_is_dialed_again() {
+    let (a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (x, y) = (&a[0], &a[1]);
+    quiet(&[x, y, &b1]).await;
+    // Only X can restore the session. Have its next dial meet a refusal.
+    let id = installation(y).await;
+    y.account.mls_test_hold_dials(true).await.unwrap();
+    y.account.mailbox_test_refuse_pulls(1).await.unwrap();
+    x.account.mls_test_close_session(id).await.unwrap();
+    x.account.mailbox_sync_now().await.unwrap();
+    settle!([y], x.account.mailbox_test_sync_trace().await.unwrap().pulls_stopped == 1);
+    // Past the dial's 1 s back-off, inside the refusal's 5 s wait.
+    x.clock.advance_monotonic_ms(2_000);
+    quiet(&[y]).await;
+    let before = x.account.mailbox_test_sync_trace().await.unwrap();
+    x.account.mls_test_close_session(id).await.unwrap();
+    settle!([x, y], {
+        let now = x.account.mailbox_test_sync_trace().await.unwrap();
+        now.dials_ok > before.dials_ok && now.pulls_done > before.pulls_done
+    });
+}
+
 /// Spec 11 (both ways): A2 is off while A1 and B1 talk. A2 comes back and has the six texts in
 /// their order; those A1 sent are A2's own sent messages.
 #[tokio::test]
