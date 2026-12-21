@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:chat_app/account/account_model.dart';
 import 'package:chat_app/account/screens/contact_preview_screen.dart';
@@ -43,23 +44,14 @@ void main() {
   late FakeMailboxPlatform platform;
   late Notifier notifier;
   var lifecycle = AppLifecycleState.resumed;
-  final lookups = <int>[];
-  List<int>? found;
-
   setUp(() {
     bus = StreamController<r.ChatEvent>.broadcast(sync: true);
     platform = FakeMailboxPlatform();
     lifecycle = AppLifecycleState.resumed;
-    lookups.clear();
-    found = null;
     notifier = Notifier(
       events: bus.stream,
       platform: platform,
       aliasOf: (peer) => peer.first == 101 ? 'Alice' : null,
-      findPeer: (id) async {
-        lookups.add(id);
-        return found;
-      },
       lifecycle: () => lifecycle,
     );
   });
@@ -136,10 +128,8 @@ void main() {
     ]);
   });
 
-  test('contact introduced posts one notification and a tap opens that '
-      'peer', () async {
-    final opened = <List<int>>[];
-    notifier.onOpen = opened.add;
+  test('a contact notification opens before the first message unless its '
+      'short ID is ambiguous', () async {
     // Shown also while that conversation is open: it says who was added.
     notifier.openPeer = _bytes(7);
     bus.add(
@@ -165,9 +155,16 @@ void main() {
       ),
     );
     expect(platform.notifications.last.body, '내 초대로 새 연락처가 추가됐어요');
-    await notifier.open(_id1);
-    expect(opened, [_bytes(7)]);
-    expect(lookups, isEmpty);
+    final messages = m.FakeMessageClient()..conversations = [];
+    addTearDown(messages.controller.close);
+    Future<List<int>?> tap() =>
+        conversationPeer(messages, platformId: _id1, notifier: notifier);
+    expect(await tap(), _bytes(7));
+    messages.conversations = [m.conversation(1)];
+    expect(await tap(), isNull);
+    messages.conversations = [];
+    notify([_item(1, 1, 1)]);
+    expect(await tap(), isNull);
   });
 
   test('the channel sends update with every notify', () async {
@@ -227,22 +224,23 @@ void main() {
     expect(notificationId([0, 0, 1, 0]), 256);
   });
 
-  test('a tapped notification opens its conversation; unknown ids only look '
-      'up and are ignored', () async {
-    final opened = <List<int>>[];
-    notifier.onOpen = opened.add;
-    notify([_item(1, 1, 1)]);
-    await notifier.open(_id1);
-    expect(opened, [_bytes(101)]);
-    expect(lookups, isEmpty);
-
-    await notifier.open(77);
-    expect(lookups, [77]);
-    expect(opened, hasLength(1));
-
-    found = _bytes(105);
-    await notifier.open(0x05050505);
-    expect(opened.last, _bytes(105));
+  test('a short ID must be unique across pages', () async {
+    final messages = m.FakeMessageClient()
+      ..conversations = [
+        for (var i = 1; i <= 50; i++) m.conversation(i, revision: 52 - i),
+      ];
+    expect(await conversationPeer(messages, platformId: _id1), _bytes(2));
+    expect(await conversationPeer(messages, platformId: 77), isNull);
+    final unknown = _bytes(1)..last = 99;
+    expect(await conversationPeer(messages, conversationId: unknown), isNull);
+    final other = m.conversation(51)..id.setRange(0, 4, _bytes(1));
+    messages.conversations.add(other);
+    expect(await conversationPeer(messages, platformId: _id1), isNull);
+    expect(
+      await conversationPeer(messages, conversationId: other.id),
+      other.peer,
+    );
+    await messages.controller.close();
   });
 
   testWidgets('the app notifies, opens a tapped conversation it looks up, '
@@ -312,6 +310,49 @@ void main() {
     accounts.dispose();
     await core.controller.close();
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('a push tag selects the full conversation ID even when a '
+      'different conversation has the same notification ID', (tester) async {
+    final core = FakeNetworkClient();
+    final first = m.conversation(100, revision: 2)..id.setAll(0, _bytes(1));
+    final target = m.conversation(5);
+    target.id.setRange(0, 4, first.id);
+    final messages = m.FakeMessageClient()..conversations = [first, target];
+    final accounts = AccountModel(ActiveAccountClient());
+    await accounts.open();
+    final channel = FakeMailboxPlatform();
+    final host = FakePushHost()..state = NotificationPermission.granted;
+    final push = FakePushClient()..conversation = target.id;
+    await tester.pumpWidget(
+      ChatApp(
+        core: core,
+        network: core,
+        account: accounts,
+        messages: messages,
+        mailbox: FakeMailboxClient()..firstLinkShown = true,
+        mailboxPlatform: channel,
+        push: push,
+        pushHost: host,
+      ),
+    );
+    await tester.pumpAndSettle();
+    messages.controller.add(r.ChatEvent.notify(items: [_item(1, 1, 1)]));
+    final tag = base64Url.encode(List.filled(16, 3));
+    expect(await host.onOpened!(tag), isTrue);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<ConversationScreen>(find.byType(ConversationScreen)).peer,
+      target.peer,
+    );
+    tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+    await tester.pumpAndSettle();
+    channel.onOpenConversation!(_id1);
+    await tester.pumpAndSettle();
+    expect(find.byType(ConversationScreen), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    accounts.dispose();
+    await core.controller.close();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('Android posts nothing from Dart (Kotlin does), still opens a '
       'tapped conversation and reports the one on screen', (tester) async {

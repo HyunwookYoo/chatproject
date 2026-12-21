@@ -6,6 +6,7 @@ import 'package:chat_app/push/notification_permission_screen.dart';
 import 'package:chat_app/push/notification_settings_screen.dart';
 import 'package:chat_app/push/push_model.dart';
 import 'package:chat_app/push/push_platform.dart';
+import 'package:chat_app/src/rust/api/chat.dart' as rust;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -132,6 +133,34 @@ void main() {
       account.dispose();
     });
     return push;
+  }
+
+  for (final choice in ['알림 켜기', '나중에']) {
+    testWidgets(
+      '$choice stays on the question until the choice is saved',
+      (tester) async {
+        host = FakePushHost();
+        await mountRoutes(tester);
+        final enable = choice == '알림 켜기';
+        client.enabled = !enable;
+        client.failure = rust.ErrorCode.storageLocked;
+        client.calls.clear();
+        await tester.tap(find.text(choice));
+        await tester.pumpAndSettle();
+        expect(find.text(_question), findsOneWidget);
+        expect(find.textContaining('알림 설정을 바꾸지 못했어요'), findsOneWidget);
+        expect(client.enabled, !enable);
+        expect(client.calls, ['setEnabled:$enable']);
+
+        client.failure = null;
+        await tester.tap(find.text(choice));
+        await tester.pumpAndSettle();
+        expect(find.text(_question), findsNothing);
+        expect(find.text('연락처'), findsOneWidget);
+        expect(client.enabled, enable);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
   }
 
   testWidgets('an onboarded device is asked once after the update, then '

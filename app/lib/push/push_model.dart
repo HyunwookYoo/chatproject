@@ -97,21 +97,21 @@ class PushModel extends ChangeNotifier {
 
   /// The permission screen's "알림 켜기": push follows the answer. Returns
   /// once it is answered; the token follows as a later step.
-  Future<void> allow() => _busy(() async {
+  Future<bool> allow() => _busy(() async {
     final granted = await host.requestPermission();
     permission = await host.permission();
     if (!_active) return; // start() applies it.
-    await _core(() => client.setEnabled(granted));
+    await client.setEnabled(granted);
     await _status();
     if (granted) unawaited(_queue(_handToken));
   });
 
   /// The permission screen's "나중에": not asked again, push stays off.
-  Future<void> later() => _busy(() async {
+  Future<bool> later() => _busy(() async {
     await host.markAsked();
     permission = await host.permission();
     if (!_active) return;
-    await _core(() => client.setEnabled(false));
+    await client.setEnabled(false);
     await _status();
   });
 
@@ -126,14 +126,9 @@ class PushModel extends ChangeNotifier {
         if (!granted) return host.openSettings();
       }
     }
-    try {
-      await client.setEnabled(on);
-    } catch (failure) {
-      _failed(failure);
-      return;
-    }
+    await client.setEnabled(on);
     enabled = on;
-    if (on) await _handToken();
+    if (on) await _core(_handToken);
   });
 
   /// Android: the native notifier leaves the conversation on screen out
@@ -147,17 +142,21 @@ class PushModel extends ChangeNotifier {
     );
   }
 
-  Future<void> _queue(Future<void> Function() step) => _tail = _tail
+  Future<void> _queue(
+    Future<void> Function() step, {
+    void Function(Object)? onError,
+  }) => _tail = _tail
       .then((_) => _closed ? null : step())
-      .catchError((Object failure) => _log(failure));
+      .catchError(onError ?? _log);
 
-  Future<void> _busy(Future<void> Function() operation) async {
-    if (_closed || busy) return;
+  Future<bool> _busy(Future<void> Function() operation) async {
+    if (_closed || busy) return false;
     busy = true;
     error = null;
     _changed();
     try {
-      await _queue(operation);
+      await _queue(operation, onError: _failed);
+      return !_closed && error == null;
     } finally {
       busy = false;
       _changed();
