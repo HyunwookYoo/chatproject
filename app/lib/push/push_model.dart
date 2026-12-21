@@ -1,14 +1,15 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
-import '../mailbox/notifier.dart' show notificationId;
 import '../src/rust/api/chat.dart' as rust;
 import '../src/rust/api/push.dart' show PushPlatform;
 import 'push_client.dart';
+import 'push_notifications.dart';
+import 'push_permission.dart';
 import 'push_platform.dart';
+import 'push_tokens.dart';
 
 /// This device's push setting (M7 spec 4, 8) and the app's side of the
 /// platform hand-over: configuration, OS permission, token, the iOS inbox and
@@ -29,7 +30,11 @@ class PushModel extends ChangeNotifier {
   /// Opens the conversation (its id) of a tapped iOS notification.
   ValueChanged<List<int>>? onOpen;
 
-  NotificationPermission? permission;
+  late final _permission = PushPermission(host);
+  late final _tokens = PushTokens(host, client);
+  late final _notifications = PushNotifications(host, client);
+
+  NotificationPermission? get permission => _permission.current;
   bool loaded = false;
   bool enabled = false;
   bool busy = false;
@@ -44,10 +49,7 @@ class PushModel extends ChangeNotifier {
   /// a setting change.
   Future<void> _tail = Future.value();
 
-  /// The longest wait for the OS token (Android's Firebase `getToken` can
-  /// hang offline or without Play Services). A token missed here comes at the
-  /// next start or resume, or from Kotlin's `onNewToken`.
-  static const tokenWait = Duration(seconds: 5);
+  static const tokenWait = PushTokens.tokenWait;
 
   static bool get android => defaultTargetPlatform == TargetPlatform.android;
   static bool get ios => defaultTargetPlatform == TargetPlatform.iOS;
@@ -98,8 +100,7 @@ class PushModel extends ChangeNotifier {
   /// The permission screen's "알림 켜기": push follows the answer. Returns
   /// once it is answered; the token follows as a later step.
   Future<bool> allow() => _busy(() async {
-    final granted = await host.requestPermission();
-    permission = await host.permission();
+    final granted = await _permission.request();
     if (!_active) return; // start() applies it.
     await client.setEnabled(granted);
     await _status();
@@ -108,8 +109,7 @@ class PushModel extends ChangeNotifier {
 
   /// The permission screen's "나중에": not asked again, push stays off.
   Future<bool> later() => _busy(() async {
-    await host.markAsked();
-    permission = await host.permission();
+    await _permission.defer();
     if (!_active) return;
     await client.setEnabled(false);
     await _status();
@@ -118,14 +118,7 @@ class PushModel extends ChangeNotifier {
   /// The settings switch. On without OS permission asks again, or opens the
   /// OS settings when the OS no longer asks.
   Future<void> setEnabled(bool on) => _busy(() async {
-    if (on) {
-      permission = await host.permission();
-      if (permission != NotificationPermission.granted) {
-        final granted = await host.requestPermission();
-        permission = await host.permission();
-        if (!granted) return host.openSettings();
-      }
-    }
+    if (on && !await _permission.ensureGranted()) return;
     await client.setEnabled(on);
     enabled = on;
     if (on) await _core(_handToken);
@@ -135,11 +128,7 @@ class PushModel extends ChangeNotifier {
   /// (spec 5.5); MainActivity applies it only while resumed.
   void conversationShown(List<int>? conversation) {
     if (!android) return;
-    unawaited(
-      host.setOpenConversation(
-        conversation == null ? null : notificationId(conversation),
-      ),
-    );
+    unawaited(_notifications.shown(conversation));
   }
 
   Future<void> _queue(
@@ -164,14 +153,14 @@ class PushModel extends ChangeNotifier {
   }
 
   Future<void> _readPermission() async {
-    permission = await host.permission();
+    await _permission.refresh();
     _changed();
   }
 
   /// Without OS permission push is off (spec 8); with it the core gets the
   /// current token (it ignores one it has, and one while push is off).
   Future<void> _sync() async {
-    permission = await host.permission();
+    await _permission.refresh();
     if (permission == NotificationPermission.granted) {
       await _handToken();
     } else {
@@ -192,23 +181,22 @@ class PushModel extends ChangeNotifier {
 
   Future<void> _handToken() async {
     final platform = _platform;
-    final token = await host.token().timeout(tokenWait, onTimeout: () => null);
-    if (platform == null || token == null || token.isEmpty) return;
-    await _core(() => client.setToken(platform, token));
+    final token = await _tokens.current();
+    await _core(() => _tokens.deliver(platform, token));
   }
 
   void _tokenChanged(String token) {
     // Before start, start() asks for the token itself.
     if (!_active || !ios || token.isEmpty) return;
     unawaited(
-      _queue(() => _core(() => client.setToken(PushPlatform.apns, token))),
+      _queue(() => _core(() => _tokens.deliver(PushPlatform.apns, token))),
     );
   }
 
   Future<void> _ingest() async {
     final dir = _groupDir;
     if (dir == null) return;
-    await _core(() => client.ingestInbox('$dir/push'));
+    await _core(() => _notifications.ingest(dir));
   }
 
   /// A tapped iOS notification. Not taken before start: iOS keeps it for
@@ -219,18 +207,9 @@ class PushModel extends ChangeNotifier {
     return true;
   }
 
-  /// [tag] comes from the notification and is untrusted: anything but 16
-  /// base64url bytes, or a tag the core does not know, opens nothing.
   Future<void> _openTag(String tag) async {
-    final List<int> bytes;
     try {
-      bytes = base64Url.decode(base64Url.normalize(tag));
-    } on FormatException {
-      return;
-    }
-    if (bytes.length != 16) return;
-    try {
-      final conversation = await client.conversationOf(bytes);
+      final conversation = await _notifications.resolve(tag);
       if (conversation != null && !_closed) onOpen?.call(conversation);
     } catch (failure) {
       _log(failure);
