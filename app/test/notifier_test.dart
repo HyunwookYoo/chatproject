@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:chat_app/account/account_model.dart';
 import 'package:chat_app/account/screens/contact_preview_screen.dart';
@@ -312,6 +313,49 @@ void main() {
     accounts.dispose();
     await core.controller.close();
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('a push tag selects the full conversation ID even when a '
+      'different conversation has the same notification ID', (tester) async {
+    final core = FakeNetworkClient();
+    final first = m.conversation(100, revision: 2)..id.setAll(0, _bytes(1));
+    final target = m.conversation(5);
+    target.id.setRange(0, 4, first.id);
+    final messages = m.FakeMessageClient()..conversations = [first, target];
+    final accounts = AccountModel(ActiveAccountClient());
+    await accounts.open();
+    final channel = FakeMailboxPlatform();
+    final host = FakePushHost()..state = NotificationPermission.granted;
+    final push = FakePushClient()..conversation = target.id;
+    await tester.pumpWidget(
+      ChatApp(
+        core: core,
+        network: core,
+        account: accounts,
+        messages: messages,
+        mailbox: FakeMailboxClient()..firstLinkShown = true,
+        mailboxPlatform: channel,
+        push: push,
+        pushHost: host,
+      ),
+    );
+    await tester.pumpAndSettle();
+    messages.controller.add(r.ChatEvent.notify(items: [_item(1, 1, 1)]));
+    final tag = base64Url.encode(List.filled(16, 3));
+    expect(await host.onOpened!(tag), isTrue);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<ConversationScreen>(find.byType(ConversationScreen)).peer,
+      target.peer,
+    );
+    tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+    await tester.pumpAndSettle();
+    channel.onOpenConversation!(_id1);
+    await tester.pumpAndSettle();
+    expect(find.byType(ConversationScreen), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    accounts.dispose();
+    await core.controller.close();
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('Android posts nothing from Dart (Kotlin does), still opens a '
       'tapped conversation and reports the one on screen', (tester) async {
