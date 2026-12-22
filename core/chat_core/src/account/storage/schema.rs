@@ -578,7 +578,7 @@ mod account_tests {
         .unwrap();
         if invite {
             local.invites.issue(
-                IssuedInvite { nonce: [3; 16], issued_at: 5, expires_at: 86405 },
+                IssuedInvite { usage: crate::account::intro::InviteUse::Reusable, nonce: [3; 16], issued_at: 5, expires_at: 86405 },
                 5,
             );
         }
@@ -613,7 +613,7 @@ mod account_tests {
         };
         assert!(append(&[0x80]).is_err());
         let mut list = IssuedInvites::default();
-        list.issue(IssuedInvite { nonce: [3; 16], issued_at: 5, expires_at: 86405 }, 5);
+        list.issue(IssuedInvite { usage: crate::account::intro::InviteUse::Reusable, nonce: [3; 16], issued_at: 5, expires_at: 86405 }, 5);
         assert!(append(&list.encode()).is_ok());
     }
 

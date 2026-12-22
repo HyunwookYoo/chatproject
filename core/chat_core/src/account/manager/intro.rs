@@ -7,7 +7,7 @@ use super::mls::{Origin, Task};
 use super::*;
 use crate::account::contacts::{Contact, MAX_CONTACTS};
 use crate::account::intro::{
-    INTRO_DIAL_GRACE_MS, INTRO_RETRY_MS, INTRO_SILENT_LIMIT, PendingIntro,
+    INTRO_DIAL_GRACE_MS, INTRO_RETRY_MS, INTRO_SILENT_LIMIT, InviteUse, PendingIntro,
 };
 use crate::message::store::conversation_id;
 use crate::mls::wire::{IntroResult, MlsFrame, MlsReply};
@@ -41,7 +41,13 @@ impl Manager {
         if local.removed.blocks(from.peer, invite.issued_at) {
             return MlsReply::Introduced(IntroResult::Unknown);
         }
-        if local.contacts.iter().any(|c| c.peer == from.peer) {
+        let known = local.contacts.iter().any(|c| c.peer == from.peer);
+        if let InviteUse::Bound(peer) = invite.usage
+            && (peer != from.peer || !known)
+        {
+            return MlsReply::Introduced(IntroResult::Unknown);
+        }
+        if known {
             // It added my invite, so it has me now.
             self.release_contact(from.peer).await;
             return MlsReply::Introduced(IntroResult::Known);
@@ -61,7 +67,8 @@ impl Manager {
             new_device: false,
             intro: None,
         };
-        if self.add_contact(contact, request).await.is_err() {
+        let claim = (invite.usage == InviteUse::Single).then_some(nonce);
+        if self.add_contact(contact, claim, request).await.is_err() {
             return MlsReply::Busy;
         }
         self.bus.publish(crate::CoreEvent::ContactIntroduced {

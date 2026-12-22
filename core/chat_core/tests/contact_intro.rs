@@ -167,9 +167,7 @@ async fn intro_after_inviter_restart_is_added() {
     assert_eq!(added(&b1), vec![(a1.peer, String::new())]);
 }
 
-/// An invite is not used up: two accounts that hold the same one are both added.
-#[tokio::test]
-async fn one_invite_used_by_two_accounts_adds_both() {
+async fn two_guests() -> (Fixture, Fixture, Fixture, Arc<Backend>) {
     let (ra, rb, rc) = (
         record(A, &[A1], 0),
         record(B, &[B1], 0),
@@ -183,6 +181,46 @@ async fn one_invite_used_by_two_accounts_adds_both() {
     link(&c1, &b1).await;
     a1.account.connect_account(b1.peer).await.unwrap();
     c1.account.connect_account(b1.peer).await.unwrap();
+    (a1, b1, c1, net)
+}
+
+#[tokio::test]
+async fn single_invite_accepts_only_one_new_account_even_after_restart_and_deletion() {
+    let (a1, b1, c1, net) = two_guests().await;
+    let invite = b1.account.create_single_use_invite(None).await.unwrap();
+    let (a, c) = tokio::join!(intro(&a1, &invite, None), intro(&c1, &invite, None));
+    let (winner, other) = match (a, c) {
+        (Some(IntroResult::Added), Some(IntroResult::Unknown)) => (&a1, &c1),
+        (Some(IntroResult::Unknown), Some(IntroResult::Added)) => (&c1, &a1),
+        results => panic!("unexpected introductions: {results:?}"),
+    };
+    assert_eq!(added(&b1), vec![(winner.peer, String::new())]);
+
+    let b1 = start_as(B, stop(b1), net).await;
+    let id = installation(&b1).await;
+    for guest in [winner, other] {
+        link(guest, &b1).await;
+        b1.account.connect_account(guest.peer).await.unwrap();
+        settle!([guest, &b1], {
+            let (_, sessions) = guest.account.mls_test_sessions().await.unwrap();
+            sessions.contains(&(id, false))
+        });
+    }
+    assert_eq!(intro(winner, &invite, None).await, Some(IntroResult::Known));
+    assert_eq!(intro(other, &invite, None).await, Some(IntroResult::Unknown));
+    let fresh = b1.account.create_single_use_invite(None).await.unwrap();
+    assert_eq!(intro(winner, &fresh, None).await, Some(IntroResult::Known));
+    b1.account.delete_contact(winner.peer).await.unwrap();
+    assert_eq!(intro(winner, &invite, None).await, Some(IntroResult::Unknown));
+    assert_eq!(intro(other, &invite, None).await, Some(IntroResult::Unknown));
+    assert_eq!(intro(other, &fresh, None).await, Some(IntroResult::Added));
+    assert_eq!(added(&b1), vec![(other.peer, String::new())]);
+}
+
+/// A reusable invite accepts both accounts.
+#[tokio::test]
+async fn one_invite_used_by_two_accounts_adds_both() {
+    let (a1, b1, c1, _net) = two_guests().await;
     let invite = b1.account.create_invite(None).await.unwrap();
 
     assert_eq!(intro(&a1, &invite, Some("에이")).await, Some(IntroResult::Added));

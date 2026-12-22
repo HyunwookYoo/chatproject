@@ -157,7 +157,7 @@ enum Command {
     PairFixtureSend(FlowId,Zeroizing<Vec<u8>>,oneshot::Sender<Result<usize,CoreError>>),
     #[cfg(all(feature="test-hooks",debug_assertions))]
     PairFixtureReceived(FlowId,oneshot::Sender<Result<Vec<u8>,CoreError>>),
-    CreateInvite(Option<String>, oneshot::Sender<Result<String, CoreError>>),
+    CreateInvite(Option<String>, bool, oneshot::Sender<Result<String, CoreError>>),
     AcceptInvite(
         String,
         String,
@@ -256,7 +256,7 @@ impl Command {
             Self::PairFixtureReceived(_,reply)=>{let _=reply.send(Err(error));}
             Self::PairScan(_,reply)=>{let _=reply.send(Err(error));}
             Self::PairConfirm(_,_,reply)|Self::PairApprove(_,reply)|Self::PairCancel(_,reply)=>{let _=reply.send(Err(error));}
-            Self::CreateInvite(_, reply) => {
+            Self::CreateInvite(_, _, reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::AcceptInvite(_, _, _, reply) => {
@@ -500,7 +500,10 @@ impl AccountHandle {
         self.send(Command::Snapshot).await
     }
     pub async fn create_invite(&self, name: Option<String>) -> Result<String, CoreError> {
-        self.send(|reply| Command::CreateInvite(name, reply)).await
+        self.send(|reply| Command::CreateInvite(name, false, reply)).await
+    }
+    pub async fn create_single_use_invite(&self, name: Option<String>) -> Result<String, CoreError> {
+        self.send(|reply| Command::CreateInvite(name, true, reply)).await
     }
     pub async fn accept_invite(
         &self,
@@ -1475,7 +1478,7 @@ impl Manager {
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::PairFixtureReceived(flow,reply)=>{let result=self.pair_session(flow).map(|s|s.received.to_vec());let _=reply.send(result);}
 
-                        Command::CreateInvite(name,reply) => {let result=self.create_invite(name).await;let _=reply.send(result);}
+                        Command::CreateInvite(name,single,reply) => {let result=self.create_invite(name,single).await;let _=reply.send(result);}
                         Command::AcceptInvite(input,alias,my_name,reply) => {let result=self.accept_invite(&input,alias,my_name).await;let _=reply.send(result);}
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::IntroTestIssued(reply) => {let result=self.ready().and_then(|_|self.local()).map(|l|l.invites.len());let _=reply.send(result);}
@@ -4336,12 +4339,15 @@ impl Manager {
 impl Manager {
     /// Returns the invite only once its record is committed, so the
     /// introduction it later carries is recognized across restarts.
-    async fn create_invite(&mut self, name: Option<String>) -> Result<String, CoreError> {
+    async fn create_invite(&mut self, name: Option<String>, single: bool) -> Result<String, CoreError> {
         let request = self.ready()?;
         let local = self.local()?;
         let now = self.services.clock.unix_seconds();
         let relay = super::invite::relay_hint(self.shared.network.home_relay());
-        let (text, invite) = super::invite::create(&local.keys, &local.cert, name, relay, now)?;
+        let (text, mut invite) = super::invite::create(&local.keys, &local.cert, name, relay, now)?;
+        if single {
+            invite.usage = super::intro::InviteUse::Single;
+        }
         self.commit_local(request, |l| l.invites.issue(invite, now))
             .await?;
         Ok(text)
@@ -4401,6 +4407,7 @@ impl Manager {
     async fn add_contact(
         &mut self,
         contact: super::contacts::Contact,
+        claim: Option<[u8; 16]>,
         request: Request,
     ) -> Result<(), CoreError> {
         let local = self.local()?;
@@ -4417,6 +4424,9 @@ impl Manager {
             .zip(self.auth.strangers.iter().find(|r| r.peer == peer).cloned());
         let moved = record.is_some();
         self.commit_local(request, |l| {
+            if let Some(nonce) = claim {
+                l.invites.bind(nonce, peer);
+            }
             l.contacts.insert(at, contact);
             l.removed.remove(peer);
             if let Some((at, record)) = record {
@@ -4442,7 +4452,7 @@ impl Manager {
             new_device: false,
             intro: None,
         };
-        self.add_contact(contact, request).await
+        self.add_contact(contact, None, request).await
     }
     /// The one place a contact is deleted (spec 13.2). Its texts still waiting are cancelled
     /// first, and a group none of its devices has taken goes (spec 13.4). Then one commit drops
@@ -4552,7 +4562,7 @@ impl Manager {
             new_device: false,
             intro: Some(intro),
         };
-        self.add_contact(contact.clone(), request).await?;
+        self.add_contact(contact.clone(), None, request).await?;
         Ok(self.contact_view(&contact))
     }
     async fn confirm_safety(&mut self, peer: PeerId, digest: [u8; 32]) -> Result<(), CoreError> {
