@@ -3740,10 +3740,16 @@ impl Manager {
             return;
         };
         while let Some(&installation) = c.devices.get(c.tried) {
-            c.tried += 1;
             if self.ready_session(c.peer, installation) {
+                c.tried += 1;
                 continue;
             }
+            // Leave the cursor here until the background dial returns to mls_event.
+            if self.messages.mls.dialing.contains(&(c.ticket, c.peer, installation)) {
+                self.auth.connecting = Some(c);
+                return;
+            }
+            c.tried += 1;
             let under = self.held_record(c.peer).map(|r| r.hash);
             if let Ok(request) = self.ready()
                 && self.spawn_dial(c.peer, installation, request, true)
@@ -4170,15 +4176,16 @@ impl Manager {
     /// forgets what it showed of an account that is not known.
     fn incoming_ended(&mut self, conn: &iroh::endpoint::Connection, result: Result<(), CoreError>) {
         self.auth.handshakes.retain(|h| h.connection != conn.stable_id());
-        if result.is_err() {
-            conn.close(0u32.into(), b"account authentication failed");
-        }
-        self.prune_strangers();
+        // Capture the peer's close reason before closing the failed handshake locally.
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             self.messages.mls.settled += 1;
             self.trace_own_accept(conn, &result);
         }
+        if result.is_err() {
+            conn.close(0u32.into(), b"account authentication failed");
+        }
+        self.prune_strangers();
     }
     async fn observe_auth_record(
         &mut self,

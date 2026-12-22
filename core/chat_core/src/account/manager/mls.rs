@@ -142,8 +142,8 @@ pub(crate) struct Runtime {
     /// When each recipient of a queued delivery without a session was last dialed (or found not
     /// to be dialed), within `DIAL_RETRY_MS`.
     dials: BTreeMap<InstallationId, u64>,
-    /// The devices each spawned dial (`start_dial`) is on its way to, once per dial.
-    pub(super) dialing: Vec<InstallationId>,
+    /// Lifecycle, account and device of each outstanding dial, once per attempt.
+    pub(super) dialing: Vec<(u64, PeerId, InstallationId)>,
     /// Scheduler time from which `dial_unreachable` may read the queue again.
     dial_check_at: u64,
     /// `(rejoin_count, rejoin_after_ms)` of a conversation that left its group to rejoin, for
@@ -1956,13 +1956,19 @@ impl Manager {
     }
 
     /// Spawns the dial of `peer`'s device `installation` under the record this device holds;
-    /// false when there is no record to dial it under.
+    /// false when an explicit connect is dialing it or there is no record to dial it under.
     pub(super) fn start_dial(
         &mut self,
         peer: PeerId,
         installation: InstallationId,
         request: Request,
     ) -> bool {
+        // Background retries (e.g. handoff to a restarted device) keep their own cadence.
+        if self.auth.connecting.as_ref().is_some_and(|c| {
+            c.ticket == request.ticket && c.peer == peer && c.dialing == Some(installation)
+        }) {
+            return false;
+        }
         self.spawn_dial(peer, installation, request, false)
     }
 
@@ -2062,7 +2068,7 @@ impl Manager {
                 }))
                 .await;
         });
-        self.messages.mls.dialing.push(installation);
+        self.messages.mls.dialing.push((ticket, peer, installation));
         true
     }
 
@@ -2390,24 +2396,31 @@ impl Manager {
                     .remove(&(conversation, installation));
             }
             Task::Intro { peer, nonce } => self.intro_sent(peer, nonce),
-            Task::Dial { installation, .. } => {
+            Task::Dial { installation, connect } => {
                 let dialing = &mut self.messages.mls.dialing;
-                if let Some(at) = dialing.iter().position(|d| *d == installation) {
+                if let Some(at) = dialing.iter().position(|d| *d == (ticket, answered, installation)) {
                     dialing.swap_remove(at);
                 }
+                let Answer::Dial(evidence, dialed) = answer else { return };
+                // An explicit dial must answer its caller even if the account changed.
+                if connect {
+                    return self.connect_dialed(ticket, answered, installation, evidence, dialed).await;
+                }
+                if self.ready().is_ok_and(|r| r.ticket == ticket) {
+                    self.dialed(answered, dialed).await;
+                }
+                // A connect waiting on this dial rechecks readiness and authorization before
+                // trying the device itself. A lifecycle change cancels the connect separately.
+                if self.auth.connecting.as_ref().is_some_and(|c| {
+                    c.ticket == ticket && c.peer == answered && c.dialing.is_none()
+                        && c.devices.get(c.tried) == Some(&installation)
+                }) {
+                    self.connect_next();
+                }
+                return;
             }
             _ => {}
         }
-        // The connect that is out takes its dial's answer whatever the account's state is now:
-        // it must answer its caller (`connect_dialed`).
-        let answer = match (task, answer) {
-            (Task::Dial { installation, connect: true }, Answer::Dial(evidence, dialed)) => {
-                return self
-                    .connect_dialed(ticket, answered, installation, evidence, dialed)
-                    .await;
-            }
-            (_, answer) => answer,
-        };
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
             return;
         };
@@ -2417,11 +2430,10 @@ impl Manager {
                 self.looked_up(peer, lookup, request).await;
                 self.intro_looked_up(peer, found, request).await;
             }
-            (_, Answer::Dial(_, dialed)) => self.dialed(answered, dialed).await,
             (task, Answer::Reply(result)) => {
                 let _ = self.mls_answer(task, result, request).await;
             }
-            (_, Answer::Lookup(_)) => {}
+            (_, Answer::Lookup(_) | Answer::Dial(..)) => {}
         }
     }
 
