@@ -282,6 +282,9 @@ pub async fn recover(words: String, confirm_replacement: bool) -> Result<(), Cor
         .await
         .map_err(Into::into)
 }
+pub async fn create_single_use_invite(name: Option<String>) -> Result<String, CoreError> {
+    handle()?.create_single_use_invite(name).await.map_err(Into::into)
+}
 pub async fn create_invite(name: Option<String>) -> Result<String, CoreError> {
     handle()?.create_invite(name).await.map_err(Into::into)
 }

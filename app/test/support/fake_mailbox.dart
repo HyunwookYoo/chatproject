@@ -17,6 +17,7 @@ class FakeMailboxClient implements MailboxClient {
     recordRelay: true,
     connectionRelay: true,
     pushSend: true,
+    shareRead: true,
     queueConfigured: true,
     recordRelayConfigured: true,
     pushConfigured: true,
@@ -106,12 +107,14 @@ class FakeMailboxClient implements MailboxClient {
     required bool recordRelay,
     required bool connectionRelay,
     required bool pushSend,
+    required bool shareRead,
   }) async {
     _check();
     queue = queue.withChoices(
       recordRelay: recordRelay,
       connectionRelay: connectionRelay,
       pushSend: pushSend,
+      shareRead: shareRead,
     );
   }
 }

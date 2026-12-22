@@ -70,7 +70,9 @@ class _ContactPreviewScreenState extends State<ContactPreviewScreen> {
         ),
       ),
       const SizedBox(height: 12),
-      const Text('연락처를 추가하면 상대에게 알려요. 대화에서 메시지를 읽으면 상대에게 읽음 표시가 전송돼요.'),
+      const Text(
+        '연락처를 추가하면 상대에게 알려요. 이 기기에서 ‘읽음 표시 보내기’를 켜면 메시지를 읽을 때 상대에게 알려요.',
+      ),
       FilledButton(
         onPressed: widget.busy ? null : _add,
         child: const Text('연락처 추가'),

@@ -211,8 +211,12 @@ class AccountModel extends ChangeNotifier {
         return true;
       }, allowLocked: true) ??
       false;
-  Future<String?> createInvite(String? name) =>
-      _result(() => client.createInvite(name));
+  Future<String?> createInvite(String? name, {required bool reusable}) =>
+      _result(
+        () => reusable
+            ? client.createInvite(name)
+            : client.createSingleUseInvite(name),
+      );
   Future<account.ContactView?> acceptInvite(
     String input,
     String alias,

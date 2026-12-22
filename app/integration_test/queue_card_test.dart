@@ -51,6 +51,7 @@ class _Client implements MailboxClient {
     recordRelay: true,
     connectionRelay: true,
     pushSend: true,
+    shareRead: true,
     queueConfigured: true,
     recordRelayConfigured: true,
     pushConfigured: true,

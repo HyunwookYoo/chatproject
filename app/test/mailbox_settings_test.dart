@@ -296,6 +296,7 @@ void main() {
       expect(find.textContaining('계정 정보 중계와 연결 중계, 푸시는 별도'), findsOneWidget);
       for (final mode in [QueueMode.always, QueueMode.never, QueueMode.auto]) {
         await tester.ensureVisible(find.text(_choices[mode]!));
+        await tester.pumpAndSettle();
         await tester.tap(find.text(_choices[mode]!));
         await tester.pumpAndSettle();
         expect(_chosen(tester), mode);
@@ -311,8 +312,9 @@ void main() {
       await tester.tap(find.text(_choices[QueueMode.never]!));
       await tester.pumpAndSettle();
       expect(client.queue.recordRelay, isTrue);
-      for (final label in ['계정 정보 중계', '연결 중계', '푸시 보내기']) {
+      for (final label in ['계정 정보 중계', '연결 중계', '푸시 보내기', '읽음 표시 보내기']) {
         await tester.ensureVisible(find.text(label));
+        await tester.pumpAndSettle();
         expect(_switchOn(tester, label), isTrue);
         await tester.tap(find.text(label));
         await tester.pumpAndSettle();
@@ -322,6 +324,12 @@ void main() {
       expect(client.queue.recordRelay, isFalse);
       expect(client.queue.connectionRelay, isFalse);
       expect(client.queue.pushSend, isFalse);
+      expect(client.queue.shareRead, isFalse);
+      await tester.tap(find.text('읽음 표시 보내기'));
+      await tester.pumpAndSettle();
+      expect(client.queue.shareRead, isTrue);
+      expect(client.queue.pushSend, isFalse);
+      expect(client.queue.mode, QueueMode.never);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('missing servers and a disabled preference are distinct', (
@@ -336,6 +344,7 @@ void main() {
           recordRelay: false,
           connectionRelay: true,
           pushSend: true,
+          shareRead: true,
           queueConfigured: false,
           recordRelayConfigured: false,
           pushConfigured: false,
@@ -455,6 +464,7 @@ void main() {
             recordRelay: true,
             connectionRelay: true,
             pushSend: true,
+            shareRead: true,
             queueConfigured: true,
             recordRelayConfigured: true,
             pushConfigured: true,
@@ -479,6 +489,7 @@ void main() {
         recordRelay: true,
         connectionRelay: true,
         pushSend: true,
+        shareRead: true,
         queueConfigured: true,
         recordRelayConfigured: true,
         pushConfigured: true,

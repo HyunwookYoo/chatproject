@@ -10,6 +10,30 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   moreTests();
+  testWidgets('late invite cannot appear after a change of sharing mode', (
+    t,
+  ) async {
+    final pending = Completer<String?>();
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: InviteScreen(
+            busy: false,
+            onParse: (_) async {},
+            onCreate: (_, {required reusable}) => pending.future,
+          ),
+        ),
+      ),
+    );
+    await t.tap(find.text('내 초대 만들기'));
+    for (var i = 0; i < 2; i++) {
+      await t.tap(find.text('여러 계정에 초대 허용'));
+      await t.pumpAndSettle();
+    }
+    pending.complete('OLD_INVITE');
+    await t.pumpAndSettle();
+    expect(find.byType(QrPayload), findsNothing);
+  });
   testWidgets('public invitation offers QR scan alongside paste', (
     tester,
   ) async {
@@ -19,7 +43,7 @@ void main() {
           body: InviteScreen(
             busy: false,
             onParse: (_) async {},
-            onCreate: (_) async => null,
+            onCreate: (_, {required reusable}) async => null,
           ),
         ),
       ),

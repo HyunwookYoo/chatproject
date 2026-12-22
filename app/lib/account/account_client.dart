@@ -14,6 +14,7 @@ abstract interface class AccountClient {
   Future<void> confirmCreate(List<int> flow, List<String> answers);
   Future<void> cancelCreate(List<int> flow);
   Future<void> recover(String words, bool confirmReplacement);
+  Future<String> createSingleUseInvite(String? name);
   Future<String> createInvite(String? name);
   Future<account.ContactView> acceptInvite(
     String input,
@@ -70,6 +71,9 @@ class FrbAccountClient implements AccountClient {
   @override
   Future<void> recover(String words, bool confirmReplacement) =>
       account.recover(words: words, confirmReplacement: confirmReplacement);
+  @override
+  Future<String> createSingleUseInvite(String? name) =>
+      account.createSingleUseInvite(name: name);
   @override
   Future<String> createInvite(String? name) => account.createInvite(name: name);
   @override
