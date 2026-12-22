@@ -434,6 +434,7 @@ pub struct ServiceSettings {
     pub record_relay: bool,
     pub connection_relay: bool,
     pub push_send: bool,
+    pub share_read: bool,
 }
 
 impl Default for ServiceSettings {
@@ -442,6 +443,7 @@ impl Default for ServiceSettings {
             record_relay: true,
             connection_relay: true,
             push_send: true,
+            share_read: false,
         }
     }
 }
@@ -753,13 +755,14 @@ pub(super) fn mailbox_op(
         }
         MailboxDbOp::ServiceSettings => MailboxDbReply::ServiceSettings(
             c.query_row(
-                "SELECT record_relay,connection_relay,push_send FROM service_local WHERE id=1",
+                "SELECT record_relay,connection_relay,push_send,share_read FROM service_local WHERE id=1",
                 [],
                 |r| {
                     Ok(ServiceSettings {
                         record_relay: r.get(0)?,
                         connection_relay: r.get(1)?,
                         push_send: r.get(2)?,
+                        share_read: r.get(3)?,
                     })
                 },
             )
@@ -769,16 +772,26 @@ pub(super) fn mailbox_op(
             let tx = c.transaction().map_err(sql)?;
             let changed = tx
                 .execute(
-                    "UPDATE service_local SET record_relay=?1,connection_relay=?2,push_send=?3 WHERE id=1",
+                    "UPDATE service_local SET record_relay=?1,connection_relay=?2,push_send=?3,share_read=?4 WHERE id=1",
                     params![
                         settings.record_relay,
                         settings.connection_relay,
-                        settings.push_send
+                        settings.push_send,
+                        settings.share_read
                     ],
                 )
                 .map_err(sql)?;
             if changed != 1 {
                 return Err(invalid());
+            }
+            if !settings.share_read {
+                // Read superseded Delivered. Keep the delivery obligation and its backoff.
+                tx.execute_batch(
+                    "UPDATE OR IGNORE receipt_job SET kind=1 WHERE kind=2;
+                     DELETE FROM receipt_job WHERE kind=2;
+                     DELETE FROM mls_receipt WHERE kind=2;",
+                )
+                .map_err(sql)?;
             }
             finish(tx, fault)?;
             MailboxDbReply::Count(1)
@@ -1817,11 +1830,13 @@ mod tests {
                 record_relay: false,
                 connection_relay: true,
                 push_send: false,
+                share_read: true,
             },
             ServiceSettings {
                 record_relay: true,
                 connection_relay: false,
                 push_send: true,
+                share_read: false,
             },
         ] {
             run(MailboxDbOp::SetServiceSettings(settings));

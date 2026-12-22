@@ -978,6 +978,7 @@ async fn a_receipt_is_sealed_once_and_resent_as_is() {
     let key = send(&a, &b, 1, "read me").await;
     a.m.mls_seal(key, NOW).await.unwrap().unwrap();
     ack(&open(&b, &a, conversation, &ciphertext(&a, key).await).await);
+    b.m.set_share_read(true).await.unwrap();
     b.m.mark_read(conversation, vec![key], NOW).await.unwrap();
 
     let first =
@@ -1100,6 +1101,7 @@ async fn message_ops_never_load_the_global_scope() {
         a.m.mls_seal_pending(conversation, NOW).await.unwrap(),
         Some(1)
     );
+    b.m.set_share_read(true).await.unwrap();
     b.m.mark_read(conversation, vec![key], NOW).await.unwrap();
     let receipt =
         b.m.prepare_receipt_attempt(key, a.install, 2_000_000)
@@ -1125,6 +1127,7 @@ async fn mark_read_keeps_the_read_when_the_receipt_cannot_be_sealed() {
     b.f.mls_plant_row(conversation, b"Bogus".to_vec(), vec![0xFF])
         .await
         .unwrap();
+    b.m.set_share_read(true).await.unwrap();
     b.m.mark_read(conversation, vec![key], NOW).await.unwrap();
     let page = b.m.load_messages(conversation, None, 50).await.unwrap();
     assert_eq!(page.items.iter().filter(|m| m.key == key).count(), 1);
@@ -1200,4 +1203,21 @@ async fn unused_key_packages_are_capped_oldest_first() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn disabling_sharing_downgrades_pending_read_even_if_already_sealed() {
+    let (a, b, conversation) = linked().await;
+    let key = send(&a, &b, 1, "pending").await;
+    a.m.mls_seal(key, NOW).await.unwrap().unwrap();
+    ack(&open(&b, &a, conversation, &ciphertext(&a, key).await).await);
+    b.m.set_share_read(true).await.unwrap();
+    b.m.mark_read(conversation, vec![key], NOW).await.unwrap();
+    b.m.set_share_read(false).await.unwrap();
+    b.m.set_share_read(true).await.unwrap();
+    let frame = b.m.prepare_receipt_attempt(key, a.install, 2_000_000).await.unwrap();
+    let (_, ct) = mls_app_from_wire(&frame).unwrap();
+    ack(&a.m.mls_open_app(b.peer, b.install, conversation, ct, NOW).await.unwrap());
+    let page = a.m.load_messages(conversation, None, 50).await.unwrap();
+    assert_eq!(page.items[0].state, DeliveryState::Delivered);
 }

@@ -173,7 +173,21 @@ async fn queue_actions_answer_values_only_and_reject_unknown_input() {
     let state = control::call(&mut socket, 8, "queue_local_state", json!({})).await;
     assert_eq!(state["value"]["mode"], "never", "{state}");
 
+    let mut services = a1.account.queue_state().await.unwrap().services;
     let mut id = 8;
+    for enabled in [false, true] {
+        id += 1;
+        let reply = control::call(
+            &mut socket,
+            id,
+            "queue_local_set_share_read",
+            json!({"enabled":enabled}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        services.share_read = enabled;
+        assert_eq!(a1.account.queue_state().await.unwrap().services, services);
+    }
     for (op, args) in [
         ("queue_local_set_mode", json!({"mode":"sometimes"})),
         (
@@ -181,6 +195,8 @@ async fn queue_actions_answer_values_only_and_reject_unknown_input() {
             json!({"mode":"auto","unknown":true}),
         ),
         ("queue_local_set_mode", json!({})),
+        ("queue_local_set_share_read", json!({})),
+        ("queue_local_set_share_read", json!({"enabled":"yes"})),
         ("queue_local_state", json!({"unknown":true})),
         (
             "queue_local_test_counts",

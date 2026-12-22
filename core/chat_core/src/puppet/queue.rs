@@ -27,6 +27,9 @@ enum Action {
     SetMode {
         mode: Mode,
     },
+    SetShareRead {
+        enabled: bool,
+    },
     State {},
     /// With `peer`, the `peer_*` counts are of that device's `QueueRef`s only, and
     /// `refs_pending` of the frames to it.
@@ -64,6 +67,12 @@ pub async fn execute(
                 Mode::Never => QueueMode::Never,
             };
             handle.set_queue_mode(mode).await?;
+            Value::Null
+        }
+        Action::SetShareRead { enabled } => {
+            let mut services = handle.queue_state().await?.services;
+            services.share_read = enabled;
+            handle.set_service_settings(services).await?;
             Value::Null
         }
         Action::State {} => {

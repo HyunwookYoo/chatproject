@@ -505,6 +505,7 @@ class MessageFixture {
   final live = <String, (WebSocket, String)>{};
   final eventSeq = <String, int>{};
   final rows = <Map<String, Object?>>[];
+  var shareRead = false;
   var serial = 0;
   var restarts = 0;
   var freshRestarts = 0;
@@ -735,7 +736,11 @@ class MessageFixture {
                 .toList(),
             'next': null,
           };
+        case 'queue_local_set_share_read':
+          expect(name, 'b');
+          shareRead = args['enabled'] as bool;
         case 'message_local_mark_read':
+          expect(shareRead, isTrue);
           expect((args['keys'] as List).length, 1);
           rows.last['state'] = 'Read';
         default:

@@ -65,6 +65,7 @@ async fn service_state(a: &Fixture, key: chat_core::MessageKey, expected: Delive
 #[tokio::test]
 async fn read_only_marks_visible_incoming_ids() {
     let (a, b, _) = pair().await;
+    enable_read_sharing(&b).await;
     contacts(&a, &b).await;
     contacts(&b, &a).await;
     a.account.connect_account(b.peer).await.unwrap();
@@ -502,6 +503,7 @@ async fn read_transaction_rollback_and_uncertain_commit_recover_from_db() {
         service_state(&a, m.key, DeliveryState::Delivered).await;
         let sink = Arc::new(Events::default());
         b.bus.subscribe(sink.clone());
+        enable_read_sharing(&b).await;
         let fixture = b.account.storage_test_fixture();
         fixture
             .message_fault(if committed {

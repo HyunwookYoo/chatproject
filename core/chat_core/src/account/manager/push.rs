@@ -628,11 +628,14 @@ impl Manager {
         }))
     }
 
+    pub(super) fn cancel_read_clear(&mut self) {
+        self.messages.push.read_clear_at = None;
+        self.messages.push.read_recheck.clear();
+    }
+
     pub(super) fn cancel_outgoing_push(&mut self) {
-        let push = &mut self.messages.push;
-        push.read_clear_at = None;
-        push.read_recheck.clear();
-        std::mem::take(&mut push.outgoing).cancel();
+        self.cancel_read_clear();
+        std::mem::take(&mut self.messages.push.outgoing).cancel();
     }
 
     pub(super) fn push_configured(&self) -> bool {
@@ -704,7 +707,7 @@ impl Manager {
     /// Messages were read here just now (spec 7): the read clear goes `READ_CLEAR_MS` after the
     /// first read, for every read until then. Nothing without a proxy.
     pub(super) fn push_read_clear(&mut self) {
-        if !self.push_on() {
+        if !self.messages.services.share_read || !self.push_on() {
             return;
         }
         let at = self.schedule_now().saturating_add(READ_CLEAR_MS);

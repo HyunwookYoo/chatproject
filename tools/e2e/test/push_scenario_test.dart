@@ -543,6 +543,7 @@ class PushFixture {
   var offAfterRelaunch = false;
   var lingering = 3;
   var readClears = 0;
+  var shareRead = false;
   var readItems = 0;
   var fetches = 0;
   var launches = 0;
@@ -821,6 +822,9 @@ class PushFixture {
           items.add(items.last);
         }
         return {'revision': 1, 'items': items, 'next': null};
+      case 'queue_local_set_share_read':
+        expect(name, 'mailbox');
+        shareRead = args['enabled'] as bool;
       case 'message_local_mark_read':
         if (name == 'android-1') {
           for (final key in args['keys'] as List) {
@@ -828,6 +832,7 @@ class PushFixture {
           }
           show();
         } else {
+          expect(shareRead, isTrue);
           // Spec 7: only with no session to A1.
           final session =
               reachable || lingering > 0 || fault == 'stale_session';

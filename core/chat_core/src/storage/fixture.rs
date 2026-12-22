@@ -360,7 +360,15 @@ impl Messages {
             _ => unreachable!(),
         }
     }
-    /// The user saw these received messages (queues their `Read` receipt jobs).
+    pub async fn set_share_read(&self, enabled: bool) -> Result<(), CoreError> {
+        let MailboxDbReply::ServiceSettings(mut settings) = self.mailbox(MailboxDbOp::ServiceSettings).await? else {
+            unreachable!()
+        };
+        settings.share_read = enabled;
+        self.mailbox(MailboxDbOp::SetServiceSettings(settings)).await?;
+        Ok(())
+    }
+    /// The user saw these received messages.
     pub async fn mark_read(&self, conversation: ConversationId, keys: Vec<MessageKey>, now: u64) -> Result<(), CoreError> {
         match self.mls(MessageDbOp::MarkRead(conversation, keys, now, now)).await? {
             MessageDbReply::Read(..) => Ok(()),
