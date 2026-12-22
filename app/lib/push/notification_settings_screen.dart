@@ -27,6 +27,13 @@ class NotificationSettingsScreen extends StatelessWidget {
                     ? model.setEnabled
                     : null,
               ),
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 16),
+                child: Text(
+                  '알림 전달 서버와 Apple 또는 Google이 기기 토큰을 처리해요. '
+                  '앱에서 푸시를 꺼도 휴대폰의 알림 권한은 그대로예요.',
+                ),
+              ),
               if (model.error case final String error)
                 Padding(
                   padding: const EdgeInsets.all(16),

@@ -1,5 +1,5 @@
 // M8 Task 11 on a real Windows or Android device (CI jobs `windows` and `android` run every
-// integration file): the home card while this device uses a server queue, and "서버 사용 안 함"
+// integration file): the home card while this device uses a server queue, and "서버 큐 사용 안 함"
 // in the settings taking it away. The core is a fake that answers the mode with the
 // `ConnectionState` the account actor publishes (`using_queue`); the real core path is the
 // m8 network scenario (Task 12).
@@ -80,7 +80,7 @@ class _Platform implements MailboxPlatform {
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('the queue card shows, and "서버 사용 안 함" takes it away', (tester) async {
+  testWidgets('the queue card shows, and "서버 큐 사용 안 함" takes it away', (tester) async {
     final core = _Core();
     final model = MailboxModel(_Client(core), _Platform());
     addTearDown(model.dispose);
@@ -103,8 +103,8 @@ void main() {
           ),
     );
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('서버 사용 안 함'));
-    await tester.tap(find.text('서버 사용 안 함'));
+    await tester.ensureVisible(find.text('서버 큐 사용 안 함'));
+    await tester.tap(find.text('서버 큐 사용 안 함'));
     await tester.pumpAndSettle();
     expect(model.queue?.mode, QueueMode.never);
     tester.state<NavigatorState>(find.byType(Navigator)).pop();

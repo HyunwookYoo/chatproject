@@ -1741,18 +1741,42 @@ fn receive(
     )?;
     Ok(MessageDbReply::Receipt(receipt))
 }
-pub(super) fn target(c: &Connection, identity: Identity, key: MessageKey, receipt: bool) -> R<PeerId> {
-    let m = find(c, key)?.ok_or_else(missing)?;
+pub(super) fn target(
+    c: &Connection,
+    identity: Identity,
+    key: MessageKey,
+    receipt: bool,
+) -> R<PeerId> {
+    // Routing only needs direction and peer. Do not load either message body
+    // or build a conversation preview on every attempt.
+    let (outgoing, peer) = c
+        .prepare_cached(
+            "SELECT m.outgoing, c.peer FROM message m JOIN conversation c ON c.id=m.conversation
+             WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=?4",
+        )
+        .map_err(sql_error)?
+        .query_row(
+            params![
+                key.conversation.0.as_slice(),
+                key.sender.0.as_slice(),
+                key.installation.0.as_slice(),
+                key.id.0.as_slice()
+            ],
+            |row| Ok((row.get::<_, bool>(0)?, PeerId(bytes(row, 1)?))),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .ok_or_else(missing)?;
     if receipt {
-        if m.outgoing || key.sender == identity.peer {
+        if outgoing || key.sender == identity.peer {
             return Err(invalid());
         }
         Ok(key.sender)
     } else {
-        if !m.outgoing || key.sender != identity.peer || key.installation != identity.installation {
+        if !outgoing || key.sender != identity.peer || key.installation != identity.installation {
             return Err(invalid());
         }
-        Ok(conversation(c, key.conversation)?.peer)
+        Ok(peer)
     }
 }
 pub(crate) fn receivers(raw: &[u8]) -> R<Vec<InstallationId>> {
@@ -2339,6 +2363,65 @@ mod due_tests {
         tx.commit().unwrap();
         c
     }
+    #[test]
+    fn dispatch_target_checks_direction_and_sender_device() {
+        let c = backlog(2);
+        let me = Identity {
+            peer: PeerId([1; 32]),
+            installation: InstallationId([1; 32]),
+        };
+        let key = MessageKey {
+            conversation: ConversationId([1; 32]),
+            sender: me.peer,
+            installation: me.installation,
+            id: MessageId([0; 16]),
+        };
+        let other = Identity {
+            peer: PeerId([3; 32]),
+            installation: InstallationId([3; 32]),
+        };
+        assert_eq!(target(&c, other, key, true).unwrap(), me.peer);
+        assert_eq!(
+            target(&c, me, key, true).unwrap_err().code,
+            ErrorCode::InvalidMessage
+        );
+        assert_eq!(
+            target(&c, me, key, false).unwrap_err().code,
+            ErrorCode::InvalidMessage
+        );
+        c.execute(
+            "UPDATE conversation SET peer=?1 WHERE id=?2",
+            params![other.peer.0.as_slice(), key.conversation.0.as_slice()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE message SET outgoing=1 WHERE msg_id=?1",
+            params![key.id.0.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(target(&c, me, key, false).unwrap(), other.peer);
+        let sibling = Identity {
+            installation: other.installation,
+            ..me
+        };
+        assert_eq!(
+            target(&c, sibling, key, false).unwrap_err().code,
+            ErrorCode::InvalidMessage
+        );
+        assert_eq!(
+            target(&c, other, key, true).unwrap_err().code,
+            ErrorCode::InvalidMessage
+        );
+        let missing_key = MessageKey {
+            id: MessageId([9; 16]),
+            ..key
+        };
+        assert_eq!(
+            target(&c, me, missing_key, false).unwrap_err().code,
+            ErrorCode::MessageNotFound
+        );
+    }
+
     #[test]
     fn indexed_due_selection_work_is_bounded_before_payload_reads() {
         let c = backlog(8192);

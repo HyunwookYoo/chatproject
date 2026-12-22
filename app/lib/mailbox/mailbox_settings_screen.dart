@@ -85,19 +85,23 @@ class _MailboxSettingsScreenState extends State<MailboxSettingsScreen> {
                         value: QueueMode.auto,
                         enabled: ready,
                         title: const Text('자동'),
-                        subtitle: const Text('메일박스가 없을 때만 서버가 대신 받아 둬요.'),
+                        subtitle: const Text('사용 가능한 내 메일박스가 없으면 서버 큐에 암호화된 메시지를 보관해요.'),
                       ),
                       RadioListTile<QueueMode>(
                         value: QueueMode.always,
                         enabled: ready,
-                        title: const Text('항상 서버 사용'),
+                        title: const Text('항상 서버 큐 사용'),
                         subtitle: const Text('메일박스가 있어도 서버가 받아 둬요.'),
                       ),
                       RadioListTile<QueueMode>(
                         value: QueueMode.never,
                         enabled: ready,
-                        title: const Text('서버 사용 안 함'),
-                        subtitle: const Text('서버에 아무것도 남기지 않아요. 꺼져 있던 동안 온 메시지는 메일박스나 상대가 다시 보낼 때 받아요.'),
+                        title: const Text('서버 큐 사용 안 함'),
+                        subtitle: const Text(
+                          '이 기기는 서버 큐와 계정 정보 중계 서버를 사용하지 않아요. '
+                          '오프라인 메시지는 내 메일박스나 상대가 다시 보낼 때 받아요. '
+                          '기존 항목은 만료 전까지 남을 수 있어요. 연결 중계와 푸시 알림은 별도예요.',
+                        ),
                       ),
                     ],
                   ),

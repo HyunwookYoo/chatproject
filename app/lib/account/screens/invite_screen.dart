@@ -75,6 +75,10 @@ class _InviteScreenState extends State<InviteScreen> {
               },
         child: const Text('내 초대 만들기'),
       ),
+      const Text(
+        '유효한 동안 여러 사람이 같은 초대를 쓸 수 있어요. 초대를 사용한 사람은 내 연락처에도 추가돼요. '
+        '원하는 사람에게만 공유하세요.',
+      ),
       if (_invite != null) QrPayload(payload: _invite!),
     ],
   );

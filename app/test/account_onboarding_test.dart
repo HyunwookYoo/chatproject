@@ -333,6 +333,7 @@ void main() {
     await mountAccount(t, c);
     Future<void> preview() async {
       await tapText(t, '초대 붙여넣기');
+      expect(find.textContaining('여러 사람이 같은 초대'), findsOneWidget);
       await t.enterText(find.byType(TextField), 'PUBLIC_INVITE');
       await tapText(t, '초대 확인');
     }
@@ -530,6 +531,7 @@ void main() {
         final m = await mountAccount(t, c);
         await tapText(t, '새 계정 만들기');
         await tapText(t, '적어 두었어요');
+        expect(find.textContaining('공개키와 기기 목록'), findsOneWidget);
         await tapText(t, '확인하고 계정 만들기');
         expect(c.confirms, 1);
         expect(m.busy, isTrue);
