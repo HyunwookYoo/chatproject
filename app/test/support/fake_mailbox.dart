@@ -14,6 +14,12 @@ class FakeMailboxClient implements MailboxClient {
   QueueStateView queue = const QueueStateView(
     mode: QueueMode.auto,
     verdict: Verdict.noMailbox,
+    recordRelay: true,
+    connectionRelay: true,
+    pushSend: true,
+    queueConfigured: true,
+    recordRelayConfigured: true,
+    pushConfigured: true,
     usingQueue: false,
     uptime7DPermille: 0,
   );
@@ -22,6 +28,7 @@ class FakeMailboxClient implements MailboxClient {
 
   /// Fails `queueState` only.
   r.ErrorCode? queueStateFailure;
+  Completer<QueueStateView>? queueRead;
   Completer<void>? backgroundWait;
   final sets = <bool>[];
   int states = 0, marks = 0, foregrounds = 0, backgrounds = 0, starts = 0;
@@ -83,6 +90,7 @@ class FakeMailboxClient implements MailboxClient {
     if (queueStateFailure case final code?) {
       throw r.CoreError(code: code, detail: 'fixture failure');
     }
+    if (queueRead case final pending?) return pending.future;
     return queue;
   }
 
@@ -90,11 +98,20 @@ class FakeMailboxClient implements MailboxClient {
   Future<void> queueSetMode(QueueMode mode) async {
     modes.add(mode);
     _check();
-    queue = QueueStateView(
-      mode: mode,
-      verdict: queue.verdict,
-      usingQueue: queue.usingQueue,
-      uptime7DPermille: queue.uptime7DPermille,
+    queue = queue.withChoices(mode: mode);
+  }
+
+  @override
+  Future<void> queueSetServices({
+    required bool recordRelay,
+    required bool connectionRelay,
+    required bool pushSend,
+  }) async {
+    _check();
+    queue = queue.withChoices(
+      recordRelay: recordRelay,
+      connectionRelay: connectionRelay,
+      pushSend: pushSend,
     );
   }
 }
