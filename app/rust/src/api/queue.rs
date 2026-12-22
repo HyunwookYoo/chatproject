@@ -12,7 +12,7 @@ pub enum QueueMode {
     Auto,
     /// Always a queue ("항상 서버 사용").
     Always,
-    /// No queue, and no request to the queue server ("서버 사용 안 함").
+    /// No server queue. Account record relay is a separate choice.
     Never,
 }
 
@@ -27,6 +27,12 @@ pub enum Verdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueStateView {
     pub mode: QueueMode,
+    pub record_relay: bool,
+    pub connection_relay: bool,
+    pub push_send: bool,
+    pub queue_configured: bool,
+    pub record_relay_configured: bool,
+    pub push_configured: bool,
     pub verdict: Verdict,
     /// This device uses a queue (the home card).
     pub using_queue: bool,
@@ -60,6 +66,21 @@ pub async fn queue_state() -> Result<QueueStateView, CoreError> {
 pub async fn queue_set_mode(mode: QueueMode) -> Result<(), CoreError> {
     handle()?
         .set_queue_mode(mode.into())
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn queue_set_services(
+    record_relay: bool,
+    connection_relay: bool,
+    push_send: bool,
+) -> Result<(), CoreError> {
+    handle()?
+        .set_service_settings(chat_core::account::ServiceSettings {
+            record_relay,
+            connection_relay,
+            push_send,
+        })
         .await
         .map_err(Into::into)
 }

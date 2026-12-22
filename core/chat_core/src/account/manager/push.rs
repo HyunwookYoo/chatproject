@@ -190,6 +190,7 @@ pub(crate) struct Runtime {
     fingerprint: Option<[u8; 32]>,
     /// Scheduler time the pending read clear is sent at.
     read_clear_at: Option<u64>,
+    outgoing: tokio_util::sync::CancellationToken,
     /// My devices the latest read clear skipped for their ready session, with the scheduler
     /// time until which that session going still sends them the `read` (one entry each).
     read_recheck: BTreeMap<InstallationId, u64>,
@@ -617,7 +618,9 @@ impl Manager {
         peer: PeerId,
         reached: Vec<InstallationId>,
     ) -> Option<Box<FirstAttempt>> {
-        self.messages.push.proxy.as_ref()?;
+        if !self.push_on() {
+            return None;
+        }
         Some(Box::new(FirstAttempt {
             devices: self.current_installations(peer),
             reached,
@@ -625,9 +628,19 @@ impl Manager {
         }))
     }
 
-    /// Whether a push proxy is configured: texts no device was reached for are pushed.
-    pub(super) fn push_on(&self) -> bool {
+    pub(super) fn cancel_outgoing_push(&mut self) {
+        let push = &mut self.messages.push;
+        push.read_clear_at = None;
+        push.read_recheck.clear();
+        std::mem::take(&mut push.outgoing).cancel();
+    }
+
+    pub(super) fn push_configured(&self) -> bool {
         self.messages.push.proxy.is_some()
+    }
+
+    pub(super) fn push_on(&self) -> bool {
+        self.messages.services.push_send && self.push_configured()
     }
 
     /// Records a text attempt's outcome `op`, with its push decision in the same transaction
@@ -654,7 +667,7 @@ impl Manager {
     /// attempt had a result) are decided as reached by no device, and pushed (spec 6.1). Best
     /// effort: a failure leaves them to their next attempt. Nothing without a proxy.
     pub(super) async fn push_handed_off(&mut self, entries: &[HandoffEntry], request: Request) {
-        if self.messages.push.proxy.is_none() || entries.is_empty() {
+        if !self.push_on() || entries.is_empty() {
             return;
         }
         let Ok(local) = self.local() else {
@@ -691,7 +704,7 @@ impl Manager {
     /// Messages were read here just now (spec 7): the read clear goes `READ_CLEAR_MS` after the
     /// first read, for every read until then. Nothing without a proxy.
     pub(super) fn push_read_clear(&mut self) {
-        if self.messages.push.proxy.is_none() {
+        if !self.push_on() {
             return;
         }
         let at = self.schedule_now().saturating_add(READ_CLEAR_MS);
@@ -795,11 +808,18 @@ impl Manager {
     /// Sends one `/push` in a spawned task, bounded by `PUSH_TIMEOUT`; nothing waits for it. A
     /// failure or `limited` is dropped, never sent again (spec 6.2); `gone` results come back.
     fn push_send(&self, batch: PushBatch, ticket: u64) {
+        if !self.messages.services.push_send {
+            return;
+        }
         let Some(proxy) = self.messages.push.proxy.clone() else {
             return;
         };
         let mailbox = self.auth.send.clone();
+        let outgoing = self.messages.push.outgoing.clone();
         tokio::spawn(async move {
+            if outgoing.is_cancelled() {
+                return;
+            }
             let PushBatch {
                 conversation,
                 targets,
@@ -899,6 +919,7 @@ impl Manager {
         if enabled {
             self.messages.push.check_at = 0;
         } else {
+            self.cancel_outgoing_push();
             // A `/handle` reply still on its way is dropped, and no request follows it.
             self.messages.push.generation.fetch_add(1, Ordering::SeqCst);
             self.push_reload(request).await?;

@@ -716,6 +716,7 @@ DROP TABLE storage_meta;
 ALTER TABLE storage_meta_v4 RENAME TO storage_meta;
 ";
 const V5_DOWNGRADE: &str = "
+DROP TABLE service_local;
 DROP TABLE device_relay;
 CREATE TABLE storage_meta_v5 (
     singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton = 1),
@@ -795,6 +796,7 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
             || table.starts_with("push_")
             || table.starts_with("queue_")
             || table == "device_relay"
+            || table == "service_local"
             || table == "sqlite_sequence"
         {
             continue;

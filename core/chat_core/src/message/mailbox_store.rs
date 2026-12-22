@@ -338,6 +338,8 @@ pub(crate) enum MailboxDbOp {
     Judged { qualified: Option<bool>, at: u64 },
     /// Sets the server queue setting (M8 spec 5.3).
     SetQueueMode(QueueMode),
+    ServiceSettings,
+    SetServiceSettings(ServiceSettings),
     /// e2e m8: this device's uptime records become `permille` of the 7-day window up, the
     /// earliest one starting `recorded_ms` before `now` (wall time). Refused when that does not
     /// fit (more up than recorded).
@@ -364,6 +366,7 @@ impl MailboxDbOp {
                 | Self::HandoffDue(_)
                 | Self::Local { .. }
                 | Self::QueueFacts { hourly: None, .. }
+                | Self::ServiceSettings
         )
     }
 }
@@ -422,7 +425,25 @@ pub(crate) enum MailboxDbReply {
     /// What was recorded of one of my devices before a write (`None`: nothing).
     Fact(Option<MailboxFact>),
     Queue(QueueFacts),
+    ServiceSettings(ServiceSettings),
     Notify(Vec<crate::event::NotifyItem>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServiceSettings {
+    pub record_relay: bool,
+    pub connection_relay: bool,
+    pub push_send: bool,
+}
+
+impl Default for ServiceSettings {
+    fn default() -> Self {
+        Self {
+            record_relay: true,
+            connection_relay: true,
+            push_send: true,
+        }
+    }
 }
 
 /// What a device works the verdict out from (M8 spec 5.1), read in one go.
@@ -729,6 +750,38 @@ pub(super) fn mailbox_op(
             .map_err(sql)?;
             finish(tx, fault)?;
             MailboxDbReply::Count(u64::from(changed))
+        }
+        MailboxDbOp::ServiceSettings => MailboxDbReply::ServiceSettings(
+            c.query_row(
+                "SELECT record_relay,connection_relay,push_send FROM service_local WHERE id=1",
+                [],
+                |r| {
+                    Ok(ServiceSettings {
+                        record_relay: r.get(0)?,
+                        connection_relay: r.get(1)?,
+                        push_send: r.get(2)?,
+                    })
+                },
+            )
+            .map_err(sql)?,
+        ),
+        MailboxDbOp::SetServiceSettings(settings) => {
+            let tx = c.transaction().map_err(sql)?;
+            let changed = tx
+                .execute(
+                    "UPDATE service_local SET record_relay=?1,connection_relay=?2,push_send=?3 WHERE id=1",
+                    params![
+                        settings.record_relay,
+                        settings.connection_relay,
+                        settings.push_send
+                    ],
+                )
+                .map_err(sql)?;
+            if changed != 1 {
+                return Err(invalid());
+            }
+            finish(tx, fault)?;
+            MailboxDbReply::Count(1)
         }
         MailboxDbOp::SetQueueMode(mode) => {
             let tx = c.transaction().map_err(sql)?;
@@ -1743,6 +1796,40 @@ mod tests {
             .unwrap();
         c
     }
+    #[test]
+    fn service_permissions_round_trip_independently_of_queue_mode() {
+        let mut c = fresh();
+        let me = Identity {
+            peer: PeerId([0; 32]),
+            installation: InstallationId([0; 32]),
+        };
+        let mut run = |op| mailbox_op(&mut c, me, op, super::super::mls_store::NO_FAULT).unwrap();
+        let read = |reply| match reply {
+            MessageDbReply::Mailbox(MailboxDbReply::ServiceSettings(settings)) => settings,
+            _ => panic!("missing service settings"),
+        };
+        assert_eq!(
+            read(run(MailboxDbOp::ServiceSettings)),
+            ServiceSettings::default()
+        );
+        for settings in [
+            ServiceSettings {
+                record_relay: false,
+                connection_relay: true,
+                push_send: false,
+            },
+            ServiceSettings {
+                record_relay: true,
+                connection_relay: false,
+                push_send: true,
+            },
+        ] {
+            run(MailboxDbOp::SetServiceSettings(settings));
+            run(MailboxDbOp::SetQueueMode(QueueMode::Never));
+            assert_eq!(read(run(MailboxDbOp::ServiceSettings)), settings);
+        }
+    }
+
     fn local(c: &Connection) -> (bool, Option<i64>) {
         c.query_row(
             "SELECT qualified,qualified_at_ms FROM queue_local WHERE id=1",

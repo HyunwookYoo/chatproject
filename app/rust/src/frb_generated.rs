@@ -37,7 +37,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.11.1";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1939902916;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1142050046;
 
 // Section: executor
 
@@ -1767,6 +1767,49 @@ fn wire__crate__api__queue__queue_set_mode_impl(
                 transform_result_sse::<_, crate::api::chat::CoreError>(
                     (move || async move {
                         let output_ok = crate::api::queue::queue_set_mode(api_mode).await?;
+                        Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__queue__queue_set_services_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "queue_set_services",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_record_relay = <bool>::sse_decode(&mut deserializer);
+            let api_connection_relay = <bool>::sse_decode(&mut deserializer);
+            let api_push_send = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::chat::CoreError>(
+                    (move || async move {
+                        let output_ok = crate::api::queue::queue_set_services(
+                            api_record_relay,
+                            api_connection_relay,
+                            api_push_send,
+                        )
+                        .await?;
                         Ok(output_ok)
                     })()
                     .await,
@@ -3509,11 +3552,23 @@ impl SseDecode for crate::api::queue::QueueStateView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_mode = <crate::api::queue::QueueMode>::sse_decode(deserializer);
+        let mut var_recordRelay = <bool>::sse_decode(deserializer);
+        let mut var_connectionRelay = <bool>::sse_decode(deserializer);
+        let mut var_pushSend = <bool>::sse_decode(deserializer);
+        let mut var_queueConfigured = <bool>::sse_decode(deserializer);
+        let mut var_recordRelayConfigured = <bool>::sse_decode(deserializer);
+        let mut var_pushConfigured = <bool>::sse_decode(deserializer);
         let mut var_verdict = <crate::api::queue::Verdict>::sse_decode(deserializer);
         let mut var_usingQueue = <bool>::sse_decode(deserializer);
         let mut var_uptime7DPermille = <u32>::sse_decode(deserializer);
         return crate::api::queue::QueueStateView {
             mode: var_mode,
+            record_relay: var_recordRelay,
+            connection_relay: var_connectionRelay,
+            push_send: var_pushSend,
+            queue_configured: var_queueConfigured,
+            record_relay_configured: var_recordRelayConfigured,
+            push_configured: var_pushConfigured,
             verdict: var_verdict,
             using_queue: var_usingQueue,
             uptime_7d_permille: var_uptime7DPermille,
@@ -3713,26 +3768,27 @@ fn pde_ffi_dispatcher_primary_impl(
         46 => wire__crate__api__push__push_status_impl(port, ptr, rust_vec_len, data_len),
         47 => wire__crate__api__queue__queue_configure_impl(port, ptr, rust_vec_len, data_len),
         48 => wire__crate__api__queue__queue_set_mode_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__queue__queue_state_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__account__recover_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__account__refresh_record_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__account__republish_accepted_record_impl(
+        49 => wire__crate__api__queue__queue_set_services_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__queue__queue_state_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__account__recover_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__account__refresh_record_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__account__republish_accepted_record_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        53 => wire__crate__api__account__retry_open_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__message__retry_send_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__account__revoke_device_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__account__safety_display_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__chat__send_probe_text_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__message__send_text_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__mailbox__set_mailbox_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__account__snapshot_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__account__test_add_contact_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__chat__test_hooks_start_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__account__test_storage_start_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__account__retry_open_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__message__retry_send_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__account__revoke_device_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__account__safety_display_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__chat__send_probe_text_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__message__send_text_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__mailbox__set_mailbox_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__account__snapshot_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__account__test_add_contact_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__chat__test_hooks_start_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__account__test_storage_start_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4798,6 +4854,12 @@ impl flutter_rust_bridge::IntoDart for crate::api::queue::QueueStateView {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.mode.into_into_dart().into_dart(),
+            self.record_relay.into_into_dart().into_dart(),
+            self.connection_relay.into_into_dart().into_dart(),
+            self.push_send.into_into_dart().into_dart(),
+            self.queue_configured.into_into_dart().into_dart(),
+            self.record_relay_configured.into_into_dart().into_dart(),
+            self.push_configured.into_into_dart().into_dart(),
             self.verdict.into_into_dart().into_dart(),
             self.using_queue.into_into_dart().into_dart(),
             self.uptime_7d_permille.into_into_dart().into_dart(),
@@ -5947,6 +6009,12 @@ impl SseEncode for crate::api::queue::QueueStateView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <crate::api::queue::QueueMode>::sse_encode(self.mode, serializer);
+        <bool>::sse_encode(self.record_relay, serializer);
+        <bool>::sse_encode(self.connection_relay, serializer);
+        <bool>::sse_encode(self.push_send, serializer);
+        <bool>::sse_encode(self.queue_configured, serializer);
+        <bool>::sse_encode(self.record_relay_configured, serializer);
+        <bool>::sse_encode(self.push_configured, serializer);
         <crate::api::queue::Verdict>::sse_encode(self.verdict, serializer);
         <bool>::sse_encode(self.using_queue, serializer);
         <u32>::sse_encode(self.uptime_7d_permille, serializer);

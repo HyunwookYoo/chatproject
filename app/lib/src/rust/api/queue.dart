@@ -24,6 +24,16 @@ Future<QueueStateView> queueState() =>
 Future<void> queueSetMode({required QueueMode mode}) =>
     RustLib.instance.api.crateApiQueueQueueSetMode(mode: mode);
 
+Future<void> queueSetServices({
+  required bool recordRelay,
+  required bool connectionRelay,
+  required bool pushSend,
+}) => RustLib.instance.api.crateApiQueueQueueSetServices(
+  recordRelay: recordRelay,
+  connectionRelay: connectionRelay,
+  pushSend: pushSend,
+);
+
 /// The "오프라인 메시지" setting (spec 5.3).
 enum QueueMode {
   /// A queue only while the account has no qualified mailbox ("자동").
@@ -32,13 +42,19 @@ enum QueueMode {
   /// Always a queue ("항상 서버 사용").
   always,
 
-  /// No queue, and no request to the queue server ("서버 사용 안 함").
+  /// No server queue. Account record relay is a separate choice.
   never,
 }
 
 /// This device's queue setting and what it sees (spec 4, 5).
 class QueueStateView {
   final QueueMode mode;
+  final bool recordRelay;
+  final bool connectionRelay;
+  final bool pushSend;
+  final bool queueConfigured;
+  final bool recordRelayConfigured;
+  final bool pushConfigured;
   final Verdict verdict;
 
   /// This device uses a queue (the home card).
@@ -49,6 +65,12 @@ class QueueStateView {
 
   const QueueStateView({
     required this.mode,
+    required this.recordRelay,
+    required this.connectionRelay,
+    required this.pushSend,
+    required this.queueConfigured,
+    required this.recordRelayConfigured,
+    required this.pushConfigured,
     required this.verdict,
     required this.usingQueue,
     required this.uptime7DPermille,
@@ -57,6 +79,12 @@ class QueueStateView {
   @override
   int get hashCode =>
       mode.hashCode ^
+      recordRelay.hashCode ^
+      connectionRelay.hashCode ^
+      pushSend.hashCode ^
+      queueConfigured.hashCode ^
+      recordRelayConfigured.hashCode ^
+      pushConfigured.hashCode ^
       verdict.hashCode ^
       usingQueue.hashCode ^
       uptime7DPermille.hashCode;
@@ -67,6 +95,12 @@ class QueueStateView {
       other is QueueStateView &&
           runtimeType == other.runtimeType &&
           mode == other.mode &&
+          recordRelay == other.recordRelay &&
+          connectionRelay == other.connectionRelay &&
+          pushSend == other.pushSend &&
+          queueConfigured == other.queueConfigured &&
+          recordRelayConfigured == other.recordRelayConfigured &&
+          pushConfigured == other.pushConfigured &&
           verdict == other.verdict &&
           usingQueue == other.usingQueue &&
           uptime7DPermille == other.uptime7DPermille;

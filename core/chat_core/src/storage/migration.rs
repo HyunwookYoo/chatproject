@@ -19,10 +19,8 @@ use std::{fs, path::Path};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 type R<T> = Result<T, CoreError>;
-/// Current SQL schema. v1 (M4), v2 (M5), v3 (M6), v4 (M7) and v5 (M8) are upgraded in place by
-/// `upgrade_v1_to_v2`, `upgrade_v2_to_v3`, `upgrade_v3_to_v4`, `upgrade_v4_to_v5` and
-/// `upgrade_v5_to_v6`; nothing else is accepted.
-const SCHEMA_VERSION: i64 = 6;
+/// Versions 1 through 6 upgrade in order before the store is opened.
+const SCHEMA_VERSION: i64 = 7;
 const DB: &str = "db.sqlite3";
 const PREP: &str = "migration.prep";
 pub(crate) struct OpenedStore {
@@ -528,6 +526,9 @@ fn upgrade_if_old(conn: &mut Connection) -> R<()> {
     if (1..=5).contains(&version) {
         upgrade_v5_to_v6(conn)?;
     }
+    if (1..=6).contains(&version) {
+        upgrade_v6_to_v7(conn)?;
+    }
     Ok(())
 }
 /// The one `push_local` row every v4 and later database starts with (fresh or upgraded): push on, no
@@ -717,6 +718,37 @@ pub(crate) fn upgrade_v5_to_v6(c: &mut Connection) -> R<()> {
     })
 }
 
+fn upgrade_v6_to_v7(c: &mut Connection) -> R<()> {
+    let tx = c.transaction().map_err(upgrade_failed)?;
+    let version: i64 = tx
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|_| corrupt())?;
+    let schema: i64 = tx
+        .query_row(
+            "SELECT schema_version FROM storage_meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| corrupt())?;
+    if version != 6 || schema != 6 {
+        return Err(corrupt());
+    }
+    tx.execute_batch(include_str!("upgrade_v6_to_v7.sql"))
+        .map_err(upgrade_failed)?;
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    if take_upgrade_fault(&tx) {
+        return Err(CoreError::new(
+            ErrorCode::StorageCorrupt,
+            "schema_upgrade_fixture_fault",
+        ));
+    }
+    tx.pragma_update(None, "user_version", 7)
+        .map_err(upgrade_failed)?;
+    tx.commit().map_err(|_| {
+        CoreError::new(ErrorCode::StorageUncertain, "schema_upgrade_commit_uncertain")
+    })
+}
+
 // ---- debug fixtures: raw access that deliberately bypasses the upgrade -------------------
 
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -828,7 +860,7 @@ pub(crate) fn ready_v4(conn: &Connection) -> R<()> {
     Ok(())
 }
 
-/// Test-only copy of the M8 (v5) reader's version check, to prove v5 rejects a v6 database.
+/// Test-only copy of the M8 (v5) reader's version check, to prove v5 rejects the current database.
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) fn ready_v5(conn: &Connection) -> R<()> {
     let version: i64 = conn
@@ -1019,6 +1051,30 @@ mod tests {
         c.execute_batch(include_str!("schema.sql")).unwrap();
         c
     }
+    #[test]
+    fn v6_upgrade_preserves_record_relay_permission_for_each_queue_mode() {
+        for mode in 0..=2 {
+            let mut c = Connection::open_in_memory().unwrap();
+            c.execute_batch(
+                "CREATE TABLE storage_meta(singleton,schema_version,db_id,binding,legacy_hash,migration_ready,message_revision);
+                 INSERT INTO storage_meta VALUES(1,6,zeroblob(16),x'01',NULL,1,0);
+                 CREATE TABLE queue_local(id,mode);
+                 PRAGMA user_version=6;",
+            )
+            .unwrap();
+            c.execute("INSERT INTO queue_local VALUES(1,?1)", [mode]).unwrap();
+            super::upgrade_if_old(&mut c).unwrap();
+            let settings: (bool, bool, bool) = c
+                .query_row(
+                    "SELECT record_relay,connection_relay,push_send FROM service_local WHERE id=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(settings, (mode != 2, true, true));
+        }
+    }
+
     fn ok(c: &Connection, sql: &str) -> bool {
         c.execute_batch(sql).is_ok()
     }

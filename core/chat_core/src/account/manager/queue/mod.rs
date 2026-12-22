@@ -5,7 +5,7 @@
 //!   makes them agree.
 //! * `fetch`: takes what this device's queues hold (spec 6.4).
 //! * `put`: puts frames into the queues of devices no direct send reaches (spec 8).
-//! * No address, or the mode "never": no request to the queue server of any kind.
+//! * No address, or the mode "never": no queue requests. Record relay access is separate.
 //! * A request the server refused (`QueueError::refused`, such as a 404 before `/q/*` is routed
 //!   to it): no request of any job goes to it until the hourly check (`Runtime::quiet_until`),
 //!   so a site without a queue server costs one request an hour, not one each back-off step.
@@ -362,27 +362,6 @@ impl Manager {
     /// What the queue reads changed (the mode, a conversation's group): the next poll runs it.
     pub(super) fn queue_changed(&mut self) {
         self.messages.queue.due = true;
-    }
-
-    /// Reads the mode into `services.queue_never` as the account loads, before its first record
-    /// call. No account: the default, "auto".
-    pub(super) async fn queue_mode_load(&mut self, request: Request) -> Result<(), CoreError> {
-        let never = match self.local() {
-            Err(_) => false,
-            Ok(_) => match self
-                .message_repo()?
-                .operation(MessageDbOp::Queue(QueueDbOp::Load))
-                .await?
-            {
-                MessageDbReply::Queue(QueueDbReply::Loaded(view)) => view.mode == QueueMode::Never,
-                _ => return Err(unavailable(ErrorCode::InvalidMessage)),
-            },
-        };
-        if !self.current(request) {
-            return Err(unavailable(ErrorCode::StorageLocked));
-        }
-        self.services.queue_never.store(never, Ordering::Relaxed);
-        Ok(())
     }
 
     /// The server at `url` refused a request: if it is still the configured one, no request of

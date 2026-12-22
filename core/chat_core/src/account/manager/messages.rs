@@ -73,6 +73,7 @@ struct Pending {
 }
 #[derive(Default)]
 pub(super) struct Runtime {
+    pub(super) services: ServiceSettings,
     pending: BTreeMap<MessageKey, Pending>,
     unlaunched: BTreeMap<MessageKey, (u64, PrepareToken, PeerId)>,
     acquiring: BTreeMap<MessageKey, Acquisition>,

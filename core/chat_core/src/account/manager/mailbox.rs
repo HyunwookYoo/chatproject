@@ -916,6 +916,10 @@ impl Manager {
             None => self.judge(request).await?,
         };
         Ok(QueueStateView {
+            services: self.messages.services,
+            queue_configured: self.queue_url().is_some(),
+            record_relay_configured: cfg!(feature = "push-http") && crate::queue::BUILD_URL.is_some(),
+            push_configured: self.push_configured(),
             mode: facts.mode,
             verdict,
             using_queue: self.queue_using(request).await?,
@@ -935,11 +939,39 @@ impl Manager {
         let request = self.ready()?;
         self.mailbox_db(MailboxDbOp::SetQueueMode(mode), request)
             .await?;
-        self.services
-            .queue_never
-            .store(mode == QueueMode::Never, Ordering::Relaxed);
         self.queue_changed();
         Ok(())
+    }
+
+    pub(super) async fn load_service_settings(&mut self, request: Request) -> Result<(), CoreError> {
+        let settings = if self.local().is_ok() {
+            let op = MessageDbOp::Mailbox(MailboxDbOp::ServiceSettings);
+            match self.message_repo()?.operation(op).await? {
+                MessageDbReply::Mailbox(MailboxDbReply::ServiceSettings(settings)) => settings,
+                _ => return Err(unavailable(ErrorCode::InvalidMessage)),
+            }
+        } else {
+            ServiceSettings::default()
+        };
+        if !self.current(request) {
+            return Err(unavailable(ErrorCode::StorageLocked));
+        }
+        self.apply_service_settings(settings).await
+    }
+
+    pub(super) async fn set_service_settings(&mut self, settings: ServiceSettings) -> Result<(), CoreError> {
+        let request = self.ready()?;
+        self.mailbox_db(MailboxDbOp::SetServiceSettings(settings), request).await?;
+        self.apply_service_settings(settings).await
+    }
+
+    async fn apply_service_settings(&mut self, settings: ServiceSettings) -> Result<(), CoreError> {
+        self.services.record_relay_disabled.store(!settings.record_relay, Ordering::Relaxed);
+        if !settings.push_send {
+            self.cancel_outgoing_push();
+        }
+        self.messages.services = settings;
+        self.shared.network.set_connection_relay(settings.connection_relay).await
     }
 
     async fn queue_facts(

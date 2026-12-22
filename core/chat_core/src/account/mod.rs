@@ -36,6 +36,7 @@ pub use types::{DeviceKind, FlowId, Generation, InstallationId, PeerId, Secret32
 
 mod manager;
 pub use creation::RecoveryDisplay;
+pub use crate::message::mailbox_store::ServiceSettings;
 pub use manager::{
     AccountHandle, AccountPhase, AccountView, CandidateInfo, GroupState, MailboxStateView,
     PublishIntent, QueueStateView,

@@ -25,6 +25,11 @@ abstract interface class MailboxClient {
   /// The "오프라인 메시지" setting and the mailbox verdict (M8 spec 4).
   Future<queue.QueueStateView> queueState();
   Future<void> queueSetMode(queue.QueueMode mode);
+  Future<void> queueSetServices({
+    required bool recordRelay,
+    required bool connectionRelay,
+    required bool pushSend,
+  });
 }
 
 class FrbMailboxClient implements MailboxClient {
@@ -46,4 +51,34 @@ class FrbMailboxClient implements MailboxClient {
   @override
   Future<void> queueSetMode(queue.QueueMode mode) =>
       queue.queueSetMode(mode: mode);
+  @override
+  Future<void> queueSetServices({
+    required bool recordRelay,
+    required bool connectionRelay,
+    required bool pushSend,
+  }) => queue.queueSetServices(
+    recordRelay: recordRelay,
+    connectionRelay: connectionRelay,
+    pushSend: pushSend,
+  );
+}
+
+extension QueueChoices on queue.QueueStateView {
+  queue.QueueStateView withChoices({
+    queue.QueueMode? mode,
+    bool? recordRelay,
+    bool? connectionRelay,
+    bool? pushSend,
+  }) => queue.QueueStateView(
+    mode: mode ?? this.mode,
+    recordRelay: recordRelay ?? this.recordRelay,
+    connectionRelay: connectionRelay ?? this.connectionRelay,
+    pushSend: pushSend ?? this.pushSend,
+    queueConfigured: queueConfigured,
+    recordRelayConfigured: recordRelayConfigured,
+    pushConfigured: pushConfigured,
+    verdict: verdict,
+    usingQueue: usingQueue,
+    uptime7DPermille: uptime7DPermille,
+  );
 }

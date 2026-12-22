@@ -1,7 +1,7 @@
 //! Single owner of protected account state. A5 extends commands and AccountState.
 use super::storage::schema::LocalAccount;
 use super::{
-    AccountServices, FlowId, InstallationId, PeerId, PublicationState,
+    AccountServices, ServiceSettings, FlowId, InstallationId, PeerId, PublicationState,
     PublicationView, RecoveryDisplay,
     creation::Creation,
     derive_device,
@@ -82,6 +82,10 @@ pub struct MailboxStateView {
 /// This device's server queue (M8 spec 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueStateView {
+    pub services: ServiceSettings,
+    pub queue_configured: bool,
+    pub record_relay_configured: bool,
+    pub push_configured: bool,
     pub mode: QueueMode,
     /// Whether the account has a qualified mailbox, as last worked out (hourly, and when what
     /// it is made of changes).
@@ -127,6 +131,7 @@ enum Command {
     SetMailbox(bool,oneshot::Sender<Result<(),CoreError>>),
     MailboxFirstLinkShown(oneshot::Sender<Result<(),CoreError>>),
     QueueState(oneshot::Sender<Result<QueueStateView,CoreError>>),
+    SetServiceSettings(ServiceSettings,oneshot::Sender<Result<(),CoreError>>),
     SetQueueMode(QueueMode,oneshot::Sender<Result<(),CoreError>>),
     PushSetToken(crate::push::Platform,String,oneshot::Sender<Result<(),CoreError>>),
     PushSetEnabled(bool,oneshot::Sender<Result<(),CoreError>>),
@@ -230,7 +235,7 @@ impl Command {
             Self::SetMailbox(_,reply)=>{let _=reply.send(Err(error));}
             Self::MailboxFirstLinkShown(reply)=>{let _=reply.send(Err(error));}
             Self::QueueState(reply)=>{let _=reply.send(Err(error));}
-            Self::SetQueueMode(_,reply)=>{let _=reply.send(Err(error));}
+            Self::SetServiceSettings(_,reply)|Self::SetQueueMode(_,reply)=>{let _=reply.send(Err(error));}
             Self::PushSetToken(_,_,reply)|Self::PushSetEnabled(_,reply)=>{let _=reply.send(Err(error));}
             Self::PushStatus(reply)=>{let _=reply.send(Err(error));}
             Self::PushRenewDue(_,reply)=>{let _=reply.send(Err(error));}
@@ -561,6 +566,9 @@ impl AccountHandle {
     /// device uses a queue, and its uptime (M8 spec 5).
     pub async fn queue_state(&self) -> Result<QueueStateView, CoreError> {
         self.send(Command::QueueState).await
+    }
+    pub async fn set_service_settings(&self, settings: ServiceSettings) -> Result<(), CoreError> {
+        self.send(|reply| Command::SetServiceSettings(settings, reply)).await
     }
     /// Sets the server queue setting (M8 spec 5.3).
     pub async fn set_queue_mode(&self, mode: QueueMode) -> Result<(), CoreError> {
@@ -1441,6 +1449,7 @@ impl Manager {
                         Command::SetMailbox(enabled,reply)=>{let result=self.set_mailbox(enabled).await;let _=reply.send(result);}
                         Command::MailboxFirstLinkShown(reply)=>{let result=self.mark_first_link_shown().await;let _=reply.send(result);}
                         Command::QueueState(reply)=>{let result=self.queue_state().await;let _=reply.send(result);}
+                        Command::SetServiceSettings(settings,reply)=>{let result=self.set_service_settings(settings).await;let _=reply.send(result);}
                         Command::SetQueueMode(mode,reply)=>{let result=self.set_queue_mode(mode).await;let _=reply.send(result);}
                         Command::PushSetToken(platform,token,reply)=>{let result=self.push_set_token(platform,token).await;let _=reply.send(result);}
                         Command::PushSetEnabled(enabled,reply)=>{let result=self.push_set_enabled(enabled).await;let _=reply.send(result);}
@@ -1594,7 +1603,7 @@ impl Manager {
         }
         self.reset_unlaunched(request).await?;
         self.restore_message_scheduler(request).await?;
-        self.queue_mode_load(request).await?;
+        self.load_service_settings(request).await?;
         let result = self.restore(request).await;
         if result.is_err() && self.current(request) {
             self.store.suspend().await?;

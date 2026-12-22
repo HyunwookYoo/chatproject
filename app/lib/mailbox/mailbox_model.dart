@@ -29,6 +29,7 @@ class MailboxModel extends ChangeNotifier {
 
   /// The "오프라인 메시지" setting and the verdict, as last read.
   QueueStateView? queue;
+  int _queueRead = 0;
   bool busy = false;
   String? error;
 
@@ -132,8 +133,10 @@ class MailboxModel extends ChangeNotifier {
   }
 
   Future<void> _readQueue() async {
+    final read = ++_queueRead;
     try {
-      queue = await client.queueState();
+      final state = await client.queueState();
+      if (read == _queueRead) queue = state;
     } catch (failure) {
       _log(failure);
     }
@@ -147,13 +150,30 @@ class MailboxModel extends ChangeNotifier {
       return;
     }
     // The core took it: shown even if the read after it fails.
-    if (queue case final old?) {
-      queue = QueueStateView(
-        mode: mode,
-        verdict: old.verdict,
-        usingQueue: old.usingQueue,
-        uptime7DPermille: old.uptime7DPermille,
+    queue = queue?.withChoices(mode: mode);
+    await _readQueue();
+  });
+
+  Future<void> setServices({
+    bool? recordRelay,
+    bool? connectionRelay,
+    bool? pushSend,
+  }) => _busy(() async {
+    final next = queue?.withChoices(
+      recordRelay: recordRelay,
+      connectionRelay: connectionRelay,
+      pushSend: pushSend,
+    );
+    if (next == null) return;
+    try {
+      await client.queueSetServices(
+        recordRelay: next.recordRelay,
+        connectionRelay: next.connectionRelay,
+        pushSend: next.pushSend,
       );
+      queue = next;
+    } catch (failure) {
+      _failed(failure, '서비스 설정을 바꾸지 못했어요. 잠시 뒤 다시 시도해 주세요.');
     }
     await _readQueue();
   });

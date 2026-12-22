@@ -67,12 +67,11 @@ void main() {
     expect(_switchOn(tester, _pcSwitch), isFalse);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
-  testWidgets('Android shows one switch, asks the battery exemption when it '
+  testWidgets('Android shows a mailbox switch, asks the battery exemption when it '
       'turns on', (tester) async {
     final client = FakeMailboxClient();
     final platform = FakeMailboxPlatform();
     await _settings(tester, client, platform);
-    expect(find.byType(SwitchListTile), findsOneWidget);
     expect(find.widgetWithText(SwitchListTile, _deviceSwitch), findsOneWidget);
     expect(find.text(_autostartSwitch), findsNothing);
     expect(_switchOn(tester, _deviceSwitch), isFalse);
@@ -241,7 +240,7 @@ void main() {
   );
 
   // M8 spec 4: iOS cannot be a mailbox but uses a queue, so the screen opens
-  // there too, with the "오프라인 메시지" choice only.
+  // there too, with the queue and service choices.
   for (final platform in [
     TargetPlatform.windows,
     TargetPlatform.android,
@@ -285,7 +284,8 @@ void main() {
       for (final label in _choices.values) {
         expect(find.text(label), findsOneWidget);
       }
-      expect(find.byType(SwitchListTile), findsNothing);
+      expect(find.text(_deviceSwitch), findsNothing);
+      expect(find.text(_pcSwitch), findsNothing);
       expect(_chosen(tester), QueueMode.auto);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
@@ -293,7 +293,7 @@ void main() {
       final client = FakeMailboxClient()..firstLinkShown = true;
       await _settings(tester, client, FakeMailboxPlatform());
       expect(find.textContaining('기존 항목은 만료 전까지 남을 수 있어요'), findsOneWidget);
-      expect(find.textContaining('연결 중계와 푸시 알림은 별도'), findsOneWidget);
+      expect(find.textContaining('계정 정보 중계와 연결 중계, 푸시는 별도'), findsOneWidget);
       for (final mode in [QueueMode.always, QueueMode.never, QueueMode.auto]) {
         await tester.ensureVisible(find.text(_choices[mode]!));
         await tester.tap(find.text(_choices[mode]!));
@@ -302,6 +302,85 @@ void main() {
       }
       expect(client.modes, [QueueMode.always, QueueMode.never, QueueMode.auto]);
     }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+    testWidgets('service choices preserve each other and the queue mode', (
+      tester,
+    ) async {
+      final client = FakeMailboxClient();
+      await _settings(tester, client, FakeMailboxPlatform());
+      await tester.tap(find.text(_choices[QueueMode.never]!));
+      await tester.pumpAndSettle();
+      expect(client.queue.recordRelay, isTrue);
+      for (final label in ['계정 정보 중계', '연결 중계', '푸시 보내기']) {
+        await tester.ensureVisible(find.text(label));
+        expect(_switchOn(tester, label), isTrue);
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+        expect(_switchOn(tester, label), isFalse);
+      }
+      expect(client.queue.mode, QueueMode.never);
+      expect(client.queue.recordRelay, isFalse);
+      expect(client.queue.connectionRelay, isFalse);
+      expect(client.queue.pushSend, isFalse);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    testWidgets('missing servers and a disabled preference are distinct', (
+      tester,
+    ) async {
+      final client = FakeMailboxClient()
+        ..queue = const QueueStateView(
+          mode: QueueMode.never,
+          verdict: Verdict.noMailbox,
+          usingQueue: false,
+          uptime7DPermille: 0,
+          recordRelay: false,
+          connectionRelay: true,
+          pushSend: true,
+          queueConfigured: false,
+          recordRelayConfigured: false,
+          pushConfigured: false,
+        );
+      final model = await _settings(tester, client, FakeMailboxPlatform());
+      await model.setQueueMode(QueueMode.auto);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('큐 서버가 설정되지'), findsOneWidget);
+      await tester.ensureVisible(find.text('푸시 보내기'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('계정 중계 서버가 설정되지'), findsOneWidget);
+      expect(find.textContaining('푸시 서버가 설정되지'), findsOneWidget);
+      expect(_switchOn(tester, '계정 정보 중계'), isFalse);
+      expect(_switchOn(tester, '푸시 보내기'), isTrue);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    test('a slow refresh cannot undo a newer service selection', () async {
+      final client = FakeMailboxClient();
+      final model = MailboxModel(client, FakeMailboxPlatform());
+      addTearDown(model.dispose);
+      await model.accountActive();
+      final before = client.queue;
+      final pending = Completer<QueueStateView>();
+      client.queueRead = pending;
+      final refresh = model.refreshQueue();
+      client.queueRead = null;
+      await model.setServices(recordRelay: false);
+      pending.complete(before);
+      await refresh;
+      expect(model.queue!.recordRelay, isFalse);
+    });
+
+    testWidgets('a failed service change preserves the prior selection', (
+      tester,
+    ) async {
+      final client = FakeMailboxClient();
+      await _settings(tester, client, FakeMailboxPlatform());
+      client.failure = ErrorCode.busy;
+      await tester.ensureVisible(find.text('푸시 보내기'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('푸시 보내기'));
+      await tester.pumpAndSettle();
+      expect(_switchOn(tester, '푸시 보내기'), isTrue);
+      expect(find.textContaining('서비스 설정을 바꾸지 못했어요'), findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('a failed choice keeps the mode and says so', (tester) async {
       final client = FakeMailboxClient()..firstLinkShown = true;
@@ -373,6 +452,12 @@ void main() {
           ..queue = QueueStateView(
             mode: QueueMode.auto,
             verdict: verdict,
+            recordRelay: true,
+            connectionRelay: true,
+            pushSend: true,
+            queueConfigured: true,
+            recordRelayConfigured: true,
+            pushConfigured: true,
             usingQueue: false,
             uptime7DPermille: 964,
           );
@@ -391,6 +476,12 @@ void main() {
       client.queue = const QueueStateView(
         mode: QueueMode.auto,
         verdict: Verdict.hasMailbox,
+        recordRelay: true,
+        connectionRelay: true,
+        pushSend: true,
+        queueConfigured: true,
+        recordRelayConfigured: true,
+        pushConfigured: true,
         usingQueue: false,
         uptime7DPermille: 0,
       );

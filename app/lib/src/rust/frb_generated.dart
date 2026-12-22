@@ -71,7 +71,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.11.1';
 
   @override
-  int get rustContentHash => 1939902916;
+  int get rustContentHash => 1142050046;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -218,6 +218,12 @@ abstract class RustLibApi extends BaseApi {
   Future<void> crateApiQueueQueueConfigure({String? serverUrl});
 
   Future<void> crateApiQueueQueueSetMode({required QueueMode mode});
+
+  Future<void> crateApiQueueQueueSetServices({
+    required bool recordRelay,
+    required bool connectionRelay,
+    required bool pushSend,
+  });
 
   Future<QueueStateView> crateApiQueueQueueState();
 
@@ -1699,6 +1705,43 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "queue_set_mode", argNames: ["mode"]);
 
   @override
+  Future<void> crateApiQueueQueueSetServices({
+    required bool recordRelay,
+    required bool connectionRelay,
+    required bool pushSend,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_bool(recordRelay, serializer);
+          sse_encode_bool(connectionRelay, serializer);
+          sse_encode_bool(pushSend, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 49,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_core_error,
+        ),
+        constMeta: kCrateApiQueueQueueSetServicesConstMeta,
+        argValues: [recordRelay, connectionRelay, pushSend],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiQueueQueueSetServicesConstMeta =>
+      const TaskConstMeta(
+        debugName: "queue_set_services",
+        argNames: ["recordRelay", "connectionRelay", "pushSend"],
+      );
+
+  @override
   Future<QueueStateView> crateApiQueueQueueState() {
     return handler.executeNormal(
       NormalTask(
@@ -1707,7 +1750,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 49,
+            funcId: 50,
             port: port_,
           );
         },
@@ -1739,7 +1782,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 50,
+            funcId: 51,
             port: port_,
           );
         },
@@ -1769,7 +1812,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 51,
+            funcId: 52,
             port: port_,
           );
         },
@@ -1799,7 +1842,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 52,
+            funcId: 53,
             port: port_,
           );
         },
@@ -1829,7 +1872,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 53,
+            funcId: 54,
             port: port_,
           );
         },
@@ -1857,7 +1900,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 54,
+            funcId: 55,
             port: port_,
           );
         },
@@ -1885,7 +1928,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 55,
+            funcId: 56,
             port: port_,
           );
         },
@@ -1917,7 +1960,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 56,
+            funcId: 57,
             port: port_,
           );
         },
@@ -1952,7 +1995,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 57,
+            funcId: 58,
             port: port_,
           );
         },
@@ -1988,7 +2031,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 58,
+            funcId: 59,
             port: port_,
           );
         },
@@ -2018,7 +2061,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 59,
+            funcId: 60,
             port: port_,
           );
         },
@@ -2045,7 +2088,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 60,
+            funcId: 61,
             port: port_,
           );
         },
@@ -2073,7 +2116,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 61,
+            funcId: 62,
             port: port_,
           );
         },
@@ -2105,7 +2148,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 62,
+            funcId: 63,
             port: port_,
           );
         },
@@ -2139,7 +2182,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 63,
+            funcId: 64,
             port: port_,
           );
         },
@@ -2977,13 +3020,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   QueueStateView dco_decode_queue_state_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 4)
-      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return QueueStateView(
       mode: dco_decode_queue_mode(arr[0]),
-      verdict: dco_decode_verdict(arr[1]),
-      usingQueue: dco_decode_bool(arr[2]),
-      uptime7DPermille: dco_decode_u_32(arr[3]),
+      recordRelay: dco_decode_bool(arr[1]),
+      connectionRelay: dco_decode_bool(arr[2]),
+      pushSend: dco_decode_bool(arr[3]),
+      queueConfigured: dco_decode_bool(arr[4]),
+      recordRelayConfigured: dco_decode_bool(arr[5]),
+      pushConfigured: dco_decode_bool(arr[6]),
+      verdict: dco_decode_verdict(arr[7]),
+      usingQueue: dco_decode_bool(arr[8]),
+      uptime7DPermille: dco_decode_u_32(arr[9]),
     );
   }
 
@@ -4169,11 +4218,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   QueueStateView sse_decode_queue_state_view(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_mode = sse_decode_queue_mode(deserializer);
+    var var_recordRelay = sse_decode_bool(deserializer);
+    var var_connectionRelay = sse_decode_bool(deserializer);
+    var var_pushSend = sse_decode_bool(deserializer);
+    var var_queueConfigured = sse_decode_bool(deserializer);
+    var var_recordRelayConfigured = sse_decode_bool(deserializer);
+    var var_pushConfigured = sse_decode_bool(deserializer);
     var var_verdict = sse_decode_verdict(deserializer);
     var var_usingQueue = sse_decode_bool(deserializer);
     var var_uptime7DPermille = sse_decode_u_32(deserializer);
     return QueueStateView(
       mode: var_mode,
+      recordRelay: var_recordRelay,
+      connectionRelay: var_connectionRelay,
+      pushSend: var_pushSend,
+      queueConfigured: var_queueConfigured,
+      recordRelayConfigured: var_recordRelayConfigured,
+      pushConfigured: var_pushConfigured,
       verdict: var_verdict,
       usingQueue: var_usingQueue,
       uptime7DPermille: var_uptime7DPermille,
@@ -5247,6 +5308,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_queue_mode(self.mode, serializer);
+    sse_encode_bool(self.recordRelay, serializer);
+    sse_encode_bool(self.connectionRelay, serializer);
+    sse_encode_bool(self.pushSend, serializer);
+    sse_encode_bool(self.queueConfigured, serializer);
+    sse_encode_bool(self.recordRelayConfigured, serializer);
+    sse_encode_bool(self.pushConfigured, serializer);
     sse_encode_verdict(self.verdict, serializer);
     sse_encode_bool(self.usingQueue, serializer);
     sse_encode_u_32(self.uptime7DPermille, serializer);

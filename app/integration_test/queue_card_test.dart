@@ -48,6 +48,12 @@ class _Client implements MailboxClient {
   Future<QueueStateView> queueState() async => QueueStateView(
     mode: mode,
     verdict: Verdict.noMailbox,
+    recordRelay: true,
+    connectionRelay: true,
+    pushSend: true,
+    queueConfigured: true,
+    recordRelayConfigured: true,
+    pushConfigured: true,
     usingQueue: mode != QueueMode.never,
     uptime7DPermille: 0,
   );

@@ -235,7 +235,7 @@ impl Harness {
                 notifier: Some(backend.clone()),
                 push: None,
                 queue: None,
-                queue_never: Default::default(),
+                record_relay_disabled: Default::default(),
             },
             publish_retry: Default::default(),
             next_publish: None,
