@@ -127,6 +127,13 @@ async fn delete_removes_contact_and_refuses_old_invite_after_reopen() {
     let b1 = start_as(B, stop(b1), net.clone()).await;
     link(&a1, &b1).await;
     b1.account.connect_account(a1.peer).await.unwrap();
+    // B's dial can finish before A installs it. A's original outbound session
+    // may still look ready, so wait for the inbound session from the reopened B.
+    let b = installation(&b1).await;
+    settle!(
+        [&a1, &b1],
+        a1.account.mls_test_sessions().await.unwrap().1.contains(&(b, false))
+    );
     assert_eq!(intro(&a1, &x, None).await, Some(IntroResult::Unknown));
     assert!(peers(&b1).await.is_empty());
     // The restarted core announced nothing more.
