@@ -6,6 +6,8 @@ use iroh_tickets::endpoint::EndpointTicket;
 #[derive(Debug, Clone)]
 pub enum NetworkProfile {
     Public,
+    /// IP addresses only. Do not register the relay-only DHT lookup.
+    Direct,
     #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
     Local {
         relay: Option<iroh::RelayUrl>,
@@ -98,6 +100,7 @@ pub(crate) async fn bind_endpoint_on(
             crate::account::pair::ALPN.to_vec(),
         ]);
     let builder = match profile {
+        NetworkProfile::Direct => builder.relay_mode(RelayMode::Disabled),
         NetworkProfile::Public => builder.relay_mode(RelayMode::Default).address_lookup(
             iroh_mainline_address_lookup::DhtAddressLookup::builder()
                 .addr_filter(iroh::address_lookup::AddrFilter::relay_only()),
@@ -156,7 +159,7 @@ pub(crate) fn endpoint_ticket(endpoint: &Endpoint, profile: &NetworkProfile) -> 
         NetworkProfile::Local { relay: Some(url) } => {
             EndpointAddr::from_parts(endpoint.id(), [iroh::TransportAddr::Relay(url.clone())])
         }
-        NetworkProfile::Public => addr,
+        NetworkProfile::Public | NetworkProfile::Direct => addr,
     };
     let _ = profile;
     EndpointTicket::new(addr).to_string()

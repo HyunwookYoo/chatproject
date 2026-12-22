@@ -26,9 +26,8 @@ pub struct AccountServices {
     pub(crate) push: Option<Arc<dyn crate::push::PushProxy>>,
     /// The queue server used for any configured address instead of `HttpQueueServer` (tests).
     pub(crate) queue: Option<Arc<dyn crate::queue::QueueServer>>,
-    /// The account's queue mode is "never" (M8 spec 5.3), kept by the account actor: the
-    /// production record backend then leaves the record relay alone.
-    pub(crate) queue_never: Arc<AtomicBool>,
+    /// The account actor updates this before the first record request and on changes.
+    pub(crate) record_relay_disabled: Arc<AtomicBool>,
 }
 impl AccountServices {
     /// Local bridge/storage fixture only. It never constructs a production backend.
@@ -54,7 +53,7 @@ impl AccountServices {
             notifier: None,
             push: None,
             queue: None,
-            queue_never: Arc::default(),
+            record_relay_disabled: Arc::default(),
         }
     }
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -81,20 +80,20 @@ impl AccountServices {
             notifier: None,
             push: None,
             queue: None,
-            queue_never: Arc::default(),
+            record_relay_disabled: Arc::default(),
         }
     }
-    /// The queue mode flag a test's own `RecordRoutes` shares with the account.
+    /// The relay opt-out flag a test's own `RecordRoutes` shares with the account.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
-    pub fn with_queue_never(mut self, queue_never: Arc<AtomicBool>) -> Self {
-        self.queue_never = queue_never;
+    pub fn with_record_relay_disabled(mut self, record_relay_disabled: Arc<AtomicBool>) -> Self {
+        self.record_relay_disabled = record_relay_disabled;
         self
     }
     pub(crate) fn backend(&mut self) -> Result<Arc<dyn RecordBackend>, CoreError> {
         if self.backend.is_none() {
             self.backend = Some(Arc::new(RecordRoutes::new(
                 self.clock.clone(),
-                self.queue_never.clone(),
+                self.record_relay_disabled.clone(),
             )?));
         }
         Ok(self.backend.as_ref().unwrap().clone())

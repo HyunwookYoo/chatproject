@@ -121,12 +121,12 @@ async fn opened(dir: tempfile::TempDir, bootstrap: Vec<String>, relay: Option<St
     slot.network().unwrap().configure_local(None).await.unwrap();
     let clock = Arc::new(FakeClock::new(NOW, 0));
     let bootstrap = Arc::new(Mutex::new(bootstrap));
-    let queue_never = Arc::new(AtomicBool::new(false));
+    let record_relay_disabled = Arc::new(AtomicBool::new(false));
     let counting = Arc::new(Counting {
         inner: RecordRoutes::for_test(
             PkarrBackend::with_bootstrap(bootstrap.clone(), clock.clone()).unwrap(),
             relay,
-            queue_never.clone(),
+            record_relay_disabled.clone(),
         )
         .unwrap(),
         lookups: AtomicUsize::new(0),
@@ -139,7 +139,7 @@ async fn opened(dir: tempfile::TempDir, bootstrap: Vec<String>, relay: Option<St
     let account = slot
         .open_account_with_services(
             Arc::new(Protector),
-            AccountServices::new(counting.clone(), clock.clone()).with_queue_never(queue_never),
+            AccountServices::new(counting.clone(), clock.clone()).with_record_relay_disabled(record_relay_disabled),
         )
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -355,15 +355,16 @@ async fn fresh_account_on_a_dead_dht_becomes_active_through_the_relay() {
     );
 }
 
-/// M8 spec 5.3: a device set to "never" sends the queue server nothing, and the record relay is
-/// that server. Stored before a launch, the mode holds from its first record call on.
+/// Before the first record call, restore the relay setting independently of queue use.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_mode_never_keeps_the_relay_out_after_a_restart_until_it_changes() {
+async fn relay_opt_out_survives_restart_and_queue_changes() {
     let net = healthy();
     let (relay, requests) = relay_on(&net).await;
     let (_socket, dead) = dead();
     let d = created(dead.clone(), None).await;
-    d.account.set_queue_mode(QueueMode::Never).await.unwrap();
+    let mut settings = d.account.queue_state().await.unwrap().services;
+    settings.record_relay = false;
+    d.account.set_service_settings(settings).await.unwrap();
     let Device {
         _dir, slot, account, ..
     } = d;
@@ -381,7 +382,10 @@ async fn the_mode_never_keeps_the_relay_out_after_a_restart_until_it_changes() {
     assert_eq!(refreshed.unwrap_err().code, ErrorCode::RecordUnavailable);
     assert_eq!(requests.load(Ordering::SeqCst), 0, "the relay saw a call");
 
-    d.account.set_queue_mode(QueueMode::Auto).await.unwrap();
+    d.account.set_queue_mode(QueueMode::Never).await.unwrap();
+    assert!(!d.account.queue_state().await.unwrap().services.record_relay);
+    settings.record_relay = true;
+    d.account.set_service_settings(settings).await.unwrap();
     let _ = d.account.refresh_record(peer).await;
     let view = within(10, &d.account, |v| v.phase == AccountPhase::Active).await;
     assert_eq!(view.publication.progress, None);
@@ -666,14 +670,16 @@ async fn keep_alive_puts_leave_the_relay_alone_while_the_dht_answers() {
 }
 
 /// M8 spec 5.3: a keep-alive put that the DHT fails, and the attempt it hands over to, send the
-/// record relay nothing in the queue mode "never".
+/// record relay nothing when disabled.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_keep_alive_put_skips_the_relay_in_mode_never() {
+async fn a_failed_keep_alive_put_respects_relay_opt_out() {
     let (net, relay_net) = (healthy(), healthy());
     let (relay, requests) = relay_on(&relay_net).await;
     let d = created(net.bootstrap.clone(), Some(relay)).await;
     within(15, &d.account, |v| v.phase == AccountPhase::Active).await;
-    d.account.set_queue_mode(QueueMode::Never).await.unwrap();
+    let mut settings = d.account.queue_state().await.unwrap().services;
+    settings.record_relay = false;
+    d.account.set_service_settings(settings).await.unwrap();
     let (lookups, puts) = (
         d.counting.lookups.load(Ordering::SeqCst),
         d.counting.puts.load(Ordering::SeqCst),

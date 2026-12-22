@@ -503,6 +503,23 @@ async fn late_or_push_off_session_drop_sends_no_read_clear() {
 }
 
 #[tokio::test]
+async fn outgoing_push_can_be_disabled_while_push_remains_enabled() {
+    let (a1, _b, _b1_id, _handle, _conv, _net, proxy) = contact_offline(&[B1]).await;
+    let mut settings = a1.account.queue_state().await.unwrap().services;
+    settings.push_send = false;
+    a1.account.set_service_settings(settings).await.unwrap();
+    let key = send_to(&a1, peer_of(B), 1, "no outgoing push").await;
+    settle!([&a1], outbox(&a1, key).await.attempts >= 2);
+    quiet(&[&a1]).await;
+    assert!(proxy.push_requests().is_empty());
+    assert!(!outbox(&a1, key).await.pushed);
+    settings.push_send = true;
+    a1.account.set_service_settings(settings).await.unwrap();
+    send_to(&a1, peer_of(B), 2, "push permitted").await;
+    settle!([&a1], !proxy.push_requests().is_empty());
+}
+
+#[tokio::test]
 async fn push_disabled_sender_sends_nothing() {
     let (a1, _b, _b1_id, _handle, _conv, _net, proxy) = contact_offline(&[B1]).await;
     a1.account.push_set_enabled(false).await.unwrap();

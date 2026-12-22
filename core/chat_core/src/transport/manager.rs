@@ -54,6 +54,7 @@ enum Command {
     EndPush(oneshot::Sender<()>),
 }
 enum Control {
+    ConnectionRelay { enabled: bool, reply: oneshot::Sender<()> },
     PairRegister(mpsc::Sender<crate::account::pair::session::Input>),
     AccountRegister(mpsc::Sender<crate::account::connection::Input>),
     AccountDial { target: EndpointAddr, alpn: &'static [u8], reply: oneshot::Sender<Result<iroh::endpoint::Connection, CoreError>> },
@@ -192,6 +193,12 @@ impl NetworkHandle {
             return Err(err(ErrorCode::Busy));
         }
         received.await.map_err(|_| err(ErrorCode::TransportFailed))?
+    }
+    pub(crate) async fn set_connection_relay(&self, enabled: bool) -> Result<(), CoreError> {
+        let (reply, received) = oneshot::channel();
+        self.controls.send(Control::ConnectionRelay { enabled, reply }).await
+            .map_err(|_| err(ErrorCode::TransportFailed))?;
+        received.await.map_err(|_| err(ErrorCode::TransportFailed))
     }
     pub(crate) fn register_account(&self, input: mpsc::Sender<crate::account::connection::Input>) -> Result<(),CoreError> {
         self.controls.try_send(Control::AccountRegister(input)).map_err(|_|err(ErrorCode::Busy))
@@ -503,6 +510,24 @@ impl Manager {
     }
     async fn control(&mut self, control: Control) {
         match control {
+            Control::ConnectionRelay { enabled, reply } => {
+                if matches!((&self.profile, enabled),
+                    (NetworkProfile::Public, false) | (NetworkProfile::Direct, true))
+                {
+                    let restart = matches!(self.info.state, NetworkState::Starting | NetworkState::Online);
+                    let push_owned = self.push_owned;
+                    if restart {
+                        self.stop().await;
+                    }
+                    self.profile = if enabled { NetworkProfile::Public } else { NetworkProfile::Direct };
+                    if restart && !self.gate.blocked() {
+                        self.push_owned = push_owned;
+                        self.gate.starts.fetch_add(1, Ordering::AcqRel);
+                        self.start();
+                    }
+                }
+                let _ = reply.send(());
+            }
             Control::RelayHint { id, relay } => {
                 if self.relay_hints.len() >= RELAY_HINTS && !self.relay_hints.contains_key(&id) {
                     self.relay_hints.pop_first();
@@ -521,17 +546,7 @@ impl Manager {
                 let Some(endpoint)=self.endpoint.clone() else {let _=reply.send(Err(err(ErrorCode::NetworkNotStarted)));return;};
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 let target=self.account_targets.get(&target.id).cloned().unwrap_or(target);
-                // A dial with a relay goes through it at once, and the endpoint still runs its
-                // address lookup beside it while no path is selected (iroh 1.3.0
-                // RemoteStateActor::handle_msg_resolve_remote). A relay the device left costs a
-                // first try that reaches nothing; the paths the lookup finds are tried as they come.
-                let target = if target.is_empty() {
-                    let stored = self.gate.stored_relays.lock().unwrap().get(&target.id).cloned();
-                    let hinted = self.relay_hints.get(&target.id).cloned();
-                    hinted.into_iter().chain(stored).fold(target, EndpointAddr::with_relay_url)
-                } else {
-                    target
-                };
+                let target = self.account_target(target);
                 let cancel=self.cancel.clone();
                 let gate=self.gate.clone();
                 self.tasks.spawn(async move {
@@ -938,12 +953,30 @@ impl Manager {
         self.publish(Some(&id));
         self.spawn_dial(target, tag, cancel, false, started);
     }
+    fn filter_target(&self, mut target: EndpointAddr) -> EndpointAddr {
+        if matches!(self.profile, NetworkProfile::Direct) {
+            target.addrs.retain(|addr| matches!(addr, iroh::TransportAddr::Ip(_)));
+        }
+        target
+    }
+    fn account_target(&self, target: EndpointAddr) -> EndpointAddr {
+        if !target.is_empty() || matches!(self.profile, NetworkProfile::Direct) {
+            return self.filter_target(target);
+        }
+        // A dial with a relay goes through it at once, and the endpoint still runs its
+        // address lookup beside it while no path is selected (iroh 1.3.0
+        // RemoteStateActor::handle_msg_resolve_remote). A relay the device left costs a
+        // first try that reaches nothing; the paths the lookup finds are tried as they come.
+        let stored = self.gate.stored_relays.lock().unwrap().get(&target.id).cloned();
+        let hinted = self.relay_hints.get(&target.id).cloned();
+        hinted.into_iter().chain(stored).fold(target, EndpointAddr::with_relay_url)
+    }
     fn validate_connect(&self, target: &str) -> Result<EndpointAddr, CoreError> {
         let endpoint = self
             .endpoint
             .as_ref()
             .ok_or_else(|| err(ErrorCode::NetworkNotStarted))?;
-        let target = parse_target(target)?;
+        let target = self.filter_target(parse_target(target)?);
         if target.id == endpoint.id() {
             return Err(err(ErrorCode::SelfConnection));
         }
@@ -970,6 +1003,8 @@ impl Manager {
         retry: bool,
         accepted: Instant,
     ) {
+        // Retries can still hold a target learned before the profile changed.
+        let target = self.filter_target(target);
         let endpoint = self.endpoint.as_ref().unwrap().clone();
         let notes = self.notes.clone();
         let gate = self.gate.clone();
@@ -1068,7 +1103,8 @@ impl Manager {
                 match result {
                     Ok(endpoint) => {
                         #[cfg(all(feature = "test-hooks", debug_assertions))]
-                        if let Some(lookup) = self.gate.address_lookup.lock().unwrap().clone()
+                        if !matches!(self.profile, NetworkProfile::Direct)
+                            && let Some(lookup) = self.gate.address_lookup.lock().unwrap().clone()
                             && let Ok(lookups) = endpoint.address_lookup()
                         {
                             lookups.add(lookup);
@@ -1539,6 +1575,53 @@ pub(crate) async fn within_retry_budget<F: std::future::Future>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_profile_ignores_relay_hints_and_keeps_ticket_ips() {
+        let mut manager = Manager::new(NetworkProfile::Public, EventBus::new());
+        let id = SecretKey::generate().public();
+        let relay: iroh::RelayUrl = "http://127.0.0.1:3340".parse().unwrap();
+        manager.relay_hints.insert(id, relay.clone());
+        manager.gate.stored_relays.lock().unwrap().insert(id, relay.clone());
+        assert!(!manager.account_target(id.into()).is_empty());
+
+        let (reply, done) = oneshot::channel();
+        manager.control(Control::ConnectionRelay { enabled: false, reply }).await;
+        done.await.unwrap();
+        assert_eq!(manager.info.state, NetworkState::Stopped);
+        assert!(manager.account_target(id.into()).is_empty());
+        let ip = "127.0.0.1:10000".parse().unwrap();
+        let direct = EndpointAddr::from(id).with_ip_addr(ip);
+        let mixed = direct.clone().with_relay_url(relay);
+        assert_eq!(manager.account_target(mixed.clone()), direct);
+        assert_eq!(manager.filter_target(mixed), direct);
+
+        let (reply, _) = oneshot::channel();
+        manager.control(Control::ConnectionRelay { enabled: true, reply }).await;
+        assert!(!manager.account_target(id.into()).is_empty());
+        assert_eq!(manager.info.state, NetworkState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn disabling_relay_replaces_an_endpoint_and_keeps_push_ownership() {
+        let mut manager = Manager::new(NetworkProfile::Public, EventBus::new());
+        let old = bind_endpoint(&NetworkProfile::Local { relay: None }, manager.key.clone()).await.unwrap();
+        manager.endpoint = Some(old.clone());
+        manager.info.state = NetworkState::Online;
+        manager.push_owned = true;
+        let (reply, _) = oneshot::channel();
+        manager.control(Control::ConnectionRelay { enabled: false, reply }).await;
+        assert!(old.is_closed());
+        assert!(manager.push_owned);
+        assert!(matches!(manager.profile, NetworkProfile::Direct));
+        assert_eq!(manager.info.state, NetworkState::Starting);
+        let bound = tokio::time::timeout(Duration::from_secs(5), manager.received.recv()).await.unwrap().unwrap();
+        manager.note(bound).await;
+        assert_eq!(manager.info.state, NetworkState::Online);
+        assert!(manager.endpoint.as_ref().unwrap().addr().relay_urls().next().is_none());
+        manager.stop().await;
+    }
+
     #[tokio::test]
     async fn key_transition_rejects_old_epoch_notes_and_full_control_queue_stays_gated() {
         let mut manager = Manager::new(NetworkProfile::Local { relay: None }, EventBus::new());
