@@ -226,6 +226,12 @@ class ScreenClient implements AccountClient {
   }
 
   @override
+  Future<String> createSingleUseInvite(String? name) async {
+    check();
+    return 'SINGLE_INVITE';
+  }
+
+  @override
   Future<String> createInvite(String? name) async {
     check();
     return 'PUBLIC_INVITE';
@@ -328,12 +334,30 @@ Future<void> completeSensitiveRaster(WidgetTester t) async {
 }
 
 void main() {
+  testWidgets('a new invite allows one account unless reuse is selected', (
+    t,
+  ) async {
+    final client = ScreenClient()..phase = a.AccountPhase.active;
+    await mountAccount(t, client);
+    await tapText(t, '초대 붙여넣기');
+    await tapText(t, '내 초대 만들기');
+    expect(find.text('SINGLE_INVITE'), findsOneWidget);
+    expect(find.textContaining('링크를 가진 사람은 누구나'), findsOneWidget);
+    await tapText(t, '여러 계정에 초대 허용');
+    expect(find.text('SINGLE_INVITE'), findsNothing);
+    expect(find.textContaining('여러 사람이 같은 초대'), findsOneWidget);
+    await tapText(t, '내 초대 만들기');
+    expect(find.text('PUBLIC_INVITE'), findsOneWidget);
+    await tapText(t, '여러 계정에 초대 허용');
+    expect(find.text('PUBLIC_INVITE'), findsNothing);
+  });
+
   testWidgets('preview sends my name and checks 64 bytes', (t) async {
     final c = ScreenClient()..phase = a.AccountPhase.active;
     await mountAccount(t, c);
     Future<void> preview() async {
       await tapText(t, '초대 붙여넣기');
-      expect(find.textContaining('여러 사람이 같은 초대'), findsOneWidget);
+      expect(find.textContaining('한 계정만 초대해요'), findsOneWidget);
       await t.enterText(find.byType(TextField), 'PUBLIC_INVITE');
       await tapText(t, '초대 확인');
     }

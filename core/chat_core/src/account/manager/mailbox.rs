@@ -969,6 +969,8 @@ impl Manager {
         self.services.record_relay_disabled.store(!settings.record_relay, Ordering::Relaxed);
         if !settings.push_send {
             self.cancel_outgoing_push();
+        } else if !settings.share_read {
+            self.cancel_read_clear();
         }
         self.messages.services = settings;
         self.shared.network.set_connection_relay(settings.connection_relay).await

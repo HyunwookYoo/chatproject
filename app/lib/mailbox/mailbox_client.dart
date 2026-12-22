@@ -29,6 +29,7 @@ abstract interface class MailboxClient {
     required bool recordRelay,
     required bool connectionRelay,
     required bool pushSend,
+    required bool shareRead,
   });
 }
 
@@ -56,10 +57,12 @@ class FrbMailboxClient implements MailboxClient {
     required bool recordRelay,
     required bool connectionRelay,
     required bool pushSend,
+    required bool shareRead,
   }) => queue.queueSetServices(
     recordRelay: recordRelay,
     connectionRelay: connectionRelay,
     pushSend: pushSend,
+    shareRead: shareRead,
   );
 }
 
@@ -69,11 +72,13 @@ extension QueueChoices on queue.QueueStateView {
     bool? recordRelay,
     bool? connectionRelay,
     bool? pushSend,
+    bool? shareRead,
   }) => queue.QueueStateView(
     mode: mode ?? this.mode,
     recordRelay: recordRelay ?? this.recordRelay,
     connectionRelay: connectionRelay ?? this.connectionRelay,
     pushSend: pushSend ?? this.pushSend,
+    shareRead: shareRead ?? this.shareRead,
     queueConfigured: queueConfigured,
     recordRelayConfigured: recordRelayConfigured,
     pushConfigured: pushConfigured,

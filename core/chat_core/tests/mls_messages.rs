@@ -98,6 +98,7 @@ async fn read_receipt_travels_inside_mls() {
     // A message received over MLS has no M4 delivery receipt job.
     assert_eq!(receipt_jobs(&b1).await, 0);
     let before = frames(&b1).await.len();
+    enable_read_sharing(&b1).await;
     b1.account
         .messages()
         .mark_read(conv, vec![sent.key])
@@ -341,12 +342,14 @@ async fn pre_update_m4_receipts_still_apply() {
     a1.account.message_test_m4_peer(false).await.unwrap();
     let before = frames(&a1).await.len();
     // B's M4 Read receipt for A's pre-update message still applies on A.
+    enable_read_sharing(&b1).await;
     b1.account
         .messages()
         .mark_read(conv, vec![from_a.key])
         .await
         .unwrap();
     // A's Read receipt for B's pre-update (plaintext) message goes back as an M4 receipt.
+    enable_read_sharing(&a1).await;
     a1.account
         .messages()
         .mark_read(conv, vec![from_b.key])
@@ -429,11 +432,13 @@ async fn no_codec1_frame_is_ever_sent() {
         delivery(&a1, one.key).await == DeliveryState::Delivered
             && delivery(&b1, two.key).await == DeliveryState::Delivered
     );
+    enable_read_sharing(&a1).await;
     a1.account
         .messages()
         .mark_read(conv, vec![two.key])
         .await
         .unwrap();
+    enable_read_sharing(&b1).await;
     b1.account
         .messages()
         .mark_read(conv, vec![one.key])

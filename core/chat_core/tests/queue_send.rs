@@ -678,6 +678,7 @@ async fn receipt_goes_into_the_senders_queue() {
         [&a1],
         message(&a1, key).await.is_some() && server.held(qb.queue_id) == 1
     );
+    enable_read_sharing(&a1).await;
     a1.account
         .messages()
         .mark_read(conv, vec![key])

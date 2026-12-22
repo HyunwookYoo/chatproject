@@ -944,6 +944,7 @@ Future<void> runPushScenario(
     (v) => v['own_sessions'] == 0,
     'mailbox_session_gone',
   );
+  await call(a2, 'queue_local_set_share_read', {'enabled': true});
   await call(a2, 'message_local_mark_read', {
     'conversation': conversation,
     'keys': [keyOf(kept, 1), keyOf(kept, 2)],

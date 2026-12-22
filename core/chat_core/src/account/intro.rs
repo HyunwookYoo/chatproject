@@ -21,7 +21,14 @@ pub(crate) const INTRO_SILENT_LIMIT: u8 = 3;
 /// Deleted contacts remembered; past this the earliest deleted is forgotten.
 pub(crate) const MAX_REMOVED_PEERS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InviteUse {
+    Reusable,
+    Single,
+    Bound(PeerId),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IssuedInvite {
+    pub usage: InviteUse,
     pub nonce: [u8; 16],
     pub issued_at: u64,
     pub expires_at: u64,
@@ -62,12 +69,18 @@ impl IssuedInvites {
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
-    /// `[[nonce, issued_at, expires_at], ...]`
+    pub(crate) fn bind(&mut self, nonce: [u8; 16], peer: PeerId) {
+        let entry = self.0.iter_mut().find(|i| i.nonce == nonce).expect("checked invite");
+        debug_assert_eq!(entry.usage, InviteUse::Single);
+        entry.usage = InviteUse::Bound(peer);
+    }
+    /// Reusable entries retain their three fields. A fourth field is null until
+    /// this installation accepts the first new contact, then its account ID.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut e = Encoder::new(Vec::with_capacity(9 + self.0.len() * 37));
+        let mut e = Encoder::new(Vec::with_capacity(9 + self.0.len() * 70));
         e.array(self.0.len() as u64).unwrap();
         for i in &self.0 {
-            e.array(3)
+            e.array(if i.usage == InviteUse::Reusable { 3 } else { 4 })
                 .unwrap()
                 .bytes(&i.nonce)
                 .unwrap()
@@ -75,6 +88,11 @@ impl IssuedInvites {
                 .unwrap()
                 .u64(i.expires_at)
                 .unwrap();
+            match i.usage {
+                InviteUse::Reusable => continue,
+                InviteUse::Single => e.null().unwrap(),
+                InviteUse::Bound(peer) => e.bytes(&peer.0).unwrap(),
+            };
         }
         e.into_writer()
     }
@@ -89,11 +107,20 @@ impl IssuedInvites {
         }
         let mut list = Self(Vec::with_capacity(n as usize));
         for _ in 0..n {
-            wire::array(&mut d, 3)?;
+            let fields = d.array().map_err(|_| wire::invalid())?;
             let invite = IssuedInvite {
                 nonce: wire::bytes(&mut d)?,
                 issued_at: wire::uint(&mut d)?,
                 expires_at: wire::uint(&mut d)?,
+                usage: match fields {
+                    Some(3) => InviteUse::Reusable,
+                    Some(4) if d.datatype().map_err(|_| wire::invalid())? == minicbor::data::Type::Null => {
+                        d.null().map_err(|_| wire::invalid())?;
+                        InviteUse::Single
+                    }
+                    Some(4) => InviteUse::Bound(PeerId(wire::bytes(&mut d)?)),
+                    _ => return Err(wire::invalid()),
+                },
             };
             if invite.issued_at >= invite.expires_at
                 || list.0.iter().any(|i| i.nonce == invite.nonce)
@@ -225,7 +252,7 @@ impl RemovedPeers {
 mod tests {
     use super::*;
     fn inv(n: u8, expires_at: u64) -> IssuedInvite {
-        IssuedInvite { nonce: [n; 16], issued_at: 0, expires_at }
+        IssuedInvite { usage: InviteUse::Reusable, nonce: [n; 16], issued_at: 0, expires_at }
     }
     #[test]
     fn issue_prunes_expired_then_evicts_oldest_at_32() {
@@ -252,10 +279,26 @@ mod tests {
     #[test]
     fn check_accepts_until_expiry_plus_300_and_returns_the_entry() {
         let mut l = IssuedInvites::default();
-        l.issue(IssuedInvite { nonce: [5; 16], issued_at: 7, expires_at: 1000 }, 0);
+        l.issue(IssuedInvite { usage: InviteUse::Reusable, nonce: [5; 16], issued_at: 7, expires_at: 1000 }, 0);
         assert_eq!(l.check(&[5; 16], 1299).map(|i| i.issued_at), Ok(7));
         assert_eq!(l.check(&[5; 16], 1300).map(|i| i.issued_at), Err(IntroResult::Expired));
         assert_eq!(l.check(&[6; 16], 10).map(|i| i.issued_at), Err(IntroResult::Unknown));
+    }
+    #[test]
+    fn issued_list_preserves_single_and_bound_entries_alongside_legacy_invites() {
+        let mut list = IssuedInvites::default();
+        list.issue(inv(1, 100), 0);
+        for n in [2, 3] {
+            list.issue(IssuedInvite { usage: InviteUse::Single, ..inv(n, 100) }, 0);
+        }
+        list.bind([2; 16], PeerId([4; 32]));
+        let mut bytes = list.encode();
+        let decoded = IssuedInvites::decode(&bytes).unwrap();
+        assert_eq!(decoded.check(&[1; 16], 0).unwrap().usage, InviteUse::Reusable);
+        assert_eq!(decoded.check(&[2; 16], 0).unwrap().usage, InviteUse::Bound(PeerId([4; 32])));
+        assert_eq!(decoded.check(&[3; 16], 0).unwrap().usage, InviteUse::Single);
+        *bytes.last_mut().unwrap() = 0;
+        assert!(IssuedInvites::decode(&bytes).is_err());
     }
     #[test]
     fn issued_list_codec_rejects_empty_duplicate_33_and_bad_times() {
@@ -274,8 +317,8 @@ mod tests {
         assert!(rejects(vec![]));
         assert!(rejects(vec![inv(1, 10), inv(1, 20)]));
         assert!(rejects((0..33).map(|n| inv(n, 10)).collect()));
-        assert!(rejects(vec![IssuedInvite { nonce: [1; 16], issued_at: 10, expires_at: 10 }]));
-        assert!(rejects(vec![IssuedInvite { nonce: [1; 16], issued_at: 11, expires_at: 10 }]));
+        assert!(rejects(vec![IssuedInvite { usage: InviteUse::Reusable, nonce: [1; 16], issued_at: 10, expires_at: 10 }]));
+        assert!(rejects(vec![IssuedInvite { usage: InviteUse::Reusable, nonce: [1; 16], issued_at: 11, expires_at: 10 }]));
         let mut trailing = one.clone();
         trailing.push(0);
         assert!(IssuedInvites::decode(&trailing).is_err());

@@ -187,7 +187,7 @@ void main() {
       await t.enterText(find.byType(TextField), 'PUBLIC_INVITE');
       await tapText(t, '초대 확인');
       await t.enterText(_alias, '친구');
-      expect(find.textContaining('읽음 표시가 전송돼요'), findsOneWidget);
+      expect(find.textContaining('읽음 표시 보내기’를 켜면'), findsOneWidget);
       await tapText(t, '연락처 추가');
       await tapText(t, '\u2068친구\u2069');
       final previous = c.saved.single;

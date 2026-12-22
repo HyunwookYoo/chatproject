@@ -1162,7 +1162,7 @@ impl Manager {
                 new_device: false,
                 intro: None,
             };
-            self.add_contact(contact, request).await?;
+            self.add_contact(contact, None, request).await?;
         }
         Ok(Ok(peer))
     }

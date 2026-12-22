@@ -14,6 +14,7 @@ fn inviting(seed: u8) -> LocalAccount {
     let mut local = local_fixture(seed);
     local.invites.issue(
         IssuedInvite {
+            usage: crate::account::intro::InviteUse::Reusable,
             nonce: NONCE,
             issued_at: NOW,
             expires_at: NOW + 86_400,
@@ -42,6 +43,36 @@ fn introduced(h: &Harness) -> usize {
         .iter()
         .filter(|e| matches!(e, crate::CoreEvent::ContactIntroduced { .. }))
         .count()
+}
+
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+#[tokio::test]
+async fn failed_contact_commit_does_not_claim_a_single_invite() {
+    use crate::account::intro::InviteUse;
+    let mut local = local_fixture(1);
+    let invite = IssuedInvite {
+        usage: InviteUse::Single,
+        nonce: NONCE,
+        issued_at: NOW,
+        expires_at: NOW + 86_400,
+    };
+    local.invites.issue(invite, NOW);
+    let mut h = Harness::new(local, None).await;
+    let request = h.manager.ready().unwrap();
+    crate::storage_fixture::Fixture::from_handle(h.manager.store.clone())
+        .fault(crate::storage_fixture::CommitFault::BeforeCommit)
+        .await;
+    let guest = local_fixture(2);
+    let from = Origin {
+        peer: guest.keys.peer_id(),
+        installation: guest.device.installation_id(),
+    };
+    let reply = h.manager.receive_intro(from, NONCE, None, request).await;
+    assert!(matches!(reply, MlsReply::Busy));
+    let local = h.manager.local().unwrap();
+    assert_eq!(local.invites.check(&NONCE, NOW).unwrap(), invite);
+    assert!(local.contacts.is_empty());
+    assert_eq!(introduced(&h), 0);
 }
 
 /// Spec 8 step 1: my other device holding my invite has no use for it.
@@ -105,7 +136,7 @@ async fn add_contact_refuses_a_second_entry_for_one_account() {
     let request = h.manager.ready().unwrap();
     let mut again = contact(peer);
     again.alias = "again".into();
-    let error = h.manager.add_contact(again, request).await.unwrap_err();
+    let error = h.manager.add_contact(again, None, request).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::AccountExists);
     assert_eq!(h.bytes(), before);
     assert_eq!(h.manager.revision, 1);

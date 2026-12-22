@@ -20,7 +20,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 type R<T> = Result<T, CoreError>;
 /// Versions 1 through 6 upgrade in order before the store is opened.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const DB: &str = "db.sqlite3";
 const PREP: &str = "migration.prep";
 pub(crate) struct OpenedStore {
@@ -527,7 +527,10 @@ fn upgrade_if_old(conn: &mut Connection) -> R<()> {
         upgrade_v5_to_v6(conn)?;
     }
     if (1..=6).contains(&version) {
-        upgrade_v6_to_v7(conn)?;
+        upgrade_service_settings(conn, 6, include_str!("upgrade_v6_to_v7.sql"))?;
+    }
+    if (1..=7).contains(&version) {
+        upgrade_service_settings(conn, 7, include_str!("upgrade_v7_to_v8.sql"))?;
     }
     Ok(())
 }
@@ -718,7 +721,7 @@ pub(crate) fn upgrade_v5_to_v6(c: &mut Connection) -> R<()> {
     })
 }
 
-fn upgrade_v6_to_v7(c: &mut Connection) -> R<()> {
+fn upgrade_service_settings(c: &mut Connection, from: i64, sql: &str) -> R<()> {
     let tx = c.transaction().map_err(upgrade_failed)?;
     let version: i64 = tx
         .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -730,10 +733,10 @@ fn upgrade_v6_to_v7(c: &mut Connection) -> R<()> {
             |r| r.get(0),
         )
         .map_err(|_| corrupt())?;
-    if version != 6 || schema != 6 {
+    if version != from || schema != from {
         return Err(corrupt());
     }
-    tx.execute_batch(include_str!("upgrade_v6_to_v7.sql"))
+    tx.execute_batch(sql)
         .map_err(upgrade_failed)?;
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     if take_upgrade_fault(&tx) {
@@ -742,7 +745,7 @@ fn upgrade_v6_to_v7(c: &mut Connection) -> R<()> {
             "schema_upgrade_fixture_fault",
         ));
     }
-    tx.pragma_update(None, "user_version", 7)
+    tx.pragma_update(None, "user_version", from + 1)
         .map_err(upgrade_failed)?;
     tx.commit().map_err(|_| {
         CoreError::new(ErrorCode::StorageUncertain, "schema_upgrade_commit_uncertain")
@@ -1064,14 +1067,14 @@ mod tests {
             .unwrap();
             c.execute("INSERT INTO queue_local VALUES(1,?1)", [mode]).unwrap();
             super::upgrade_if_old(&mut c).unwrap();
-            let settings: (bool, bool, bool) = c
+            let settings: (bool, bool, bool, bool) = c
                 .query_row(
-                    "SELECT record_relay,connection_relay,push_send FROM service_local WHERE id=1",
+                    "SELECT record_relay,connection_relay,push_send,share_read FROM service_local WHERE id=1",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .unwrap();
-            assert_eq!(settings, (mode != 2, true, true));
+            assert_eq!(settings, (mode != 2, true, true, true));
         }
     }
 

@@ -306,6 +306,7 @@ async fn receipts_commits_and_push_handles_never_push() {
     let _b = stop(b1);
 
     // A Read receipt, a renewed handle and a Commit, each due to B1.
+    enable_read_sharing(&a1).await;
     a1.account.messages().mark_read(conv, vec![key]).await.unwrap();
     let issued = push_state(&a1).await.tags[0].issued_at_ms.unwrap();
     let summary = a1
@@ -393,6 +394,7 @@ async fn read_while_android_connected() -> (
     // A1 has a session: nothing to clear there.
     let first = delivered(&b1, &a2, &[&a1], 1).await;
     settle!([&a1, &a2, &b1], message(&a2, first).await.is_some());
+    enable_read_sharing(&a2).await;
     a2.account
         .messages()
         .mark_read(conv, vec![first])
@@ -443,6 +445,7 @@ async fn read_on_pc_sends_one_read_clear_to_offline_android() {
         }
         ok
     });
+    enable_read_sharing(&a2).await;
     // Three reads at the same moment (the clock does not move).
     for key in &keys {
         a2.account
@@ -500,6 +503,18 @@ async fn late_or_push_off_session_drop_sends_no_read_clear() {
         quiet(&[&a2, &b1]).await;
         assert!(read_pushes(&proxy).is_empty(), "push off {push_off}");
     }
+}
+
+#[tokio::test]
+async fn disabling_read_sharing_cancels_a_pending_read_clear() {
+    let (a1, a2, b1, _conv, proxy, _) = read_while_android_connected().await;
+    let mut settings = a2.account.queue_state().await.unwrap().services;
+    assert!(settings.push_send && settings.share_read);
+    settings.share_read = false;
+    a2.account.set_service_settings(settings).await.unwrap();
+    let _a1 = android_gone(a1, &a2, &b1).await;
+    quiet(&[&a2, &b1]).await;
+    assert!(read_pushes(&proxy).is_empty());
 }
 
 #[tokio::test]

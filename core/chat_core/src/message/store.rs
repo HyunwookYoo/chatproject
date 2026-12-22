@@ -2685,6 +2685,9 @@ fn mark_read(
     let now = integer(now)?;
     let tx = c.transaction().map_err(sql_error)?;
     let current = conversation(&tx, id)?;
+    let share_read: bool = tx
+        .query_row("SELECT share_read FROM service_local WHERE id=1", [], |row| row.get(0))
+        .map_err(sql_error)?;
     // Validate the whole supplied visible set before changing any fact or job.
     for key in &keys {
         if key.conversation != id {
@@ -2703,6 +2706,9 @@ fn mark_read(
             continue;
         }
         changed += count;
+        if !share_read {
+            continue;
+        }
         // Read subsumes Delivered. Repeating mark_read never resets an existing obligation's backoff.
         tx.execute("DELETE FROM receipt_job WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND recipient_install=?5 AND kind=1", params![k.conversation.0.as_slice(), k.sender.0.as_slice(), k.installation.0.as_slice(), k.id.0.as_slice(), identity.installation.0.as_slice()]).map_err(sql_error)?;
         tx.execute(

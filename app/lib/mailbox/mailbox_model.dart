@@ -158,11 +158,13 @@ class MailboxModel extends ChangeNotifier {
     bool? recordRelay,
     bool? connectionRelay,
     bool? pushSend,
+    bool? shareRead,
   }) => _busy(() async {
     final next = queue?.withChoices(
       recordRelay: recordRelay,
       connectionRelay: connectionRelay,
       pushSend: pushSend,
+      shareRead: shareRead,
     );
     if (next == null) return;
     try {
@@ -170,6 +172,7 @@ class MailboxModel extends ChangeNotifier {
         recordRelay: next.recordRelay,
         connectionRelay: next.connectionRelay,
         pushSend: next.pushSend,
+        shareRead: next.shareRead,
       );
       queue = next;
     } catch (failure) {

@@ -443,6 +443,13 @@ async fn enqueue(a: &Fixture, b: &Fixture) -> chat_core::storage_fixture::Messag
     messages.m4_encode(view.key).await.unwrap();
     view
 }
+#[allow(dead_code)]
+async fn enable_read_sharing(reader: &Fixture) {
+    let mut settings = reader.account.queue_state().await.unwrap().services;
+    settings.share_read = true;
+    reader.account.set_service_settings(settings).await.unwrap();
+}
+
 async fn contacts(a: &Fixture, b: &Fixture) {
     let invite = b.account.create_invite(None).await.unwrap();
     a.account

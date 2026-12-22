@@ -157,6 +157,7 @@ async fn plaintext_stored_text_is_read_over_mls() {
         [&a1, &a2, &b1],
         message(&a1, key).await.is_some() && caught_up(&a1, &a2).await
     );
+    enable_read_sharing(&a1).await;
     a1.account
         .messages()
         .mark_read(conv, vec![key])

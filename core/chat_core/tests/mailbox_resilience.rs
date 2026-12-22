@@ -409,6 +409,7 @@ async fn churning_devices_converge_in_order_with_one_notification_per_unread_tex
     let names = ["A1", "A2", "A3"];
     let mut devices = Vec::new();
     for (name, f) in names.into_iter().zip(a) {
+        enable_read_sharing(&f).await;
         devices.push(Device {
             name,
             id: installation(&f).await,

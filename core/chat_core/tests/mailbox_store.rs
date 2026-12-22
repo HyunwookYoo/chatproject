@@ -251,6 +251,7 @@ async fn a_receipt_is_logged_once_when_it_is_sealed() {
     ack(&open(&b, &a, conversation, &ct).await);
     let before = b.log().await.entries.len();
     // Final review I2: the Read is sealed, and so logged, as the user reads.
+    b.m.set_share_read(true).await.unwrap();
     b.m.mark_read(conversation, vec![key], NOW).await.unwrap();
     assert_eq!(b.log().await.entries.len(), before + 1);
 

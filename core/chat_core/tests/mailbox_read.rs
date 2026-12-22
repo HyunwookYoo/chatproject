@@ -55,6 +55,7 @@ async fn read_on_a1_marks_a2_read_without_notification_or_receipt() {
     let sent_before = app_frames(&a2).await;
     let notified_before = notify_events(&a2).len();
 
+    enable_read_sharing(&a1).await;
     a1.account
         .messages()
         .mark_read(conv, vec![key])
@@ -76,6 +77,7 @@ async fn read_on_a1_marks_a2_read_without_notification_or_receipt() {
         }]
     );
     // The user opens the conversation on A2 as well: nothing to send from here.
+    enable_read_sharing(&a2).await;
     a2.account
         .messages()
         .mark_read(conv, vec![key])
@@ -108,6 +110,7 @@ async fn read_reaches_my_devices_while_contact_is_off() {
     let (a1_sent, a2_sent) = (app_ciphertexts(&a1).await.len(), app_frames(&a2).await);
     let notified_before = notify_events(&a2).len();
 
+    enable_read_sharing(&a1).await;
     a1.account
         .messages()
         .mark_read(conv, vec![key])
@@ -159,6 +162,7 @@ async fn pc_back_after_phone_read_shows_read_and_no_notification() {
     for n in 1..=3 {
         keys.push(delivered(&b1, &a1, &[], n).await);
     }
+    enable_read_sharing(&a1).await;
     a1.account
         .messages()
         .mark_read(conv, keys.clone())
@@ -196,6 +200,7 @@ async fn own_read_before_message_still_suppresses_notification() {
     let a1 = a.pop().unwrap();
     let key = delivered(&b1, &a1, &[&a2], 1).await;
     settle!([&a1, &a2, &b1], has(&a2, key).await);
+    enable_read_sharing(&a2).await;
     a2.account
         .messages()
         .mark_read(conv, vec![key])
@@ -267,6 +272,7 @@ async fn peer_read_reaches_sender_while_sender_is_off() {
     let dir = stop(a1);
     // B1's transport notices A1 is gone (no ready session with the message's sender).
     b1.account.mls_test_close_session(a1_id).await.unwrap();
+    enable_read_sharing(&b1).await;
     b1.account
         .messages()
         .mark_read(conv, vec![key])
@@ -313,6 +319,7 @@ async fn copy_status_follows_peer_receipts_and_never_regresses() {
         delivery(&a2, key).await == DeliveryState::Delivered
     );
 
+    enable_read_sharing(&b1).await;
     b1.account
         .messages()
         .mark_read(conv, vec![key])
@@ -366,4 +373,26 @@ async fn mark_read_still_rejects_own_copies() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidMessage);
     assert_eq!(receipt_jobs(&a2).await, 0);
+}
+
+#[tokio::test]
+async fn a_private_read_stays_local_and_is_not_shared_later() {
+    let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    let key = delivered(&b1, &a1, &[&a2], 1).await;
+    settle!([&a1, &a2, &b1], has(&a1, key).await && has(&a2, key).await);
+    let before = app_frames(&a1).await;
+    a1.account.messages().mark_read(conv, vec![key]).await.unwrap();
+    assert!(seen(&a1, key).await);
+    assert_eq!(unread(&a1, conv).await, 0);
+    assert_eq!(app_frames(&a1).await, before, "a private read sealed a receipt");
+    quiet(&[&a1, &a2, &b1]).await;
+    assert_eq!(delivery(&b1, key).await, DeliveryState::Delivered);
+    assert_eq!(unread(&a2, conv).await, 1);
+    enable_read_sharing(&a1).await;
+    a1.account.messages().mark_read(conv, vec![key]).await.unwrap();
+    quiet(&[&a1, &a2, &b1]).await;
+    assert_eq!(delivery(&b1, key).await, DeliveryState::Delivered);
+    assert_eq!(unread(&a2, conv).await, 1);
 }

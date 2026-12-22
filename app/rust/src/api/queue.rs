@@ -30,6 +30,7 @@ pub struct QueueStateView {
     pub record_relay: bool,
     pub connection_relay: bool,
     pub push_send: bool,
+    pub share_read: bool,
     pub queue_configured: bool,
     pub record_relay_configured: bool,
     pub push_configured: bool,
@@ -74,12 +75,14 @@ pub async fn queue_set_services(
     record_relay: bool,
     connection_relay: bool,
     push_send: bool,
+    share_read: bool,
 ) -> Result<(), CoreError> {
     handle()?
         .set_service_settings(chat_core::account::ServiceSettings {
             record_relay,
             connection_relay,
             push_send,
+            share_read,
         })
         .await
         .map_err(Into::into)

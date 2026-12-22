@@ -46,6 +46,9 @@ Future<void> recover({
   confirmReplacement: confirmReplacement,
 );
 
+Future<String> createSingleUseInvite({String? name}) =>
+    RustLib.instance.api.crateApiAccountCreateSingleUseInvite(name: name);
+
 Future<String> createInvite({String? name}) =>
     RustLib.instance.api.crateApiAccountCreateInvite(name: name);
 

@@ -506,6 +506,7 @@ Future<void> runMessageScenario(
         bodyHash,
     'receiver_body_hash',
   );
+  await call(b, 'queue_local_set_share_read', {'enabled': true});
   await call(b, 'message_local_mark_read', {
     'conversation': key['conversation'],
     'keys': [key],

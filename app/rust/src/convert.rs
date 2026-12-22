@@ -621,13 +621,13 @@ mod tests {
                         QueueStateView::from(chat_core::account::QueueStateView {
                             mode: core, verdict, using_queue, uptime_7d_permille,
                             services: chat_core::account::ServiceSettings {
-                                record_relay: false, connection_relay: true, push_send: using_queue,
+                                record_relay: false, connection_relay: true, push_send: using_queue, share_read: !using_queue,
                             },
                             queue_configured: true, record_relay_configured: false, push_configured: !using_queue,
                         }),
                         QueueStateView {
                             mode: ffi, verdict: shown, using_queue, uptime_7d_permille,
-                            record_relay: false, connection_relay: true, push_send: using_queue,
+                            record_relay: false, connection_relay: true, push_send: using_queue, share_read: !using_queue,
                             queue_configured: true, record_relay_configured: false, push_configured: !using_queue,
                         }
                     );
@@ -824,6 +824,7 @@ impl From<chat_core::account::QueueStateView> for crate::api::queue::QueueStateV
             record_relay: v.services.record_relay,
             connection_relay: v.services.connection_relay,
             push_send: v.services.push_send,
+            share_read: v.services.share_read,
             queue_configured: v.queue_configured,
             record_relay_configured: v.record_relay_configured,
             push_configured: v.push_configured,

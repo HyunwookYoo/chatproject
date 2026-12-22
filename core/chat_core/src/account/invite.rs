@@ -220,6 +220,7 @@ pub(crate) fn create(
         .sign(&invite.message())
         .to_bytes();
     let issued = IssuedInvite {
+        usage: super::intro::InviteUse::Reusable,
         nonce,
         issued_at: invite.preview.issued_at,
         expires_at: invite.preview.expires_at,

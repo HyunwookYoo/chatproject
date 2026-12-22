@@ -28,10 +28,12 @@ Future<void> queueSetServices({
   required bool recordRelay,
   required bool connectionRelay,
   required bool pushSend,
+  required bool shareRead,
 }) => RustLib.instance.api.crateApiQueueQueueSetServices(
   recordRelay: recordRelay,
   connectionRelay: connectionRelay,
   pushSend: pushSend,
+  shareRead: shareRead,
 );
 
 /// The "오프라인 메시지" setting (spec 5.3).
@@ -52,6 +54,7 @@ class QueueStateView {
   final bool recordRelay;
   final bool connectionRelay;
   final bool pushSend;
+  final bool shareRead;
   final bool queueConfigured;
   final bool recordRelayConfigured;
   final bool pushConfigured;
@@ -68,6 +71,7 @@ class QueueStateView {
     required this.recordRelay,
     required this.connectionRelay,
     required this.pushSend,
+    required this.shareRead,
     required this.queueConfigured,
     required this.recordRelayConfigured,
     required this.pushConfigured,
@@ -82,6 +86,7 @@ class QueueStateView {
       recordRelay.hashCode ^
       connectionRelay.hashCode ^
       pushSend.hashCode ^
+      shareRead.hashCode ^
       queueConfigured.hashCode ^
       recordRelayConfigured.hashCode ^
       pushConfigured.hashCode ^
@@ -98,6 +103,7 @@ class QueueStateView {
           recordRelay == other.recordRelay &&
           connectionRelay == other.connectionRelay &&
           pushSend == other.pushSend &&
+          shareRead == other.shareRead &&
           queueConfigured == other.queueConfigured &&
           recordRelayConfigured == other.recordRelayConfigured &&
           pushConfigured == other.pushConfigured &&

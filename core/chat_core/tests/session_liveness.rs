@@ -143,6 +143,7 @@ async fn peer_read_reaches_other_device_when_original_session_is_stale() {
     let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
     let a2 = a.pop().unwrap();
     let a1 = a.pop().unwrap();
+    enable_read_sharing(&b1).await;
     let key = delivered(&a1, &b1, &[&a2], 1).await;
     settle!([&a1, &a2, &b1], message(&a2, key).await.is_some());
     let a1_id = installation(&a1).await;

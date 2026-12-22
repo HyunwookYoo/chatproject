@@ -315,6 +315,7 @@ async fn already_read_on_other_device_push_shows_nothing() {
     let sent = pushed(&b1, a1.peer, &proxy, &["read on the pc"]).await;
     let (key, tag, kind) = &sent[0];
     settle!([&a2, &b1], message(&a2, *key).await.is_some());
+    enable_read_sharing(&a2).await;
     a2.account
         .messages()
         .mark_read(conv, vec![*key])
@@ -593,6 +594,7 @@ async fn read_clear_syncs_and_cancels_notification() {
     assert_eq!(unread(&a1, b1.peer).await, 1);
     network(&a1, NetworkOp::Stop).await;
     settle!([&a1, &a2, &b1], !ready_with(&a2, a1_id));
+    enable_read_sharing(&a2).await;
     a2.account
         .messages()
         .mark_read(conv, vec![key])
@@ -767,6 +769,7 @@ async fn generic_ends_when_its_text_comes_read_from_my_device() {
         [&a2, &a3, &b1],
         message(&a2, key).await.is_some() && message(&a3, key).await.is_some()
     );
+    enable_read_sharing(&a2).await;
     a2.account
         .messages()
         .mark_read(conv, vec![key])
@@ -1069,6 +1072,7 @@ async fn own_read_of_an_older_text_keeps_generic() {
     );
     assert_eq!(alerts(&a1, conv), 2);
 
+    enable_read_sharing(&a2).await;
     a2.account
         .messages()
         .mark_read(conv, vec![old])
@@ -1118,6 +1122,7 @@ async fn generic_after_the_read_cancels_when_its_text_comes_read() {
         [&a2, &a3, &b1],
         message(&a2, key).await.is_some() && message(&a3, key).await.is_some()
     );
+    enable_read_sharing(&a2).await;
     a2.account
         .messages()
         .mark_read(conv, vec![key])
