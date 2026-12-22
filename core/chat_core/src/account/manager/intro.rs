@@ -225,7 +225,7 @@ impl Manager {
                 // next try like one that fails. Nor does one go beside another dial to that
                 // device still on its way (spawned, or a text's proof): the later of two
                 // dials replaces the session the first one makes.
-                if !self.messages.mls.dialing.contains(&intro.to)
+                if !self.messages.mls.dialing.contains(&(request.ticket, peer, intro.to))
                     && !self.proof_dialing(peer, intro.to)
                 {
                     self.start_dial(peer, intro.to, request);

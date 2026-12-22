@@ -510,6 +510,7 @@ pub struct SyncTrace {
     pub dial_check: Option<&'static str>,
     pub accepts_ok: u64,
     pub accepts_failed: u64,
+    pub accepts_superseded: u64,
     pub accept_error: Option<ErrorCode>,
     pub accept_check: Option<&'static str>,
     pub pulls: u64,
@@ -522,6 +523,46 @@ pub struct SyncTrace {
     pub pull_error: Option<ErrorCode>,
     /// How sessions with my other devices ended, read from the registry's trace when asked.
     pub own: crate::account::connection::SessionEnds,
+}
+
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+impl SyncTrace {
+    fn accept(&mut self, result: &Result<(), CoreError>, close: &str, ready: bool) {
+        match result {
+            Ok(()) => self.accepts_ok += 1,
+            // Only the interrupted wire exchange of a duplicate. Never suppress a specific
+            // authentication refusal or infer readiness from the peer's close reason.
+            Err(error) if ready && close == "peer_simultaneous_dial"
+                && *error == crate::account::wire::invalid() =>
+            {
+                self.accepts_superseded += 1;
+            }
+            Err(error) => {
+                self.accepts_failed += 1;
+                self.accept_error = Some(error.code);
+                self.accept_check = auth::AuthCheck::of(error).map(auth::AuthCheck::name);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks", debug_assertions))]
+#[test]
+fn simultaneous_accept_requires_a_surviving_session_and_no_auth_refusal() {
+    let mut trace = SyncTrace::default();
+    let interrupted = Err(crate::account::wire::invalid());
+    let duplicate = "peer_simultaneous_dial";
+    trace.accept(&interrupted, duplicate, false);
+    trace.accept(&interrupted, "peer_other", true);
+    let refused = Err(CoreError::new(ErrorCode::AuthFailed, "account auth refused: proof"));
+    trace.accept(&refused, duplicate, true);
+    assert_eq!(trace.accepts_failed, 3);
+    assert_eq!(trace.accept_check, Some("proof"));
+    trace.accept(&interrupted, duplicate, true);
+    assert_eq!(trace.accepts_failed, 3);
+    assert_eq!(trace.accept_check, Some("proof"));
+    assert_eq!(trace.accepts_ok, 0);
+    assert_eq!(trace.accepts_superseded, 1);
 }
 
 /// What own-device sync counted since this core started (for the M6 results).
@@ -824,29 +865,12 @@ impl Manager {
         result: &Result<(), CoreError>,
     ) {
         let remote = *conn.remote_id().as_bytes();
-        let own = self
-            .local()
-            .ok()
-            .and_then(|local| local.records.accepted.as_ref())
-            .is_some_and(|record| {
-                record
-                    .record
-                    .devices
-                    .iter()
-                    .any(|d| d.transport_public_key == remote)
-            });
-        if !own {
-            return;
-        }
-        let trace = &mut self.messages.mailbox.trace;
-        match result {
-            Ok(()) => trace.accepts_ok += 1,
-            Err(error) => {
-                trace.accepts_failed += 1;
-                trace.accept_error = Some(error.code);
-                trace.accept_check = auth::AuthCheck::of(error).map(auth::AuthCheck::name);
-            }
-        }
+        let Ok(local) = self.local() else { return };
+        let Some(device) = local.records.accepted.as_ref().and_then(|record| {
+            record.record.devices.iter().find(|d| d.transport_public_key == remote)
+        }) else { return };
+        let ready = self.ready_session(local.keys.peer_id(), device.installation_id);
+        self.messages.mailbox.trace.accept(result, crate::account::connection::close_name(conn), ready);
     }
 
     /// A session became ready (`install_grant`): with another own device, this device pulls its
@@ -1265,7 +1289,7 @@ impl Manager {
         let now = self.schedule_now();
         for installation in unconnected {
             // Not beside a dial still on its way: the later one replaces the session it makes.
-            if self.messages.mls.dialing.contains(&installation)
+            if self.messages.mls.dialing.contains(&(request.ticket, own, installation))
                 || self.proof_dialing(own, installation)
             {
                 continue;
@@ -1554,7 +1578,7 @@ impl Manager {
                 // first, so a device that keeps closing is not dialed at every poll. Not beside
                 // a dial still on its way: the later one replaces the session it makes.
                 let waited = self.messages.mailbox.waited(installation);
-                let dialing = self.messages.mls.dialing.contains(&installation)
+                let dialing = self.messages.mls.dialing.contains(&(request.ticket, own, installation))
                     || self.proof_dialing(own, installation);
                 if !waited || dialing || self.start_dial(own, installation, request) {
                     self.messages.mailbox.back_off(installation, now);

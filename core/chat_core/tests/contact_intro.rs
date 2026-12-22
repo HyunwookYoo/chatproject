@@ -396,6 +396,47 @@ fn dials(from: &Fixture, seed: u8) -> usize {
         .account_dials_for_test(transport)
 }
 
+/// The background dial used by contact introduction and an explicit connect can start in
+/// either order. Holding the first dial keeps it pending while the other request arrives.
+#[tokio::test]
+async fn connect_shares_a_dial_with_contact_intro() {
+    for background_first in [true, false] {
+        let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+        let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+        let a1 = device(A, A1, &ra, &net).await;
+        let b1 = device(B, B1, &rb, &net).await;
+        link(&a1, &b1).await;
+        a1.account.intro_test_hold(true).await.unwrap();
+        befriend(&a1, &b1).await;
+        a1.account.refresh_record(b1.peer).await.unwrap();
+        let target = installation(&b1).await;
+        a1.account.mls_test_hold_dials(true).await.unwrap();
+        if background_first {
+            assert!(a1.account.mls_test_dial(b1.peer, target).await.unwrap());
+        }
+        // The parallel lookup signals that the actor has processed the connect.
+        let hold = Arc::new(tokio::sync::Notify::new());
+        net.lookup_holds.lock().unwrap().insert(b1.peer, hold.clone());
+        let connect = a1.account.connect_account(b1.peer);
+        tokio::pin!(connect);
+        tokio::select! {
+            result = &mut connect => panic!("held dial finished early: {result:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), async {
+                while !net.lookup_starts.lock().unwrap().contains(&b1.peer) {
+                    tokio::task::yield_now().await;
+                }
+            }) => started.unwrap(),
+        }
+        hold.notify_one();
+        if !background_first {
+            assert!(!a1.account.mls_test_dial(b1.peer, target).await.unwrap());
+        }
+        a1.account.mls_test_hold_dials(false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), connect).await.unwrap().unwrap();
+        assert_eq!(dials(&a1, B1), 1);
+    }
+}
+
 /// Spec 9.2 step 3: B1 dials A1 while A's introduction looks B up, so a session with B1 is up
 /// when the lookup comes back. A1 does not dial B1 then: a second dial would replace that
 /// session. The introduction goes over it.
