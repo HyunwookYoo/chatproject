@@ -84,6 +84,9 @@ CREATE TABLE group_entry (
     went BLOB CHECK(went IS NULL OR length(went)%64=0),
     UNIQUE(conversation,hash)
 ) STRICT;
+-- Each entry that is taken asks for these, and nearly all rows are texts that are done.
+CREATE INDEX group_entry_commit ON group_entry(conversation,commit_hash) WHERE kind=3;
+CREATE INDEX group_entry_waiting ON group_entry(conversation) WHERE state=0;
 -- How far this device has taken each other device's entries, by that device's seq.
 CREATE TABLE group_cursor (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
