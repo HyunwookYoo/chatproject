@@ -8,13 +8,18 @@ use crate::group::card::{put_commits, take_commits};
 use crate::group::change::{Change, ChangeBody, found_group};
 use crate::group::choose::{self, compare};
 use crate::group::mls::{self, Applied, Seen};
-use crate::group::wire::Entry;
+use crate::group::wire::{Entry, MAX_ENTRY};
 use crate::group::{KEEP_BACK, KEEP_MS, KEEP_STATES, TIP_COMMITS, valid, work::work};
 use crate::mls::kv::KvStore;
+use crate::mls::membership::TOO_LARGE;
 use minicbor::{Decoder, Encoder};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+
+/// The most changes one Commit names. They take 34 B each, so 27 KB of the frame are left for the
+/// MLS Commit, which with 20 new devices in a group of 120 is 18 KB.
+const MAX_NAMED: usize = 1_000;
 
 pub(super) struct State {
     pub hash: CommitHash,
@@ -556,36 +561,180 @@ pub(super) fn commit(g: &Group<'_>, removals_only: bool, wall: u64) -> R<Option<
         .iter()
         .map(|leaf| (leaf.device, leaf.join_at))
         .collect();
+    let here: Vec<_> = leaves.iter().map(|leaf| leaf.0).collect();
     loop {
-        let mut work = work(&g.now, g.me, &leaves, &entries::joins(g)?);
-        if removals_only {
-            work.add.clear();
-            work.replace.clear();
+        let mut asked = BTreeMap::new();
+        if !removals_only {
+            asked = entries::asking(g, &seen.leaves)?;
         }
-        if work.add.is_empty() && work.remove.is_empty() {
+        let mut joins: BTreeMap<_, _> = asked
+            .iter()
+            .map(|(device, join)| (*device, join.join_at))
+            .collect();
+        let all = work(&g.now, g.me, &leaves, &joins);
+        if all.add.is_empty() && all.remove.is_empty() {
             return Ok(None);
         }
+
+        // The Commit is judged by the changes it names, so the work is planned by them too.
+        let mut new = g.facts.by_need(&state.ids, &here, &all.add);
+        new.truncate(MAX_NAMED);
+        new.sort();
+        let ids = valid::reflected(&state.ids, &new).ok_or_else(corrupt)?;
+        let then = g.facts.pick(&ids).map_err(|_| corrupt())?.roster();
+        if !then.allows(g.me) {
+            return Ok(None);
+        }
+        joins.retain(|device, _| all.add.contains(device));
+        let work = work(&then, g.me, &leaves, &joins);
         let mut add = Vec::new();
         for device in &work.add {
-            add.push((*device, entries::key_package(g, *device)?));
+            let join = asked.remove(device).ok_or_else(corrupt)?;
+            add.push((*device, join.key_package));
         }
-        // An expired KeyPackage would spoil the whole Commit. Its device has to ask again.
-        let expired: Vec<_> = add
-            .iter()
-            .filter(|(_, bytes)| mls::asked_leaf(bytes).is_err())
-            .collect();
-        if expired.is_empty() {
-            let remove = [work.remove, work.replace].concat();
-            return make(g, &add, &remove, &g.facts.unreflected(&state.ids), wall).map(Some);
+        let remove = |add: &[(DeviceId, Vec<u8>)]| {
+            let replaced = |device: &&DeviceId| add.iter().any(|(added, _)| added == *device);
+            let replaced = work.replace.iter().filter(replaced);
+            work.remove
+                .iter()
+                .chain(replaced)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        if let Ok(built) = build(g, &state, &add, &remove(&add), &new)? {
+            return store(g, &state, built, wall).map(Some);
         }
-        for (device, _) in expired {
-            entries::forget_join(g, *device)?;
+
+        // MLS refuses one of them, or they do not fit into a frame together. One that it refuses
+        // alone has to ask again, and the others wait for the next Commit.
+        let mut good = Vec::new();
+        let mut forgot = false;
+        for one in add {
+            good.push(one);
+            if build(g, &state, &good, &remove(&good), &new)?.is_err() {
+                let one = &good.split_off(good.len() - 1);
+                if let Err(Unfit::Refused) = build(g, &state, one, &remove(one), &new)? {
+                    entries::forget_join(g, one[0].0)?;
+                    forgot = true;
+                }
+            }
         }
+        if good.is_empty() && !work.add.is_empty() && work.remove.is_empty() {
+            if forgot {
+                continue;
+            }
+            return Ok(None);
+        }
+        return match build(g, &state, &good, &remove(&good), &new)? {
+            Ok(built) => store(g, &state, built, wall).map(Some),
+            Err(_) => Err(invalid()),
+        };
     }
 }
 
-/// Commits these changes of the leaves and these new `ids` on the current state. The Commit, its
-/// Welcome and what the state reflects are stored together, so any member can pass them on.
+/// A Commit that is made but not stored.
+struct Built {
+    provider: MlsProvider,
+    /// The state it leaves, as a snapshot.
+    before: Vec<u8>,
+    state: State,
+    /// The Commit, then its Welcome and `Reflected` when it adds a device.
+    entries: Vec<Vec<u8>>,
+    leaves: Leaves,
+}
+enum Unfit {
+    Refused,
+    /// An entry would not fit into a frame.
+    TooLarge,
+}
+fn build(
+    g: &Group<'_>,
+    parent: &State,
+    add: &[(DeviceId, Vec<u8>)],
+    remove: &[DeviceId],
+    new: &[ChangeId],
+) -> R<Result<Built, Unfit>> {
+    let ids = valid::reflected(&parent.ids, new).ok_or_else(invalid)?;
+    let provider = open(g, parent)?;
+    let before = provider.storage().snapshot()?;
+    let (signer, _) = signer_of(g.local);
+    let packages: Vec<_> = add.iter().map(|(_, bytes)| bytes.clone()).collect();
+    let made = match mls::commit(&provider, &signer, g.id, &packages, remove, &ids) {
+        Ok(made) => made,
+        Err(error) if error.detail == TOO_LARGE => return Ok(Err(Unfit::TooLarge)),
+        Err(_) => return Ok(Err(Unfit::Refused)),
+    };
+    let hash = CommitHash(Sha256::digest(&made.commit).into());
+    let state = State {
+        hash,
+        parent: Some(parent.hash),
+        epoch: made.epoch,
+        commits: commits_after(parent, made.epoch, hash),
+        ids,
+        current: true,
+        unproven: true,
+    };
+    let mut entries = vec![Entry::Commit {
+        parent: parent.hash,
+        commit: made.commit,
+        ids: new.to_vec(),
+    }];
+    if let Some(welcome) = made.welcome {
+        entries.push(Entry::Welcome {
+            commits: state.commits.clone(),
+            welcome,
+        });
+        entries.extend(Entry::reflected(hash, &state.ids)?);
+    }
+    let entries: Vec<_> = entries.iter().map(Entry::encode).collect();
+    if entries.iter().any(|entry| entry.len() > MAX_ENTRY) {
+        return Ok(Err(Unfit::TooLarge));
+    }
+    let came = add.iter().map(|(device, _)| *device);
+    let went = remove.iter().copied();
+    let leaves = (
+        came.clone()
+            .filter(|device| !remove.contains(device))
+            .collect(),
+        went.filter(|gone| came.clone().all(|device| device != *gone))
+            .collect(),
+    );
+    Ok(Ok(Built {
+        provider,
+        before,
+        state,
+        entries,
+        leaves,
+    }))
+}
+/// Moves to the state of a Commit. The Commit, its Welcome and what the state reflects are stored
+/// together, so any member can pass them on.
+fn store(g: &Group<'_>, parent: &State, built: Built, wall: u64) -> R<MadeCommit> {
+    let (hash, epoch) = (built.state.hash, built.state.epoch);
+    leave(g, parent, &built.before, wall)?;
+    put(g, &built.state, None, wall)?;
+    g.flush(&built.provider)?;
+    at(g, hash, epoch)?;
+    write(
+        g.tx,
+        "UPDATE group_chat SET self_commit_at_ms=?2 WHERE conversation=?1",
+        params![g.id.0.as_slice(), integer(wall)?],
+    )?;
+    let entries = built
+        .entries
+        .iter()
+        .map(|entry| entries::keep(g, entry, entries::DONE, Some(g.me), wall))
+        .collect::<R<Vec<_>>>()?;
+    entries::followed(g, hash, &built.leaves)?;
+    trim(g)?;
+    Ok(MadeCommit {
+        commit: hash,
+        epoch,
+        entries,
+    })
+}
+
+#[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(super) fn make(
     g: &Group<'_>,
     add: &[(DeviceId, Vec<u8>)],
@@ -594,60 +743,6 @@ pub(super) fn make(
     wall: u64,
 ) -> R<MadeCommit> {
     let parent = current(g)?.ok_or_else(corrupt)?;
-    let ids = valid::reflected(&parent.ids, new).ok_or_else(invalid)?;
-    let provider = open(g, &parent)?;
-    let before = provider.storage().snapshot()?;
-    let (signer, _) = signer_of(g.local);
-    let packages: Vec<_> = add.iter().map(|(_, bytes)| bytes.clone()).collect();
-    let made = mls::commit(&provider, &signer, g.id, &packages, remove, &ids)?;
-    let hash = CommitHash(Sha256::digest(&made.commit).into());
-    let state = State {
-        hash,
-        parent: Some(parent.hash),
-        epoch: made.epoch,
-        commits: commits_after(&parent, made.epoch, hash),
-        ids,
-        current: true,
-        unproven: true,
-    };
-    leave(g, &parent, &before, wall)?;
-    put(g, &state, None, wall)?;
-    g.flush(&provider)?;
-    at(g, hash, made.epoch)?;
-    write(
-        g.tx,
-        "UPDATE group_chat SET self_commit_at_ms=?2 WHERE conversation=?1",
-        params![g.id.0.as_slice(), integer(wall)?],
-    )?;
-    let mut entries = vec![Entry::Commit {
-        parent: parent.hash,
-        commit: made.commit,
-        ids: new.to_vec(),
-    }];
-    if let Some(welcome) = made.welcome {
-        entries.push(Entry::Welcome {
-            commits: state.commits,
-            welcome,
-        });
-        entries.extend(Entry::reflected(hash, &state.ids)?);
-    }
-    let entries = entries
-        .iter()
-        .map(|entry| entries::keep(g, &entry.encode(), entries::DONE, Some(g.me), wall))
-        .collect::<R<Vec<_>>>()?;
-    let came = add
-        .iter()
-        .map(|(device, _)| *device)
-        .filter(|device| !remove.contains(device))
-        .collect();
-    let went = remove
-        .iter()
-        .filter(|gone| add.iter().all(|(device, _)| device != *gone));
-    entries::followed(g, hash, &(came, went.copied().collect()))?;
-    trim(g)?;
-    Ok(MadeCommit {
-        commit: hash,
-        epoch: made.epoch,
-        entries,
-    })
+    let built = build(g, &parent, add, remove, new)?.map_err(|_| invalid())?;
+    store(g, &parent, built, wall)
 }

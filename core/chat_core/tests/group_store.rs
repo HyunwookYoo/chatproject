@@ -19,6 +19,7 @@ use chat_core::{CoreError, DeliveryState, ErrorCode, MessageKind};
 
 const DAY: u64 = 86_400_000;
 /// Entry kinds and states, as `group_entry` has them.
+const FACT: u8 = 1;
 const APP: u8 = 2;
 const COMMIT: u8 = 3;
 const WELCOME: u8 = 4;
@@ -303,6 +304,10 @@ async fn two_commits_at_once_end_in_one_state() {
     }
     carry(group, a, b, 3_000).await.unwrap();
     carry(group, b, a, 3_000).await.unwrap();
+    // The loser has a request again that its own Commit had granted.
+    for (taker, giver) in [(a, b), (b, a), (c, a), (c, b), (d, a), (d, b)] {
+        carry(group, giver, taker, 3_000).await.unwrap();
+    }
 
     let winner = made[0].commit.min(made[1].commit);
     let lost = guests[usize::from(made[0].commit == winner)];
@@ -1081,7 +1086,7 @@ async fn a_late_text_of_someone_who_left_still_opens() {
         panic!()
     };
     let late = text(b, group, c.id, "goodbye").await;
-    let leave = team.person(1).leave(group, team.accepts[0].stay);
+    let leave = team.person(1).leave(group, &[team.accepts[0].stay]);
     a.group_take(group, a.id, &leave.entry, 2_000)
         .await
         .unwrap();
@@ -1292,7 +1297,7 @@ async fn entries_go_after_30_days_and_changes_stay() {
         (after.changes, after.cards, after.joins),
         (before.changes, before.cards, before.joins)
     );
-    assert_eq!((before.changes, before.cards, before.joins), (5, 1, 1));
+    assert_eq!((before.changes, before.cards, before.joins), (5, 1, 0));
     assert_eq!(after.messages, before.messages);
     assert_eq!(b.group_status(group).await.unwrap().facts, facts);
     // A device that has the changes is not given them as new.
@@ -1602,7 +1607,7 @@ async fn change_lines_appear_once() {
     let changes = [
         entries[0].clone(),
         team.person(0).rename(group, 2, "climbing").entry,
-        team.person(2).leave(group, team.accepts[1].stay).entry,
+        team.person(2).leave(group, &[team.accepts[1].stay]).entry,
         team.person(0)
             .remove(group, TestPerson::new(10).peer())
             .entry,
@@ -1761,6 +1766,312 @@ async fn old_commits_of_my_own_branch_are_done() {
     }
     let states = states_of(a, group, COMMIT).await;
     assert_eq!((states[0], &states[1..]), (NOT_OPENED, &[DONE; 9][..]));
+}
+
+/// `Leave`s of a person that end nothing, more than one Commit can name.
+fn noise(person: &TestPerson, group: GroupId, real: &[StayId]) -> Vec<Vec<u8>> {
+    let leave = |n: u16| {
+        let mut stays = real.to_vec();
+        stays.push(StayId(std::array::from_fn(|at| n.to_be_bytes()[at % 2])));
+        person.leave(group, &stays).entry
+    };
+    (0..1_900).map(leave).collect()
+}
+/// Gives `to` what `from` has for it, all changes at once.
+async fn carry_all(group: GroupId, from: &Phone, to: &Phone) {
+    let facts = from.group_facts(group, to.id).await.unwrap();
+    let mut entries = Vec::new();
+    while entries.len() < facts.len() {
+        let rest = &facts[entries.len()..];
+        entries.extend(from.group_bodies(group, to.id, rest).await.unwrap());
+    }
+    let (changes, others): (Vec<_>, Vec<_>) =
+        entries.into_iter().partition(|entry| entry[2] == FACT);
+    to.group_know(group, &changes).await.unwrap();
+    for entry in others {
+        to.group_take(group, from.id, &entry, 2_000).await.unwrap();
+    }
+    for (_, hash) in from.group_heads(group, to.id).await.unwrap() {
+        for entry in from.group_bodies(group, to.id, &[hash]).await.unwrap() {
+            if entry[2] != FACT {
+                to.group_take(group, from.id, &entry, 2_000).await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn nobody_stays_by_signing_more_than_a_commit_can_name() {
+    for removed in [true, false] {
+        let team = team(3).await;
+        let group = team.group;
+        let [a, b, gone] = &team.phones[..] else {
+            panic!()
+        };
+        let (person, stay) = (team.person(2), team.accepts[1].stay);
+        let mut changes = if removed {
+            let mut noise = noise(person, group, &[]);
+            noise.push(team.person(0).remove(group, person.peer()).entry);
+            noise
+        } else {
+            noise(person, group, &[stay])
+        };
+        // It also leaves a stay that it began and ended since.
+        let back = person.accept(group, "x", team.person(1), team.accepts[0].stay, &[]);
+        changes.push(person.leave(group, &[back.stay]).entry);
+        changes.push(back.entry);
+        for phone in [a, b] {
+            phone.group_know(group, &changes).await.unwrap();
+        }
+        let made = a.group_commit(group, true, 2_000).await.unwrap().unwrap();
+        let commit = body(a, group, &made).await;
+        assert!(
+            b.group_take(group, a.id, &commit, 2_000)
+                .await
+                .unwrap()
+                .moved
+        );
+        assert!(!members(b, group).await.contains(&gone.id), "{removed}");
+
+        // The rest goes into the next one, whose state reflects more than one `Reflected` holds.
+        a.group_handed(group, &made.entries, b.id).await.unwrap();
+        let (_, guest, entries, _) = team.guest(10).await;
+        for entry in &entries {
+            a.group_take(group, a.id, entry, 2_000).await.unwrap();
+        }
+        let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+        assert_eq!(made.entries.len(), 4);
+        for phone in [b, &guest] {
+            carry_all(group, a, phone).await;
+            assert_eq!(tip(phone, group).await, (3, made.commit));
+        }
+        assert!(members(b, group).await.contains(&guest.id));
+    }
+}
+
+/// No Commit alone can name what ended them all, and one that takes the leaf too early is invalid.
+#[tokio::test]
+async fn whoever_left_too_many_stays_for_one_commit_goes_with_the_next() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, gone] = &team.phones[..] else {
+        panic!()
+    };
+    let (owner, person) = (team.person(0), team.person(2));
+    let back = |_| person.accept(group, "x", owner, StayId(group.0), &[]);
+    let backs: Vec<_> = (0..1_000).map(back).collect();
+    let mut ids: Vec<_> = backs.iter().map(|back| back.id).collect();
+    ids.sort();
+    let mut stays: Vec<_> = backs.iter().map(|back| back.stay).collect();
+    stays.push(team.accepts[1].stay);
+    let leaves = stays.iter().map(|stay| person.leave(group, &[*stay]).entry);
+    let leaves: Vec<_> = leaves.collect();
+    let backs: Vec<_> = backs.into_iter().map(|back| back.entry).collect();
+    for phone in [a, b] {
+        phone.group_know(group, &backs).await.unwrap();
+    }
+    let made = a.group_make(group, None, &[], &[], &ids, 2_000).await;
+    let made = made.unwrap();
+    let commit = body(a, group, &made).await;
+    b.group_take(group, a.id, &commit, 2_000).await.unwrap();
+    a.group_handed(group, &made.entries, b.id).await.unwrap();
+    for phone in [a, b] {
+        phone.group_know(group, &leaves).await.unwrap();
+    }
+    for there in [true, false] {
+        let made = a.group_commit(group, true, 2_000).await.unwrap().unwrap();
+        let commit = body(a, group, &made).await;
+        let taken = b.group_take(group, a.id, &commit, 2_000).await.unwrap();
+        assert!(taken.moved);
+        assert_eq!(members(b, group).await.contains(&gone.id), there);
+        a.group_handed(group, &made.entries, b.id).await.unwrap();
+    }
+    assert!(a.group_commit(group, true, 2_000).await.unwrap().is_none());
+}
+
+/// `b` was removed and brought back since the last Commit. One that names only the removal would
+/// have to take its leaf.
+#[tokio::test]
+async fn a_commit_that_cannot_name_all_changes_is_valid() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    let (owner, person) = (team.person(0), team.person(1));
+    let removal = owner.remove(group, person.peer());
+    let first = StayId(group.0);
+    let back = person.accept(group, "person 2", owner, first, &[removal.id]);
+    let mut changes = noise(team.person(2), group, &[]);
+    changes.extend([removal.entry, back.entry]);
+    for phone in [a, c] {
+        phone.group_know(group, &changes).await.unwrap();
+    }
+    let (_, guest, entries, _) = team.guest(10).await;
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let commit = body(a, group, &made).await;
+    for entry in [&entries[0], &entries[1], &commit] {
+        c.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    assert_eq!(tip(c, group).await, (2, made.commit));
+    let all = [a.id, b.id, c.id, guest.id];
+    assert_eq!(members(c, group).await, all.into_iter().collect());
+}
+
+/// MLS allows a signature key once in a group, and a KeyPackage alone does not show that.
+#[tokio::test]
+async fn a_request_that_mls_refuses_stops_nobody_else() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    // The second device of a member has the key of the first.
+    let person = team.person(1);
+    let bad = person.rogue(group, 120, person.device(120).installation, 102);
+    let mut entries = vec![
+        person.record_with(&[102], &bad, 20).entry,
+        bad.ask(1_000, 3_600),
+    ];
+    // The two devices of someone new have one key.
+    let twin = TestPerson::new(9);
+    let twins = [109, 119].map(|seed| twin.rogue(group, seed, twin.device(seed).installation, 109));
+    let first = StayId(group.0);
+    entries.push(twin.accept(group, "twin", team.person(0), first, &[]).entry);
+    entries.push(twin.record_of(&[&twins[0], &twins[1]], 10).entry);
+    entries.extend(twins.iter().map(|twin| twin.ask(1_000, 3_600)));
+    let old = TestPerson::new(8);
+    let unable = old.rogue(group, 108, old.device(108).installation, 108);
+    entries.push(old.accept(group, "old", team.person(0), first, &[]).entry);
+    entries.push(old.record_of(&[&unable], 10).entry);
+    entries.push(unable.ask_unable(1_000));
+    let (_, guest, asks, _) = team.guest(10).await;
+    entries.extend(asks);
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let after = members(a, group).await;
+    assert!(after.contains(&guest.id) && !after.contains(&bad.id()));
+    let one = twins.iter().filter(|twin| after.contains(&twin.id()));
+    assert_eq!((one.count(), after.len()), (1, 4));
+
+    carry(group, a, b, 2_000).await.unwrap();
+    a.group_handed(group, &made.entries[..1], b.id)
+        .await
+        .unwrap();
+    for entry in &entries {
+        b.group_take(group, b.id, entry, 2_000).await.unwrap();
+    }
+    let mut facts = Vec::new();
+    for phone in [a, b] {
+        // `b` finds out by itself that nothing more can be done.
+        let made = phone.group_commit(group, false, 2_000).await.unwrap();
+        assert!(made.is_none());
+        let status = phone.group_status(group).await.unwrap();
+        assert!(status.joins.is_empty());
+        facts.push(status.facts);
+    }
+    assert!(facts[0] == facts[1], "they agree on who still asks");
+}
+
+/// Each of them could come in alone.
+#[tokio::test]
+async fn requests_that_do_not_fit_into_one_commit_take_two() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    for seed in 20..24 {
+        let person = TestPerson::new(seed);
+        let devices: Vec<_> = (0..5)
+            .map(|n| 50 + 5 * seed + n)
+            .map(|key| person.rogue(group, key, person.device(key).installation, key))
+            .collect();
+        let first = StayId(group.0);
+        let accept = person.accept(group, "many", team.person(0), first, &[]);
+        let record = person.record_of(&devices.iter().collect::<Vec<_>>(), 10);
+        let asks = devices.iter().map(|device| device.ask_much(1_000));
+        for entry in [accept.entry, record.entry].into_iter().chain(asks) {
+            a.group_take(group, a.id, &entry, 2_000).await.unwrap();
+        }
+    }
+    let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    assert!((10..22).contains(&members(a, group).await.len()));
+    a.group_handed(group, &made.entries[..1], b.id)
+        .await
+        .unwrap();
+    a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    assert_eq!(members(a, group).await.len(), 22);
+    carry(group, a, b, 2_000).await.unwrap();
+    assert_eq!(tip(b, group).await, tip(a, group).await);
+}
+
+/// What `GroupHello.facts` says must not differ for good between devices that have synced.
+#[tokio::test]
+async fn devices_that_have_synced_say_the_same_of_their_facts() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let facts = async |phone: &Phone| phone.group_status(group).await.unwrap().facts;
+    // Only one of them has forgotten an old account record.
+    for seq in [20, 30] {
+        let record = team.person(1).record(&[102], seq);
+        for phone in [a, b] {
+            phone
+                .group_take(group, phone.id, &record.entry, 2_000)
+                .await
+                .unwrap();
+        }
+    }
+    b.group_prune(group, 2_000).await.unwrap();
+    assert!(facts(a).await == facts(b).await);
+
+    // Two devices ask, one gets in, and then both KeyPackages expire.
+    let (old, never) = (TestPerson::new(8), TestPerson::new(9));
+    let [old_device, never_device] = [(&old, 108), (&never, 109)]
+        .map(|(person, seed)| person.rogue(group, seed, person.device(seed).installation, seed));
+    let first = StayId(group.0);
+    for (person, device) in [(&old, &old_device), (&never, &never_device)] {
+        let accept = person.accept(group, "x", team.person(0), first, &[]);
+        let record = person.record_with(&[], device, 10);
+        for entry in [&accept.entry, &record.entry, &device.ask(1_000, 4)] {
+            a.group_take(group, a.id, entry, 2_000).await.unwrap();
+        }
+        if person.peer() == old.peer() {
+            let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+            a.group_handed(group, &made.entries[..1], b.id)
+                .await
+                .unwrap();
+        }
+    }
+    carry(group, a, b, 2_000).await.unwrap();
+    let status = a.group_status(group).await.unwrap();
+    assert_eq!(
+        status.joins.into_keys().collect::<Vec<_>>(),
+        [never_device.id()]
+    );
+    assert!(members(b, group).await.contains(&old_device.id()));
+    assert!(facts(a).await == facts(b).await);
+    while !a.group_status(group).await.unwrap().joins.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    // A device that comes in now can take neither request.
+    let (_, guest, entries, _) = team.guest(10).await;
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    for phone in [b, &guest] {
+        carry(group, a, phone, 2_000).await.unwrap();
+        assert_eq!(tip(phone, group).await, tip(a, group).await);
+        assert!(facts(phone).await == facts(a).await);
+    }
+    assert_eq!(a.group_look(group).await.unwrap().joins, 4);
+    a.group_prune(group, 2_000).await.unwrap();
+    assert_eq!(a.group_look(group).await.unwrap().joins, 2);
+    assert!(facts(&guest).await == facts(a).await);
 }
 
 /// A device may sign two cards or two requests with one number.

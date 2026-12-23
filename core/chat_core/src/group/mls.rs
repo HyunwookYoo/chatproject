@@ -131,7 +131,7 @@ fn join_at_extension(join_at: u64) -> R<Extensions<LeafNode>> {
     .map_err(|_| invalid())
 }
 
-fn capabilities() -> Capabilities {
+pub(crate) fn capabilities() -> Capabilities {
     Capabilities::new(
         None,
         None,
@@ -265,19 +265,18 @@ pub fn key_package(
     me: &MlsCredential,
     join_at: u64,
 ) -> R<Vec<u8>> {
-    key_package_for(p, signer, me, join_at, Lifetime::default())
+    let builder = KeyPackage::builder().leaf_node_capabilities(capabilities());
+    key_package_from(builder, p, signer, me, join_at)
 }
 
-pub(crate) fn key_package_for(
+pub(crate) fn key_package_from(
+    builder: KeyPackageBuilder,
     p: &MlsProvider,
     signer: &SignatureKeyPair,
     me: &MlsCredential,
     join_at: u64,
-    lifetime: Lifetime,
 ) -> R<Vec<u8>> {
-    let bundle = KeyPackage::builder()
-        .key_package_lifetime(lifetime)
-        .leaf_node_capabilities(capabilities())
+    let bundle = builder
         .leaf_node_extensions(join_at_extension(join_at)?)
         .mark_as_last_resort()
         .build(CIPHERSUITE, p, signer, credential_with_key(me, signer)?)

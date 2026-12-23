@@ -29,6 +29,9 @@ pub(crate) const REJOIN_WINDOW_MS: u64 = 86_400_000;
 /// Minimum time between two rejoins of one conversation.
 pub(crate) const REJOIN_MIN_GAP_MS: u64 = 60_000;
 
+/// The detail of the error for a Commit or a Welcome that no frame carries.
+pub(crate) const TOO_LARGE: &str = "mls commit too large";
+
 fn invalid(detail: &'static str) -> CoreError {
     CoreError::new(ErrorCode::InvalidMessage, detail)
 }
@@ -275,7 +278,7 @@ pub(crate) fn build_commit(
             .tls_serialize_detached()
             .ok()
             .filter(|bytes| bytes.len() <= MAX_MLS_MESSAGE_BYTES)
-            .ok_or_else(|| invalid("mls commit too large"))
+            .ok_or_else(|| invalid(TOO_LARGE))
     };
     let commit = encode(bundle.commit())?;
     let welcome = bundle.to_welcome_msg().as_ref().map(encode).transpose()?;

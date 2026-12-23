@@ -1,7 +1,7 @@
 //! What another device may have of the group, and what this one says about itself.
 use super::super::store::{bytes, integer, uint};
 use super::entries::{
-    APP, COMMIT, DROPPED, FACT, JOIN, REFLECTED, device, device_body, joins, leaves,
+    APP, COMMIT, DROPPED, FACT, JOIN, REFLECTED, asking, device, device_body, leaves,
 };
 use super::states::{self, hash_or_null};
 use super::*;
@@ -94,10 +94,12 @@ pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
     })
 }
 
-/// The changes, then the cards and joins for those who may have them, each part by hash. The
-/// changes come first because a device that is coming in knows from them whose cards it can take.
-/// Only cards and joins of members count, so devices with the same changes agree on them.
-fn fact_entries(g: &Group<'_>, cards: bool) -> R<Vec<(EntryHash, Vec<u8>)>> {
+/// The changes, then for members (`leaves` are the current state's) the cards and joins, each part
+/// by hash. The changes come first because a device that is coming in knows from them whose cards
+/// it can take. This names only what devices with the same state and changes agree on: of the
+/// account records the newest of each person and those the state reflects, cards of devices that
+/// are in or ask, and joins that still ask. What else is here goes when each device prunes.
+fn fact_entries(g: &Group<'_>, leaves: Option<&[Leaf]>) -> R<Vec<(EntryHash, Vec<u8>)>> {
     let by_hash = |bodies: Vec<Vec<u8>>| {
         let entries: BTreeMap<_, _> = bodies
             .into_iter()
@@ -105,25 +107,38 @@ fn fact_entries(g: &Group<'_>, cards: bool) -> R<Vec<(EntryHash, Vec<u8>)>> {
             .collect();
         entries.into_iter()
     };
-    let changes = rows(
+    let newest = g.facts.reflectable();
+    let reflected = states::current(g)?.map_or(Vec::new(), |state| state.ids);
+    let mut changes = rows(
         g.tx,
-        "SELECT body FROM group_change WHERE conversation=?1",
+        "SELECT id,kind,body FROM group_change WHERE conversation=?1",
         params![g.id.0.as_slice()],
-        |r| r.get(0),
+        |r| Ok((ChangeId(bytes(r, 0)?), r.get::<_, u8>(1)?, r.get(2)?)),
     )?;
-    let mut entries: Vec<_> = by_hash(changes).collect();
-    if cards {
-        let cards = rows(
+    let named = |id: &ChangeId| {
+        [&newest, &reflected]
+            .iter()
+            .any(|ids| ids.binary_search(id).is_ok())
+    };
+    changes.retain(|(id, kind, _)| *kind == 1 || named(id));
+    let mut entries: Vec<_> =
+        by_hash(changes.into_iter().map(|change| change.2).collect()).collect();
+    if let Some(leaves) = leaves {
+        let asking = asking(g, leaves)?;
+        let mut cards = rows(
             g.tx,
-            "SELECT peer,installation,body FROM group_card WHERE conversation=?1
-                UNION ALL SELECT peer,installation,body FROM group_join WHERE conversation=?1",
+            "SELECT peer,installation,body FROM group_card WHERE conversation=?1",
             params![g.id.0.as_slice()],
             |r| Ok((device(r)?, r.get(2)?)),
         )?;
-        let cards = cards
-            .into_iter()
-            .filter(|(device, _)| g.now.allows(*device));
-        entries.extend(by_hash(cards.map(|(_, body)| body).collect()));
+        cards.retain(|(device, _)| {
+            g.now.allows(*device)
+                && (asking.contains_key(device) || leaves.iter().any(|leaf| leaf.device == *device))
+        });
+        let joins = asking.into_values().map(|join| Entry::Join(join).encode());
+        entries.extend(by_hash(
+            cards.into_iter().map(|card| card.1).chain(joins).collect(),
+        ));
     }
     Ok(entries)
 }
@@ -131,10 +146,10 @@ fn facts_for(g: &Group<'_>, standing: &Standing) -> R<Vec<(EntryHash, Vec<u8>)>>
     match standing {
         _ if g.phase == GroupPhase::Left => Ok(Vec::new()),
         Standing::Stranger => Ok(Vec::new()),
-        Standing::Leaf { allowed, .. } => fact_entries(g, *allowed),
-        Standing::Gone { .. } => fact_entries(g, false),
+        Standing::Leaf { allowed: true, .. } => fact_entries(g, Some(&leaves(g)?)),
+        Standing::Leaf { .. } | Standing::Gone { .. } => fact_entries(g, None),
         Standing::Waiting => {
-            let mut facts = fact_entries(g, false)?;
+            let mut facts = fact_entries(g, None)?;
             // A device that is coming in itself also gives what it asks with.
             if states::current(g)?.is_none()
                 && let Some(join) = device_body(g, g.me)?
@@ -237,7 +252,7 @@ pub(super) fn bodies(g: &Group<'_>, to: DeviceId, hashes: &[EntryHash]) -> R<Vec
 pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
     let state = states::current(g)?;
     let leaves = leaves(g)?;
-    let hashes: BTreeSet<_> = fact_entries(g, true)?
+    let hashes: BTreeSet<_> = fact_entries(g, Some(&leaves))?
         .into_iter()
         .map(|entry| entry.0)
         .collect();
@@ -253,9 +268,12 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
                 .unwrap_or_default(),
             leaves: leaves.iter().map(|leaf| leaf.device).collect(),
         },
+        joins: asking(g, &leaves)?
+            .into_iter()
+            .map(|(device, join)| (device, join.join_at))
+            .collect(),
         leaves,
         roster: g.now.clone(),
-        joins: joins(g)?,
         phase: g.phase,
         state: state.is_some(),
         unproven: state.is_some_and(|state| state.unproven),

@@ -39,11 +39,25 @@ struct Stay<'a> {
     name: &'a str,
     /// The founder's `Remove`s that do not end this stay.
     lifts: &'a [ChangeId],
+    /// The stay that invited to it, and the change that accepted. The founder's first has neither.
+    origin: Option<(StayId, ChangeId)>,
 }
 
 struct Removal<'a> {
     id: ChangeId,
     keep: &'a [StayId],
+}
+
+/// Every stay of a group and what ended it.
+struct Stays<'a> {
+    founder: PeerId,
+    all: BTreeMap<StayId, Stay<'a>>,
+    removals: BTreeMap<PeerId, Vec<Removal<'a>>>,
+    left: BTreeMap<(PeerId, StayId), ChangeId>,
+    /// Those whose invite counts, each after the one that invited to it.
+    begun: Vec<StayId>,
+    /// Those of `begun` that did not end.
+    living: BTreeSet<StayId>,
 }
 
 impl ChangeSet {
@@ -144,101 +158,105 @@ impl ChangeSet {
         ids
     }
 
-    pub fn roster(&self) -> Roster {
-        let first = StayId(self.group.0);
-        let mut founder = None;
-        let mut stays = BTreeMap::new();
-        let mut invited: BTreeMap<StayId, Vec<(StayId, PeerId)>> = BTreeMap::new();
-        let mut left = BTreeSet::new();
-        for (_, change) in self.changes() {
-            match &change.body {
-                // Facts come in id order, so of two names for one stay the smaller id wins.
-                ChangeBody::Found { name, .. } if founder.is_none() => {
-                    founder = Some(change.signer);
-                    let owner = change.signer;
-                    stays.insert(
-                        first,
-                        Stay {
-                            owner,
-                            name,
-                            lifts: &[],
-                        },
-                    );
-                }
-                ChangeBody::Accept { invite, name } => {
-                    let ChangeBody::Invite { by, to, lifts, .. } = &invite.body else {
-                        continue;
-                    };
-                    let stay = StayId(invite.id().0);
-                    if change.signer != *to || invite.signer == *to || stays.contains_key(&stay) {
-                        continue;
-                    }
-                    // Only the founder's first stay can bring back someone it removed.
-                    let lifts = if *by == first { lifts.as_slice() } else { &[] };
-                    stays.insert(
-                        stay,
-                        Stay {
-                            owner: *to,
-                            name,
-                            lifts,
-                        },
-                    );
-                    invited.entry(*by).or_default().push((stay, invite.signer));
-                }
-                ChangeBody::Leave { stays } => {
-                    left.extend(stays.iter().map(|stay| (change.signer, *stay)));
-                }
-                _ => {}
+    /// `unreflected(held)`, those first that a Commit cannot do without, for one that has no room for
+    /// all.
+    pub fn by_need(
+        &self,
+        held: &[ChangeId],
+        leaves: &[DeviceId],
+        asked: &[DeviceId],
+    ) -> Vec<ChangeId> {
+        let new = self.unreflected(held);
+        let Some(now) = self.stays() else {
+            return new;
+        };
+        // One that began a stay which is over would bring its person back without what ended it.
+        let (over, rest): (Vec<ChangeId>, Vec<_>) =
+            new.iter().partition(|id| match &self.facts[id] {
+                Fact::Change(Change {
+                    body: ChangeBody::Accept { invite, .. },
+                    ..
+                }) => !now.living.contains(&StayId(invite.id().0)),
+                _ => false,
+            });
+        let mut order = self.needed(&now, held, leaves, asked);
+        order.extend(rest.into_iter().chain(over));
+        let mut left: BTreeSet<_> = new.into_iter().collect();
+        order.retain(|id| left.remove(id));
+        order
+    }
+
+    /// What ended the stays of the people who still have a leaf and what allows the others, then
+    /// what allows the people of `asked`. Whoever takes few changes comes before whoever takes many,
+    /// so nobody is kept in or out by how much somebody else signs.
+    fn needed(
+        &self,
+        now: &Stays<'_>,
+        held: &[ChangeId],
+        leaves: &[DeviceId],
+        asked: &[DeviceId],
+    ) -> Vec<ChangeId> {
+        let known = |id: &ChangeId| held.binary_search(id).is_ok();
+        let mut before = Self::new(self.group);
+        let reflected = self.facts.iter().filter(|(id, _)| known(id));
+        before.facts = reflected.map(|(id, fact)| (*id, fact.clone())).collect();
+        let (before, records) = (before.roster().people, self.records());
+
+        let people = |devices: &[DeviceId]| -> BTreeSet<_> {
+            devices.iter().map(|device| device.peer).collect()
+        };
+        let (here, coming) = (people(leaves), people(asked));
+        // Each person's living stay that takes the fewest new changes, and how many.
+        let mut cost = BTreeMap::new();
+        let mut best: BTreeMap<PeerId, (usize, StayId)> = BTreeMap::new();
+        for id in &now.begun {
+            let own = now.grounds(*id).filter(|id| !known(id)).count();
+            let before = now.all[id].origin.and_then(|(by, _)| cost.get(&by));
+            let all = own + before.copied().unwrap_or_default();
+            cost.insert(*id, all);
+            if now.living.contains(id) {
+                let best = best.entry(now.all[id].owner).or_insert((all, *id));
+                *best = (*best).min((all, *id));
             }
         }
-        let Some(founder) = founder else {
+        let needed = |person: &PeerId| {
+            let mut ids = Vec::new();
+            if let Some((_, stay)) = best.get(person) {
+                let mut at = Some(*stay);
+                while let Some(id) = at {
+                    ids.extend(now.grounds(id));
+                    at = now.all[&id].origin.map(|(by, _)| by);
+                }
+            } else if let Some(old) = before.get(person) {
+                ids.extend(old.stays.iter().filter_map(|id| now.end(*id)));
+            }
+            ids.extend(records.get(person).map(|record| ChangeId(record.hash)));
+            ids.retain(|id| !known(id));
+            ids
+        };
+        let mut order = Vec::new();
+        for people in [here.clone(), &coming - &here] {
+            let mut lists: Vec<_> = people.iter().map(needed).collect();
+            lists.sort_by_key(Vec::len);
+            order.extend(lists.into_iter().flatten());
+        }
+        order
+    }
+
+    pub fn roster(&self) -> Roster {
+        let Some(stays) = self.stays() else {
             return Roster::default();
         };
-
-        let mut removals: BTreeMap<PeerId, Vec<Removal<'_>>> = BTreeMap::new();
         let mut title = None;
-        for (id, change) in self.changes().filter(|(_, c)| c.signer == founder) {
-            match &change.body {
-                ChangeBody::Remove { target, keep, .. } if *target != founder => {
-                    removals
-                        .entry(*target)
-                        .or_default()
-                        .push(Removal { id, keep });
-                }
-                ChangeBody::Rename { number, title: new } => {
-                    title = title.max(Some((*number, Reverse(id), new)));
-                }
-                _ => {}
+        for (id, change) in self.changes().filter(|(_, c)| c.signer == stays.founder) {
+            if let ChangeBody::Rename { number, title: new } = &change.body {
+                title = title.max(Some((*number, Reverse(id), new)));
             }
         }
-
-        // An invite counts when the stay that made it began, so walk from the founder's first
-        // stay to the stays it invited, and on. Every stay has one inviter and is met once.
-        let mut living = BTreeSet::new();
-        let mut begun = vec![first];
-        while let Some(id) = begun.pop() {
-            let stay = &stays[&id];
-            let ended_by: Vec<_> = removals
-                .get(&stay.owner)
-                .into_iter()
-                .flatten()
-                .filter(|removal| !stay.lifts.contains(&removal.id))
-                .collect();
-            for (guest, signer) in invited.get(&id).into_iter().flatten() {
-                let kept = ended_by.is_empty() || ended_by.iter().any(|r| r.keep.contains(guest));
-                if *signer == stay.owner && kept {
-                    begun.push(*guest);
-                }
-            }
-            if ended_by.is_empty() && !left.contains(&(stay.owner, id)) {
-                living.insert(id);
-            }
-        }
-
         let records = self.records();
         let mut people = BTreeMap::new();
-        for id in &living {
-            let stay = &stays[id];
+        for id in &stays.living {
+            let stay = &stays.all[id];
             let person = people.entry(stay.owner).or_insert_with(|| Person {
                 name: stay.name.to_owned(),
                 stays: BTreeSet::new(),
@@ -249,11 +267,107 @@ impl ChangeSet {
             });
             person.stays.insert(*id);
         }
+        let first = StayId(self.group.0);
         Roster {
             people,
-            owner: living.contains(&first).then_some(founder),
+            owner: stays.living.contains(&first).then_some(stays.founder),
             title: title.map(|(_, _, title)| title.clone()).unwrap_or_default(),
         }
+    }
+
+    /// `None` without the group's `Found`.
+    fn stays(&self) -> Option<Stays<'_>> {
+        let first = StayId(self.group.0);
+        let mut founder = None;
+        let mut all = BTreeMap::new();
+        let mut invited: BTreeMap<StayId, Vec<(StayId, PeerId)>> = BTreeMap::new();
+        let mut left = BTreeMap::new();
+        for (id, change) in self.changes() {
+            match &change.body {
+                // Facts come in id order, so of two names for one stay the smaller id wins.
+                ChangeBody::Found { name, .. } if founder.is_none() => {
+                    founder = Some(change.signer);
+                    let owner = change.signer;
+                    all.insert(
+                        first,
+                        Stay {
+                            owner,
+                            name,
+                            lifts: &[],
+                            origin: None,
+                        },
+                    );
+                }
+                ChangeBody::Accept { invite, name } => {
+                    let ChangeBody::Invite { by, to, lifts, .. } = &invite.body else {
+                        continue;
+                    };
+                    let stay = StayId(invite.id().0);
+                    if change.signer != *to || invite.signer == *to || all.contains_key(&stay) {
+                        continue;
+                    }
+                    // Only the founder's first stay can bring back someone it removed.
+                    let lifts = if *by == first { lifts.as_slice() } else { &[] };
+                    all.insert(
+                        stay,
+                        Stay {
+                            owner: *to,
+                            name,
+                            lifts,
+                            origin: Some((*by, id)),
+                        },
+                    );
+                    invited.entry(*by).or_default().push((stay, invite.signer));
+                }
+                ChangeBody::Leave { stays } => {
+                    for stay in stays {
+                        left.entry((change.signer, *stay)).or_insert(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let founder = founder?;
+
+        let mut removals: BTreeMap<PeerId, Vec<Removal<'_>>> = BTreeMap::new();
+        for (id, change) in self.changes().filter(|(_, c)| c.signer == founder) {
+            match &change.body {
+                ChangeBody::Remove { target, keep, .. } if *target != founder => {
+                    removals
+                        .entry(*target)
+                        .or_default()
+                        .push(Removal { id, keep });
+                }
+                _ => {}
+            }
+        }
+
+        // An invite counts when the stay that made it began, so walk from the founder's first
+        // stay to the stays it invited, and on. Every stay has one inviter and is met once.
+        let mut stays = Stays {
+            founder,
+            all,
+            removals,
+            left,
+            begun: vec![first],
+            living: BTreeSet::new(),
+        };
+        let mut met = 0;
+        while let Some(&id) = stays.begun.get(met) {
+            met += 1;
+            let stay = &stays.all[&id];
+            let guests = invited.get(&id).into_iter().flatten();
+            let guests = guests
+                .filter(|(guest, signer)| *signer == stay.owner && stays.keeps(stay, guest))
+                .map(|(guest, _)| *guest)
+                .collect::<Vec<_>>();
+            let ended = stays.ended_by(stay).next().is_some();
+            if !ended && !stays.left.contains_key(&(stay.owner, id)) {
+                stays.living.insert(id);
+            }
+            stays.begun.extend(guests);
+        }
+        Some(stays)
     }
 
     fn changes(&self) -> impl Iterator<Item = (ChangeId, &Change)> {
@@ -275,6 +389,51 @@ impl ChangeSet {
             }
         }
         newest
+    }
+}
+
+impl<'a> Stays<'a> {
+    fn ended_by<'b>(&'b self, stay: &'b Stay<'a>) -> impl Iterator<Item = &'b Removal<'a>> {
+        let removals = self.removals.get(&stay.owner).into_iter().flatten();
+        removals.filter(|removal| !stay.lifts.contains(&removal.id))
+    }
+
+    /// Whether the invite of `stay` that began `guest` still counts.
+    fn keeps(&self, stay: &Stay<'a>, guest: &StayId) -> bool {
+        let mut ended_by = self.ended_by(stay).peekable();
+        ended_by.peek().is_none() || ended_by.any(|removal| removal.keep.contains(guest))
+    }
+
+    /// One change that ended a stay. A `Remove` comes first, because it ends all of a person's.
+    fn end(&self, id: StayId) -> Option<ChangeId> {
+        let stay = self.all.get(&id)?;
+        let removed = self.ended_by(stay).next().map(|removal| removal.id);
+        let left = || self.left.get(&(stay.owner, id)).copied();
+        removed.or_else(left).or_else(|| {
+            // Its invite does not count any more, or one further back does not.
+            let mut guest = id;
+            while let Some((by, _)) = self.all.get(&guest)?.origin {
+                let inviter = self.all.get(&by)?;
+                if !self.keeps(inviter, &guest) {
+                    return self.ended_by(inviter).next().map(|removal| removal.id);
+                }
+                guest = by;
+            }
+            None
+        })
+    }
+
+    /// The changes that make a stay's own invite count, not those that make its inviter's count. An
+    /// inviter whose own stay is over comes with what ended it.
+    fn grounds(&self, id: StayId) -> impl Iterator<Item = ChangeId> {
+        let origin = self.all[&id].origin.map(|(by, accept)| {
+            let inviter = &self.all[&by];
+            let mut ended_by = self.ended_by(inviter);
+            let kept = ended_by.find(|removal| removal.keep.contains(&id));
+            let left = self.left.get(&(inviter.owner, by)).copied();
+            [Some(accept), left, kept.map(|removal| removal.id)]
+        });
+        origin.into_iter().flatten().flatten()
     }
 }
 
@@ -806,6 +965,89 @@ mod tests {
             second_accounts > 100,
             "the sets are too tame: {second_accounts}"
         );
+    }
+
+    /// A state reflects the `first` changes, and everybody who is a member by them has a leaf. All
+    /// others by all changes ask for one. Checks that a Commit which names what `needed` says, or
+    /// that and some of the rest, allows whom all changes allow. Returns how many are needed.
+    fn few_decide(c: &Cast, first: usize) -> usize {
+        let set_of = |changes: &[Change]| {
+            let mut set = ChangeSet::new(c.group);
+            for change in changes {
+                set.insert(Fact::Change(change.clone())).unwrap();
+            }
+            set
+        };
+        let (before, all) = (set_of(&c.changes[..first]), set_of(&c.changes));
+        let devices = |roster: &Roster| -> Vec<_> {
+            let peers = roster.people.keys();
+            let device = |peer: &PeerId| DeviceId {
+                installation: InstallationId([1; 32]),
+                peer: *peer,
+            };
+            peers.map(device).collect()
+        };
+        let (leaves, asked) = (devices(&before.roster()), devices(&all.roster()));
+        let held = before.reflectable();
+        let order = all.by_need(&held, &leaves, &asked);
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert!(sorted == all.unreflected(&held));
+
+        let needed = all.needed(&all.stays().unwrap(), &held, &leaves, &asked);
+        let needed = needed.into_iter().collect::<BTreeSet<_>>().len();
+        let now = all.roster().people;
+        for named in needed..=order.len() {
+            let ids: Vec<_> = held.iter().chain(&order[..named]).copied().collect();
+            let then = all.pick(&ids).ok().unwrap().roster().people;
+            for DeviceId { peer, .. } in leaves.iter().chain(&asked) {
+                assert_eq!(then.contains_key(peer), now.contains_key(peer));
+            }
+        }
+        needed
+    }
+
+    #[test]
+    fn a_few_changes_decide_about_everyone_at_hand() {
+        let mut rng = Rng(11);
+        let mut most = 0;
+        for _ in 0..1_000 {
+            let mut c = Cast::base();
+            c.join("m0", "G", 'M', 'O', &[]);
+            add_hostile(&mut c, &mut rng);
+            let first = c.changes.len();
+            for _ in 0..4 {
+                add_hostile(&mut c, &mut rng);
+                // The founder's devices do not all know the same invites.
+                let who = rng.pick(&['A', 'M', 'P', 'X', 'Y']);
+                let keep = rng.some(&["p", "h0", "h1", "h2", "h3", "h4"], 0, 6);
+                if rng.below(3) == 0 {
+                    c.remove("rm", who, &keep, 'O');
+                }
+                if rng.below(3) == 0 {
+                    c.join("back", "G", who, 'O', &["rm"]);
+                }
+            }
+            most = most.max(few_decide(&c, first));
+        }
+        assert!(most > 4, "the sets are too tame: {most}");
+    }
+
+    /// A came back, invited X and left again. What lets X in must not bring A back.
+    #[test]
+    fn an_inviter_that_left_is_not_brought_back() {
+        let mut c = Cast::base();
+        let first = c.changes.len();
+        c.leave('A', &["a"]);
+        c.join("a2", "G", 'A', 'O', &[]);
+        c.join("x", "a2", 'X', 'A', &[]);
+        c.leave('A', &["a2"]);
+        assert_eq!(few_decide(&c, first), 4);
+        for _ in 0..50 {
+            let stays = vec![StayId([c.changes.len() as u8; 32])];
+            c.sign('A', ChangeBody::Leave { stays });
+        }
+        assert_eq!(few_decide(&c, first), 4);
     }
 
     #[test]

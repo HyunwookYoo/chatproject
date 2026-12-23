@@ -412,30 +412,30 @@ fn person(fact: &Fact) -> PeerId {
         Fact::Record(record) => PeerId(record.packet.public_key().to_bytes()),
     }
 }
-fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<()> {
-    let (id, kind) = (
-        fact.id(),
-        if matches!(fact, Fact::Change(_)) {
-            1
-        } else {
-            2
-        },
-    );
+pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
+    let kind = match fact {
+        Fact::Change(_) => 1,
+        Fact::Record(_) => 2,
+    };
     write(
         g.tx,
         "INSERT INTO group_change VALUES(?1,?2,?3,?4,?5)",
         params![
             g.id.0.as_slice(),
-            id.0.as_slice(),
+            fact.id().0.as_slice(),
             kind,
-            person(&fact).0.as_slice(),
+            person(fact).0.as_slice(),
             body
         ],
     )?;
+    Ok(())
+}
+fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<()> {
+    store_fact(g, &fact, body)?;
     g.facts.insert(fact.clone())?;
     let before = std::mem::replace(&mut g.now, g.facts.roster());
     // What the group was before this device came in is no news.
-    if g.phase == GroupPhase::Member && kind == 1 {
+    if g.phase == GroupPhase::Member && matches!(fact, Fact::Change(_)) {
         lines(g, &before, &fact, wall)?;
     }
     Ok(())
@@ -528,9 +528,6 @@ pub(super) fn device_body(g: &Group<'_>, device: DeviceId) -> R<Option<DeviceJoi
         None => Ok(None),
     }
 }
-pub(super) fn key_package(g: &Group<'_>, device: DeviceId) -> R<Vec<u8>> {
-    Ok(device_body(g, device)?.ok_or_else(corrupt)?.key_package)
-}
 pub(super) fn forget_join(g: &Group<'_>, device: DeviceId) -> R<()> {
     write(
         g.tx,
@@ -549,7 +546,7 @@ pub(super) fn device(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceId> {
         installation: InstallationId(bytes(row, 1)?),
     })
 }
-pub(super) fn joins(g: &Group<'_>) -> R<BTreeMap<DeviceId, u64>> {
+fn joins(g: &Group<'_>) -> R<BTreeMap<DeviceId, u64>> {
     let joins = rows(
         g.tx,
         "SELECT peer,installation,join_at FROM group_join WHERE conversation=?1",
@@ -557,6 +554,28 @@ pub(super) fn joins(g: &Group<'_>) -> R<BTreeMap<DeviceId, u64>> {
         |r| Ok((device(r)?, uint(r, 2)?)),
     )?;
     Ok(joins.into_iter().collect())
+}
+
+/// The requests that a Commit can still grant: from a member's device that has no leaf or an older
+/// one, not expired, and with a key that no other leaf has, because MLS allows a key once. Devices
+/// with the same state and changes agree on them.
+pub(super) fn asking(g: &Group<'_>, leaves: &[Leaf]) -> R<BTreeMap<DeviceId, DeviceJoin>> {
+    let mut asking = BTreeMap::new();
+    for (device, join_at) in joins(g)? {
+        let has = |leaf: &Leaf| leaf.device == device && leaf.join_at >= join_at;
+        if !g.now.allows(device) || leaves.iter().any(has) {
+            continue;
+        }
+        let join = device_body(g, device)?.ok_or_else(corrupt)?;
+        let Ok(asked) = mls::asked_leaf(&join.key_package) else {
+            continue;
+        };
+        let taken = |leaf: &Leaf| leaf.device != device && leaf.mls_public == asked.mls_public;
+        if !leaves.iter().any(taken) {
+            asking.insert(device, join);
+        }
+    }
+    Ok(asking)
 }
 
 /// Waits until the device's person is a member and the record that names the device is here.
@@ -1098,9 +1117,9 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
     Ok(sent)
 }
 
-/// Forgets what is older than `KEEP_MS`: entries and left states. Changes, texts and the cards and
-/// joins of members stay. Of the account records only those stay that are the newest or that a
-/// kept state or entry needs.
+/// Forgets what is older than `KEEP_MS`: entries and left states. Changes, texts and the cards of
+/// members stay, and their joins until the KeyPackage expires. Of the account records only those
+/// stay that are the newest or that a kept state or entry needs.
 pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
     write(
         g.tx,
@@ -1130,6 +1149,12 @@ pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
                     ],
                 )?;
             }
+        }
+    }
+    for device in joins(g)?.into_keys() {
+        let join = device_body(g, device)?.ok_or_else(corrupt)?;
+        if mls::asked_leaf(&join.key_package).is_err() {
+            forget_join(g, device)?;
         }
     }
     let mut needed = named(g)?;

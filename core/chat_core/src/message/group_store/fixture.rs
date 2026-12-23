@@ -13,13 +13,16 @@ use crate::account::{
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::wire::Entry;
-use crate::group::{StayId, mls};
+use crate::group::{CONTEXT_EXTENSION, LEAF_EXTENSION, StayId, mls};
 use crate::mls::identity::{MlsCredential, binding_message, mls_signer};
 use crate::mls::kv::KvStore;
 use crate::mls::payload::{ChatMessage, Content};
 use crate::storage_fixture::Fixture;
 use ed25519_dalek::{Signer, SigningKey};
-use openmls::prelude::Lifetime;
+use openmls::prelude::{
+    Capabilities, Extension, ExtensionType, Extensions, KeyPackage, KeyPackageBuilder, Lifetime,
+    UnknownExtension,
+};
 use openmls_basic_credential::SignatureKeyPair;
 use std::cell::Cell;
 
@@ -54,6 +57,8 @@ pub(crate) enum GroupTestOp {
     Seal {
         body: String,
     },
+    /// Has these changes and records, as if it took them one by one, but in little time. No lines.
+    Know(Vec<Vec<u8>>),
     /// Commits on the kept state `on`, or on the current one, without planning or checking it.
     /// `add` holds `DeviceJoin` entries.
     Make {
@@ -71,6 +76,7 @@ pub(crate) enum GroupTestReply {
     Entry(Vec<u8>),
     Made(MadeCommit),
     Look(Box<GroupLook>),
+    Known,
     /// Writes that were left before the failure, if it has not happened.
     Left(Option<u32>),
 }
@@ -136,6 +142,17 @@ pub(super) fn test_op(
         GroupTestOp::Seal { body } => {
             let g = Group::load(tx, group, local, me)?;
             GroupTestReply::Entry(seal(&g, body)?)
+        }
+        GroupTestOp::Know(changes) => {
+            let g = Group::load(tx, group, local, me)?;
+            for body in changes {
+                let fact = Entry::stored_fact(&body)?;
+                if !g.facts.contains(fact.id()) {
+                    entries::keep(&g, &body, entries::DONE, None, 1)?;
+                    entries::store_fact(&g, &fact, &body)?;
+                }
+            }
+            GroupTestReply::Known
         }
         GroupTestOp::Make {
             on,
@@ -366,8 +383,9 @@ impl TestPerson {
             },
         )
     }
-    pub fn leave(&self, group: GroupId, stay: StayId) -> TestChange {
-        self.sign(group, ChangeBody::Leave { stays: vec![stay] })
+    pub fn leave(&self, group: GroupId, stays: &[StayId]) -> TestChange {
+        let stays = stays.to_vec();
+        self.sign(group, ChangeBody::Leave { stays })
     }
     pub fn rename(&self, group: GroupId, number: u64, title: &str) -> TestChange {
         self.sign(
@@ -425,17 +443,30 @@ impl TestPerson {
     }
     /// A record that names the devices made from `devices` and then `rogue`.
     pub fn record_with(&self, devices: &[u8], rogue: &Rogue, seq: u64) -> TestChange {
-        let named = |installation_id, keys: &DeviceKeys| RecordDevice {
-            installation_id,
+        let device = |seed: &u8| derive_device(Secret32::from([*seed; 32])).unwrap();
+        let devices: Vec<_> = devices.iter().map(device).collect();
+        let mut named: Vec<_> = devices
+            .iter()
+            .map(|keys| (keys.installation_id(), keys))
+            .collect();
+        named.push((rogue.id().installation, &rogue.transport));
+        self.record_naming(&named, seq)
+    }
+    /// A record that names only these.
+    pub fn record_of(&self, rogues: &[&Rogue], seq: u64) -> TestChange {
+        let named: Vec<_> = rogues
+            .iter()
+            .map(|rogue| (rogue.id().installation, &rogue.transport))
+            .collect();
+        self.record_naming(&named, seq)
+    }
+    fn record_naming(&self, devices: &[(InstallationId, &DeviceKeys)], seq: u64) -> TestChange {
+        let named = |(installation_id, keys): &(InstallationId, &DeviceKeys)| RecordDevice {
+            installation_id: *installation_id,
             transport_public_key: keys.transport_public_key(),
             kind: DeviceKind::Desktop,
         };
-        let mut devices: Vec<_> = devices
-            .iter()
-            .map(|seed| derive_device(Secret32::from([*seed; 32])).unwrap())
-            .map(|keys| named(keys.installation_id(), &keys))
-            .collect();
-        devices.push(named(rogue.id().installation, &rogue.transport));
+        let mut devices: Vec<_> = devices.iter().map(named).collect();
         devices.sort_by_key(|device| device.installation_id);
         let record = IdentityRecord {
             generation: Generation([20; 16]),
@@ -448,6 +479,9 @@ impl TestPerson {
         Self::fact(Fact::Record(record), StayId([0; 32]))
     }
 }
+fn honest() -> KeyPackageBuilder {
+    KeyPackage::builder().leaf_node_capabilities(mls::capabilities())
+}
 impl Rogue {
     pub fn id(&self) -> DeviceId {
         DeviceId {
@@ -459,9 +493,27 @@ impl Rogue {
     pub fn ask(&self, join_at: u64, seconds: u64) -> Vec<u8> {
         let now = Lifetime::new(0).not_after();
         let lifetime = Lifetime::init(now - 60, now + seconds);
+        self.ask_with(join_at, honest().key_package_lifetime(lifetime))
+    }
+    /// One with a KeyPackage that is almost as large as one may be.
+    pub fn ask_much(&self, join_at: u64) -> Vec<u8> {
+        let much = Extension::Unknown(CONTEXT_EXTENSION, UnknownExtension(vec![0; 3_300]));
+        let much = Extensions::single(much).unwrap();
+        self.ask_with(join_at, honest().key_package_extensions(much))
+    }
+    /// One from an app that does not know what a group's state carries.
+    pub fn ask_unable(&self, join_at: u64) -> Vec<u8> {
+        let known = [
+            ExtensionType::Unknown(LEAF_EXTENSION),
+            ExtensionType::LastResort,
+        ];
+        let few = Capabilities::new(None, None, Some(&known), None, None);
+        self.ask_with(join_at, KeyPackage::builder().leaf_node_capabilities(few))
+    }
+    fn ask_with(&self, join_at: u64, builder: KeyPackageBuilder) -> Vec<u8> {
         let (signer, me) = (&self.signer, &self.credential);
         let key_package =
-            mls::key_package_for(&self.provider, signer, me, join_at, lifetime).unwrap();
+            mls::key_package_from(builder, &self.provider, signer, me, join_at).unwrap();
         let card =
             DeviceCard::sign(self.group, self.id(), join_at, None, None, None, signer).unwrap();
         Entry::Join(DeviceJoin::sign(key_package, join_at, card, signer).unwrap()).encode()
@@ -661,6 +713,10 @@ impl Fixture {
     pub async fn group_seal(&self, group: GroupId, body: &str) -> R<EntryHash> {
         let op = GroupTestOp::Seal { body: body.into() };
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry_hash(&entry))
+    }
+    pub async fn group_know(&self, group: GroupId, changes: &[Vec<u8>]) -> R<()> {
+        let op = GroupTestOp::Know(changes.to_vec());
+        answer!(self.group_test(group, op).await?, GroupTestReply::Known => ())
     }
     /// A `DeviceJoin` entry with a newer `join_at` than any before.
     pub async fn group_ask(&self, group: GroupId, wall: u64) -> R<Vec<u8>> {

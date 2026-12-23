@@ -144,7 +144,7 @@ pub struct GroupStatus {
     pub tip: Tip,
     pub leaves: Vec<Leaf>,
     pub roster: Roster,
-    /// The newest `join_at` that each device asked with.
+    /// The `join_at` of each device whose request a Commit can still grant.
     pub joins: BTreeMap<DeviceId, u64>,
     pub phase: GroupPhase,
     pub state: bool,
