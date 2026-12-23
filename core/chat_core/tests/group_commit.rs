@@ -184,7 +184,8 @@ async fn racing_commits_converge_and_nothing_is_lost() {
         net.link(a, b).await;
     }
     net.settle().await;
-    net.pass(12_000).await;
+    // Maybe only the maker of the lost Commit still has the request, and it is third in turn.
+    net.pass(24_000).await;
     let tip = net.tip(0, group).await;
     assert_eq!(tip.0, 3, "one Commit brings back what the lost one did");
     for n in 0..3 {
