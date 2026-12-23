@@ -2,7 +2,8 @@
 //! could be lost:
 //!
 //! - `phase` 0 without `joined_at_ms`: the person is in or has accepted, and this device asked for a
-//!   leaf. A Welcome gives it a state. One that is refused changes nothing.
+//!   leaf. Until a Welcome gives it a state it asks again (`ask_again`), at most as often as
+//!   `rejoin_count` and `rejoin_after_ms` allow. A Welcome that is refused changes nothing in that.
 //! - `phase` 0 with `joined_at_ms`: it is in.
 //! - `phase` 2: it is out. A new `Accept` starts over with new rows (`clear`); the conversation
 //!   stays.
@@ -12,12 +13,12 @@ use super::super::store::{integer, invalid, uint};
 use super::*;
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
-use crate::group::mls;
 use crate::group::service::InviteState;
 use crate::group::wire::MyGroup;
+use crate::group::{MAX_DEVICES, MAX_PEOPLE, mls};
 use crate::mls::group::forget_key_package;
 use crate::mls::kv::KvStore;
-use crate::mls::membership::REJOIN_MIN_GAP_MS;
+use crate::mls::membership::{REJOIN_MIN_GAP_MS, after_rejoin, may_rejoin, rejoin_count_now};
 
 /// The time for the limits, which no change of the device's clock moves, and the one it shows.
 #[derive(Clone, Copy)]
@@ -205,6 +206,39 @@ fn ask(g: &mut Group<'_>, wall: u64) -> R<Option<EntryHash>> {
     let entry = entries::take_own(g, &Entry::Join(join.clone()), wall)?;
     invite::answer(g, &join, wall)?;
     Ok(entry)
+}
+/// Asks once more if this device still has no state and somebody could grant it: a member that it
+/// has had a session with for a while (`linked`), or the inviter, as long as this device does not
+/// know the group yet. Every member may have forgotten the request, or its Welcome was refused.
+pub(super) fn ask_again(g: &mut Group<'_>, linked: bool, at: Times) -> R<Option<EntryHash>> {
+    if g.phase != GroupPhase::Joining || states::current(g)?.is_some() {
+        return Ok(None);
+    }
+    let useful = if g.now.allows(g.me) {
+        // Nobody can grant it while the group is full, and there it is not forgotten.
+        let full = g.now.people.len() > MAX_PEOPLE || g.now.devices().len() > MAX_DEVICES;
+        linked && !full
+    } else {
+        invite::can_answer(g)?
+    };
+    let (count, after) = one(
+        g.tx,
+        "SELECT rejoin_count,rejoin_after_ms FROM group_chat WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+        |r| Ok((r.get(0)?, uint(r, 1)?)),
+    )?
+    .ok_or_else(corrupt)?;
+    let count = rejoin_count_now(count, after, at.now);
+    if !useful || !may_rejoin(count, after, at.now) {
+        return Ok(None);
+    }
+    let (count, after) = after_rejoin(count, at.now);
+    write(
+        g.tx,
+        "UPDATE group_chat SET rejoin_count=?2,rejoin_after_ms=?3 WHERE conversation=?1",
+        params![g.id.0.as_slice(), count, integer(after)?],
+    )?;
+    ask(g, at.wall)
 }
 
 /// Deletes the private keys of this device's requests that `which` picks by their `join_at` and when

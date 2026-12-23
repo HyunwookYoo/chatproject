@@ -46,13 +46,15 @@ pub(super) struct Link {
     /// It did not answer: nothing is asked before `rest_until` (scheduler time).
     rest_until: u64,
     rest: u64,
+    /// Since when it is up (scheduler time).
+    pub(super) since: u64,
     /// It is a device of this account that is still to be told this account's groups.
     pub(super) lists: bool,
     /// Groups whose changes it was given without asking, as it does not know the group yet.
     given: BTreeSet<GroupId>,
 }
 impl Link {
-    fn new(conn: usize, say: BTreeSet<GroupId>, lists: bool) -> Self {
+    fn new(conn: usize, say: BTreeSet<GroupId>, since: u64, lists: bool) -> Self {
         Self {
             conn,
             out: None,
@@ -61,6 +63,7 @@ impl Link {
             left_out: BTreeSet::new(),
             rest_until: 0,
             rest: 0,
+            since,
             lists,
             given: BTreeSet::new(),
         }
@@ -356,7 +359,7 @@ impl Manager {
 
     /// Follows the sessions that came and went since the last turn.
     pub(super) fn link_sessions(&mut self) {
-        let sessions = self.group_sessions();
+        let (sessions, now) = (self.group_sessions(), self.schedule_now());
         let Ok(me) = self.group_me() else { return };
         let runtime = &mut self.messages.group;
         let Some(groups) = &mut runtime.groups else {
@@ -379,7 +382,7 @@ impl Manager {
             // An own device may lack a group, and only this account's devices can tell it.
             let own = device.peer == me.peer && !groups.is_empty();
             if (own || !shared.is_empty()) && !runtime.links.contains_key(device) {
-                let link = Link::new(session.conn.stable_id(), shared, own);
+                let link = Link::new(session.conn.stable_id(), shared, now, own);
                 runtime.links.insert(*device, link);
             }
         }
@@ -587,6 +590,7 @@ impl Manager {
         request: Request,
     ) -> Result<bool, Fault> {
         let hash = Entry::hash(&entry);
+        let me = self.group_me().map_err(Fault::Mine)?;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.messages.group.trace.taken.push(hash);
         let op = GroupDbOp::Take {
@@ -607,6 +611,9 @@ impl Manager {
             known.heard(hash, from, now);
         } else if let Some(heard) = known.news.get_mut(&hash) {
             heard.by.insert(from);
+        }
+        for join in &taken.asking {
+            known.heard(*join, me, now);
         }
         Ok(taken.fresh && waits(&taken))
     }

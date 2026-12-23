@@ -1,8 +1,11 @@
-//! What the app asks of groups, and how devices get into them (M9 design 8.1, 8.2): what an answer
-//! to an invite brought, and the group lists of this account's own devices.
+//! What the app asks of groups, and how devices get into them (M9 design 8.1, 8.2, 8.4): what an
+//! answer to an invite brought, the group lists of this account's own devices, and requests that
+//! nobody granted.
 //!
-//! What a device still has to do to get in is in its rows (`group_store::join`).
+//! What a device still has to do to get in is in its rows (`group_store::join`). This only looks at
+//! them again, at the actor's ticks.
 use super::*;
+use crate::group::ASK_AGAIN_MS;
 use crate::group::service::{GroupRequest, GroupResponse};
 use crate::group::wire::MyGroup;
 use crate::message::group_store::join::Times;
@@ -97,6 +100,35 @@ impl Manager {
                 // It is not for the others to wait for.
                 Err(error) if error.code == ErrorCode::InvalidMessage => {}
                 Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// A device that waits for a Welcome looks from time to time whether to ask once more. Every
+    /// member may have forgotten the request, and none would say so.
+    pub(super) async fn ask_to_get_in(&mut self, request: Request) -> Result<(), CoreError> {
+        let at = self.group_times();
+        let runtime = &mut self.messages.group;
+        let mut due = Vec::new();
+        for (group, known) in runtime.groups.iter_mut().flatten() {
+            if known.state || known.look_at > at.now {
+                continue;
+            }
+            known.look_at = at.now.saturating_add(ASK_AGAIN_MS);
+            let linked = runtime.links.iter().any(|(device, link)| {
+                known.members.contains(device)
+                    && runtime.versions.get(device) == Some(&Version::M9)
+                    && link.since.saturating_add(ASK_AGAIN_MS) <= at.now
+            });
+            due.push((*group, linked));
+        }
+        for (group, linked) in due {
+            let op = GroupDbOp::AskAgain { linked, at };
+            if let GroupDbReply::Mended(entries) = self.groups_db(group, op, request).await?
+                && !entries.is_empty()
+            {
+                self.group_spread(group, entries, request).await;
             }
         }
         Ok(())

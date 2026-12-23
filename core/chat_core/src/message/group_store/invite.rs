@@ -338,6 +338,17 @@ fn on_the_way(g: &Group<'_>, conversation: ConversationId) -> R<Vec<MessageId>> 
         |r| bytes(r, 0).map(MessageId),
     )
 }
+/// Whether another answer could help: there is somebody to give it to, and none is on its way.
+pub(super) fn can_answer(g: &Group<'_>) -> R<bool> {
+    let inviters = inviters(g);
+    for inviter in inviters.keys() {
+        let conversation = new_key(g, *inviter)?.conversation;
+        if !on_the_way(g, conversation)?.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(!inviters.is_empty())
+}
 
 /// An answer that says of itself nothing but the truth: everything in it is its sender's.
 pub(in crate::message) struct Answer {

@@ -72,6 +72,11 @@ pub(crate) enum GroupDbOp {
         mine: MyGroup,
         at: Times,
     },
+    /// `linked`: a member's device is there to take a request.
+    AskAgain {
+        linked: bool,
+        at: Times,
+    },
     /// Takes one entry. `seq` is its place in the giver's log, and the cursor for the giver moves
     /// in the same transaction. A change this device made itself comes `from` this device.
     Take {
@@ -234,6 +239,9 @@ pub struct Taken {
     /// wins; a branch that took this device's leaf out and waits for its Welcome does.
     pub cannot_follow: bool,
     pub removed_me: bool,
+    /// After a move to another branch: the requests that no Commit of it granted. Perhaps nobody
+    /// else in it has them.
+    pub asking: Vec<EntryHash>,
 }
 
 pub struct MadeCommit {
@@ -428,6 +436,10 @@ pub(super) fn group_op(
         GroupDbOp::Mine => GroupDbReply::Mine(join::mine(&tx, local, me)?),
         GroupDbOp::Learn { mine, at } => {
             GroupDbReply::Mended(join::learn(&tx, local, me, mine, at)?)
+        }
+        GroupDbOp::AskAgain { linked, at } => {
+            let asked = join::ask_again(&mut load()?, linked, at)?;
+            GroupDbReply::Mended(asked.into_iter().collect())
         }
         GroupDbOp::Take {
             from,

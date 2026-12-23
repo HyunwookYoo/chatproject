@@ -378,6 +378,12 @@ pub(super) fn settle(g: &mut Group<'_>, only: Option<u64>, wall: u64) -> R<Taken
     if pass.facts || pass.states {
         states::choose(g, wall, &mut pass.taken)?;
     }
+    if pass.taken.moved {
+        let asking = asking(g, &leaves(g)?)?.into_values();
+        pass.taken.asking = asking
+            .map(|join| Entry::hash(&Entry::Join(join).encode()))
+            .collect();
+    }
     let mut changes = BTreeSet::new();
     for seq in waiting(g, only)? {
         let row = row(g, seq)?;

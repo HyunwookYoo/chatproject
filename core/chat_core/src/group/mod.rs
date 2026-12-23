@@ -59,6 +59,9 @@ pub(crate) const INVITE_MS: u64 = 7 * 86_400_000;
 pub(crate) const LATE_ANSWER_MS: u64 = 7 * 86_400_000;
 /// How long a device that came in keeps the private keys of the KeyPackage it came in with.
 pub(crate) const JOIN_KEY_MS: u64 = 7 * 86_400_000;
+/// How long a device that asked for a leaf waits, with a member's session, before it looks whether
+/// to ask again.
+pub(crate) const ASK_AGAIN_MS: u64 = 30_000;
 /// MLS extension numbers from the private range: ours in the GroupContext and in every leaf.
 pub(crate) const CONTEXT_EXTENSION: u16 = 0xF0C9;
 pub(crate) const LEAF_EXTENSION: u16 = 0xF0CA;

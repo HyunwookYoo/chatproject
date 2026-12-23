@@ -83,6 +83,9 @@ struct Known {
     /// An entry came since this was read.
     stale: bool,
     upkeep_at: u64,
+    /// This device is in. Until then it looks at `look_at` whether to ask again.
+    state: bool,
+    look_at: u64,
     /// Entries come from one device at a time, or two would give the same ones.
     pull: Option<Pull>,
     /// Who has something for this device, in turn. At most one item for each device.
@@ -107,6 +110,8 @@ impl Known {
             seen: BTreeSet::new(),
             stale: false,
             upkeep_at: 0,
+            state: false,
+            look_at: 0,
             pull: None,
             due: VecDeque::new(),
             refused: BTreeSet::new(),
@@ -122,6 +127,7 @@ impl Known {
             (self.epoch, self.tip) = (*epoch, *tip);
         }
         self.facts = status.facts;
+        self.state = status.state;
         self.people = people(&status.roster, status);
         self.members = status.roster.devices().into_iter().collect();
         self.members.extend(status.tip.leaves.iter().copied());
@@ -378,6 +384,7 @@ impl Manager {
         self.take_entries(request).await?;
         self.start_pulls(request).await?;
         self.refresh_stale(request).await?;
+        self.ask_to_get_in(request).await?;
         self.take_turns(request).await?;
         self.spread_news(request).await?;
         self.ask(request).await

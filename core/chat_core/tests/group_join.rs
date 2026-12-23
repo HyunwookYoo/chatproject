@@ -377,6 +377,147 @@ async fn the_adder_dies_and_the_welcome_comes_from_another_member() {
 }
 
 #[tokio::test]
+async fn forged_welcomes_are_refused() {
+    let cases = [
+        "false founder",
+        "not accepted",
+        "removed maker",
+        "wrong ids",
+    ];
+    for case in cases {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        net.meet(0, 1).await;
+        net.meet(0, 2).await;
+        let group = net.create(0, &[1, 2]).await;
+        let key = net.invite_at(1, 0).await;
+        net.accept(1, key).await;
+        net.all_in(group, &[1]).await;
+        net.settle_after(500).await;
+        for n in [0, 1] {
+            net.never_commit(n, true).await;
+        }
+        let facts = async |n: usize| {
+            let (store, to) = (net.store(n), net.id(n));
+            let hashes = store.group_facts(group, to).await.unwrap();
+            let mut facts = BTreeSet::new();
+            for hash in hashes {
+                facts.extend(store.group_bodies(group, to, &[hash]).await.unwrap());
+            }
+            facts
+        };
+        let before = facts(0).await;
+        if case == "removed maker" {
+            // It does not know yet, or it could not commit any more.
+            net.cut(0, 1).await;
+            let removal = net.person(0).remove(group, net.id(1).peer);
+            let hash = net.change(0, group, &removal.entry).await;
+            net.spread(0, group, &[hash]).await;
+        }
+        let key = net.invite_at(2, 0).await;
+        net.accept(2, key).await;
+        net.pass_until(async || net.asks(0, group, 2).await.is_some())
+            .await;
+        net.settle().await;
+        let asked = net.asks(0, group, 2).await;
+        let new: Vec<_> = facts(0).await.difference(&before).cloned().collect();
+        let join = new.iter().find(|entry| entry[2] == JOIN).unwrap().clone();
+        let new = new.iter().filter_map(|entry| fact_id(group, entry));
+        let mut ids: Vec<_> = new.collect();
+        ids.sort();
+
+        let stranger = TestPerson::new(9);
+        let rogue = stranger.rogue(group, 90, stranger.device(90).installation, 90);
+        let entries = if case == "false founder" {
+            rogue.found(&join, &ids)
+        } else {
+            let mut add = vec![join];
+            if case == "not accepted" {
+                add.push(rogue.ask(1, 86_400));
+            }
+            let maker = net.store(1);
+            let made = maker.group_make(group, None, &add, &[], &ids, WALL);
+            let made = made.await.unwrap();
+            let own = net.id(1);
+            let mut entries = Vec::new();
+            for hash in &made.entries {
+                entries.extend(maker.group_bodies(group, own, &[*hash]).await.unwrap());
+            }
+            if case == "wrong ids" {
+                entries[2] = reflected_entry(made.commit, 0, 1, ids);
+            }
+            entries
+        };
+        assert_eq!(entries.len(), 3);
+        for entry in &entries {
+            let guest = net.store(2);
+            let taken = guest.group_take(group, net.id(0), entry, WALL);
+            assert!(taken.await.unwrap().fresh, "{case}");
+        }
+        net.reread(group, &[2]).await;
+        assert!(!net.is_in(2, group).await, "{case}");
+        assert!(net.view(2, group).await.unwrap().connecting);
+        net.pass_until(async || net.asks(0, group, 2).await > asked)
+            .await;
+        assert!(!net.is_in(2, group).await, "{case}");
+        if case != "removed maker" {
+            net.never_commit(0, false).await;
+            net.all_in(group, &[2]).await;
+        }
+    }
+}
+
+/// The only copies of a request can go: a member puts its key into its own leaf, and MLS refuses the
+/// honest one. Nobody tells the guest.
+#[tokio::test]
+async fn a_request_that_everybody_forgot_is_made_again() {
+    let (net, group, key) = invited().await;
+    for n in [0, 1] {
+        net.never_commit(n, true).await;
+    }
+    net.accept(2, key).await;
+    net.pass_until(async || {
+        net.asks(0, group, 2).await.is_some() && net.asks(1, group, 2).await.is_some()
+    })
+    .await;
+    net.settle().await;
+    let asked = net.asks(0, group, 2).await;
+    for n in [0, 1] {
+        net.store(n).group_forget(group, net.id(2)).await.unwrap();
+        net.reread(group, &[n]).await;
+        net.never_commit(n, false).await;
+        assert_eq!(net.asks(n, group, 2).await, None);
+    }
+    net.go_on(10).await;
+    assert_eq!(net.asks(0, group, 2).await, None, "too early");
+    net.all_in(group, &[2]).await;
+    let status = net.store(0).group_status(group).await.unwrap();
+    let leaf = status.leaves.iter().find(|leaf| leaf.device == net.id(2));
+    assert!(Some(leaf.unwrap().join_at) > asked);
+}
+
+/// Three times in a day and no more, however long nobody grants it.
+#[tokio::test]
+async fn a_device_asks_again_three_times_a_day() {
+    let (net, group, key) = invited().await;
+    for n in [0, 1] {
+        net.never_commit(n, true).await;
+    }
+    net.accept(2, key).await;
+    let mut asked = BTreeSet::new();
+    net.pass_until(async || {
+        asked.extend(net.asks(0, group, 2).await);
+        asked.len() == 4
+    })
+    .await;
+    for _ in 0..10 {
+        net.advance(60_000);
+        net.settle().await;
+        asked.extend(net.asks(0, group, 2).await);
+    }
+    assert_eq!(asked.len(), 4);
+}
+
+#[tokio::test]
 async fn a_welcome_made_before_someone_left_still_works() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
     net.meet(0, 1).await;
@@ -761,4 +902,36 @@ async fn a_guest_that_ends_after_accepting_goes_on_by_itself() {
     link(net.core(2), net.core(0)).await;
     net.core(2).account.connect_account(peer).await.unwrap();
     net.all_in(group, &[2]).await;
+}
+
+/// The Commit that took the guest in is on a branch that lost. Whoever made it still has the
+/// request, and the others hear of it at once.
+#[tokio::test]
+async fn a_request_outlives_the_branch_that_granted_it() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1]).await;
+    let (person, first) = (net.person(2), StayId(group.0));
+    let accept = person.accept(group, "guest", &net.person(0), first, &[]);
+    let record = person.published(&net.records[&3]);
+    let join = net.store(2).group_ask(group, WALL).await.unwrap();
+    for entry in [&accept.entry, &record.entry, &join] {
+        net.change(1, group, entry).await;
+    }
+    let made = net.store(1).group_commit(group, false, WALL).await.unwrap();
+    assert!(made.is_some());
+    // The other branch is longer.
+    let longer = net.store(0);
+    for _ in 0..2 {
+        let made = longer.group_make(group, None, &[], &[], &[], WALL);
+        made.await.unwrap();
+    }
+    for n in [0, 1] {
+        net.never_commit(n, true).await;
+    }
+    net.reread(group, &[0, 1]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    assert_eq!(net.leaves(1, group).await, net.leaves(0, group).await);
+    assert_eq!(net.asks(1, group, 2).await, Some(WALL));
+    assert_eq!(net.asks(0, group, 2).await, Some(WALL));
 }
