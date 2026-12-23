@@ -20,7 +20,8 @@ use crate::{CoreError, ErrorCode};
 
 type R<T> = Result<T, CoreError>;
 
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+pub(crate) const CIPHERSUITE: Ciphersuite =
+    Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 /// A serialized KeyPackage is about 450 bytes; the wire limit is generous.
 pub(crate) const MAX_KEY_PACKAGE_BYTES: usize = 4_096;
 /// Whole-frame limit shared with the M4 transport; nothing larger is parsed.
@@ -47,15 +48,18 @@ fn invalid(detail: &'static str) -> CoreError {
 /// The one group configuration (design 5.1 / Global Constraints): five past epochs, a 200-message
 /// out-of-order window, 1000 forward, and the ratchet tree inside the Welcome.
 pub(crate) fn group_config() -> MlsGroupCreateConfig {
+    group_config_builder().build()
+}
+
+pub(crate) fn group_config_builder() -> MlsGroupCreateConfigBuilder {
     MlsGroupCreateConfig::builder()
         .ciphersuite(CIPHERSUITE)
         .max_past_epochs(MAX_PAST_EPOCHS)
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(OUT_OF_ORDER, MAX_FORWARD))
         .use_ratchet_tree_extension(true)
-        .build()
 }
 
-fn credential_with_key(
+pub(crate) fn credential_with_key(
     credential: &MlsCredential,
     signer: &SignatureKeyPair,
 ) -> R<CredentialWithKey> {
@@ -68,7 +72,7 @@ fn credential_with_key(
     })
 }
 
-pub(super) fn group_id_of(bytes: &[u8]) -> GroupId {
+pub(crate) fn group_id_of(bytes: &[u8]) -> GroupId {
     GroupId::from_slice(bytes)
 }
 
@@ -112,7 +116,7 @@ pub(crate) fn forget_key_package(p: &MlsProvider, bytes: &[u8]) -> R<()> {
         .map_err(|_| invalid("mls key package not deleted"))
 }
 
-fn parse_key_package(crypto: &impl OpenMlsCrypto, bytes: &[u8]) -> R<KeyPackage> {
+pub(crate) fn parse_key_package(crypto: &impl OpenMlsCrypto, bytes: &[u8]) -> R<KeyPackage> {
     if bytes.len() > MAX_KEY_PACKAGE_BYTES {
         return Err(invalid("mls key package too large"));
     }

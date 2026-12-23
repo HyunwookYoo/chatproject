@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod change;
+pub(crate) mod mls;
 pub(crate) mod roster;
 
 use std::fmt;
@@ -16,6 +17,9 @@ use crate::{CoreError, ErrorCode};
 pub(crate) const MAX_NAME_BYTES: usize = 64;
 pub(crate) const MAX_TITLE_BYTES: usize = 128;
 pub(crate) const MAX_CHANGE_BYTES: usize = 16 * 1024;
+/// MLS extension numbers from the private range: ours in the GroupContext and in every leaf.
+pub(crate) const CONTEXT_EXTENSION: u16 = 0xF0C9;
+pub(crate) const LEAF_EXTENSION: u16 = 0xF0CA;
 
 /// Also the conversation id, the MLS group id and the `mls_kv` scope.
 pub type GroupId = ConversationId;

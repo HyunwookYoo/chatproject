@@ -41,7 +41,7 @@ fn installation_of(credential: &Credential) -> Option<InstallationId> {
         .map(|credential| credential.installation)
 }
 
-fn load_group(p: &MlsProvider, group_id: &[u8]) -> R<MlsGroup> {
+pub(crate) fn load_group(p: &MlsProvider, group_id: &[u8]) -> R<MlsGroup> {
     MlsGroup::load(p.storage(), &group_id_of(group_id))
         .map_err(|_| invalid("mls group state unreadable"))?
         .ok_or_else(|| CoreError::new(ErrorCode::NotAvailable, "mls group not found"))
@@ -90,7 +90,7 @@ pub(crate) fn epoch_authenticator(p: &MlsProvider, group_id: &[u8]) -> R<Vec<u8>
         .to_vec())
 }
 
-fn protocol_message(message: &[u8]) -> Option<ProtocolMessage> {
+pub(crate) fn protocol_message(message: &[u8]) -> Option<ProtocolMessage> {
     if message.len() > MAX_MLS_MESSAGE_BYTES {
         return None;
     }
@@ -229,7 +229,7 @@ fn commit_with_path(
         }
     }
     let previous = snapshot(p)?;
-    match build_commit(p, signer, &mut group, key_packages, removed) {
+    match build_commit(p, signer, &mut group, key_packages, removed, None) {
         Ok((commit, welcome, epoch)) => Ok(Committed {
             commit,
             welcome,
@@ -244,18 +244,26 @@ fn commit_with_path(
     }
 }
 
-fn build_commit(
+/// `context` replaces the GroupContext extensions; a 1:1 group has none.
+pub(crate) fn build_commit(
     p: &MlsProvider,
     signer: &SignatureKeyPair,
     group: &mut MlsGroup,
     key_packages: Vec<KeyPackage>,
     removed: Vec<LeafNodeIndex>,
+    context: Option<Extensions<GroupContext>>,
 ) -> R<(Vec<u8>, Option<Vec<u8>>, u64)> {
-    let bundle = group
+    let mut builder = group
         .commit_builder()
         .force_self_update(true)
         .propose_adds(key_packages)
-        .propose_removals(removed)
+        .propose_removals(removed);
+    if let Some(context) = context {
+        builder = builder
+            .propose_group_context_extensions(context)
+            .map_err(|_| invalid("mls commit failed"))?;
+    }
+    let bundle = builder
         .load_psks(p.storage())
         .map_err(|_| invalid("mls commit failed"))?
         .build(p.rand(), p.crypto(), signer, |_| true)
