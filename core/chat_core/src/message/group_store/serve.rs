@@ -430,12 +430,14 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
             .into_iter()
             .map(|(device, join)| (device, join.join_at))
             .collect(),
-        leaves,
         roster: g.now.clone(),
         phase: g.phase,
         state: state.is_some(),
-        unproven: state.as_ref().is_some_and(|state| state.unproven),
+        unproven: state
+            .as_ref()
+            .is_some_and(|state| states::unproven(g, state, &leaves)),
         keys_at_ms: state.map_or(0, |state| state.keys_at),
+        leaves,
         facts: facts.finalize().into(),
         records: g
             .facts

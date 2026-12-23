@@ -1202,12 +1202,20 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
 
 /// Forgets what is older than `KEEP_MS`: entries and left states. Changes, texts and the cards of
 /// members stay, and their joins until the KeyPackage expires. Of the account records only those
-/// stay that are the newest or that a kept state or entry needs.
+/// stay that are the newest or that a kept state or entry needs. While nobody is known to have this
+/// device's last Commit, everything stays that it takes to follow its own ones.
 pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
+    let alone = states::current(g)?.is_some_and(|state| state.unproven);
     write(
         g.tx,
-        "DELETE FROM group_entry WHERE conversation=?1 AND recorded_at_ms<?2",
-        params![g.id.0.as_slice(), integer(wall.saturating_sub(KEEP_MS))?],
+        "DELETE FROM group_entry WHERE conversation=?1 AND recorded_at_ms<?2 AND NOT (?3 AND kind IN (3,4,5) AND maker_peer IS ?4 AND maker_install IS ?5)",
+        params![
+            g.id.0.as_slice(),
+            integer(wall.saturating_sub(KEEP_MS))?,
+            alone,
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice()
+        ],
     )?;
     states::prune(g, wall)?;
     let leaves: BTreeSet<_> = leaves(g)?.iter().map(|leaf| leaf.device).collect();

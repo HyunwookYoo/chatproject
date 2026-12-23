@@ -1243,10 +1243,10 @@ async fn every_state_keeps_its_last_32_commits() {
             );
         }
     }
-    let commits = a.group_status(group).await.unwrap().tip.commits;
-    a.group_prune(group, 60 * DAY).await.unwrap();
-    assert!(a.group_look(group).await.unwrap().entries.is_empty());
-    assert_eq!(a.group_status(group).await.unwrap().tip.commits, commits);
+    let commits = b.group_status(group).await.unwrap().tip.commits;
+    b.group_prune(group, 60 * DAY).await.unwrap();
+    assert!(b.group_look(group).await.unwrap().entries.is_empty());
+    assert_eq!(b.group_status(group).await.unwrap().tip.commits, commits);
 
     let (_, guest, entries, _) = team.guest(10).await;
     for entry in &entries {
@@ -2222,6 +2222,9 @@ async fn old_commits_of_my_own_branch_are_done() {
     for (_, commit) in &old {
         b.group_take(group, a.id, commit, 20 * DAY).await.unwrap();
     }
+    a.group_handed(group, &[entry_hash(&old[7].1)], b.id)
+        .await
+        .unwrap();
     a.group_prune(group, 40 * DAY).await.unwrap();
     assert!(a.group_look(group).await.unwrap().entries.is_empty());
     let fake = with_parent(group, &old[3].1, old[0].0);
@@ -2556,6 +2559,41 @@ async fn a_request_with_a_large_key_package_is_dropped() {
         let asks = a.group_status(group).await.unwrap().joins;
         assert_eq!(asks.contains_key(&device.id()), state == DONE);
     }
+}
+
+/// Without the entries of its Commits nobody could follow a device that was alone for a month.
+#[tokio::test]
+async fn commits_that_nobody_has_outlive_30_days() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, ..] = &team.phones[..] else {
+        panic!()
+    };
+    // The first one takes a guest in, the second one is there before a text.
+    let (_, _, guest, _) = team.guest(20).await;
+    let removal = team.people[0].remove(group, team.peer(2));
+    let mut made = Vec::new();
+    for (entries, removals_only) in [(guest, false), (vec![removal.entry], true)] {
+        for entry in &entries {
+            a.group_take(group, a.id, entry, 2_000).await.unwrap();
+        }
+        let commit = a.group_commit(group, removals_only, 2_000).await.unwrap();
+        made.extend(commit.unwrap().entries);
+    }
+    let here = async || {
+        let entries = a.group_look(group).await.unwrap().entries;
+        let own = entries.iter().filter(|entry| made.contains(&entry.0));
+        own.count()
+    };
+    let late = 2_000 + 31 * DAY;
+    a.group_prune(group, late).await.unwrap();
+    assert_eq!(here().await, 4);
+    carry(group, a, b, late).await.unwrap();
+    assert_eq!(tip(a, group).await, tip(b, group).await);
+
+    a.group_handed(group, &made, b.id).await.unwrap();
+    a.group_prune(group, late).await.unwrap();
+    assert_eq!(here().await, 0);
 }
 
 /// A branch that this device goes to does not have its last Commit, so there its keys are old.

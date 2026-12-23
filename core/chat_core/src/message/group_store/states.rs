@@ -335,6 +335,12 @@ pub(super) fn follow(
     })
 }
 
+/// Whether the next Commit has to wait until another device is known to have the one that made
+/// `state`, the current one. Without another member in the state nobody could ever say so.
+pub(super) fn unproven(g: &Group<'_>, state: &State, leaves: &[Leaf]) -> bool {
+    let mut others = leaves.iter().filter(|leaf| leaf.device != g.me);
+    state.unproven && others.any(|leaf| g.now.allows(leaf.device))
+}
 /// Another device has the state `hash`, and so everything before it.
 pub(super) fn prove(g: &Group<'_>, hash: CommitHash) -> R<()> {
     let states = held(g)?;
@@ -565,11 +571,13 @@ pub(super) fn commit(g: &Group<'_>, why: CommitWhy, wall: u64) -> R<Option<MadeC
     let Some(state) = current(g)? else {
         return Ok(None);
     };
-    let waits = state.unproven && !removals_only;
-    if g.phase != GroupPhase::Member || !g.now.allows(g.me) || waits {
+    if g.phase != GroupPhase::Member || !g.now.allows(g.me) {
         return Ok(None);
     }
     let seen = mls::seen(&open(g, &state)?, g.id)?;
+    if !removals_only && unproven(g, &state, &seen.leaves) {
+        return Ok(None);
+    }
     let leaves: Vec<_> = seen
         .leaves
         .iter()

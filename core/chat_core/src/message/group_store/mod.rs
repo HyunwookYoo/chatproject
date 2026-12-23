@@ -187,7 +187,7 @@ pub struct GroupStatus {
     pub joins: BTreeMap<DeviceId, u64>,
     pub phase: GroupPhase,
     pub state: bool,
-    /// Nobody else is known to have this device's last Commit.
+    /// Another member could have this device's last Commit, and none is known to.
     pub unproven: bool,
     /// Since when this device's leaf in this state has its keys.
     pub keys_at_ms: u64,
