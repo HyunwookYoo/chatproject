@@ -77,6 +77,11 @@ pub(crate) enum GroupTestOp {
     /// Drops a device's request, as when MLS refuses it.
     Forget(DeviceId),
     Look,
+    Phase(u8),
+    /// This device does not ask again before this.
+    WaitUntil(u64),
+    /// Stands for all MLS rows of this scope, the group's or with a zero id the device's own keys.
+    Keys,
     /// The write after this many others fails, once.
     FailIn(Option<u32>),
 }
@@ -87,6 +92,7 @@ pub(crate) enum GroupTestReply {
     Known,
     /// Writes that were left before the failure, if it has not happened.
     Left(Option<u32>),
+    Keys([u8; 32]),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +223,35 @@ pub(super) fn test_op(
             GroupTestReply::Known
         }
         GroupTestOp::Look => GroupTestReply::Look(Box::new(look(tx, group)?)),
+        GroupTestOp::Phase(phase) => {
+            write(
+                tx,
+                "UPDATE group_chat SET phase=?2 WHERE conversation=?1",
+                params![group.0.as_slice(), phase],
+            )?;
+            GroupTestReply::Known
+        }
+        GroupTestOp::WaitUntil(at) => {
+            write(
+                tx,
+                "UPDATE group_chat SET rejoin_after_ms=?2 WHERE conversation=?1",
+                params![group.0.as_slice(), integer(at)?],
+            )?;
+            GroupTestReply::Known
+        }
+        GroupTestOp::Keys => {
+            let mut keys = Sha256::new();
+            let found = rows(
+                tx,
+                "SELECT key,value FROM mls_kv WHERE scope=?1 ORDER BY key",
+                id,
+                |r| Ok([r.get::<_, Vec<u8>>(0)?, r.get(1)?].map(Sha256::digest)),
+            )?;
+            for hash in found.iter().flatten() {
+                keys.update(hash);
+            }
+            GroupTestReply::Keys(keys.finalize().into())
+        }
         GroupTestOp::FailIn(writes) => GroupTestReply::Left(FAIL_IN.replace(writes)),
     }))
 }
@@ -424,14 +459,23 @@ impl TestPerson {
             )
         }
     }
-    /// An invite that nobody accepted.
+    /// Accepts an invite that is here as a change.
+    pub fn take_up(&self, group: GroupId, name: &str, invite: &TestChange) -> TestChange {
+        let invite = Box::new(Change::decode(&change_bytes(invite)).unwrap());
+        let name = name.into();
+        self.sign(group, ChangeBody::Accept { invite, name })
+    }
+    /// An invite that nobody accepted. It does not expire while tests run.
     pub fn invite(&self, group: GroupId, to: PeerId) -> TestChange {
+        self.invites(group, to, [1; 16])
+    }
+    pub fn invites(&self, group: GroupId, to: PeerId, random: [u8; 16]) -> TestChange {
         let invite = ChangeBody::Invite {
             by: StayId(group.0),
             to,
-            random: [1; 16],
+            random,
             lifts: Vec::new(),
-            expires_at_ms: 1,
+            expires_at_ms: 4_000_000_000_000,
         };
         self.sign(group, invite)
     }
@@ -641,6 +685,13 @@ impl Rogue {
     }
 }
 
+/// The signed bytes of a change, without the entry around them.
+pub fn change_bytes(change: &TestChange) -> Vec<u8> {
+    match Entry::stored_fact(&change.entry).unwrap() {
+        Fact::Change(change) => change.encode(),
+        Fact::Record(_) => panic!("not a change"),
+    }
+}
 /// A Commit's entry with other ids in place of its own.
 pub fn with_ids(group: GroupId, commit: &[u8], ids: Vec<ChangeId>) -> Vec<u8> {
     match Entry::decode(group, commit).unwrap() {
@@ -697,6 +748,13 @@ pub fn fact_id(group: GroupId, entry: &[u8]) -> Option<ChangeId> {
         Entry::Fact(fact) => Some(fact.id()),
         _ => None,
     }
+}
+/// Whether an entry is the change that founded a group.
+pub fn is_found(group: GroupId, entry: &[u8]) -> bool {
+    matches!(
+        Entry::decode(group, entry).unwrap(),
+        Entry::Fact(Fact::Change(change)) if matches!(change.body, ChangeBody::Found { .. })
+    )
 }
 pub fn entry_hash(entry: &[u8]) -> EntryHash {
     Entry::hash(entry)
@@ -925,6 +983,64 @@ impl Fixture {
     }
     pub async fn group_look(&self, group: GroupId) -> R<GroupLook> {
         answer!(self.group_test(group, GroupTestOp::Look).await?, GroupTestReply::Look(look) => *look)
+    }
+    /// Writes the phase as it is in the row: 1 leaving, 2 out.
+    pub async fn group_phase(&self, group: GroupId, phase: u8) -> R<()> {
+        let op = GroupTestOp::Phase(phase);
+        answer!(self.group_test(group, op).await?, GroupTestReply::Known => ())
+    }
+    pub async fn group_wait_until(&self, group: GroupId, at: u64) -> R<()> {
+        let op = GroupTestOp::WaitUntil(at);
+        answer!(self.group_test(group, op).await?, GroupTestReply::Known => ())
+    }
+    /// Stands for all MLS rows of this conversation, or with a zero id of the device's own keys.
+    pub async fn group_keys(&self, scope: ConversationId) -> R<[u8; 32]> {
+        answer!(self.group_test(scope, GroupTestOp::Keys).await?, GroupTestReply::Keys(keys) => keys)
+    }
+    /// The ciphertext of an invite's message in the 1:1 conversation `direct`, whatever `invite`
+    /// is. The message's id comes from `at` alone.
+    pub async fn group_seal_invite(
+        &self,
+        direct: ConversationId,
+        invite: &TestChange,
+        title: &str,
+        at: u64,
+    ) -> R<Vec<u8>> {
+        let content = Content::GroupInvite {
+            invite: change_bytes(invite),
+            title: title.into(),
+            names: Vec::new(),
+            count: 1,
+        };
+        self.seal_content(direct, content, at).await
+    }
+    /// The same of an answer. `join` is a `DeviceJoin` entry.
+    pub async fn group_seal_answer(
+        &self,
+        direct: ConversationId,
+        group: GroupId,
+        changes: &[&TestChange],
+        record: &TestChange,
+        join: &[u8],
+        at: u64,
+    ) -> R<Vec<u8>> {
+        let fact = |change: &TestChange| Entry::stored_fact(&change.entry).unwrap().encode();
+        // The third field of the entry. `Entry::decode` would not read one of another group.
+        let mut d = minicbor::Decoder::new(join);
+        d.array().unwrap();
+        d.u8().unwrap();
+        d.u8().unwrap();
+        let content = Content::GroupAnswer {
+            group,
+            changes: changes.iter().map(|change| fact(change)).collect(),
+            record: fact(record),
+            join: Some(d.bytes().unwrap().to_vec()),
+        };
+        self.seal_content(direct, content, at).await
+    }
+    async fn seal_content(&self, direct: ConversationId, content: Content, at: u64) -> R<Vec<u8>> {
+        let op = super::super::store::MessageDbOp::SealRouting(direct, content, at);
+        answer!(self.message_op(op).await?, MessageDbReply::Ciphertext(sealed) => sealed)
     }
     /// The group write after this many others fails, once. Returns what was left of the last such
     /// order, `None` when its failure happened.

@@ -35,6 +35,9 @@ use std::collections::BTreeMap;
 
 type R<T> = Result<T, CoreError>;
 
+/// The detail of the error for a group that this device does not have.
+pub(crate) const NOT_FOUND: &str = "group_not_found";
+
 pub(crate) enum GroupDbOp {
     /// Founds a group and invites these contacts. It has no id yet, so the operation's is zero.
     Create {
@@ -66,7 +69,9 @@ pub(crate) enum GroupDbOp {
         wall: u64,
     },
     /// The groups of this person, for the person's other devices. The operation's id is zero.
-    Mine,
+    Mine {
+        wall: u64,
+    },
     /// One of the groups that another device of this account named.
     Learn {
         mine: MyGroup,
@@ -160,7 +165,7 @@ impl GroupDbOp {
         match self {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List | Self::Cursor { .. } | Self::Shown { .. } => false,
-            Self::Card { .. } | Self::View { .. } | Self::Mine => false,
+            Self::Card { .. } | Self::View { .. } | Self::Mine { .. } => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -186,6 +191,9 @@ pub(crate) enum GroupDbReply {
     /// What the group's other devices do not have yet, after `Learn`, `Records` and
     /// `AskAgain`.
     Mended(Vec<EntryHash>),
+    /// After `AskAgain`: nobody let this person in, and no answer counts any more. The conversations
+    /// that show the invites.
+    GaveUp(Vec<ConversationId>),
     /// `Take` and `Settle`.
     Taken(Taken),
     /// `None`: there is no work, or this device may not do it now.
@@ -220,6 +228,7 @@ impl GroupDbReply {
             Self::Created { group, invites } => [&[*group], &invites[..]].concat(),
             Self::Invited(invites) => invites.clone(),
             Self::Accepted { group, .. } => vec![*group],
+            Self::GaveUp(invites) => invites.clone(),
             _ => Vec::new(),
         }
     }
@@ -296,7 +305,7 @@ impl<'a> Group<'a> {
         me: DeviceId,
     ) -> R<Self> {
         let phase = view::phase(tx, id)?
-            .ok_or_else(|| CoreError::new(ErrorCode::NotAvailable, "group_not_found"))?;
+            .ok_or_else(|| CoreError::new(ErrorCode::NotAvailable, NOT_FOUND))?;
         let join_at = tx
             .query_row(
                 "SELECT join_at FROM group_chat WHERE conversation=?1",
@@ -438,7 +447,7 @@ pub(super) fn group_op(
             GroupDbReply::Done
         }
         GroupDbOp::View { wall } => GroupDbReply::View(Box::new(view::view(&load()?, wall)?)),
-        GroupDbOp::Mine => GroupDbReply::Mine(join::mine(&tx, local, me)?),
+        GroupDbOp::Mine { wall } => GroupDbReply::Mine(join::mine(&tx, local, me, wall)?),
         GroupDbOp::Learn { mine, at } => {
             GroupDbReply::Mended(join::learn(&tx, local, me, mine, at)?)
         }
@@ -450,10 +459,7 @@ pub(super) fn group_op(
             }
             GroupDbReply::Mended(entries)
         }
-        GroupDbOp::AskAgain { linked, at } => {
-            let asked = join::ask_again(&mut load()?, linked, at)?;
-            GroupDbReply::Mended(asked.into_iter().collect())
-        }
+        GroupDbOp::AskAgain { linked, at } => join::ask_again(&mut load()?, linked, at)?,
         GroupDbOp::Take {
             from,
             seq,

@@ -200,8 +200,8 @@ pub(super) fn enter(g: &Group<'_>, to: CommitHash, wall: u64) -> R<()> {
     at(g, to.hash, to.epoch)
 }
 
-/// The rows of a group this device founds or wants to join. The conversation of an earlier time in
-/// it goes on.
+/// The rows of a group this device founds or wants to join, or stopped trying to. The conversation of
+/// an earlier time in it goes on.
 pub(super) fn begin(
     tx: &Transaction<'_>,
     group: GroupId,
@@ -210,17 +210,26 @@ pub(super) fn begin(
     wall: u64,
 ) -> R<()> {
     let revision = integer(bump(tx)?)?;
-    write(
+    let begun = write(
         tx,
-        "INSERT INTO conversation VALUES(?1,NULL,0,zeroblob(32),?2,0,2) ON CONFLICT DO UPDATE SET change_revision=excluded.change_revision",
+        "INSERT INTO conversation VALUES(?1,NULL,0,zeroblob(32),?2,0,2) ON CONFLICT DO UPDATE SET change_revision=excluded.change_revision WHERE kind=2",
         params![group.0.as_slice(), revision],
     )?;
+    if begun == 0 {
+        return Err(invalid());
+    }
     let wall = integer(wall)?;
     let joined = (phase == GroupPhase::Member).then_some(wall);
     write(
         tx,
-        "INSERT INTO group_chat VALUES(?1,?1,0,0,?2,?3,?4,0,0,'',0)",
-        params![group.0.as_slice(), wall, joined, integer(join_at)?],
+        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0)",
+        params![
+            group.0.as_slice(),
+            wall,
+            joined,
+            integer(join_at)?,
+            if phase == GroupPhase::Left { 2 } else { 0 }
+        ],
     )?;
     Ok(())
 }

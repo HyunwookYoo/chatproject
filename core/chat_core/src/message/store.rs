@@ -333,8 +333,19 @@ pub(super) fn cancel_row(tx: &Transaction<'_>, key: MessageKey, now: u64) -> R<(
     if queued>0 {
         super::mailbox_store::record_note(tx,key.conversation,key.sender,key.installation,&crate::mailbox::wire::EntryBody::HandoffWithdraw{msg_id:key.id},now)?;
     }
-    let revision=bump(tx)?;
-    tx.execute("UPDATE conversation SET change_revision=?2 WHERE id=?1",params![key.conversation.0.as_slice(),integer(revision)?]).map_err(sql_error)?;
+    touch(tx,&[key])
+}
+/// Notes that these messages changed: their conversation moves up in the list, unless they are
+/// answers to invites, which nobody sees.
+pub(super) fn touch(tx: &Transaction<'_>, keys: &[MessageKey]) -> R<()> {
+    let revision = integer(bump(tx)?)?;
+    for key in keys {
+        tx.execute(
+            &format!("UPDATE conversation SET change_revision=?5 WHERE id=?1 AND EXISTS(SELECT 1 FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND kind<>{ANSWER_KIND})"),
+            params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice(),revision],
+        )
+        .map_err(sql_error)?;
+    }
     Ok(())
 }
 pub(super) fn bump(tx: &Transaction<'_>) -> R<u64> {
@@ -350,14 +361,26 @@ pub(super) fn bump(tx: &Transaction<'_>) -> R<u64> {
     Ok(next)
 }
 pub(super) fn ensure_conversation(tx: &Transaction<'_>, id: ConversationId, peer: PeerId) -> R<()> {
-    let exists: bool = tx
+    let kind: Option<u8> = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM conversation WHERE id=?1)",
+            "SELECT kind FROM conversation WHERE id=?1",
             params![id.0.as_slice()],
             |r| r.get(0),
         )
+        .optional()
         .map_err(sql_error)?;
-    if !exists {
+    if kind == Some(2) {
+        // `id` is made of the two accounts, and a group's id of its `Found`. So this is no group:
+        // somebody invited to one under this id before the two people met.
+        super::group_store::join::drop_false(tx, id)?;
+        let rev = bump(tx)?;
+        tx.execute(
+            "UPDATE conversation SET kind=1,peer=?2,change_revision=?3 WHERE id=?1",
+            params![id.0.as_slice(), peer.0.as_slice(), rev as i64],
+        )
+        .map_err(sql_error)?;
+    }
+    if kind.is_none() {
         let rev = bump(tx)?;
         tx.execute(
             "INSERT INTO conversation VALUES(?1,?2,0,?3,?4,0,1)",
@@ -864,9 +887,8 @@ pub(super) fn enqueue(
         return Err(CoreError::new(ErrorCode::StorageFull, "message_queue_full"));
     }
     insert_outgoing(tx, &frame, &hash, 3, &[], kind, payload.as_ref().map(|p| p.as_slice()))?;
-    let rev = bump(tx)?;
-    tx.execute("UPDATE conversation SET lamport_max=?2,local_prev_hash=?3,change_revision=?4 WHERE id=?1",params![cid.0.as_slice(),lamport as i64,hash.as_slice(),rev as i64]).map_err(sql_error)?;
-    Ok(())
+    tx.execute("UPDATE conversation SET lamport_max=?2,local_prev_hash=?3 WHERE id=?1",params![cid.0.as_slice(),lamport as i64,hash.as_slice()]).map_err(sql_error)?;
+    touch(tx, &[key])
 }
 fn insert_outgoing(
     tx: &Transaction<'_>,
@@ -1967,12 +1989,7 @@ fn apply_receipt(
     let changed=tx.execute("UPDATE message SET delivered_at_ms=coalesce(delivered_at_ms,?5),read_at_ms=CASE WHEN ?6=2 THEN coalesce(read_at_ms,?5) ELSE read_at_ms END WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND (delivered_at_ms IS NULL OR (?6=2 AND read_at_ms IS NULL))",params![k.conversation.0.as_slice(),k.sender.0.as_slice(),k.installation.0.as_slice(),k.id.0.as_slice(),integer(now)?,r.kind.number()]).map_err(sql_error)?;
     tx.execute("DELETE FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![k.conversation.0.as_slice(),k.sender.0.as_slice(),k.installation.0.as_slice(),k.id.0.as_slice()]).map_err(sql_error)?;
     if changed > 0 {
-        let rev = bump(&tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![k.conversation.0.as_slice(), integer(rev)?],
-        )
-        .map_err(sql_error)?;
+        touch(&tx, &[k])?;
     }
     commit(
         tx,
@@ -2043,12 +2060,7 @@ fn attempt_outcome(
         } else {
             tx.execute("UPDATE outbox SET dispatch_state=?5 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![k.conversation.0.as_slice(),k.sender.0.as_slice(),k.installation.0.as_slice(),k.id.0.as_slice(),if block.is_some() {2} else {0}]).map_err(sql_error)?;
         }
-        let rev = bump(&tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![k.conversation.0.as_slice(), integer(rev)?],
-        )
-        .map_err(sql_error)?;
+        touch(&tx, &[k])?;
     }
     commit(
         tx,
@@ -2392,9 +2404,11 @@ fn release_blocked(c:&mut Connection,peer:PeerId,key:Option<MessageKey>,
     if let Some(k)=key {values.extend([k.sender.0.to_vec().into(),k.installation.0.to_vec().into(),k.id.0.to_vec().into()]);}
     let filter=format!("conversation=(SELECT id FROM conversation WHERE peer=?1){condition} AND cancel_requested=0 AND delivered_at_ms IS NULL AND outcome=2");
     // Only rows with retained retry work can be released; never recreate terminal payloads.
-    let changed=tx.execute(&format!("UPDATE message SET outcome=0,block_reason=NULL WHERE {filter} AND EXISTS(SELECT 1 FROM outbox o WHERE o.conversation=message.conversation AND o.sender_peer=message.sender_peer AND o.sender_install=message.sender_install AND o.msg_id=message.msg_id AND o.dispatch_state=2)"),rusqlite::params_from_iter(values.iter())).map_err(sql_error)?;
+    let released:Vec<u8>=tx.prepare(&format!("UPDATE message SET outcome=0,block_reason=NULL WHERE {filter} AND EXISTS(SELECT 1 FROM outbox o WHERE o.conversation=message.conversation AND o.sender_peer=message.sender_peer AND o.sender_install=message.sender_install AND o.msg_id=message.msg_id AND o.dispatch_state=2) RETURNING kind"))
+        .and_then(|mut s|s.query_map(rusqlite::params_from_iter(values.iter()),|r|r.get(0))?.collect())
+        .map_err(sql_error)?;
     tx.execute(&format!("UPDATE outbox SET dispatch_state=0,next_retry_at_ms=0 WHERE conversation=(SELECT id FROM conversation WHERE peer=?1){condition} AND dispatch_state=2 AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=outbox.conversation AND m.sender_peer=outbox.sender_peer AND m.sender_install=outbox.sender_install AND m.msg_id=outbox.msg_id AND m.outcome=0 AND m.cancel_requested=0 AND m.delivered_at_ms IS NULL)"),rusqlite::params_from_iter(values.iter())).map_err(sql_error)?;
-    if changed>0 {
+    if released.iter().any(|kind|*kind!=ANSWER_KIND) {
         let rev=bump(&tx)?;
         tx.execute("UPDATE conversation SET change_revision=?2 WHERE peer=?1",params![peer.0.as_slice(),integer(rev)?]).map_err(sql_error)?;
     }

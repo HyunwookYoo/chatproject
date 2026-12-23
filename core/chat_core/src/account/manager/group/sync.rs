@@ -753,7 +753,9 @@ impl Manager {
         }
         // Before anything else, or it would not know the groups that the rest is about.
         if self.link_of(device).is_some_and(|link| link.lists) {
-            let reply = self.groups_db(NO_GROUP, GroupDbOp::Mine, request).await;
+            let wall = self.services.clock.wall_ms();
+            let op = GroupDbOp::Mine { wall };
+            let reply = self.groups_db(NO_GROUP, op, request).await;
             let Ok(GroupDbReply::Mine(mine)) = reply else {
                 self.rest(device, []);
                 return reply.map(|_| None);

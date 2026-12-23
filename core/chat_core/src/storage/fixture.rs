@@ -5,7 +5,7 @@ pub use crate::account::storage::migration_fixtures::{
 pub use crate::message::group_store::{
     GroupStatus, MadeCommit, Taken,
     fixture::{
-        GroupLook, Rogue, StateLook, TestChange, TestPerson, carry, entry_hash, fact_id, reflected_by,
+        GroupLook, Rogue, StateLook, TestChange, TestPerson, carry, change_bytes, entry_hash, fact_id, is_found, reflected_by,
         reflected_entry, with_commits, with_ids, with_parent,
     },
 };

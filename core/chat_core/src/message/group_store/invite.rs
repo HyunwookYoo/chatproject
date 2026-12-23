@@ -103,10 +103,12 @@ pub(super) fn send(g: &Group<'_>, peers: &[PeerId], wall: u64) -> R<Vec<Conversa
 pub(in crate::message) fn shown_as(title: &str) -> String {
     if title.is_empty() { NO_TITLE } else { title }.to_owned()
 }
-/// The `Invite` in a message from `from` to `to`. `None` if it is not that, or if it came with
-/// another message already: one invite is one card.
+/// The `Invite` in a message to `to`. `None` if it is not that, if it names no group, or if it came
+/// with another message already: one invite is one card. Every part of the key counts for that, as
+/// another device of the sender can choose the same message id.
 pub(in crate::message) fn read(
     tx: &Transaction<'_>,
+    local: &LocalAccount,
     key: MessageKey,
     invite: &[u8],
     to: PeerId,
@@ -115,13 +117,15 @@ pub(in crate::message) fn read(
         return Ok(None);
     };
     let fine = invite.signer == key.sender
-        && matches!(&invite.body, ChangeBody::Invite { to: named, .. } if *named == to);
+        && matches!(&invite.body, ChangeBody::Invite { to: named, .. } if *named == to)
+        && join::can_be_group(tx, local, invite.group)?;
     let other = one(
         tx,
-        "SELECT 1 FROM group_invite WHERE invite=?1 AND NOT (conversation=?2 AND msg_id=?3)",
+        "SELECT 1 FROM group_invite WHERE invite=?1 AND NOT (conversation=?2 AND sender_install=?3 AND msg_id=?4)",
         params![
             invite.id().0.as_slice(),
             key.conversation.0.as_slice(),
+            key.installation.0.as_slice(),
             key.id.0.as_slice()
         ],
         |_| Ok(()),
@@ -144,10 +148,11 @@ pub(in crate::message) fn keep(
     e.encode(names).map_err(|_| corrupt())?;
     write(
         tx,
-        "INSERT INTO group_invite VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        "INSERT INTO group_invite VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![
             invite.id().0.as_slice(),
             key.conversation.0.as_slice(),
+            key.installation.0.as_slice(),
             key.id.0.as_slice(),
             invite.group.0.as_slice(),
             invite.signer.0.as_slice(),
@@ -161,14 +166,29 @@ pub(in crate::message) fn keep(
     )?;
     Ok(())
 }
-/// The invite of this `Accept` was taken up, wherever that was.
-pub(super) fn accepted(g: &Group<'_>, invite: &Change) -> R<()> {
+fn set_state(tx: &Transaction<'_>, invite: &Change, state: u8) -> R<()> {
     write(
-        g.tx,
+        tx,
         "UPDATE group_invite SET state=?2 WHERE invite=?1",
-        params![invite.id().0.as_slice(), JOINED],
+        params![invite.id().0.as_slice(), state],
     )?;
     Ok(())
+}
+/// The invite of this `Accept` was taken up, wherever that was.
+pub(super) fn accepted(g: &Group<'_>, invite: &Change) -> R<()> {
+    set_state(g.tx, invite, JOINED)
+}
+/// Nothing came of this person's answers: they do not go out any more, and the cards show what they
+/// did before, which is that the invites expired. Returns the conversations that have them.
+pub(super) fn take_back(g: &Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
+    let mut conversations = Vec::new();
+    for invite in g.facts.taken_up(g.me.peer) {
+        set_state(g.tx, invite, OPEN)?;
+        let key = new_key(g, invite.signer)?;
+        cancel_answers(g, key, wall)?;
+        conversations.push(key.conversation);
+    }
+    Ok(conversations)
 }
 /// An invite may come here after its `Accept`: to a device that gets the group's changes first.
 pub(in crate::message) fn catch_up(
@@ -193,11 +213,12 @@ struct Row {
 fn row(tx: &Transaction<'_>, key: MessageKey, wall: u64) -> R<Row> {
     let found = one(
         tx,
-        "SELECT body,inviter,title,names,count,expires_at_ms,state FROM group_invite WHERE conversation=?1 AND msg_id=?2 AND inviter=?3",
+        "SELECT body,inviter,title,names,count,expires_at_ms,state FROM group_invite WHERE conversation=?1 AND msg_id=?2 AND inviter=?3 AND sender_install=?4",
         params![
             key.conversation.0.as_slice(),
             key.id.0.as_slice(),
-            key.sender.0.as_slice()
+            key.sender.0.as_slice(),
+            key.installation.0.as_slice()
         ],
         |r| {
             Ok((
@@ -255,11 +276,7 @@ pub(super) fn decline(tx: &Transaction<'_>, me: PeerId, key: MessageKey, wall: u
     if state != InviteState::Open {
         return Err(CoreError::new(ErrorCode::NotAvailable, "group_joined"));
     }
-    write(
-        tx,
-        "UPDATE group_invite SET state=?2 WHERE invite=?1",
-        params![invite.id().0.as_slice(), DECLINED],
-    )?;
+    set_state(tx, &invite, DECLINED)?;
     let revision = integer(bump(tx)?)?;
     write(
         tx,
@@ -273,7 +290,7 @@ pub(super) fn decline(tx: &Transaction<'_>, me: PeerId, key: MessageKey, wall: u
 pub(super) fn invited(g: &Group<'_>, wall: u64) -> R<Vec<PeerId>> {
     let invites = rows(
         g.tx,
-        "SELECT i.body FROM group_invite i JOIN message m ON m.conversation=i.conversation AND m.msg_id=i.msg_id AND m.sender_peer=i.inviter WHERE i.group_id=?1 AND i.inviter=?2 AND i.state=0 AND i.expires_at_ms>?3 AND m.cancel_requested=0",
+        "SELECT i.body FROM group_invite i JOIN message m ON m.conversation=i.conversation AND m.msg_id=i.msg_id AND m.sender_peer=i.inviter AND m.sender_install=i.sender_install WHERE i.group_id=?1 AND i.inviter=?2 AND i.state=0 AND i.expires_at_ms>?3 AND m.cancel_requested=0",
         params![g.id.0.as_slice(), g.me.peer.0.as_slice(), integer(wall)?],
         |r| r.get::<_, Vec<u8>>(0),
     )?;
@@ -289,14 +306,17 @@ pub(super) fn invited(g: &Group<'_>, wall: u64) -> R<Vec<PeerId>> {
 }
 
 /// Gives each inviter what its devices need to take this one in: the `Accept`, the account record
-/// and `join`. It takes the place of an older answer that is still on its way.
-pub(super) fn answer(g: &Group<'_>, join: &DeviceJoin, wall: u64) -> R<()> {
+/// and `join`. A `new` one takes the place of an older answer that is still on its way, as it has
+/// another `Accept`. Otherwise the older one is as good.
+pub(super) fn answer(g: &Group<'_>, join: &DeviceJoin, new: bool, wall: u64) -> R<()> {
     let record = g.facts.record(g.me.peer).ok_or_else(corrupt)?.clone();
     let record = Fact::Record(record).encode();
     for (inviter, accepts) in inviters(g) {
         let key = new_key(g, inviter)?;
-        for old in on_the_way(g, key.conversation)? {
-            cancel_row(g.tx, MessageKey { id: old, ..key }, wall)?;
+        if new {
+            cancel_answers(g, key, wall)?;
+        } else if !on_the_way(g, key.conversation)?.is_empty() {
+            continue;
         }
         let content = Content::GroupAnswer {
             group: g.id,
@@ -338,16 +358,22 @@ fn on_the_way(g: &Group<'_>, conversation: ConversationId) -> R<Vec<MessageId>> 
         |r| bytes(r, 0).map(MessageId),
     )
 }
-/// Whether another answer could help: there is somebody to give it to, and none is on its way.
+/// In the conversation of `key`, which is one of this device.
+fn cancel_answers(g: &Group<'_>, key: MessageKey, wall: u64) -> R<()> {
+    for old in on_the_way(g, key.conversation)? {
+        cancel_row(g.tx, MessageKey { id: old, ..key }, wall)?;
+    }
+    Ok(())
+}
+/// Whether another answer could help: there is somebody who has every one of them so far.
 pub(super) fn can_answer(g: &Group<'_>) -> R<bool> {
-    let inviters = inviters(g);
-    for inviter in inviters.keys() {
+    for inviter in inviters(g).keys() {
         let conversation = new_key(g, *inviter)?.conversation;
-        if !on_the_way(g, conversation)?.is_empty() {
-            return Ok(false);
+        if on_the_way(g, conversation)?.is_empty() {
+            return Ok(true);
         }
     }
-    Ok(!inviters.is_empty())
+    Ok(false)
 }
 
 /// An answer that says of itself nothing but the truth: everything in it is its sender's.
@@ -394,7 +420,8 @@ impl Answer {
     }
 
     /// Puts what the group does not have into its log, to be applied by a `Settle`. An `Accept` of
-    /// somebody else's invite does not come in here, nor one that is too late.
+    /// somebody else's invite does not come in here, nor one by whom the invite was not for, nor one
+    /// that is too late.
     pub fn put(
         self,
         tx: &Transaction<'_>,
@@ -408,9 +435,13 @@ impl Answer {
         let g = Group::load(tx, self.group, local, me)?;
         let counts = |accept: &Change| match &accept.body {
             ChangeBody::Accept { invite, .. } => match invite.body {
-                ChangeBody::Invite { expires_at_ms, .. } => {
+                ChangeBody::Invite {
+                    to, expires_at_ms, ..
+                } => {
                     let last = expires_at_ms.saturating_add(LATE_ANSWER_MS);
-                    invite.signer == me.peer && (wall <= last || g.facts.contains(accept.id()))
+                    invite.signer == me.peer
+                        && to == accept.signer
+                        && (wall <= last || g.facts.contains(accept.id()))
                 }
                 _ => false,
             },

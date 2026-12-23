@@ -19,7 +19,7 @@ use super::mls_group::sql;
 use super::mls_store::{Fault, finish, store_plain};
 use super::scheduler::retry_delay_capped;
 use super::store::{
-    Identity, MessageDbReply, bump, bytes, conversation_id, integer, invalid, uint,
+    Identity, MessageDbReply, bytes, conversation_id, integer, invalid, touch, uint,
 };
 use super::types::{ConversationId, MessageId, MessageKey};
 use crate::CoreError;
@@ -1417,12 +1417,13 @@ fn apply_note(
             .map_err(sql)?;
         }
         if changed > 0 {
-            let revision = bump(tx)?;
-            tx.execute(
-                "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-                params![entry.conversation.0.as_slice(), integer(revision)?],
-            )
-            .map_err(sql)?;
+            let key = MessageKey {
+                conversation: entry.conversation,
+                sender: entry.sender_peer,
+                installation: entry.sender_install,
+                id: msg_id,
+            };
+            touch(tx, &[key])?;
         }
         (changed as u64, changed > 0)
     } else {

@@ -5,26 +5,52 @@
 //!   leaf. Until a Welcome gives it a state it asks again (`ask_again`), at most as often as
 //!   `rejoin_count` and `rejoin_after_ms` allow. A Welcome that is refused changes nothing in that.
 //! - `phase` 0 with `joined_at_ms`: it is in.
-//! - `phase` 2: it is out. A new `Accept` starts over with new rows (`clear`); the conversation
-//!   stays.
+//! - `phase` 2: it is out, or nobody let it in while an answer could count (`give_up`). A new
+//!   `Accept` starts over with new rows (`clear`); the conversation stays.
 use super::super::mls_group::signer_of;
 use super::super::mls_store::GLOBAL;
-use super::super::store::{integer, invalid, uint};
+use super::super::store::{conversation_id, integer, invalid, uint};
 use super::*;
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::service::InviteState;
 use crate::group::wire::MyGroup;
-use crate::group::{MAX_DEVICES, MAX_PEOPLE, mls};
+use crate::group::{INVITE_MS, LATE_ANSWER_MS, MAX_DEVICES, MAX_PEOPLE, mls};
 use crate::mls::group::forget_key_package;
 use crate::mls::kv::KvStore;
-use crate::mls::membership::{REJOIN_MIN_GAP_MS, after_rejoin, may_rejoin, rejoin_count_now};
+use crate::mls::membership::{
+    REJOIN_MIN_GAP_MS, REJOIN_WINDOW_MS, after_rejoin, may_rejoin, rejoin_count_now,
+};
 
 /// The time for the limits, which no change of the device's clock moves, and the one it shows.
 #[derive(Clone, Copy)]
 pub(crate) struct Times {
     pub now: u64,
     pub wall: u64,
+}
+
+/// Whether a group can have this id. Only the `Found` proves an id, and that comes last, so an
+/// inviter can write any id into an invite. The zero id is where this device's own keys are, and the
+/// others that are refused belong to 1:1 conversations, or will once there is one with somebody this
+/// device knows. `drop_false` is for the people it meets later.
+///
+/// What comes into this device from outside passes here before it gets any row.
+pub(in crate::message) fn can_be_group(
+    tx: &Transaction<'_>,
+    local: &LocalAccount,
+    id: GroupId,
+) -> R<bool> {
+    let me = local.keys.peer_id();
+    let known = local.remote.iter().map(|remote| remote.peer);
+    let known = known.chain(local.contacts.iter().map(|contact| contact.peer));
+    let mut direct = known.filter_map(|peer| conversation_id(me, peer).ok());
+    let taken = one(
+        tx,
+        "SELECT 1 FROM conversation WHERE id=?1 AND kind=1",
+        params![id.0.as_slice()],
+        |_| Ok(()),
+    )?;
+    Ok(id.0 != GLOBAL && taken.is_none() && direct.all(|direct| direct != id))
 }
 
 /// Accepts an invite. Nothing is done for one that is accepted already.
@@ -50,12 +76,20 @@ pub(super) fn accept(
     Ok((group, entries))
 }
 /// The groups this person is in or comes into, each with the `Accept` that says so. The founder
-/// needs none for the first stay.
-pub(super) fn mine(tx: &Transaction<'_>, local: &LocalAccount, me: DeviceId) -> R<Vec<MyGroup>> {
+/// needs none for the first stay. A device that is not in names no group whose answers count no more,
+/// or two of them would keep each other trying for ever.
+pub(super) fn mine(
+    tx: &Transaction<'_>,
+    local: &LocalAccount,
+    me: DeviceId,
+    wall: u64,
+) -> R<Vec<MyGroup>> {
     let mut mine = Vec::new();
     for group in serve::list(tx)? {
         let g = Group::load(tx, group, local, me)?;
-        if !matches!(g.phase, GroupPhase::Joining | GroupPhase::Member) {
+        let in_time = g.now.people.contains_key(&me.peer)
+            || last_answer(&g)?.is_some_and(|(_, last)| wall <= last);
+        if !matches!(g.phase, GroupPhase::Joining | GroupPhase::Member) || !in_time {
             continue;
         }
         let accept = g
@@ -119,6 +153,9 @@ fn come_in(
     accept: Option<Change>,
     at: Times,
 ) -> R<Vec<EntryHash>> {
+    if !can_be_group(tx, local, group)? {
+        return Err(invalid());
+    }
     let record = local.records.accepted.clone();
     let record =
         record.ok_or_else(|| CoreError::new(ErrorCode::NotAvailable, "group_needs_record"))?;
@@ -130,13 +167,19 @@ fn come_in(
     }
     let mut g = Group::load(tx, group, local, me)?;
     let mut entries = Vec::new();
-    for fact in accept
-        .map(Fact::Change)
-        .into_iter()
-        .chain([Fact::Record(record)])
-    {
-        entries.extend(entries::take_own(&mut g, &Entry::Fact(fact), at.wall)?);
+    if let Some(accept) = accept {
+        let accept = Entry::Fact(Fact::Change(accept));
+        entries.extend(entries::take_own(&mut g, &accept, at.wall)?);
+        if g.phase == GroupPhase::Joining && !entries.is_empty() {
+            write(
+                tx,
+                "UPDATE group_chat SET phase_at_ms=?2 WHERE conversation=?1",
+                params![group.0.as_slice(), integer(at.wall)?],
+            )?;
+        }
     }
+    let record = Entry::Fact(Fact::Record(record));
+    entries.extend(entries::take_own(&mut g, &record, at.wall)?);
     if begins {
         write(
             tx,
@@ -149,7 +192,7 @@ fn come_in(
         g.shown()?;
     }
     if !entries.is_empty() && states::current(&g)?.is_none() {
-        entries.extend(ask(&mut g, at.wall)?);
+        entries.extend(ask(&mut g, true, at.wall)?);
     }
     Ok(entries)
 }
@@ -164,6 +207,17 @@ fn clear(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<u64> {
         id,
         |r| uint(r, 0),
     )?;
+    drop_rows(tx, group, Some(me))?;
+    write(tx, "DELETE FROM mls_kv WHERE scope=?1", id)?;
+    Ok(last.unwrap_or(0))
+}
+/// Takes the group rows from an id that turned out to be a 1:1 conversation's. The MLS rows under it
+/// are that conversation's: without a `Found` no Welcome was ever good, so the group had none. And
+/// nobody but this person was in it, so the requests in it are this device's.
+pub(in crate::message) fn drop_false(tx: &Transaction<'_>, id: ConversationId) -> R<()> {
+    drop_rows(tx, id, None)
+}
+fn drop_rows(tx: &Transaction<'_>, group: GroupId, me: Option<DeviceId>) -> R<()> {
     forget_keys(tx, group, me, |_, _| true)?;
     for table in [
         "group_change",
@@ -179,16 +233,15 @@ fn clear(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<u64> {
         write(
             tx,
             &format!("DELETE FROM {table} WHERE conversation=?1"),
-            id,
+            params![group.0.as_slice()],
         )?;
     }
-    write(tx, "DELETE FROM mls_kv WHERE scope=?1", id)?;
-    Ok(last.unwrap_or(0))
+    Ok(())
 }
 
 /// Asks for a leaf with a new KeyPackage. The keys of the one before stay: its Welcome may be on
-/// its way.
-fn ask(g: &mut Group<'_>, wall: u64) -> R<Option<EntryHash>> {
+/// its way. `new`: after a new `Accept`.
+fn ask(g: &mut Group<'_>, new: bool, wall: u64) -> R<Option<EntryHash>> {
     let join_at = wall.max(g.join_at.saturating_add(1));
     let (signer, credential) = signer_of(g.local);
     let provider = MlsProvider::new(KvStore::load(g.tx, GLOBAL)?);
@@ -204,15 +257,62 @@ fn ask(g: &mut Group<'_>, wall: u64) -> R<Option<EntryHash>> {
     )?;
     g.join_at = join_at;
     let entry = entries::take_own(g, &Entry::Join(join.clone()), wall)?;
-    invite::answer(g, &join, wall)?;
+    invite::answer(g, &join, new, wall)?;
     Ok(entry)
 }
-/// Asks once more if this device still has no state and somebody could grant it: a member that it
-/// has had a session with for a while (`linked`), or the inviter, as long as this device does not
-/// know the group yet. Every member may have forgotten the request, or its Welcome was refused.
-pub(super) fn ask_again(g: &mut Group<'_>, linked: bool, at: Times) -> R<Option<EntryHash>> {
-    if g.phase != GroupPhase::Joining || states::current(g)?.is_some() {
+
+/// Since when this device tries to get in with what it knows, and until when an answer to one of the
+/// person's invites counts. `None` without such an answer. No honest invite is good for longer than
+/// `INVITE_MS` after it was accepted, whatever it says.
+fn last_answer(g: &Group<'_>) -> R<Option<(u64, u64)>> {
+    let expires = g.facts.taken_up(g.me.peer);
+    let expires = expires.filter_map(|invite| match invite.body {
+        ChangeBody::Invite { expires_at_ms, .. } => Some(expires_at_ms),
+        _ => None,
+    });
+    let Some(expires) = expires.max() else {
         return Ok(None);
+    };
+    let since = one(
+        g.tx,
+        "SELECT phase_at_ms FROM group_chat WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+        |r| uint(r, 0),
+    )?
+    .ok_or_else(corrupt)?;
+    let last = expires.min(since.saturating_add(INVITE_MS));
+    Ok(Some((since, last.saturating_add(LATE_ANSWER_MS))))
+}
+/// Whether to stop trying: the person is not in, and no answer counts any more (design 8.1). A device
+/// that heard of the group later than that was told by one that is in, so it has as long again.
+fn is_over(g: &Group<'_>, wall: u64) -> R<bool> {
+    if g.now.people.contains_key(&g.me.peer) {
+        return Ok(false);
+    }
+    Ok(last_answer(g)?.is_some_and(|(since, last)| {
+        let long = since.saturating_add(LATE_ANSWER_MS);
+        wall > if since > last { long } else { last }
+    }))
+}
+/// Nobody let this person in. What is left is the conversation, from which a later invite works.
+/// Returns the conversations with the invites.
+fn give_up(g: &Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
+    let invites = invite::take_back(g, wall)?;
+    let last = clear(g.tx, g.id, g.me)?;
+    states::begin(g.tx, g.id, GroupPhase::Left, last, wall)?;
+    Ok(invites)
+}
+
+/// Asks once more if this device still has no state and somebody could grant it: a member that it
+/// has had a session with for a while (`linked`), or an inviter, as long as this device does not
+/// know the group yet. Every member may have forgotten the request, or its Welcome was refused.
+pub(super) fn ask_again(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbReply> {
+    let nothing = || Ok(GroupDbReply::Mended(Vec::new()));
+    if g.phase != GroupPhase::Joining || states::current(g)?.is_some() {
+        return nothing();
+    }
+    if is_over(g, at.wall)? {
+        return Ok(GroupDbReply::GaveUp(give_up(g, at.wall)?));
     }
     let useful = if g.now.allows(g.me) {
         // Nobody can grant it while the group is full, and there it is not forgotten.
@@ -221,41 +321,49 @@ pub(super) fn ask_again(g: &mut Group<'_>, linked: bool, at: Times) -> R<Option<
     } else {
         invite::can_answer(g)?
     };
-    let (count, after) = one(
+    let (count, kept) = one(
         g.tx,
         "SELECT rejoin_count,rejoin_after_ms FROM group_chat WHERE conversation=?1",
         params![g.id.0.as_slice()],
         |r| Ok((r.get(0)?, uint(r, 1)?)),
     )?
     .ok_or_else(corrupt)?;
+    // It is a time of the clock, which was ahead if this is longer than a device ever waits.
+    let after = kept.min(at.now.saturating_add(REJOIN_WINDOW_MS));
     let count = rejoin_count_now(count, after, at.now);
-    if !useful || !may_rejoin(count, after, at.now) {
-        return Ok(None);
-    }
-    let (count, after) = after_rejoin(count, at.now);
+    let asks = useful && may_rejoin(count, after, at.now);
+    let (count, after) = match asks {
+        true => after_rejoin(count, at.now),
+        false if after < kept => (count, after),
+        false => return nothing(),
+    };
     write(
         g.tx,
         "UPDATE group_chat SET rejoin_count=?2,rejoin_after_ms=?3 WHERE conversation=?1",
         params![g.id.0.as_slice(), count, integer(after)?],
     )?;
-    ask(g, at.wall)
+    if !asks {
+        return nothing();
+    }
+    let asked = ask(g, false, at.wall)?;
+    Ok(GroupDbReply::Mended(asked.into_iter().collect()))
 }
 
 /// Deletes the private keys of this device's requests that `which` picks by their `join_at` and when
-/// they were made.
+/// they were made. Without `me` all requests in the group are this device's.
 pub(super) fn forget_keys(
     tx: &Transaction<'_>,
     group: GroupId,
-    me: DeviceId,
+    me: Option<DeviceId>,
     which: impl Fn(u64, u64) -> bool,
 ) -> R<()> {
     let asked = rows(
         tx,
-        "SELECT body,recorded_at_ms FROM group_entry WHERE conversation=?1 AND kind=6 AND maker_peer=?2 AND maker_install=?3",
+        "SELECT body,recorded_at_ms FROM group_entry WHERE conversation=?1 AND kind=6 AND (?2 IS NULL OR (maker_peer=?2 AND maker_install=?3))",
         params![
             group.0.as_slice(),
-            me.peer.0.as_slice(),
-            me.installation.0.as_slice()
+            me.as_ref().map(|me| me.peer.0.as_slice()),
+            me.as_ref().map(|me| me.installation.0.as_slice())
         ],
         |r| Ok((r.get::<_, Vec<u8>>(0)?, uint(r, 1)?)),
     )?;

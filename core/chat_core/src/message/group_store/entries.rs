@@ -1263,7 +1263,7 @@ pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
     )?;
     let mine = leaves(g)?.into_iter().find(|leaf| leaf.device == g.me);
     let used = in_since.and(mine).map(|leaf| leaf.join_at);
-    join::forget_keys(g.tx, g.id, g.me, |join_at, made_at| {
+    join::forget_keys(g.tx, g.id, Some(g.me), |join_at, made_at| {
         made_at < oldest || Some(join_at) <= used
     })?;
     let alone = states::current(g)?.is_some_and(|state| state.unproven);

@@ -160,6 +160,15 @@ impl ChangeSet {
         accepts.map(|(_, change)| change).collect()
     }
 
+    /// The invites that a person accepted, also those whose stays have ended.
+    pub fn taken_up(&self, person: PeerId) -> impl Iterator<Item = &Change> {
+        self.changes()
+            .filter_map(move |(_, change)| match &change.body {
+                ChangeBody::Accept { invite, .. } if change.signer == person => Some(&**invite),
+                _ => None,
+            })
+    }
+
     /// The sorted ids that a Commit adds to a state that reflects `held`. A record comes with it
     /// only when it changes a member's devices, because each device signs a new one every day.
     pub fn unreflected(&self, held: &[ChangeId]) -> Vec<ChangeId> {

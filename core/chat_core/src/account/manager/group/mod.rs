@@ -11,7 +11,7 @@ use crate::account::publication::SignedRecord;
 use crate::group::roster::Roster;
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
 use crate::group::{CommitHash, DeviceId, EntryHash, GroupId, MAX_HELLOS, MAX_ONLINE, MAX_PAGE};
-use crate::message::group_store::{GroupDbOp, GroupDbReply, GroupStatus, Taken};
+use crate::message::group_store::{GroupDbOp, GroupDbReply, GroupStatus, NOT_FOUND, Taken};
 use crate::message::store::{MessageDbOp, MessageDbReply};
 use crate::message::types::GroupPhase;
 use std::collections::{BTreeMap, BTreeSet};
@@ -160,12 +160,18 @@ impl Manager {
         op: GroupDbOp,
         request: Request,
     ) -> Result<GroupDbReply, CoreError> {
-        match self
-            .message_db(MessageDbOp::Group(group, op), request)
-            .await?
-        {
-            MessageDbReply::GroupDb(reply) => Ok(reply),
-            _ => Err(unavailable(ErrorCode::InvalidMessage)),
+        let reply = self.message_db(MessageDbOp::Group(group, op), request);
+        match reply.await {
+            Ok(MessageDbReply::GroupDb(reply)) => Ok(reply),
+            Ok(_) => Err(unavailable(ErrorCode::InvalidMessage)),
+            Err(error) => {
+                // A 1:1 conversation took its id back from a false group (`join::drop_false`).
+                if error.detail == NOT_FOUND {
+                    let groups = self.messages.group.groups.iter_mut();
+                    groups.for_each(|groups| drop(groups.remove(&group)));
+                }
+                Err(error)
+            }
         }
     }
 

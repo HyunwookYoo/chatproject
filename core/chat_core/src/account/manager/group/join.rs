@@ -106,8 +106,9 @@ impl Manager {
         Ok(())
     }
 
-    /// A device that waits for a Welcome looks from time to time whether to ask once more. Every
-    /// member may have forgotten the request, and none would say so.
+    /// A device that waits for a Welcome looks from time to time whether to ask once more, or to stop.
+    /// Every member may have forgotten the request, and none would say so. The first look comes a
+    /// while after the start, when others had time to tell what happened in the group.
     pub(super) async fn ask_to_get_in(&mut self, request: Request) -> Result<(), CoreError> {
         let at = self.group_times();
         let runtime = &mut self.messages.group;
@@ -116,7 +117,11 @@ impl Manager {
             if known.state || known.look_at > at.now {
                 continue;
             }
+            let first = known.look_at == 0;
             known.look_at = at.now.saturating_add(ASK_AGAIN_MS);
+            if first {
+                continue;
+            }
             let linked = runtime.links.iter().any(|(device, link)| {
                 known.members.contains(device)
                     && runtime.versions.get(device) == Some(&Version::M9)
@@ -126,10 +131,12 @@ impl Manager {
         }
         for (group, linked) in due {
             let op = GroupDbOp::AskAgain { linked, at };
-            if let GroupDbReply::Mended(entries) = self.groups_db(group, op, request).await?
-                && !entries.is_empty()
-            {
-                self.group_spread(group, entries, request).await;
+            match self.groups_db(group, op, request).await? {
+                GroupDbReply::Mended(entries) if !entries.is_empty() => {
+                    self.group_spread(group, entries, request).await;
+                }
+                GroupDbReply::GaveUp(_) => self.refresh_group(group, request).await?,
+                _ => {}
             }
         }
         Ok(())

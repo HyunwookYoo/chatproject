@@ -11,7 +11,7 @@ use super::mailbox_store::{record_frame, record_note};
 use super::mls_group::{check_own, group_row, signer_of, sql};
 use super::store::{
     ANSWER_KIND, INVITE_KIND, Identity, TEXT_KIND, MessageDbReply, OpenFrom, bump, bytes, commit, ensure_conversation, find, integer,
-    invalid, missing, receipt_for, schedule_retry, target, uint,
+    invalid, missing, receipt_for, schedule_retry, target, touch, uint,
 };
 use super::types::*;
 use super::wire::ReceiptKind;
@@ -370,18 +370,20 @@ pub(super) fn block_pending(
         identity.installation.0.as_slice(),
         reason
     ];
-    let held = tx
-        .execute(
-            "UPDATE message SET outcome=2,block_reason=?4 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND outgoing=1 AND cancel_requested=0 AND delivered_at_ms IS NULL AND outcome IN (0,1) AND EXISTS(SELECT 1 FROM outbox o WHERE o.conversation=message.conversation AND o.sender_peer=message.sender_peer AND o.sender_install=message.sender_install AND o.msg_id=message.msg_id AND o.codec=3 AND o.dispatch_state=0)",
-            args,
+    let held: Vec<u8> = tx
+        .prepare(
+            "UPDATE message SET outcome=2,block_reason=?4 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND outgoing=1 AND cancel_requested=0 AND delivered_at_ms IS NULL AND outcome IN (0,1) AND EXISTS(SELECT 1 FROM outbox o WHERE o.conversation=message.conversation AND o.sender_peer=message.sender_peer AND o.sender_install=message.sender_install AND o.msg_id=message.msg_id AND o.codec=3 AND o.dispatch_state=0) RETURNING kind",
         )
+        .and_then(|mut q| q.query_map(args, |r| r.get(0))?.collect())
         .map_err(sql)?;
-    if held > 0 {
+    if !held.is_empty() {
         tx.execute(
             "UPDATE outbox SET dispatch_state=2 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND codec=3 AND dispatch_state=0 AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=outbox.conversation AND m.sender_peer=outbox.sender_peer AND m.sender_install=outbox.sender_install AND m.msg_id=outbox.msg_id AND m.outcome=2 AND m.block_reason=?4)",
             args,
         )
         .map_err(sql)?;
+    }
+    if held.iter().any(|kind| *kind != ANSWER_KIND) {
         let revision = bump(&tx)?;
         tx.execute(
             "UPDATE conversation SET change_revision=?2 WHERE id=?1",
@@ -390,7 +392,7 @@ pub(super) fn block_pending(
         .map_err(sql)?;
     }
     finish(tx, fault)?;
-    Ok(MessageDbReply::Count(held as u64))
+    Ok(MessageDbReply::Count(held.len() as u64))
 }
 
 /// Seals a sent message again after the receiver could not open the first ciphertext. The
@@ -459,12 +461,7 @@ pub(super) fn reencrypt(
             params![key.conversation.0.as_slice(), key.sender.0.as_slice(), key.installation.0.as_slice(), key.id.0.as_slice()],
         )
         .map_err(sql)?;
-        let revision = bump(&tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![key.conversation.0.as_slice(), integer(revision)?],
-        )
-        .map_err(sql)?;
+        touch(&tx, &[key])?;
     }
     provider.storage().flush(&tx, key.conversation.0)?;
     finish(tx, fault)?;
@@ -487,12 +484,7 @@ pub(super) fn revive_capped(c: &mut Connection, key: MessageKey, fault: Fault) -
             params![key.conversation.0.as_slice(), key.sender.0.as_slice(), key.installation.0.as_slice(), key.id.0.as_slice()],
         )
         .map_err(sql)?;
-        let revision = bump(&tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![key.conversation.0.as_slice(), integer(revision)?],
-        )
-        .map_err(sql)?;
+        touch(&tx, &[key])?;
     }
     finish(tx, fault)
 }
@@ -815,12 +807,7 @@ pub(super) fn acked(
     )
     .map_err(sql)?;
     if changed > 0 {
-        let revision = bump(&tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![key.conversation.0.as_slice(), integer(revision)?],
-        )
-        .map_err(sql)?;
+        touch(&tx, &[key])?;
         // The other own devices learn it from the log (spec 6.4): their copies show it too.
         record_note(
             &tx,
@@ -1066,7 +1053,7 @@ pub(super) fn open_app(
                     false => Some(identity.peer),
                 };
                 let key = text.ok_or_else(invalid)?;
-                let invite = to.map(|to| invite::read(&tx, key, invite, to)).transpose()?;
+                let invite = to.map(|to| invite::read(&tx, local, key, invite, to)).transpose()?;
                 match invite.flatten() {
                     None => Stored::Rejected,
                     Some(invite) => {
@@ -1386,7 +1373,7 @@ fn apply_receipt(
     now: i64,
 ) -> R<()> {
     let read = kind == ReceiptKind::Read;
-    let mut changed = 0;
+    let mut changed = Vec::new();
     for id in targets {
         let senders: Vec<[u8; 32]> = {
             let mut q = tx
@@ -1425,7 +1412,7 @@ fn apply_receipt(
                 installation.as_slice(),
                 id.0.as_slice()
             ];
-            changed += tx
+            let updated = tx
                 .execute(
                     "UPDATE message SET delivered_at_ms=coalesce(delivered_at_ms,?5),read_at_ms=CASE WHEN ?6 THEN coalesce(read_at_ms,?5) ELSE read_at_ms END WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND (delivered_at_ms IS NULL OR (?6 AND read_at_ms IS NULL))",
                     params![
@@ -1438,6 +1425,14 @@ fn apply_receipt(
                     ],
                 )
                 .map_err(sql)?;
+            if updated > 0 {
+                changed.push(MessageKey {
+                    conversation,
+                    sender: identity.peer,
+                    installation: InstallationId(installation),
+                    id: *id,
+                });
+            }
             if installation == identity.installation.0 {
                 tx.execute(
                     "DELETE FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
@@ -1447,13 +1442,8 @@ fn apply_receipt(
             }
         }
     }
-    if changed > 0 {
-        let revision = bump(tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![conversation.0.as_slice(), integer(revision)?],
-        )
-        .map_err(sql)?;
+    if !changed.is_empty() {
+        touch(tx, &changed)?;
     }
     Ok(())
 }
@@ -1600,17 +1590,12 @@ fn store_text(
         )
         .map_err(sql)?;
     }
-    let revision = bump(tx)?;
     tx.execute(
-        "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?4,change_revision=?3 WHERE id=?1",
-        params![
-            conversation.0.as_slice(),
-            lamport,
-            integer(revision)?,
-            i64::from(!own && !seen)
-        ],
+        "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?3 WHERE id=?1",
+        params![conversation.0.as_slice(), lamport, i64::from(!own && !seen)],
     )
     .map_err(sql)?;
+    touch(tx, &[key])?;
     // A generic push notification of the conversation ends when this text is notified, also
     // when it came read already (`notify_items`, Ruling R13).
     Ok(Stored::New)
@@ -1877,7 +1862,7 @@ pub(super) fn fixture_state(c: &Connection, conversation: ConversationId) -> R<M
     })
 }
 
-/// Test-only: seals a `PushHandle`, `QueueRef` or `GroupRead` of this device in the
+/// Test-only: seals a content other than a text or a receipt of this device in the
 /// conversation's group and returns the MLS ciphertext. Only the ratchet changes (no frame is
 /// queued or logged).
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -1898,6 +1883,13 @@ pub(super) fn fixture_seal_routing(
         content @ Content::GroupRead { .. } => ChatMessage {
             msg_id: MessageId([7; 16]),
             lamport: 0,
+            prev_hash: [0; 32],
+            sent_at_ms: issued_at_ms,
+            content,
+        },
+        content @ (Content::GroupInvite { .. } | Content::GroupAnswer { .. }) => ChatMessage {
+            msg_id: MessageId(u128::from(issued_at_ms).to_be_bytes()),
+            lamport: 1,
             prev_hash: [0; 32],
             sent_at_ms: issued_at_ms,
             content,

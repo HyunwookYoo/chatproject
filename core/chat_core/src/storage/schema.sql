@@ -497,6 +497,7 @@ INSERT INTO group_budget VALUES(1,16777216,0);
 CREATE TABLE group_invite (
     invite BLOB PRIMARY KEY NOT NULL CHECK(length(invite)=32),
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    sender_install BLOB NOT NULL CHECK(length(sender_install)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
     group_id BLOB NOT NULL CHECK(length(group_id)=32),
     inviter BLOB NOT NULL CHECK(length(inviter)=32),
