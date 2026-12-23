@@ -266,7 +266,9 @@ enum NetworkState { stopped, starting, online, failed }
 /// One conversation of a `ChatEvent::Notify`.
 class NotifyItem {
   final Uint8List conversation;
-  final Uint8List peer;
+
+  /// `None` for a group.
+  final Uint8List? peer;
 
   /// Messages from the other account stored by this processing and still unread at its end.
   final int newMessages;
@@ -287,7 +289,7 @@ class NotifyItem {
 
   const NotifyItem({
     required this.conversation,
-    required this.peer,
+    this.peer,
     required this.newMessages,
     required this.unread,
     required this.title,

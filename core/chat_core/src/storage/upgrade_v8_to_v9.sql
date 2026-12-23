@@ -1,0 +1,167 @@
+-- conversation: peer becomes optional and kind is added, so the table is rebuilt. message, outbox
+-- and others refer to it, so this runs with foreign_keys off (see upgrade_v8_to_v9).
+CREATE TABLE conversation_v9 (
+    id BLOB PRIMARY KEY NOT NULL CHECK(length(id)=32),
+    peer BLOB UNIQUE CHECK(peer IS NULL OR length(peer)=32),
+    lamport_max INTEGER NOT NULL CHECK(lamport_max>=0),
+    local_prev_hash BLOB NOT NULL CHECK(length(local_prev_hash)=32),
+    change_revision INTEGER NOT NULL CHECK(change_revision>=0),
+    unread INTEGER NOT NULL CHECK(unread>=0),
+    kind INTEGER NOT NULL CHECK(kind IN (1,2)),
+    CHECK((peer IS NULL) = (kind=2))
+) STRICT;
+INSERT INTO conversation_v9
+    SELECT id,peer,lamport_max,local_prev_hash,change_revision,unread,1 FROM conversation;
+DROP TABLE conversation;
+ALTER TABLE conversation_v9 RENAME TO conversation;
+CREATE INDEX conversation_recency ON conversation(change_revision DESC,id DESC);
+
+ALTER TABLE message ADD COLUMN kind INTEGER NOT NULL DEFAULT 1 CHECK(kind BETWEEN 1 AND 8);
+
+-- Group conversations (M9). A device is (peer, installation): two people may use the same
+-- installation id. The keys of a group's current state are in mls_kv under its id.
+-- The first state's Commit hash is the group id, so tip always has a value.
+-- phase: 0 in the group (joined_at_ms NULL: still getting in), 1 leaving, 2 left.
+-- title and members are copied from the roster for the conversation list.
+CREATE TABLE group_chat (
+    conversation BLOB PRIMARY KEY NOT NULL CHECK(length(conversation)=32),
+    tip BLOB NOT NULL CHECK(length(tip)=32),
+    epoch INTEGER NOT NULL CHECK(epoch>=0),
+    phase INTEGER NOT NULL CHECK(phase IN (0,1,2)),
+    phase_at_ms INTEGER NOT NULL CHECK(phase_at_ms>=0),
+    joined_at_ms INTEGER CHECK(joined_at_ms IS NULL OR joined_at_ms>=0),
+    join_at INTEGER NOT NULL CHECK(join_at>=0),
+    self_commit_at_ms INTEGER NOT NULL CHECK(self_commit_at_ms>=0),
+    rejoin_count INTEGER NOT NULL CHECK(rejoin_count>=0),
+    rejoin_after_ms INTEGER NOT NULL CHECK(rejoin_after_ms>=0),
+    title TEXT NOT NULL CHECK(length(CAST(title AS BLOB))<=128),
+    members INTEGER NOT NULL CHECK(members>=0),
+    FOREIGN KEY(conversation) REFERENCES conversation(id)
+) STRICT;
+-- kind: 1 signed change, 2 account record. person is who signed it.
+CREATE TABLE group_change (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    id BLOB NOT NULL CHECK(length(id)=32),
+    kind INTEGER NOT NULL CHECK(kind IN (1,2)),
+    person BLOB NOT NULL CHECK(length(person)=32),
+    body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
+    PRIMARY KEY(conversation,id)
+) STRICT;
+-- States to come back to. hash is the Commit that made the state, ids the changes it reflects,
+-- commits its Tip.commits. snapshot is NULL for the current state, which has not been left.
+CREATE TABLE group_state (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    hash BLOB NOT NULL CHECK(length(hash)=32),
+    parent BLOB CHECK(parent IS NULL OR length(parent)=32),
+    epoch INTEGER NOT NULL CHECK(epoch>=0),
+    ids BLOB NOT NULL CHECK(length(ids)%32=0),
+    commits BLOB NOT NULL CHECK(length(commits)>=1),
+    snapshot BLOB CHECK(snapshot IS NULL OR length(snapshot)>=1),
+    left_at_ms INTEGER CHECK((left_at_ms IS NULL) = (snapshot IS NULL) AND (left_at_ms IS NULL OR left_at_ms>=0)),
+    own INTEGER NOT NULL CHECK(own IN (0,1)),
+    PRIMARY KEY(conversation,hash)
+) STRICT;
+CREATE UNIQUE INDEX group_state_current ON group_state(conversation) WHERE snapshot IS NULL;
+-- Entries in the order this device took them. kind is the entry's own number (group/wire.rs).
+-- The maker is NULL until it is known: an App names it only once it is opened.
+-- state: 0 waiting, 1 done, 2 could not be opened, 3 dropped.
+CREATE TABLE group_entry (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    hash BLOB NOT NULL CHECK(length(hash)=32),
+    kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 7),
+    epoch INTEGER CHECK(epoch IS NULL OR epoch>=0),
+    commit_hash BLOB CHECK(commit_hash IS NULL OR length(commit_hash)=32),
+    parent BLOB CHECK(parent IS NULL OR length(parent)=32),
+    body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
+    maker_peer BLOB CHECK(maker_peer IS NULL OR length(maker_peer)=32),
+    maker_install BLOB CHECK((maker_install IS NULL) = (maker_peer IS NULL) AND (maker_install IS NULL OR length(maker_install)=32)),
+    state INTEGER NOT NULL CHECK(state IN (0,1,2,3)),
+    recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0),
+    UNIQUE(conversation,hash)
+) STRICT;
+-- How far this device has taken each other device's entries, by that device's seq.
+CREATE TABLE group_cursor (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    peer BLOB NOT NULL CHECK(length(peer)=32),
+    installation BLOB NOT NULL CHECK(length(installation)=32),
+    after_seq INTEGER NOT NULL CHECK(after_seq>=0),
+    PRIMARY KEY(conversation,peer,installation)
+) STRICT;
+CREATE TABLE group_card (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    peer BLOB NOT NULL CHECK(length(peer)=32),
+    installation BLOB NOT NULL CHECK(length(installation)=32),
+    serial INTEGER NOT NULL CHECK(serial>=0),
+    body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
+    PRIMARY KEY(conversation,peer,installation)
+) STRICT;
+CREATE TABLE group_join (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    peer BLOB NOT NULL CHECK(length(peer)=32),
+    installation BLOB NOT NULL CHECK(length(installation)=32),
+    join_at INTEGER NOT NULL CHECK(join_at>=0),
+    body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
+    PRIMARY KEY(conversation,peer,installation)
+) STRICT;
+-- This device's own texts. hash is the entry that carries the text (NULL: not sealed yet),
+-- commit_hash the state it was sealed in.
+CREATE TABLE group_text (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
+    hash BLOB CHECK(hash IS NULL OR length(hash)=32),
+    commit_hash BLOB CHECK(commit_hash IS NULL OR length(commit_hash)=32),
+    reseals INTEGER NOT NULL CHECK(reseals BETWEEN 0 AND 3),
+    PRIMARY KEY(conversation,msg_id)
+) STRICT;
+-- The highest lamport each person has seen on any of their devices.
+CREATE TABLE group_read (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    person BLOB NOT NULL CHECK(length(person)=32),
+    lamport INTEGER NOT NULL CHECK(lamport>=0),
+    PRIMARY KEY(conversation,person)
+) STRICT;
+-- Entries put into a device's queue. Each goes in once, also after the server dropped it.
+CREATE TABLE group_queued (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    peer BLOB NOT NULL CHECK(length(peer)=32),
+    installation BLOB NOT NULL CHECK(length(installation)=32),
+    hash BLOB NOT NULL CHECK(length(hash)=32),
+    PRIMARY KEY(conversation,peer,installation,hash)
+) STRICT;
+-- Bytes all groups together may still put into queues. Starts full, at 16 MiB.
+CREATE TABLE group_budget (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    tokens INTEGER NOT NULL CHECK(tokens BETWEEN 0 AND 16777216),
+    at_ms INTEGER NOT NULL CHECK(at_ms>=0)
+) STRICT;
+INSERT INTO group_budget VALUES(1,16777216,0);
+-- Invites received in a 1:1 conversation. state: 0 open, 1 joined, 2 declined.
+CREATE TABLE group_invite (
+    invite BLOB PRIMARY KEY NOT NULL CHECK(length(invite)=32),
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
+    group_id BLOB NOT NULL CHECK(length(group_id)=32),
+    inviter BLOB NOT NULL CHECK(length(inviter)=32),
+    title TEXT NOT NULL CHECK(length(CAST(title AS BLOB))<=128),
+    names BLOB NOT NULL,
+    count INTEGER NOT NULL CHECK(count>=0),
+    body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
+    expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>=0),
+    state INTEGER NOT NULL CHECK(state IN (0,1,2))
+) STRICT;
+
+-- storage_meta: only the schema_version CHECK changes, so the table is rebuilt.
+CREATE TABLE storage_meta_v9 (
+    singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton = 1),
+    schema_version INTEGER NOT NULL CHECK(schema_version = 9),
+    db_id BLOB NOT NULL CHECK(length(db_id) = 16),
+    binding BLOB NOT NULL,
+    legacy_hash BLOB CHECK(legacy_hash IS NULL OR length(legacy_hash) = 32),
+    migration_ready INTEGER NOT NULL CHECK(migration_ready IN (0, 1)),
+    message_revision INTEGER NOT NULL CHECK(message_revision BETWEEN 0 AND 9223372036854775807)
+) STRICT;
+INSERT INTO storage_meta_v9
+    SELECT singleton,9,db_id,binding,legacy_hash,migration_ready,message_revision FROM storage_meta;
+DROP TABLE storage_meta;
+ALTER TABLE storage_meta_v9 RENAME TO storage_meta;

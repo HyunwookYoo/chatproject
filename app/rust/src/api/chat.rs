@@ -117,7 +117,8 @@ pub struct MessageKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotifyItem {
     pub conversation: Vec<u8>,
-    pub peer: Vec<u8>,
+    /// `None` for a group.
+    pub peer: Option<Vec<u8>>,
     /// Messages from the other account stored by this processing and still unread at its end.
     pub new_messages: u32,
     /// The conversation's unread count (0: clear its notification).

@@ -745,7 +745,7 @@ mod tests {
     fn item(first: [u8; 4], new_messages: u32, unread: u64, title: &str, preview: Option<&str>) -> chat_core::NotifyItem {
         chat_core::NotifyItem {
             conversation: conversation(first),
-            peer: PeerId([3; 32]),
+            peer: Some(PeerId([3; 32])),
             new_messages,
             unread,
             title: title.into(),

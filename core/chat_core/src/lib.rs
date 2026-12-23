@@ -45,5 +45,6 @@ pub mod group_fixture {
 
 pub use message::{
     BlockReason, ConversationCursor, ConversationId, ConversationPage, ConversationView,
-    DeliveryState, MessageCursor, MessageHandle, MessageId, MessageKey, MessagePage, MessageView,
+    DeliveryState, GroupPhase, GroupSummary, MessageCursor, MessageHandle, MessageId, MessageKey,
+    MessageKind, MessagePage, MessageView,
 };

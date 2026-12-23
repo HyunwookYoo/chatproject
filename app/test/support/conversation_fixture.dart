@@ -94,6 +94,8 @@ MessageView row(
   state: state,
   cancelRequested: cancelled,
   block: block,
+  kind: MessageKind.text,
+  readBy: 0,
 );
 
 Widget testApp(Widget child, {double scale = 1}) => MaterialApp(

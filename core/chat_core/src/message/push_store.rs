@@ -1524,7 +1524,7 @@ mod tests {
         let (conv, peer, id) = (ConversationId([1; 32]), PeerId([9; 32]), MessageId([4; 16]));
         let (theirs, mine) = (InstallationId([2; 32]), InstallationId([3; 32]));
         c.execute(
-            "INSERT INTO conversation VALUES(?1,?2,0,zeroblob(32),0,0)",
+            "INSERT INTO conversation VALUES(?1,?2,0,zeroblob(32),0,0,1)",
             params![conv.0.as_slice(), peer.0.as_slice()],
         )
         .unwrap();
@@ -1568,7 +1568,7 @@ mod tests {
         // Another conversation (one per peer), whose frame waits for my device alone.
         let (mine_only, other) = (ConversationId([5; 32]), MessageId([6; 16]));
         c.execute(
-            "INSERT INTO conversation VALUES(?1,?2,0,zeroblob(32),0,0)",
+            "INSERT INTO conversation VALUES(?1,?2,0,zeroblob(32),0,0,1)",
             params![mine_only.0.as_slice(), [8u8; 32].as_slice()],
         )
         .unwrap();

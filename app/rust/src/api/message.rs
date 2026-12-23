@@ -7,6 +7,21 @@ pub enum BlockReason {
     ContactRequired,
     Storage,
 }
+/// What a row of a conversation is. All but `Text` and `Invite` are lines this device writes
+/// into a group conversation itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageKind {
+    Text,
+    Invite,
+    Joined,
+    Left,
+    Removed,
+    Renamed,
+    /// Texts are missing here.
+    Gap,
+    /// What came before this device joined is not shown.
+    Start,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageCursor {
     pub lamport: u64,
@@ -29,6 +44,9 @@ pub struct MessageView {
     pub state: DeliveryState,
     pub cancel_requested: bool,
     pub block: Option<BlockReason>,
+    pub kind: MessageKind,
+    /// People other than the sender who have read this far. Always 0 in a 1:1 conversation.
+    pub read_by: u32,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct MessagePage {
@@ -36,10 +54,26 @@ pub struct MessagePage {
     pub items: Vec<MessageView>,
     pub next: Option<MessageCursor>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupPhase {
+    /// Accepted, but no member has let this device in yet.
+    Joining,
+    Member,
+    Leaving,
+    Left,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupSummary {
+    pub title: String,
+    pub members: u32,
+    pub phase: GroupPhase,
+}
+/// A 1:1 conversation has a `peer`, a group conversation has a `group`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConversationView {
     pub id: Vec<u8>,
-    pub peer: Vec<u8>,
+    pub peer: Option<Vec<u8>>,
+    pub group: Option<GroupSummary>,
     pub last: Option<MessageView>,
     pub unread: u64,
     pub change_revision: u64,

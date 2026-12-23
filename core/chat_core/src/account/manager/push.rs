@@ -1551,7 +1551,7 @@ impl Manager {
         let unread = unread.saturating_add(1);
         self.publish_notify(vec![crate::event::NotifyItem {
             conversation,
-            peer,
+            peer: Some(peer),
             new_messages: u32::from(!pending),
             unread,
             title: String::new(),
@@ -1678,7 +1678,7 @@ impl Manager {
                 item.title = local
                     .contacts
                     .iter()
-                    .find(|c| c.peer == item.peer)
+                    .find(|c| Some(c.peer) == item.peer)
                     .map(|c| c.alias.clone())
                     .unwrap_or_default();
             }

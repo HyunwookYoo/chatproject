@@ -19,8 +19,8 @@ use std::{fs, path::Path};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 type R<T> = Result<T, CoreError>;
-/// Versions 1 through 6 upgrade in order before the store is opened.
-const SCHEMA_VERSION: i64 = 8;
+/// Versions 1 through 8 upgrade in order before the store is opened.
+const SCHEMA_VERSION: i64 = 9;
 const DB: &str = "db.sqlite3";
 const PREP: &str = "migration.prep";
 pub(crate) struct OpenedStore {
@@ -532,6 +532,9 @@ fn upgrade_if_old(conn: &mut Connection) -> R<()> {
     if (1..=7).contains(&version) {
         upgrade_service_settings(conn, 7, include_str!("upgrade_v7_to_v8.sql"))?;
     }
+    if (1..=8).contains(&version) {
+        upgrade_v8_to_v9(conn)?;
+    }
     Ok(())
 }
 /// The one `push_local` row every v4 and later database starts with (fresh or upgraded): push on, no
@@ -746,6 +749,62 @@ fn upgrade_service_settings(c: &mut Connection, from: i64, sql: &str) -> R<()> {
         ));
     }
     tx.pragma_update(None, "user_version", from + 1)
+        .map_err(upgrade_failed)?;
+    tx.commit().map_err(|_| {
+        CoreError::new(ErrorCode::StorageUncertain, "schema_upgrade_commit_uncertain")
+    })
+}
+
+/// The group tables, `kind` on `conversation` and `message`, `storage_meta` rebuilt as v9.
+/// `conversation` is rebuilt, which SQLite refuses while foreign keys are enforced, and the
+/// setting cannot change inside a transaction. So they are off around it, and every reference is
+/// checked before the commit. A connection that cannot turn them on again is not used.
+pub(crate) fn upgrade_v8_to_v9(c: &mut Connection) -> R<()> {
+    c.pragma_update(None, "foreign_keys", false)
+        .map_err(upgrade_failed)?;
+    let upgraded = rebuild_as_v9(c);
+    let enforced = c
+        .pragma_update(None, "foreign_keys", true)
+        .map_err(upgrade_failed);
+    upgraded.and(enforced)
+}
+/// One transaction. Any failure rolls back to an intact v8 database. A v8 app opening the result
+/// rejects it as corrupt (version != 8).
+fn rebuild_as_v9(c: &mut Connection) -> R<()> {
+    let tx = c.transaction().map_err(upgrade_failed)?;
+    let version: i64 = tx
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|_| corrupt())?;
+    let schema: i64 = tx
+        .query_row(
+            "SELECT schema_version FROM storage_meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| corrupt())?;
+    if version != 8 || schema != 8 {
+        return Err(corrupt());
+    }
+    tx.execute_batch(include_str!("upgrade_v8_to_v9.sql"))
+        .map_err(upgrade_failed)?;
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    if take_upgrade_fault(&tx) {
+        return Err(CoreError::new(
+            ErrorCode::StorageCorrupt,
+            "schema_upgrade_fixture_fault",
+        ));
+    }
+    let broken = tx
+        .prepare("PRAGMA foreign_key_check")
+        .and_then(|mut s| s.exists([]))
+        .map_err(upgrade_failed)?;
+    if broken {
+        return Err(CoreError::new(
+            ErrorCode::StorageCorrupt,
+            "schema_upgrade_reference_broken",
+        ));
+    }
+    tx.pragma_update(None, "user_version", 9)
         .map_err(upgrade_failed)?;
     tx.commit().map_err(|_| {
         CoreError::new(ErrorCode::StorageUncertain, "schema_upgrade_commit_uncertain")
@@ -1062,6 +1121,8 @@ mod tests {
                 "CREATE TABLE storage_meta(singleton,schema_version,db_id,binding,legacy_hash,migration_ready,message_revision);
                  INSERT INTO storage_meta VALUES(1,6,zeroblob(16),x'01',NULL,1,0);
                  CREATE TABLE queue_local(id,mode);
+                 CREATE TABLE conversation(id,peer,lamport_max,local_prev_hash,change_revision,unread);
+                 CREATE TABLE message(id);
                  PRAGMA user_version=6;",
             )
             .unwrap();

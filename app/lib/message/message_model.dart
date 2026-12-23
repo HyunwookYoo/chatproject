@@ -158,7 +158,7 @@ class MessageModel extends ChangeNotifier {
       // A room shows no last/unread, so it never reads them.
       currentConversation = ConversationView(
         id: Uint8List.fromList(view.id),
-        peer: Uint8List.fromList(view.peer),
+        peer: Uint8List.fromList(view.peer!),
         unread: BigInt.zero,
         changeRevision: view.changeRevision,
       );
@@ -272,6 +272,8 @@ class MessageModel extends ChangeNotifier {
           }
           passRevision = page.revision;
           for (final row in page.items) {
+            // Group conversations have no screen yet.
+            if (row.group != null) continue;
             conversations[_bytes(row.id)] = row;
           }
           conversationCursor = page.next;

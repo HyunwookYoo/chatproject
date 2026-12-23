@@ -443,6 +443,27 @@ impl Messages {
             _ => unreachable!(),
         }
     }
+    /// Runs the queries that find work for 1:1 conversations, with push on.
+    pub async fn direct_queries(&self, now: u64) -> Result<DirectQueries, CoreError> {
+        use crate::message::{push_store::*, queue_store::*};
+        let none = ConversationId([0; 32]);
+        let groups = match self.mls(MessageDbOp::MlsGroupOp(none, GroupOp::Groups)).await? {
+            MessageDbReply::Group(GroupReply::Groups(groups)) => groups.into_iter().map(|(id, _)| id).collect(),
+            _ => unreachable!(),
+        };
+        let token = PushDbOp::SetToken { platform: push_wire::Platform::Fcm, token: "token".into() };
+        self.mls(MessageDbOp::Push(token)).await?;
+        let push = match self.mls(MessageDbOp::Push(PushDbOp::Renew { now, own: false })).await? {
+            MessageDbReply::Push(PushDbReply::Plan(Some(plan))) => plan.due.into_iter().map(|(id, _)| id).collect(),
+            _ => unreachable!(),
+        };
+        let queue = match self.mls(MessageDbOp::Queue(QueueDbOp::Load)).await? {
+            MessageDbReply::Queue(QueueDbReply::Loaded(view)) => view.conversations,
+            _ => unreachable!(),
+        };
+        let due = self.due_keys(now).await?.into_iter().map(|key| key.conversation).collect();
+        Ok(DirectQueries { groups, push, queue, due })
+    }
     /// The M4-peer fixture's plaintext frame for a row awaiting encryption (what a released M4
     /// app queued), so an M4-style `Prepare` can send it.
     pub async fn m4_encode(&self, key: MessageKey) -> Result<(), CoreError> {
@@ -576,12 +597,13 @@ pub struct DbProbe {
     /// (name, whitespace/quote-normalised DDL) of every table and index.
     pub schema: Vec<(String, String)>,
     pub message_count: u64,
-    /// Canonical, type-tagged dump of every `message` row (all columns, primary-key order).
+    /// Canonical, type-tagged dump of every `message` row (all columns but `kind`, primary-key
+    /// order).
     pub message_rows: Vec<u8>,
     pub outbox: Vec<OutboxProbe>,
     /// Canonical dump of every table that exists in v2 (all columns, row order), keyed by name.
-    /// Omits the columns a later upgrade rewrites or adds: `storage_meta.schema_version` and
-    /// `outbox.pushed`.
+    /// Omits the columns a later upgrade rewrites or adds: `storage_meta.schema_version`,
+    /// `outbox.pushed`, `conversation.kind` and `message.kind`.
     pub v2_rows: Vec<(String, Vec<u8>)>,
     /// `mailbox_local` rows as (singleton, enabled, first_link_shown); empty before v3.
     pub mailbox_local: Vec<(i64, i64, i64)>,
@@ -600,6 +622,27 @@ pub struct DbProbe {
     /// Canonical dump of every `queue_*` table (all columns, column order), keyed by name;
     /// empty before v5.
     pub v5_rows: Vec<(String, Vec<u8>)>,
+    /// Canonical dump of `device_relay` and `service_local`, keyed by name; what exists of them.
+    pub v8_rows: Vec<(String, Vec<u8>)>,
+    /// `conversation.kind` and `message.kind` in row order; empty before v9.
+    pub kinds: (Vec<i64>, Vec<i64>),
+    /// `group_budget` rows as (id, tokens, at_ms); empty before v9.
+    pub group_budget: Vec<(i64, i64, i64)>,
+}
+/// What the v8 to v9 upgrade returned, and the state of the connection it ran on.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UpgradeProbe {
+    pub result: Result<(), ErrorCode>,
+    pub foreign_keys: bool,
+    pub violations: u64,
+}
+/// The conversations that the queries of 1:1 work return.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DirectQueries {
+    pub groups: Vec<ConversationId>,
+    pub push: Vec<ConversationId>,
+    pub queue: Vec<ConversationId>,
+    pub due: Vec<ConversationId>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushLocalProbe {
@@ -774,6 +817,81 @@ INSERT INTO storage_meta_v3
 DROP TABLE storage_meta;
 ALTER TABLE storage_meta_v3 RENAME TO storage_meta;
 ";
+const V6_DOWNGRADE: &str = "
+DROP TABLE service_local;
+";
+const V7_DOWNGRADE: &str = "
+ALTER TABLE service_local DROP COLUMN share_read;
+";
+const V8_DOWNGRADE: &str = "
+DROP TABLE group_chat;
+DROP TABLE group_change;
+DROP TABLE group_state;
+DROP TABLE group_entry;
+DROP TABLE group_cursor;
+DROP TABLE group_card;
+DROP TABLE group_join;
+DROP TABLE group_text;
+DROP TABLE group_read;
+DROP TABLE group_queued;
+DROP TABLE group_budget;
+DROP TABLE group_invite;
+ALTER TABLE message DROP COLUMN kind;
+CREATE TABLE conversation_v8 (
+    id BLOB PRIMARY KEY NOT NULL CHECK(length(id)=32),
+    peer BLOB UNIQUE NOT NULL CHECK(length(peer)=32),
+    lamport_max INTEGER NOT NULL CHECK(lamport_max>=0),
+    local_prev_hash BLOB NOT NULL CHECK(length(local_prev_hash)=32),
+    change_revision INTEGER NOT NULL CHECK(change_revision>=0),
+    unread INTEGER NOT NULL CHECK(unread>=0)
+) STRICT;
+INSERT INTO conversation_v8
+    SELECT id,peer,lamport_max,local_prev_hash,change_revision,unread FROM conversation;
+DROP TABLE conversation;
+ALTER TABLE conversation_v8 RENAME TO conversation;
+CREATE INDEX conversation_recency ON conversation(change_revision DESC,id DESC);
+";
+fn storage_meta_at(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<(), CoreError> {
+    tx.execute_batch(&format!(
+        "CREATE TABLE storage_meta_old (
+    singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton = 1),
+    schema_version INTEGER NOT NULL CHECK(schema_version = {version}),
+    db_id BLOB NOT NULL CHECK(length(db_id) = 16),
+    binding BLOB NOT NULL,
+    legacy_hash BLOB CHECK(legacy_hash IS NULL OR length(legacy_hash) = 32),
+    migration_ready INTEGER NOT NULL CHECK(migration_ready IN (0, 1)),
+    message_revision INTEGER NOT NULL CHECK(message_revision BETWEEN 0 AND 9223372036854775807)
+) STRICT;
+INSERT INTO storage_meta_old
+    SELECT singleton,{version},db_id,binding,legacy_hash,migration_ready,message_revision FROM storage_meta;
+DROP TABLE storage_meta;
+ALTER TABLE storage_meta_old RENAME TO storage_meta;"
+    ))
+    .map_err(probe_error)
+}
+/// Begins every downgrade: the transaction, with the tables already back at v8. `conversation` is
+/// rebuilt, so foreign keys stay off on this connection.
+fn begin_at_v8(c: &mut rusqlite::Connection) -> Result<rusqlite::Transaction<'_>, CoreError> {
+    c.pragma_update(None, "foreign_keys", false).map_err(probe_error)?;
+    let tx = c.transaction().map_err(probe_error)?;
+    tx.execute_batch(V8_DOWNGRADE).map_err(probe_error)?;
+    Ok(tx)
+}
+fn downgrade(root: &Path, p: Arc<dyn KeyProtector>, version: i64, steps: &[&str]) -> Result<(), CoreError> {
+    crate::storage::migration::with_raw_connection(root, &*p, |c| {
+        let tx = begin_at_v8(c)?;
+        for step in steps {
+            tx.execute_batch(step).map_err(probe_error)?;
+        }
+        storage_meta_at(&tx, version)?;
+        tx.pragma_update(None, "user_version", version).map_err(probe_error)?;
+        tx.commit().map_err(probe_error)
+    })
+}
+/// `bytes` as an SQL blob literal.
+fn blob(bytes: &[u8]) -> String {
+    format!("x'{}'", data_encoding::HEXLOWER.encode(bytes))
+}
 fn probe_error(_: rusqlite::Error) -> CoreError {
     CoreError::new(ErrorCode::StorageCorrupt, "fixture_probe_failed")
 }
@@ -807,15 +925,17 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
         .map_err(probe_error)?
         .collect::<Result<_, _>>()
         .map_err(probe_error)?;
+    let columns = names("SELECT name FROM pragma_table_info('message') WHERE name<>'kind' ORDER BY cid")?;
     let (message_rows, message_count) = dump_rows(
         c,
-        "SELECT * FROM message ORDER BY conversation,sender_peer,sender_install,msg_id",
+        &format!("SELECT {} FROM message ORDER BY conversation,sender_peer,sender_install,msg_id", columns.join(",")),
     )?;
     let mut v2_rows = Vec::new();
     for table in &tables {
         if table.starts_with("mailbox_")
             || table.starts_with("push_")
             || table.starts_with("queue_")
+            || table.starts_with("group_")
             || table == "device_relay"
             || table == "service_local"
             || table == "sqlite_sequence"
@@ -825,6 +945,7 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
         let later = |column: &String| {
             (table == "storage_meta" && column == "schema_version")
                 || (table == "outbox" && column == "pushed")
+                || ((table == "conversation" || table == "message") && column == "kind")
         };
         let columns: Vec<String> = names(&format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"))?
             .into_iter()
@@ -949,6 +1070,34 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
         let columns = names(&format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"))?.join(",");
         v5_rows.push((table.clone(), dump_rows(c, &format!("SELECT {columns} FROM {table} ORDER BY {columns}"))?.0));
     }
+    let mut v8_rows = Vec::new();
+    for table in tables.iter().filter(|t| *t == "device_relay" || *t == "service_local") {
+        v8_rows.push((table.clone(), dump_rows(c, &format!("SELECT * FROM {table} ORDER BY rowid"))?.0));
+    }
+    let numbers = |sql: &str| -> Result<Vec<i64>, CoreError> {
+        c.prepare(sql)
+            .map_err(probe_error)?
+            .query_map([], |r| r.get(0))
+            .map_err(probe_error)?
+            .collect::<Result<_, _>>()
+            .map_err(probe_error)
+    };
+    let (kinds, group_budget) = if has_column("conversation", "kind")? {
+        let kinds = (
+            numbers("SELECT kind FROM conversation ORDER BY rowid")?,
+            numbers("SELECT kind FROM message ORDER BY rowid")?,
+        );
+        let budget = c
+            .prepare("SELECT id,tokens,at_ms FROM group_budget ORDER BY id")
+            .map_err(probe_error)?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(probe_error)?
+            .collect::<Result<_, _>>()
+            .map_err(probe_error)?;
+        (kinds, budget)
+    } else {
+        ((Vec::new(), Vec::new()), Vec::new())
+    };
     let outbox = c
         .prepare(&format!(
             "SELECT msg_id,codec,wire,attempts,retry_delay_ms,next_retry_at_ms,dispatch_state,{columns} \
@@ -988,6 +1137,9 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
         push_delivery_kind,
         mailbox_device_v5,
         v5_rows,
+        v8_rows,
+        kinds,
+        group_budget,
     })
 }
 /// Canonical, type-tagged dump of every row `sql` returns, and the row count.
@@ -1416,7 +1568,7 @@ impl Fixture {
     /// M4 app would have queued for it. Only valid while no row is sealed (codec 2).
     pub fn downgrade_to_v1(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
-            let tx = c.transaction().map_err(probe_error)?;
+            let tx = begin_at_v8(c)?;
             let other: i64 = tx
                 .query_row("SELECT count(*) FROM outbox WHERE codec<>3", [], |r| r.get(0))
                 .map_err(probe_error)?;
@@ -1466,7 +1618,7 @@ impl Fixture {
     /// tables and `outbox.pushed` go away and `user_version` and `schema_version` return to 2.
     pub fn downgrade_to_v2(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
-            let tx = c.transaction().map_err(probe_error)?;
+            let tx = begin_at_v8(c)?;
             tx.execute_batch(V5_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V4_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V3_DOWNGRADE).map_err(probe_error)?;
@@ -1479,7 +1631,7 @@ impl Fixture {
     /// `outbox.pushed` go away and `user_version` and `schema_version` return to 3.
     pub fn downgrade_to_v3(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
-            let tx = c.transaction().map_err(probe_error)?;
+            let tx = begin_at_v8(c)?;
             tx.execute_batch(V5_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V4_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V3_DOWNGRADE).map_err(probe_error)?;
@@ -1492,7 +1644,7 @@ impl Fixture {
     /// (kind 1) rows without `kind`, and `user_version` and `schema_version` return to 4.
     pub fn downgrade_to_v4(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
-            let tx = c.transaction().map_err(probe_error)?;
+            let tx = begin_at_v8(c)?;
             tx.execute_batch(V5_DOWNGRADE).map_err(probe_error)?;
             tx.execute_batch(V4_DOWNGRADE).map_err(probe_error)?;
             tx.pragma_update(None, "user_version", 4).map_err(probe_error)?;
@@ -1503,11 +1655,109 @@ impl Fixture {
     /// away and `user_version` and `schema_version` return to 5.
     pub fn downgrade_to_v5(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
-            let tx = c.transaction().map_err(probe_error)?;
+            let tx = begin_at_v8(c)?;
             tx.execute_batch(V5_DOWNGRADE).map_err(probe_error)?;
             tx.pragma_update(None, "user_version", 5).map_err(probe_error)?;
             tx.commit().map_err(probe_error)
         })
+    }
+    /// Rewrite a closed, migrated store into the exact v6 shape: `service_local` goes away too.
+    pub fn downgrade_to_v6(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        downgrade(root, p, 6, &[V6_DOWNGRADE])
+    }
+    /// Rewrite a closed, migrated store into the exact v7 shape: `share_read` goes away too.
+    pub fn downgrade_to_v7(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        downgrade(root, p, 7, &[V7_DOWNGRADE])
+    }
+    /// Rewrite a closed, migrated store without group conversations into the exact v8 shape: the
+    /// group tables and both `kind` columns go away, and `conversation.peer` is required again.
+    pub fn downgrade_to_v8(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        downgrade(root, p, 8, &[])
+    }
+    /// Give a closed v8 store a second conversation, and its first one a received text with a row
+    /// in every table that refers to one, all in the exact v8 column shapes.
+    pub fn seed_v8_rows(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        crate::storage::migration::with_raw_connection(root, &*p, |c| {
+            let tx = c.transaction().map_err(probe_error)?;
+            let first: Vec<u8> = tx
+                .query_row("SELECT id FROM conversation ORDER BY id LIMIT 1", [], |r| r.get(0))
+                .map_err(probe_error)?;
+            let first = blob(&first);
+            let [peer, install, hash, other] = [2u8, 3, 5, 8].map(|n| blob(&[n; 32]));
+            let id = blob(&[4; 16]);
+            tx.execute_batch(&format!(
+                "INSERT INTO message VALUES({first},{peer},{install},{id},40,{hash},{hash},50,51,'received',0,0,51,60,1,0,NULL,NULL,x'');
+                 INSERT INTO receipt_job VALUES({first},{peer},{install},{id},{hash},2,70,3);
+                 INSERT INTO mls_receipt VALUES({first},{peer},{install},{id},2,x'0c');
+                 INSERT INTO processed_ct VALUES(2,{peer},{install},{hash},53);
+                 INSERT INTO mailbox_notify VALUES({first},{peer},{install},{id},{hash});
+                 INSERT INTO mailbox_store VALUES(9,{first},{peer},{install},1,{id},{hash},x'0d',52);
+                 INSERT INTO conversation VALUES({other},{other},12,{hash},99,4);
+                 INSERT INTO mls_peer VALUES({other},{install});
+                 INSERT INTO mls_delivery VALUES({other},{install},1,5,x'0e',2,54);
+                 INSERT INTO push_tag VALUES({other},{id},x'0f',55,1,0);
+                 INSERT INTO device_relay VALUES({other},'https://relay.example/');
+                 UPDATE service_local SET push_send=0,share_read=0;"
+            ))
+            .map_err(probe_error)?;
+            tx.commit().map_err(probe_error)
+        })
+    }
+    /// Give a closed v8 store an `mls_peer` row whose conversation does not exist.
+    pub fn orphan_v8_row(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        crate::storage::migration::with_raw_connection(root, &*p, |c| {
+            c.execute_batch(
+                "PRAGMA foreign_keys=OFF; INSERT INTO mls_peer VALUES(zeroblob(32),zeroblob(32));",
+            )
+            .map_err(probe_error)
+        })
+    }
+    /// Run only the v8 to v9 upgrade on a closed v8 store, and look at the connection it ran on:
+    /// a store that opens normally has a new one by then.
+    pub fn upgrade_v8(root: &Path, p: Arc<dyn KeyProtector>) -> Result<UpgradeProbe, CoreError> {
+        crate::storage::migration::with_raw_connection(root, &*p, |c| {
+            let result = crate::storage::migration::upgrade_v8_to_v9(c).map_err(|e| e.code);
+            Ok(UpgradeProbe {
+                result,
+                foreign_keys: c
+                    .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+                    .map_err(probe_error)?,
+                violations: dump_rows(c, "PRAGMA foreign_key_check")?.1,
+            })
+        })
+    }
+    /// Give a closed store a group of 4 people with a text from one of them and then one from
+    /// this device, which two of the others have read. Returns the key of the second text.
+    pub fn seed_group(
+        root: &Path,
+        p: Arc<dyn KeyProtector>,
+        me: crate::account::PeerId,
+        installation: crate::account::InstallationId,
+    ) -> Result<MessageKey, CoreError> {
+        let key = MessageKey {
+            conversation: ConversationId([0xEE; 32]),
+            sender: me,
+            installation,
+            id: MessageId([0xE1; 16]),
+        };
+        let [group, person, reader, behind] = [0xEE, 0x21, 0x22, 0x23].map(|n| blob(&[n; 32]));
+        let (own, install, id) = (blob(&me.0), blob(&installation.0), blob(&key.id.0));
+        crate::storage::migration::with_raw_connection(root, &*p, |c| {
+            c.execute_batch(&format!(
+                "BEGIN;
+                 UPDATE storage_meta SET message_revision=message_revision+1;
+                 INSERT INTO conversation SELECT {group},NULL,5,{group},message_revision,1,2 FROM storage_meta;
+                 INSERT INTO group_chat VALUES({group},{group},0,0,10,11,12,13,0,0,'hiking',4);
+                 INSERT INTO push_tag VALUES({group},{id},NULL,NULL,1,0);
+                 INSERT INTO message VALUES({group},{person},{install},{id},4,{group},{group},20,20,'9 am?',0,0,20,NULL,0,0,NULL,NULL,x'',1);
+                 INSERT INTO message VALUES({group},{own},{install},{id},5,{group},{group},21,21,'9 am',1,0,NULL,NULL,1,0,NULL,NULL,x'',1);
+                 INSERT INTO group_text VALUES({group},{id},NULL,NULL,0);
+                 INSERT INTO group_read VALUES({group},{person},5),({group},{reader},7),({group},{behind},4),({group},{own},9);
+                 COMMIT;"
+            ))
+            .map_err(probe_error)
+        })?;
+        Ok(key)
     }
     /// Give a closed v5 store's first conversation an `Active` `queue_own` row, a `queue_peer`
     /// row and a `queue_delivery` row, written in the exact v5 column shapes.

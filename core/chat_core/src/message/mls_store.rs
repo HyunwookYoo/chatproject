@@ -1477,14 +1477,14 @@ fn store_text(
         // Sent by this account (outgoing, outcome 1 = sent), seen, nothing to deliver from here;
         // delivered or read as far as the peer already said.
         tx.execute(
-            "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,1,?11,?12,?13,0,NULL,NULL,X'')",
+            "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,1,?11,?12,?13,0,NULL,NULL,X'',1)",
             values,
         )
         .map_err(sql)?;
     } else {
         ensure_conversation(tx, conversation, sender_peer)?;
         tx.execute(
-            "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,?9,NULL,?13,0,NULL,NULL,X'')",
+            "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,?9,NULL,?13,0,NULL,NULL,X'',1)",
             values,
         )
         .map_err(sql)?;
@@ -1882,7 +1882,7 @@ mod tests {
         {
             let tx = b1_connection.transaction().unwrap();
             tx.execute(
-                "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0)",
+                "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0,1)",
                 params![
                     conversation.0.as_slice(),
                     a_peer.0.as_slice(),
@@ -2029,7 +2029,7 @@ mod tests {
         {
             let tx = b_connection.transaction().unwrap();
             tx.execute(
-                "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0)",
+                "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0,1)",
                 params![
                     conversation.0.as_slice(),
                     a_peer.0.as_slice(),

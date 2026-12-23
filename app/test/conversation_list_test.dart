@@ -222,6 +222,32 @@ void main() {
       expect(t.takeException(), isNull);
     },
   );
+  testWidgets('a group conversation is not listed yet', (t) async {
+    await f.open();
+    f.client.conversations = [
+      ConversationView(
+        id: bytes(9),
+        group: const GroupSummary(
+          title: 'hiking',
+          members: 4,
+          phase: GroupPhase.member,
+        ),
+        last: row(1),
+        unread: BigInt.one,
+        changeRevision: BigInt.two,
+      ),
+      conversation(1),
+    ];
+    await pumpConversation(
+      t,
+      Scaffold(
+        body: ConversationListScreen(model: f.model, onOpen: (_) {}),
+      ),
+    );
+    expect(f.model.conversations.single.id, bytes(1));
+    expect(find.byType(ListTile), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
   testWidgets(
     'empty list directs contacts and bounded cursor paging loads older conversations',
     (t) async {
@@ -264,7 +290,7 @@ class _CountedConversation extends ConversationView {
       );
   static int built = 0;
   @override
-  Uint8List get peer {
+  Uint8List? get peer {
     built++;
     return super.peer;
   }

@@ -93,6 +93,20 @@ void main() {
     expect(platform.notifications.single.body, '안녕 외 1개');
   });
 
+  test('a group conversation is not shown yet', () {
+    r.NotifyItem group(int newMessages, int unread) => r.NotifyItem(
+      conversation: _bytes(1),
+      newMessages: newMessages,
+      unread: BigInt.from(unread),
+      title: '',
+      silenced: false,
+    );
+    notify([group(1, 1), _item(2, 1, 1)]);
+    expect(platform.notifications.single.id, 0x02020202);
+    notify([group(0, 0)]);
+    expect(platform.cancelled, [_id1]);
+  });
+
   test('unread 0 cancels the conversation notification', () {
     notify([_item(1, 3, 3)]);
     notify([_item(1, 0, 0)]);

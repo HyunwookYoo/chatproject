@@ -202,7 +202,7 @@ async fn cipher_push_stores_and_notifies_with_alias_and_preview() {
         notified_since(&b1, before),
         [NotifyItem {
             conversation: conv,
-            peer: a1.peer,
+            peer: Some(a1.peer),
             new_messages: 1,
             unread: 1,
             title: alias.clone(),
@@ -391,7 +391,7 @@ async fn undecryptable_push_notifies_generic() {
     broken[last] ^= 1;
     let generic = NotifyItem {
         conversation: conv,
-        peer: a1.peer,
+        peer: Some(a1.peer),
         new_messages: 1,
         unread: 1,
         title: "remote".into(),
@@ -512,7 +512,7 @@ async fn wake_fetches_from_sender_within_deadline_and_updates_notification() {
     let items = notified_since(&b1, before);
     let generic = NotifyItem {
         conversation: conv,
-        peer: a1.peer,
+        peer: Some(a1.peer),
         new_messages: 1,
         unread: 1,
         title: "remote".into(),
@@ -559,7 +559,7 @@ async fn wake_without_reach_leaves_generic_notification() {
         notified_since(&b1, before),
         [NotifyItem {
             conversation: conv,
-            peer: a_peer,
+            peer: Some(a_peer),
             new_messages: 1,
             unread: 1,
             title: "remote".into(),
@@ -807,7 +807,7 @@ async fn generic_ends_when_its_text_comes_read_from_my_device() {
     // Ruling R21: that read ended the generic notification here before its text came.
     let cancel = NotifyItem {
         conversation: conv,
-        peer: b1.peer,
+        peer: Some(b1.peer),
         new_messages: 0,
         unread: 0,
         title: "remote".into(),
@@ -849,7 +849,7 @@ async fn reading_here_updates_then_cancels_the_notification() {
     quiet(&[&a1, &b1]).await;
     let item = NotifyItem {
         conversation: conv,
-        peer: b1.peer,
+        peer: Some(b1.peer),
         new_messages: 0,
         unread: 0,
         title: "remote".into(),
@@ -914,7 +914,7 @@ async fn read_with_nothing_unread_ends_generic() {
         notified_since(&b1, before),
         [NotifyItem {
             conversation: conv,
-            peer: a1.peer,
+            peer: Some(a1.peer),
             new_messages: 0,
             unread: 0,
             title: "remote".into(),
@@ -1174,7 +1174,7 @@ async fn generic_after_the_read_cancels_when_its_text_comes_read() {
     assert_eq!(unread(&a1, b1.peer).await, 0);
     let cancel = NotifyItem {
         conversation: conv,
-        peer: b1.peer,
+        peer: Some(b1.peer),
         new_messages: 0,
         unread: 0,
         title: "remote".into(),

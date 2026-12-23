@@ -114,7 +114,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
                     vertical: 8,
                     horizontal: 4,
                   ),
-                  title: Text(peerLabel(model, conversation.peer)),
+                  title: Text(peerLabel(model, conversation.peer!)),
                   subtitle: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -131,7 +131,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
                         Text('미확인 ${conversation.unread}개'),
                     ],
                   ),
-                  onTap: () => widget.onOpen(List.of(conversation.peer)),
+                  onTap: () => widget.onOpen(List.of(conversation.peer!)),
                 );
               },
             ),

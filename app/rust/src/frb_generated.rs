@@ -2696,13 +2696,15 @@ impl SseDecode for crate::api::message::ConversationView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_id = <Vec<u8>>::sse_decode(deserializer);
-        let mut var_peer = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_peer = <Option<Vec<u8>>>::sse_decode(deserializer);
+        let mut var_group = <Option<crate::api::message::GroupSummary>>::sse_decode(deserializer);
         let mut var_last = <Option<crate::api::message::MessageView>>::sse_decode(deserializer);
         let mut var_unread = <u64>::sse_decode(deserializer);
         let mut var_changeRevision = <u64>::sse_decode(deserializer);
         return crate::api::message::ConversationView {
             id: var_id,
             peer: var_peer,
+            group: var_group,
             last: var_last,
             unread: var_unread,
             change_revision: var_changeRevision,
@@ -2818,6 +2820,34 @@ impl SseDecode for crate::api::chat::ErrorCode {
             33 => crate::api::chat::ErrorCode::UnsupportedMessageVersion,
             34 => crate::api::chat::ErrorCode::StorageUncertain,
             _ => unreachable!("Invalid variant for ErrorCode: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::message::GroupPhase {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::message::GroupPhase::Joining,
+            1 => crate::api::message::GroupPhase::Member,
+            2 => crate::api::message::GroupPhase::Leaving,
+            3 => crate::api::message::GroupPhase::Left,
+            _ => unreachable!("Invalid variant for GroupPhase: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::message::GroupSummary {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_members = <u32>::sse_decode(deserializer);
+        let mut var_phase = <crate::api::message::GroupPhase>::sse_decode(deserializer);
+        return crate::api::message::GroupSummary {
+            title: var_title,
+            members: var_members,
+            phase: var_phase,
         };
     }
 }
@@ -3069,6 +3099,24 @@ impl SseDecode for crate::api::chat::MessageKey {
     }
 }
 
+impl SseDecode for crate::api::message::MessageKind {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::message::MessageKind::Text,
+            1 => crate::api::message::MessageKind::Invite,
+            2 => crate::api::message::MessageKind::Joined,
+            3 => crate::api::message::MessageKind::Left,
+            4 => crate::api::message::MessageKind::Removed,
+            5 => crate::api::message::MessageKind::Renamed,
+            6 => crate::api::message::MessageKind::Gap,
+            7 => crate::api::message::MessageKind::Start,
+            _ => unreachable!("Invalid variant for MessageKind: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::api::message::MessagePage {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3094,6 +3142,8 @@ impl SseDecode for crate::api::message::MessageView {
         let mut var_state = <crate::api::chat::DeliveryState>::sse_decode(deserializer);
         let mut var_cancelRequested = <bool>::sse_decode(deserializer);
         let mut var_block = <Option<crate::api::message::BlockReason>>::sse_decode(deserializer);
+        let mut var_kind = <crate::api::message::MessageKind>::sse_decode(deserializer);
+        let mut var_readBy = <u32>::sse_decode(deserializer);
         return crate::api::message::MessageView {
             key: var_key,
             lamport: var_lamport,
@@ -3103,6 +3153,8 @@ impl SseDecode for crate::api::message::MessageView {
             state: var_state,
             cancel_requested: var_cancelRequested,
             block: var_block,
+            kind: var_kind,
+            read_by: var_readBy,
         };
     }
 }
@@ -3143,7 +3195,7 @@ impl SseDecode for crate::api::chat::NotifyItem {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_conversation = <Vec<u8>>::sse_decode(deserializer);
-        let mut var_peer = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_peer = <Option<Vec<u8>>>::sse_decode(deserializer);
         let mut var_newMessages = <u32>::sse_decode(deserializer);
         let mut var_unread = <u64>::sse_decode(deserializer);
         let mut var_title = <String>::sse_decode(deserializer);
@@ -3212,6 +3264,19 @@ impl SseDecode for Option<crate::api::chat::ErrorCode> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<crate::api::chat::ErrorCode>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::message::GroupSummary> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::message::GroupSummary>::sse_decode(
+                deserializer,
+            ));
         } else {
             return None;
         }
@@ -4143,6 +4208,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::message::ConversationView {
         [
             self.id.into_into_dart().into_dart(),
             self.peer.into_into_dart().into_dart(),
+            self.group.into_into_dart().into_dart(),
             self.last.into_into_dart().into_dart(),
             self.unread.into_into_dart().into_dart(),
             self.change_revision.into_into_dart().into_dart(),
@@ -4316,6 +4382,51 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::chat::ErrorCode>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::message::GroupPhase {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Joining => 0.into_dart(),
+            Self::Member => 1.into_dart(),
+            Self::Leaving => 2.into_dart(),
+            Self::Left => 3.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::message::GroupPhase
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::message::GroupPhase>
+    for crate::api::message::GroupPhase
+{
+    fn into_into_dart(self) -> crate::api::message::GroupPhase {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::message::GroupSummary {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.title.into_into_dart().into_dart(),
+            self.members.into_into_dart().into_dart(),
+            self.phase.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::message::GroupSummary
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::message::GroupSummary>
+    for crate::api::message::GroupSummary
+{
+    fn into_into_dart(self) -> crate::api::message::GroupSummary {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::account::InvitePreview {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -4404,6 +4515,33 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::chat::MessageKey>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::message::MessageKind {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Text => 0.into_dart(),
+            Self::Invite => 1.into_dart(),
+            Self::Joined => 2.into_dart(),
+            Self::Left => 3.into_dart(),
+            Self::Removed => 4.into_dart(),
+            Self::Renamed => 5.into_dart(),
+            Self::Gap => 6.into_dart(),
+            Self::Start => 7.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::message::MessageKind
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::message::MessageKind>
+    for crate::api::message::MessageKind
+{
+    fn into_into_dart(self) -> crate::api::message::MessageKind {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::message::MessagePage {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -4437,6 +4575,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::message::MessageView {
             self.state.into_into_dart().into_dart(),
             self.cancel_requested.into_into_dart().into_dart(),
             self.block.into_into_dart().into_dart(),
+            self.kind.into_into_dart().into_dart(),
+            self.read_by.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5293,7 +5433,8 @@ impl SseEncode for crate::api::message::ConversationView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <Vec<u8>>::sse_encode(self.id, serializer);
-        <Vec<u8>>::sse_encode(self.peer, serializer);
+        <Option<Vec<u8>>>::sse_encode(self.peer, serializer);
+        <Option<crate::api::message::GroupSummary>>::sse_encode(self.group, serializer);
         <Option<crate::api::message::MessageView>>::sse_encode(self.last, serializer);
         <u64>::sse_encode(self.unread, serializer);
         <u64>::sse_encode(self.change_revision, serializer);
@@ -5408,6 +5549,33 @@ impl SseEncode for crate::api::chat::ErrorCode {
             },
             serializer,
         );
+    }
+}
+
+impl SseEncode for crate::api::message::GroupPhase {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::message::GroupPhase::Joining => 0,
+                crate::api::message::GroupPhase::Member => 1,
+                crate::api::message::GroupPhase::Leaving => 2,
+                crate::api::message::GroupPhase::Left => 3,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::message::GroupSummary {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.title, serializer);
+        <u32>::sse_encode(self.members, serializer);
+        <crate::api::message::GroupPhase>::sse_encode(self.phase, serializer);
     }
 }
 
@@ -5597,6 +5765,28 @@ impl SseEncode for crate::api::chat::MessageKey {
     }
 }
 
+impl SseEncode for crate::api::message::MessageKind {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::message::MessageKind::Text => 0,
+                crate::api::message::MessageKind::Invite => 1,
+                crate::api::message::MessageKind::Joined => 2,
+                crate::api::message::MessageKind::Left => 3,
+                crate::api::message::MessageKind::Removed => 4,
+                crate::api::message::MessageKind::Renamed => 5,
+                crate::api::message::MessageKind::Gap => 6,
+                crate::api::message::MessageKind::Start => 7,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::message::MessagePage {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -5617,6 +5807,8 @@ impl SseEncode for crate::api::message::MessageView {
         <crate::api::chat::DeliveryState>::sse_encode(self.state, serializer);
         <bool>::sse_encode(self.cancel_requested, serializer);
         <Option<crate::api::message::BlockReason>>::sse_encode(self.block, serializer);
+        <crate::api::message::MessageKind>::sse_encode(self.kind, serializer);
+        <u32>::sse_encode(self.read_by, serializer);
     }
 }
 
@@ -5653,7 +5845,7 @@ impl SseEncode for crate::api::chat::NotifyItem {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <Vec<u8>>::sse_encode(self.conversation, serializer);
-        <Vec<u8>>::sse_encode(self.peer, serializer);
+        <Option<Vec<u8>>>::sse_encode(self.peer, serializer);
         <u32>::sse_encode(self.new_messages, serializer);
         <u64>::sse_encode(self.unread, serializer);
         <String>::sse_encode(self.title, serializer);
@@ -5708,6 +5900,16 @@ impl SseEncode for Option<crate::api::chat::ErrorCode> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::api::chat::ErrorCode>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::message::GroupSummary> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::message::GroupSummary>::sse_encode(value, serializer);
         }
     }
 }

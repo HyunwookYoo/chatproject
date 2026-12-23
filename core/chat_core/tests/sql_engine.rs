@@ -236,6 +236,18 @@ fn schema_enforces_version_one_bounds() {
             "account_state",
             "conversation",
             "device_relay",
+            "group_budget",
+            "group_card",
+            "group_change",
+            "group_chat",
+            "group_cursor",
+            "group_entry",
+            "group_invite",
+            "group_join",
+            "group_queued",
+            "group_read",
+            "group_state",
+            "group_text",
             "mailbox_cursor",
             "mailbox_device",
             "mailbox_handoff",
@@ -273,7 +285,7 @@ fn schema_enforces_version_one_bounds() {
         .query_row("SELECT count(*) FROM account_state", [], |r| r.get(0))
         .unwrap();
     assert_eq!(unconfigured, 0);
-    conn.execute_batch("INSERT INTO storage_meta VALUES (1,8,zeroblob(16),x'01',NULL,0,0)")
+    conn.execute_batch("INSERT INTO storage_meta VALUES (1,9,zeroblob(16),x'01',NULL,0,0)")
         .unwrap();
     for update in [
         "singleton=2",
@@ -286,6 +298,7 @@ fn schema_enforces_version_one_bounds() {
         "schema_version=5",
         "schema_version=6",
         "schema_version=7",
+        "schema_version=8",
         "db_id=NULL",
         "db_id=zeroblob(15)",
         "binding=NULL",

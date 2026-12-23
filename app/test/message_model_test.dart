@@ -289,6 +289,8 @@ void main() {
             outgoing: true,
             state: DeliveryState.queued,
             cancelRequested: false,
+            kind: MessageKind.text,
+            readBy: 0,
           ),
         );
         expect(await model.cancel(unrelated), isTrue);
@@ -343,6 +345,8 @@ void main() {
         outgoing: true,
         state: DeliveryState.read,
         cancelRequested: true,
+        kind: MessageKind.text,
+        readBy: 0,
       );
       await model.reload();
       expect(model.messages.single.state, DeliveryState.read);

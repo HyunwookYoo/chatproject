@@ -2331,6 +2331,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  GroupSummary dco_decode_box_autoadd_group_summary(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_group_summary(raw);
+  }
+
+  @protected
   MessageCursor dco_decode_box_autoadd_message_cursor(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_message_cursor(raw);
@@ -2515,14 +2521,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ConversationView dco_decode_conversation_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return ConversationView(
       id: dco_decode_list_prim_u_8_strict(arr[0]),
-      peer: dco_decode_list_prim_u_8_strict(arr[1]),
-      last: dco_decode_opt_box_autoadd_message_view(arr[2]),
-      unread: dco_decode_u_64(arr[3]),
-      changeRevision: dco_decode_u_64(arr[4]),
+      peer: dco_decode_opt_list_prim_u_8_strict(arr[1]),
+      group: dco_decode_opt_box_autoadd_group_summary(arr[2]),
+      last: dco_decode_opt_box_autoadd_message_view(arr[3]),
+      unread: dco_decode_u_64(arr[4]),
+      changeRevision: dco_decode_u_64(arr[5]),
     );
   }
 
@@ -2579,6 +2586,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ErrorCode dco_decode_error_code(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return ErrorCode.values[raw as int];
+  }
+
+  @protected
+  GroupPhase dco_decode_group_phase(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return GroupPhase.values[raw as int];
+  }
+
+  @protected
+  GroupSummary dco_decode_group_summary(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return GroupSummary(
+      title: dco_decode_String(arr[0]),
+      members: dco_decode_u_32(arr[1]),
+      phase: dco_decode_group_phase(arr[2]),
+    );
   }
 
   @protected
@@ -2733,6 +2759,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  MessageKind dco_decode_message_kind(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return MessageKind.values[raw as int];
+  }
+
+  @protected
   MessagePage dco_decode_message_page(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -2749,8 +2781,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   MessageView dco_decode_message_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return MessageView(
       key: dco_decode_message_key(arr[0]),
       lamport: dco_decode_u_64(arr[1]),
@@ -2760,6 +2792,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       state: dco_decode_delivery_state(arr[5]),
       cancelRequested: dco_decode_bool(arr[6]),
       block: dco_decode_opt_box_autoadd_block_reason(arr[7]),
+      kind: dco_decode_message_kind(arr[8]),
+      readBy: dco_decode_u_32(arr[9]),
     );
   }
 
@@ -2792,7 +2826,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return NotifyItem(
       conversation: dco_decode_list_prim_u_8_strict(arr[0]),
-      peer: dco_decode_list_prim_u_8_strict(arr[1]),
+      peer: dco_decode_opt_list_prim_u_8_strict(arr[1]),
       newMessages: dco_decode_u_32(arr[2]),
       unread: dco_decode_u_64(arr[3]),
       title: dco_decode_String(arr[4]),
@@ -2831,6 +2865,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ErrorCode? dco_decode_opt_box_autoadd_error_code(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_error_code(raw);
+  }
+
+  @protected
+  GroupSummary? dco_decode_opt_box_autoadd_group_summary(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_group_summary(raw);
   }
 
   @protected
@@ -3291,6 +3331,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  GroupSummary sse_decode_box_autoadd_group_summary(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_group_summary(deserializer));
+  }
+
+  @protected
   MessageCursor sse_decode_box_autoadd_message_cursor(
     SseDeserializer deserializer,
   ) {
@@ -3500,13 +3548,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ConversationView sse_decode_conversation_view(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_id = sse_decode_list_prim_u_8_strict(deserializer);
-    var var_peer = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_peer = sse_decode_opt_list_prim_u_8_strict(deserializer);
+    var var_group = sse_decode_opt_box_autoadd_group_summary(deserializer);
     var var_last = sse_decode_opt_box_autoadd_message_view(deserializer);
     var var_unread = sse_decode_u_64(deserializer);
     var var_changeRevision = sse_decode_u_64(deserializer);
     return ConversationView(
       id: var_id,
       peer: var_peer,
+      group: var_group,
       last: var_last,
       unread: var_unread,
       changeRevision: var_changeRevision,
@@ -3561,6 +3611,26 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return ErrorCode.values[inner];
+  }
+
+  @protected
+  GroupPhase sse_decode_group_phase(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return GroupPhase.values[inner];
+  }
+
+  @protected
+  GroupSummary sse_decode_group_summary(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_title = sse_decode_String(deserializer);
+    var var_members = sse_decode_u_32(deserializer);
+    var var_phase = sse_decode_group_phase(deserializer);
+    return GroupSummary(
+      title: var_title,
+      members: var_members,
+      phase: var_phase,
+    );
   }
 
   @protected
@@ -3810,6 +3880,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  MessageKind sse_decode_message_kind(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return MessageKind.values[inner];
+  }
+
+  @protected
   MessagePage sse_decode_message_page(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_revision = sse_decode_u_64(deserializer);
@@ -3833,6 +3910,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_state = sse_decode_delivery_state(deserializer);
     var var_cancelRequested = sse_decode_bool(deserializer);
     var var_block = sse_decode_opt_box_autoadd_block_reason(deserializer);
+    var var_kind = sse_decode_message_kind(deserializer);
+    var var_readBy = sse_decode_u_32(deserializer);
     return MessageView(
       key: var_key,
       lamport: var_lamport,
@@ -3842,6 +3921,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       state: var_state,
       cancelRequested: var_cancelRequested,
       block: var_block,
+      kind: var_kind,
+      readBy: var_readBy,
     );
   }
 
@@ -3873,7 +3954,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   NotifyItem sse_decode_notify_item(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_conversation = sse_decode_list_prim_u_8_strict(deserializer);
-    var var_peer = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_peer = sse_decode_opt_list_prim_u_8_strict(deserializer);
     var var_newMessages = sse_decode_u_32(deserializer);
     var var_unread = sse_decode_u_64(deserializer);
     var var_title = sse_decode_String(deserializer);
@@ -3948,6 +4029,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_error_code(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  GroupSummary? sse_decode_opt_box_autoadd_group_summary(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_group_summary(deserializer));
     } else {
       return null;
     }
@@ -4501,6 +4595,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_group_summary(
+    GroupSummary self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_group_summary(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_message_cursor(
     MessageCursor self,
     SseSerializer serializer,
@@ -4712,7 +4815,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_prim_u_8_strict(self.id, serializer);
-    sse_encode_list_prim_u_8_strict(self.peer, serializer);
+    sse_encode_opt_list_prim_u_8_strict(self.peer, serializer);
+    sse_encode_opt_box_autoadd_group_summary(self.group, serializer);
     sse_encode_opt_box_autoadd_message_view(self.last, serializer);
     sse_encode_u_64(self.unread, serializer);
     sse_encode_u_64(self.changeRevision, serializer);
@@ -4756,6 +4860,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_error_code(ErrorCode self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_group_phase(GroupPhase self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_group_summary(GroupSummary self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.title, serializer);
+    sse_encode_u_32(self.members, serializer);
+    sse_encode_group_phase(self.phase, serializer);
   }
 
   @protected
@@ -4978,6 +5096,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_message_kind(MessageKind self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_message_page(MessagePage self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_64(self.revision, serializer);
@@ -4996,6 +5120,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_delivery_state(self.state, serializer);
     sse_encode_bool(self.cancelRequested, serializer);
     sse_encode_opt_box_autoadd_block_reason(self.block, serializer);
+    sse_encode_message_kind(self.kind, serializer);
+    sse_encode_u_32(self.readBy, serializer);
   }
 
   @protected
@@ -5018,7 +5144,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_notify_item(NotifyItem self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_prim_u_8_strict(self.conversation, serializer);
-    sse_encode_list_prim_u_8_strict(self.peer, serializer);
+    sse_encode_opt_list_prim_u_8_strict(self.peer, serializer);
     sse_encode_u_32(self.newMessages, serializer);
     sse_encode_u_64(self.unread, serializer);
     sse_encode_String(self.title, serializer);
@@ -5085,6 +5211,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_error_code(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_group_summary(
+    GroupSummary? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_group_summary(self, serializer);
     }
   }
 

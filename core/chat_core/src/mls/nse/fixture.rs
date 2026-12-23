@@ -185,7 +185,7 @@ pub(super) fn build_parties(n: usize, k: usize, credential_bytes: usize) -> Buil
     let epoch = r.with_group(&group_id, |group| group.epoch().as_u64());
     let tx = conn.unchecked_transaction().expect("transaction");
     tx.execute(
-        "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0)",
+        "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0,1)",
         params![
             CONVERSATION.0.as_slice(),
             [2u8; 32].as_slice(),

@@ -62,6 +62,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ErrorCode dco_decode_box_autoadd_error_code(dynamic raw);
 
   @protected
+  GroupSummary dco_decode_box_autoadd_group_summary(dynamic raw);
+
+  @protected
   MessageCursor dco_decode_box_autoadd_message_cursor(dynamic raw);
 
   @protected
@@ -128,6 +131,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ErrorCode dco_decode_error_code(dynamic raw);
 
   @protected
+  GroupPhase dco_decode_group_phase(dynamic raw);
+
+  @protected
+  GroupSummary dco_decode_group_summary(dynamic raw);
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
@@ -188,6 +197,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MessageKey dco_decode_message_key(dynamic raw);
 
   @protected
+  MessageKind dco_decode_message_kind(dynamic raw);
+
+  @protected
   MessagePage dco_decode_message_page(dynamic raw);
 
   @protected
@@ -218,6 +230,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ErrorCode? dco_decode_opt_box_autoadd_error_code(dynamic raw);
+
+  @protected
+  GroupSummary? dco_decode_opt_box_autoadd_group_summary(dynamic raw);
 
   @protected
   MessageCursor? dco_decode_opt_box_autoadd_message_cursor(dynamic raw);
@@ -368,6 +383,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ErrorCode sse_decode_box_autoadd_error_code(SseDeserializer deserializer);
 
   @protected
+  GroupSummary sse_decode_box_autoadd_group_summary(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MessageCursor sse_decode_box_autoadd_message_cursor(
     SseDeserializer deserializer,
   );
@@ -442,6 +462,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ErrorCode sse_decode_error_code(SseDeserializer deserializer);
 
   @protected
+  GroupPhase sse_decode_group_phase(SseDeserializer deserializer);
+
+  @protected
+  GroupSummary sse_decode_group_summary(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
@@ -514,6 +540,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MessageKey sse_decode_message_key(SseDeserializer deserializer);
 
   @protected
+  MessageKind sse_decode_message_kind(SseDeserializer deserializer);
+
+  @protected
   MessagePage sse_decode_message_page(SseDeserializer deserializer);
 
   @protected
@@ -548,6 +577,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ErrorCode? sse_decode_opt_box_autoadd_error_code(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  GroupSummary? sse_decode_opt_box_autoadd_group_summary(
     SseDeserializer deserializer,
   );
 
@@ -724,6 +758,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_group_summary(
+    GroupSummary self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_message_cursor(
     MessageCursor self,
     SseSerializer serializer,
@@ -826,6 +866,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_error_code(ErrorCode self, SseSerializer serializer);
 
   @protected
+  void sse_encode_group_phase(GroupPhase self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_group_summary(GroupSummary self, SseSerializer serializer);
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
@@ -925,6 +971,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_message_key(MessageKey self, SseSerializer serializer);
 
   @protected
+  void sse_encode_message_kind(MessageKind self, SseSerializer serializer);
+
+  @protected
   void sse_encode_message_page(MessagePage self, SseSerializer serializer);
 
   @protected
@@ -963,6 +1012,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_error_code(
     ErrorCode? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_group_summary(
+    GroupSummary? self,
     SseSerializer serializer,
   );
 

@@ -6,7 +6,8 @@ use chat_core::{
     ErrorCode,
     account::PeerId,
     storage_fixture::{
-        CommitFault, ConversationCursor, DeliveryState, Fixture, MessageCursor, MessageId,
+        CommitFault, ConversationCursor, DeliveryState, DirectQueries, Fixture, GroupPhase,
+        GroupSummary, MessageCursor, MessageId, MessageKey, MessageKind, MessageView,
     },
 };
 
@@ -71,7 +72,7 @@ fn schema_enforces_identity_ordering_foreign_keys_and_ranges() {
     c.execute_batch(include_str!("../src/storage/schema.sql"))
         .unwrap();
     c.execute(
-        "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0)",
+        "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0,1)",
         rusqlite::params![
             [1u8; 32].as_slice(),
             [2u8; 32].as_slice(),
@@ -79,7 +80,7 @@ fn schema_enforces_identity_ordering_foreign_keys_and_ranges() {
         ],
     )
     .unwrap();
-    let insert = "INSERT INTO message VALUES(?1,?2,?3,?4,1,?5,?5,1,1,'fixture',1,0,NULL,NULL,1,0,NULL,NULL,X'')";
+    let insert = "INSERT INTO message VALUES(?1,?2,?3,?4,1,?5,?5,1,1,'fixture',1,0,NULL,NULL,1,0,NULL,NULL,X'',1)";
     c.execute(
         insert,
         rusqlite::params![
@@ -615,6 +616,86 @@ async fn page_event_race_converges_without_duplicates() {
     assert!(tail.revision > first.revision);
     let restart = r.list_conversations(None, 50).await.unwrap();
     assert_eq!(restart.items.len(), 2);
-    assert_eq!(restart.items[0].peer, peer(2));
+    assert_eq!(restart.items[0].peer, Some(peer(2)));
+    f.close().await;
+}
+
+#[test]
+fn peer_belongs_to_a_direct_conversation_only() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch(include_str!("../src/storage/schema.sql"))
+        .unwrap();
+    let insert = |id: u8, peer: Option<[u8; 32]>, kind: u8| {
+        c.execute(
+            "INSERT INTO conversation VALUES(?1,?2,0,zeroblob(32),0,0,?3)",
+            rusqlite::params![[id; 32].as_slice(), peer.as_ref().map(|p| p.as_slice()), kind],
+        )
+        .is_ok()
+    };
+    assert!(insert(1, Some([1; 32]), 1));
+    // Any number of groups: no peer is not a peer they share.
+    assert!(insert(2, None, 2) && insert(3, None, 2));
+    assert!(!insert(4, None, 1));
+    assert!(!insert(4, Some([4; 32]), 2));
+    assert!(!insert(4, Some([1; 32]), 1));
+}
+
+/// A store with one queued text to `peer(2)`, whose conversation has an MLS group, and one group
+/// conversation. Returns both texts.
+async fn direct_and_group() -> (tempfile::TempDir, OwnedFixture, MessageView, MessageKey) {
+    let (dir, f) = ready().await;
+    let r = f.messages().await.unwrap();
+    let direct = r.enqueue(peer(2), id(1), "direct".into(), 1).await.unwrap();
+    f.close().await;
+    Fixture::seed_v2_rows(dir.path(), support::protector()).unwrap();
+    let (me, installation) = (direct.key.sender, direct.key.installation);
+    let group = Fixture::seed_group(dir.path(), support::protector(), me, installation).unwrap();
+    let f = Fixture::open(dir.path(), support::protector()).await.unwrap();
+    (dir, OwnedFixture(Some(f)), direct, group)
+}
+
+#[tokio::test]
+async fn a_group_row_is_in_no_direct_query() {
+    let (_dir, f, direct, _) = direct_and_group().await;
+    let only = vec![direct.key.conversation];
+    assert_eq!(
+        f.messages().await.unwrap().direct_queries(1_000_000).await.unwrap(),
+        DirectQueries { groups: only.clone(), push: only.clone(), queue: only.clone(), due: only }
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_group_row_lists_with_its_summary() {
+    let (_dir, f, direct, group) = direct_and_group().await;
+    let r = f.messages().await.unwrap();
+    let listed = r.list_conversations(None, 50).await.unwrap().items;
+    assert_eq!(listed.len(), 2);
+    assert_eq!((listed[0].id, listed[0].peer, listed[0].unread), (group.conversation, None, 1));
+    let summary = GroupSummary { title: "hiking".into(), members: 4, phase: GroupPhase::Member };
+    assert_eq!(listed[0].group, Some(summary));
+    let last = listed[0].last.as_ref().unwrap();
+    // Two of the three other people have read as far as this text, and I am not counted.
+    assert_eq!((last.key, last.kind, last.read_by), (group, MessageKind::Text, 2));
+    assert_eq!((listed[1].id, listed[1].peer), (direct.key.conversation, Some(peer(2))));
+    assert_eq!((&listed[1].group, listed[1].last.as_ref().unwrap().read_by), (&None, 0));
+    assert_eq!(r.load_messages(group.conversation, None, 50).await.unwrap().items.len(), 2);
+    let printed = format!("{:?}", listed[0]);
+    assert!(!printed.contains("hiking") && !printed.contains("238, 238"), "{printed}");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn direct_actions_refuse_a_group_text() {
+    let (_dir, f, _, group) = direct_and_group().await;
+    let r = f.messages().await.unwrap();
+    let before = r.list_conversations(None, 50).await.unwrap();
+    let retried = r.retry_send(group, 2).await.unwrap_err();
+    let cancelled = r.cancel_send(group, 2).await.unwrap_err();
+    assert_eq!([retried.code, cancelled.code], [ErrorCode::MessageNotFound; 2]);
+    let received = MessageKey { sender: peer(0x21), ..group };
+    let read = r.mark_read(group.conversation, vec![received], 2).await.unwrap_err();
+    assert_eq!(read.code, ErrorCode::InvalidMessage);
+    assert_eq!(r.list_conversations(None, 50).await.unwrap(), before);
     f.close().await;
 }

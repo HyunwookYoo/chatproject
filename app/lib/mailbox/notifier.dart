@@ -105,6 +105,9 @@ class Notifier {
       unawaited(platform.cancelNotification(id));
       return;
     }
+    final peer = item.peer;
+    // Group conversations have no screen yet.
+    if (peer == null) return;
     // No new messages: only the count of a shown notification changes. New
     // texts a generic push notification alerted for (silenced, Ruling R13) go
     // to the platform as an update even when this run showed none (Windows
@@ -114,11 +117,11 @@ class Notifier {
       return;
     }
     if (_lifecycle() == AppLifecycleState.resumed &&
-        listEquals(openPeer, item.peer)) {
+        listEquals(openPeer, peer)) {
       return;
     }
-    _remember(id, item.peer);
-    final alias = aliasOf(item.peer);
+    _remember(id, peer);
+    final alias = aliasOf(peer);
     unawaited(
       platform.notify(
         id: id,

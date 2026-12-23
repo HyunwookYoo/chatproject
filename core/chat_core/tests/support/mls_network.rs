@@ -140,6 +140,7 @@ async fn talk(from: &Fixture, to: &Fixture, conversation: ConversationId, n: u8)
             .find(|c| c.id == conversation)
             .unwrap()
             .peer
+            .unwrap()
     };
     let sent = messages
         .enqueue(

@@ -246,7 +246,8 @@ pub(crate) fn conversation_id(local: PeerId, peer: PeerId) -> R<ConversationId> 
     hash.update(b.0);
     Ok(ConversationId(hash.finalize().into()))
 }
-const COLUMNS: &str = "conversation,sender_peer,sender_install,msg_id,lamport,sent_at_ms,body,outgoing,outcome,delivered_at_ms,read_at_ms,cancel_requested,block_reason";
+const COLUMNS: &str = "conversation,sender_peer,sender_install,msg_id,lamport,sent_at_ms,body,outgoing,outcome,delivered_at_ms,read_at_ms,cancel_requested,block_reason,kind,
+    (SELECT count(*) FROM group_read r WHERE r.conversation=message.conversation AND r.lamport>=message.lamport AND r.person<>message.sender_peer)";
 pub(super) fn uint(row: &Row<'_>, n: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(n)?;
     value.try_into().map_err(|_| rusqlite::Error::InvalidQuery)
@@ -295,6 +296,18 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<MessageView> {
             Some(3) => Some(BlockReason::Storage),
             _ => return Err(rusqlite::Error::InvalidQuery),
         },
+        kind: match row.get(13)? {
+            1 => MessageKind::Text,
+            2 => MessageKind::Invite,
+            3 => MessageKind::Joined,
+            4 => MessageKind::Left,
+            5 => MessageKind::Removed,
+            6 => MessageKind::Renamed,
+            7 => MessageKind::Gap,
+            8 => MessageKind::Start,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        read_by: row.get(14)?,
     })
 }
 pub(super) fn find(c: &Connection, key: MessageKey) -> R<Option<MessageView>> {
@@ -344,7 +357,7 @@ pub(super) fn ensure_conversation(tx: &Transaction<'_>, id: ConversationId, peer
     if !exists {
         let rev = bump(tx)?;
         tx.execute(
-            "INSERT INTO conversation VALUES(?1,?2,0,?3,?4,0)",
+            "INSERT INTO conversation VALUES(?1,?2,0,?3,?4,0,1)",
             params![
                 id.0.as_slice(),
                 peer.0.as_slice(),
@@ -357,7 +370,7 @@ pub(super) fn ensure_conversation(tx: &Transaction<'_>, id: ConversationId, peer
     Ok(())
 }
 fn conversation(c: &Connection, id: ConversationId) -> R<ConversationView> {
-    let (peer, unread, change): (Vec<u8>, u64, u64) = c
+    let (peer, unread, change): (Option<_>, u64, u64) = c
         .query_row(
             "SELECT peer,unread,change_revision FROM conversation WHERE id=?1",
             params![id.0.as_slice()],
@@ -369,7 +382,11 @@ fn conversation(c: &Connection, id: ConversationId) -> R<ConversationView> {
     let last=c.query_row(&format!("SELECT {COLUMNS} FROM message WHERE conversation=?1 ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT 1"),params![id.0.as_slice()],message_row).optional().map_err(sql_error)?;
     Ok(ConversationView {
         id,
-        peer: PeerId(peer.try_into().map_err(|_| invalid())?),
+        peer: peer.map(PeerId),
+        group: match peer {
+            Some(_) => None,
+            None => Some(super::group_store::view::summary(c, id)?),
+        },
         last,
         unread,
         change_revision: change,
@@ -456,9 +473,8 @@ pub(crate) fn execute(
         }
         MessageDbOp::Cancel(key, now) => {
             let tx=c.transaction().map_err(sql_error)?;
-            let view=find(&tx,key)?.ok_or_else(missing)?;
-            if !view.outgoing || key.sender!=identity.peer || key.installation!=identity.installation {return Err(invalid());}
-            if !view.cancel_requested {
+            target(&tx,identity,key,false)?;
+            if !find(&tx,key)?.ok_or_else(missing)?.cancel_requested {
                 cancel_row(&tx,key,now)?;
             }
             let view=find(&tx,key)?.unwrap();
@@ -817,7 +833,7 @@ fn insert_outgoing(
 ) -> R<()> {
     let k = frame.key;
     tx.execute(
-        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,1,0,NULL,NULL,1,0,NULL,NULL,?10)",
+        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,1,0,NULL,NULL,1,0,NULL,NULL,?10,1)",
         params![
             k.conversation.0.as_slice(),
             k.sender.0.as_slice(),
@@ -1529,13 +1545,13 @@ pub(super) fn notify_items(
                 .query_row(
                     "SELECT peer,unread FROM conversation WHERE id=?1",
                     params![conversation.0.as_slice()],
-                    |r| Ok((bytes::<32>(r, 0)?, uint(r, 1)?)),
+                    |r| Ok((r.get::<_, Option<_>>(0)?, uint(r, 1)?)),
                 )
                 .map_err(sql_error)?;
             let silenced = new_messages > 0 && ended.contains(&conversation);
             Ok(crate::event::NotifyItem {
                 conversation,
-                peer: PeerId(peer),
+                peer: peer.map(PeerId),
                 new_messages: if silenced { 0 } else { new_messages },
                 unread,
                 // The alias is the actor's (`publish_notify`); the store has no contacts.
@@ -1694,7 +1710,7 @@ fn receive(
     }
     ensure_conversation(&tx, k.conversation, k.sender)?;
     tx.execute(
-        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,?9,NULL,0,0,NULL,NULL,X'')",
+        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,?9,NULL,0,0,NULL,NULL,X'',1)",
         params![
             k.conversation.0.as_slice(),
             k.sender.0.as_slice(),
@@ -1752,7 +1768,7 @@ pub(super) fn target(
     let (outgoing, peer) = c
         .prepare_cached(
             "SELECT m.outgoing, c.peer FROM message m JOIN conversation c ON c.id=m.conversation
-             WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=?4",
+             WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=?4 AND c.kind=1",
         )
         .map_err(sql_error)?
         .query_row(
@@ -2340,7 +2356,7 @@ mod due_tests {
         let tx = c.transaction().unwrap();
         for peer in [1u8, 2] {
             tx.execute(
-                "INSERT INTO conversation VALUES(?1,?1,0,?1,0,0)",
+                "INSERT INTO conversation VALUES(?1,?1,0,?1,0,0,1)",
                 params![[peer; 32].as_slice()],
             )
             .unwrap();
@@ -2348,7 +2364,7 @@ mod due_tests {
         for n in 0..=count {
             let peer = if n < count { 1u8 } else { 2 };
             let id = (n as u128).to_be_bytes();
-            tx.execute("INSERT INTO message VALUES(?1,?1,?1,?2,?3,?1,?1,0,0,'body',0,0,NULL,NULL,0,0,NULL,NULL,X'')",params![[peer;32].as_slice(),id.as_slice(),n as i64]).unwrap();
+            tx.execute("INSERT INTO message VALUES(?1,?1,?1,?2,?3,?1,?1,0,0,'body',0,0,NULL,NULL,0,0,NULL,NULL,X'',1)",params![[peer;32].as_slice(),id.as_slice(),n as i64]).unwrap();
             tx.execute(
                 "INSERT INTO receipt_job VALUES(?1,?1,?1,?2,?1,1,0,0)",
                 params![[peer; 32].as_slice(), id.as_slice()],
@@ -2609,11 +2625,11 @@ mod due_tests {
         }
         for peer in 3u8..=18 {
             c.execute(
-                "INSERT INTO conversation VALUES(?1,?1,0,?1,0,0)",
+                "INSERT INTO conversation VALUES(?1,?1,0,?1,0,0,1)",
                 params![[peer; 32].as_slice()],
             )
             .unwrap();
-            c.execute("INSERT INTO message VALUES(?1,?1,?1,?2,0,?1,?1,0,0,'body',0,0,NULL,NULL,0,0,NULL,NULL,X'')",params![[peer;32].as_slice(),[peer;16].as_slice()]).unwrap();
+            c.execute("INSERT INTO message VALUES(?1,?1,?1,?2,0,?1,?1,0,0,'body',0,0,NULL,NULL,0,0,NULL,NULL,X'',1)",params![[peer;32].as_slice(),[peer;16].as_slice()]).unwrap();
             c.execute(
                 "INSERT INTO receipt_job VALUES(?1,?1,?1,?2,?1,1,0,0)",
                 params![[peer; 32].as_slice(), [peer; 16].as_slice()],
@@ -2694,7 +2710,7 @@ fn mark_read(
             return Err(invalid());
         }
         let view = find(&tx, *key)?.ok_or_else(missing)?;
-        if view.outgoing || key.sender == identity.peer || key.sender != current.peer {
+        if view.outgoing || key.sender == identity.peer || Some(key.sender) != current.peer {
             return Err(invalid());
         }
     }
