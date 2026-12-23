@@ -726,7 +726,7 @@ fn store(g: &Group<'_>, parent: &State, built: Built, wall: u64) -> R<MadeCommit
         .iter()
         .map(|entry| entries::keep(g, entry, entries::DONE, Some(g.me), wall))
         .collect::<R<Vec<_>>>()?;
-    entries::followed(g, hash, &built.leaves)?;
+    entries::followed(g, hash, &built.leaves, entries.first().copied())?;
     trim(g)?;
     Ok(MadeCommit {
         commit: hash,

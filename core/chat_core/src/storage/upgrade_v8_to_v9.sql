@@ -66,7 +66,8 @@ CREATE UNIQUE INDEX group_state_current ON group_state(conversation) WHERE snaps
 -- The maker is NULL until it is known: an App names it only once it is opened.
 -- state: 0 waiting, 1 done, 2 could not be opened, 3 dropped.
 -- came and went: the devices that got or lost their leaf by this Commit, 64 bytes each
--- (installation, peer). NULL until it is applied. They say which entries a device may have.
+-- (installation, peer). NULL until it is applied. They say which entries a device may have. went is
+-- only on the entry this device made the state from, so never when a Welcome gave the state.
 CREATE TABLE group_entry (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation BLOB NOT NULL CHECK(length(conversation)=32),

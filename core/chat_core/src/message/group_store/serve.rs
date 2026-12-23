@@ -12,21 +12,22 @@ use std::collections::BTreeSet;
 
 /// How a device stands to the group, as far as this device knows.
 enum Standing {
+    /// Also someone who left when this device did not follow, so it cannot tell by which Commit.
     Stranger,
     /// A member's device that no Commit on this branch gave a leaf yet.
     Waiting,
-    /// It has a leaf since the state of epoch `from`. A device that is no longer `allowed` has it
-    /// until the next Commit.
-    Leaf {
-        from: u64,
-        allowed: bool,
-    },
-    /// The Commit `by`, to the epoch `until`, took its leaf. These `later` ones came after it.
+    /// It has a leaf since the state of epoch `from`.
+    Leaf { from: u64 },
+    /// The same, but it is no longer allowed. The others may have a Commit already that took the
+    /// leaf, so only what is part of the current state, of epoch `until`, is surely from before that.
+    Leaving { from: u64, until: u64 },
+    /// The Commit `by`, to the epoch `until`, took its leaf. These `later` ones came after it, `None`
+    /// if this device did not follow each of them.
     Gone {
         from: u64,
         until: u64,
         by: CommitHash,
-        later: Vec<CommitHash>,
+        later: Option<Vec<CommitHash>>,
     },
 }
 fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
@@ -42,7 +43,7 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
     let id = [device.installation.0, device.peer.0].concat();
     let log = rows(
         g.tx,
-        "SELECT commit_hash,parent,epoch,came,went,state=1,came IS NOT NULL FROM group_entry WHERE conversation=?1 AND kind=3 AND state IN (1,2) ORDER BY epoch DESC",
+        "SELECT commit_hash,parent,epoch,came,went,state=1,came IS NOT NULL,went IS NOT NULL FROM group_entry WHERE conversation=?1 AND kind=3 AND state IN (1,2) ORDER BY epoch DESC",
         params![g.id.0.as_slice()],
         |r| {
             let has = |n| {
@@ -54,7 +55,11 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
             Ok((
                 (hash_or_null(r, 0)?, hash_or_null(r, 1)?),
                 (uint(r, 2)?, has(3)?, has(4)?),
-                (r.get::<_, bool>(5)?, r.get::<_, bool>(6)?),
+                (
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, bool>(7)?,
+                ),
             ))
         },
     )?;
@@ -63,8 +68,8 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
     let (mut at, mut from, mut until) = (state.epoch, state.epoch, None);
     // Of several entries of one Commit each may lack what the others know, so all of them count.
     let mut branch = BTreeSet::from([Some(state.hash)]);
-    let mut later = Vec::new();
-    for ((commit, parent), (epoch, came, went), (done, leaves_known)) in log {
+    let mut later = BTreeMap::new();
+    for ((commit, parent), (epoch, came, went), (done, leaves_known, followed)) in log {
         if epoch + 1 < at {
             break;
         }
@@ -84,22 +89,29 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
         }
         if !has_leaf && until.is_none() {
             until = commit.filter(|_| went).map(|by| (epoch, by));
-            later.extend(commit);
+            if let Some(commit) = commit {
+                *later.entry(commit).or_insert(false) |= followed;
+            }
         } else if came {
             from = epoch;
             break;
         }
     }
     Ok(match (has_leaf, until) {
-        (true, _) => Standing::Leaf { from, allowed },
+        (true, _) if allowed => Standing::Leaf { from },
+        (true, _) => Standing::Leaving {
+            from,
+            until: state.epoch,
+        },
         (false, _) if allowed => Standing::Waiting,
         (false, Some((until, by))) => {
-            later.retain(|commit| *commit != by);
+            later.remove(&by);
+            let all = later.values().all(|followed| *followed);
             Standing::Gone {
                 from,
                 until,
                 by,
-                later,
+                later: all.then(|| later.into_keys().collect()),
             }
         }
         (false, None) => Standing::Stranger,
@@ -117,7 +129,7 @@ pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
     Ok(match standing(g, from)? {
         Standing::Stranger => false,
         Standing::Waiting => matches!(kind, FACT | JOIN),
-        Standing::Leaf { .. } => true,
+        Standing::Leaf { .. } | Standing::Leaving { .. } => true,
         Standing::Gone { .. } => kind == FACT,
     })
 }
@@ -170,56 +182,70 @@ fn fact_entries(g: &Group<'_>, leaves: Option<&[Leaf]>) -> R<Vec<(EntryHash, Vec
     }
     Ok(entries)
 }
-/// The changes that the state after the Commit `by` reflects, by hash. No title is among them. When that state is gone they
-/// are those of the current one without what the `later` Commits name. Nothing signs the ids of an
-/// entry, so of several entries of one Commit all count: a change is rather kept back from someone
-/// who left than given.
+/// The changes that someone who is out may still have, by hash: what ended its time, and what is
+/// surely from before that. No title is among them.
 fn facts_until(
     g: &Group<'_>,
-    by: CommitHash,
-    later: &[CommitHash],
+    standing: &Standing,
+    device: DeviceId,
 ) -> R<Vec<(EntryHash, Vec<u8>)>> {
-    let states = states::held(g)?;
-    let find = |wanted: &dyn Fn(&states::State) -> bool| states.iter().find(|state| wanted(state));
-    let mut ids: BTreeSet<ChangeId> = BTreeSet::new();
-    if let Some(state) = find(&|state| state.hash == by) {
-        ids.extend(&state.ids);
-    } else if let Some(state) = find(&|state| state.current) {
-        ids.extend(&state.ids);
-        for commit in later {
-            for body in rows(
-                g.tx,
-                "SELECT body FROM group_entry WHERE conversation=?1 AND commit_hash=?2 AND kind=3",
-                params![g.id.0.as_slice(), commit.0.as_slice()],
-                |r| r.get::<_, Vec<u8>>(0),
-            )? {
-                if let Entry::Commit { ids: named, .. } = Entry::decode(g.id, &body)? {
-                    named.iter().for_each(|id| {
-                        ids.remove(id);
-                    });
-                }
-            }
-        }
+    let mut ids: BTreeSet<ChangeId> = match standing {
+        Standing::Leaving { .. } => states::current(g)?.map_or(Vec::new(), |state| state.ids),
+        Standing::Gone { by, later, .. } => reflected_by(g, *by, later.as_deref())?,
+        _ => Vec::new(),
     }
+    .into_iter()
+    .collect();
+    ids.extend(g.facts.ends(device));
     let changes = rows(
         g.tx,
         "SELECT id,body FROM group_change WHERE conversation=?1",
         params![g.id.0.as_slice()],
         |r| Ok((ChangeId(bytes(r, 0)?), r.get::<_, Vec<u8>>(1)?)),
     )?;
-    let reflected = changes.into_iter().filter(|(id, _)| ids.contains(id));
-    let entries: BTreeMap<_, _> = reflected
-        .map(|(_, body)| (Entry::hash(&body), body))
-        .collect();
+    let given = changes.into_iter().filter(|(id, _)| ids.contains(id));
+    let entries: BTreeMap<_, _> = given.map(|(_, body)| (Entry::hash(&body), body)).collect();
     Ok(entries.into_iter().collect())
 }
-fn facts_for(g: &Group<'_>, standing: &Standing) -> R<Vec<(EntryHash, Vec<u8>)>> {
+/// What the state after a Commit on this branch reflects. When it is gone, that is what the current
+/// one reflects without what the `later` Commits name, as far as this device followed them: nothing
+/// signs the ids of an entry, and only then were they checked.
+fn reflected_by(
+    g: &Group<'_>,
+    commit: CommitHash,
+    later: Option<&[CommitHash]>,
+) -> R<Vec<ChangeId>> {
+    let states = states::held(g)?;
+    if let Some(state) = states.iter().find(|state| state.hash == commit) {
+        return Ok(state.ids.clone());
+    }
+    let current = states.into_iter().find(|state| state.current);
+    let (Some(current), Some(later)) = (current, later) else {
+        return Ok(Vec::new());
+    };
+    let mut ids: BTreeSet<_> = current.ids.into_iter().collect();
+    for commit in later {
+        let followed = rows(
+            g.tx,
+            "SELECT body FROM group_entry WHERE conversation=?1 AND commit_hash=?2 AND kind=3 AND went IS NOT NULL",
+            params![g.id.0.as_slice(), commit.0.as_slice()],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?;
+        for body in followed {
+            if let Entry::Commit { ids: named, .. } = Entry::decode(g.id, &body)? {
+                ids.retain(|id| !named.contains(id));
+            }
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+fn facts_for(g: &Group<'_>, standing: &Standing, to: DeviceId) -> R<Vec<(EntryHash, Vec<u8>)>> {
     match standing {
         _ if g.phase == GroupPhase::Left => Ok(Vec::new()),
-        Standing::Stranger => Ok(Vec::new()),
-        Standing::Leaf { allowed: true, .. } => fact_entries(g, Some(&leaves(g)?)),
-        Standing::Leaf { .. } => fact_entries(g, None),
-        Standing::Gone { by, later, .. } => facts_until(g, *by, later),
+        Standing::Leaf { .. } => fact_entries(g, Some(&leaves(g)?)),
+        Standing::Leaving { .. } | Standing::Gone { .. } | Standing::Stranger => {
+            facts_until(g, standing, to)
+        }
         Standing::Waiting => {
             let mut facts = fact_entries(g, None)?;
             // A device that is coming in itself also gives what it asks with.
@@ -235,21 +261,19 @@ fn facts_for(g: &Group<'_>, standing: &Standing) -> R<Vec<(EntryHash, Vec<u8>)>>
 }
 /// Whether a device gets an entry of the log. It never gets one that was dropped.
 fn visible(g: &Group<'_>, standing: &Standing, kind: u8, epoch: Option<u64>, state: u8) -> bool {
-    let (from, until) = match standing {
+    // The last epoch whose Commit it gets, and the last one whose other entries it gets.
+    let (from, commits, others) = match *standing {
         _ if g.phase == GroupPhase::Left => return false,
         Standing::Stranger | Standing::Waiting => return false,
-        Standing::Leaf { from, .. } => (*from, u64::MAX),
-        Standing::Gone { from, until, .. } => (*from, *until),
+        Standing::Leaf { from } => (from, u64::MAX, u64::MAX),
+        Standing::Leaving { from, until } => (from, until, until),
+        Standing::Gone { from, until, .. } => (from, until, until.saturating_sub(1)),
     };
     let Some(epoch) = epoch else {
         return false;
     };
-    let ended = if kind == COMMIT {
-        epoch > until
-    } else {
-        epoch >= until
-    };
-    (APP..=REFLECTED).contains(&kind) && state != DROPPED && epoch >= from && !ended
+    let until = if kind == COMMIT { commits } else { others };
+    (APP..=REFLECTED).contains(&kind) && state != DROPPED && (from..=until).contains(&epoch)
 }
 /// A `Reflected` has the epoch of its Commit.
 const EPOCH: &str = "coalesce(e.epoch,(SELECT c.epoch FROM group_entry c WHERE c.conversation=e.conversation AND c.commit_hash=e.commit_hash AND c.kind=3 LIMIT 1))";
@@ -258,7 +282,7 @@ fn epoch(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Option<u64>> {
 }
 
 pub(super) fn facts(g: &Group<'_>, to: DeviceId, skip: u32) -> R<GroupDbReply> {
-    let all = facts_for(g, &standing(g, to)?)?;
+    let all = facts_for(g, &standing(g, to)?, to)?;
     let more = all.len() > skip as usize + MAX_PAGE;
     let page = all.into_iter().skip(skip as usize).take(MAX_PAGE);
     Ok(GroupDbReply::Facts {
@@ -297,7 +321,7 @@ pub(super) fn heads(g: &Group<'_>, to: DeviceId, after: u64) -> R<GroupDbReply> 
 }
 pub(super) fn bodies(g: &Group<'_>, to: DeviceId, hashes: &[EntryHash]) -> R<Vec<Vec<u8>>> {
     let standing = standing(g, to)?;
-    let mut facts: BTreeMap<_, _> = facts_for(g, &standing)?.into_iter().collect();
+    let mut facts: BTreeMap<_, _> = facts_for(g, &standing, to)?.into_iter().collect();
     let mut found = Vec::new();
     for hash in hashes.iter().take(MAX_PAGE) {
         if let Some(body) = facts.remove(hash) {
@@ -341,7 +365,7 @@ pub(super) fn shown(
     let mut shown = Vec::new();
     for device in to {
         let standing = standing(g, *device)?;
-        let facts: BTreeSet<_> = facts_for(g, &standing)?
+        let facts: BTreeSet<_> = facts_for(g, &standing, *device)?
             .into_iter()
             .map(|entry| entry.0)
             .collect();

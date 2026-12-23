@@ -243,6 +243,26 @@ impl ChangeSet {
         order
     }
 
+    /// What tells a device that it is out: what ended its person's stays, or that person's newest
+    /// record when the person is still in and the record does not name the device.
+    pub fn ends(&self, device: DeviceId) -> Vec<ChangeId> {
+        let Some(stays) = self.stays() else {
+            return Vec::new();
+        };
+        let own = stays.all.iter().filter(|stay| stay.1.owner == device.peer);
+        let own: Vec<_> = own.map(|stay| *stay.0).collect();
+        if !own.iter().any(|id| stays.living.contains(id)) {
+            return own.into_iter().filter_map(|id| stays.end(id)).collect();
+        }
+        let records = self.records();
+        let record = records.get(&device.peer);
+        let record = record.filter(|record| !devices(record).contains(&device.installation));
+        record
+            .map(|record| ChangeId(record.hash))
+            .into_iter()
+            .collect()
+    }
+
     pub fn roster(&self) -> Roster {
         let Some(stays) = self.stays() else {
             return Roster::default();

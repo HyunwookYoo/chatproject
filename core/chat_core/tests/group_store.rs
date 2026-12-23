@@ -1787,14 +1787,146 @@ async fn a_device_that_came_back_serves_everyone_their_part() {
     assert!(!to_guest.contains(&before), "it is from before its time");
     assert!(to_guest.contains(&made.entries[0]) && to_guest.contains(&after));
     let to_gone = given(gone.id).await;
-    assert!(to_gone.contains(&before) && to_gone.contains(&made.entries[0]));
-    assert!(!to_gone.contains(&after), "it is from after its time");
+    assert_eq!(to_gone, [], "nothing tells which Commit took it out");
+    let facts = b.group_facts(group, gone.id).await.unwrap();
+    assert_eq!(facts, [entry_hash(&removal.entry)]);
     let to_member = given(d.id).await;
     assert!(
         [before, made.entries[0], after]
             .iter()
             .all(|hash| to_member.contains(hash))
     );
+}
+
+/// `c` goes, a guest comes in later, and then `b` comes back. It cannot tell which of the Commits it
+/// missed took `c` out, so it gives `c` only what ended its time, whatever that was. The guest and
+/// the log are not for `c`. `a`, which followed everything, gives what the removal reflects.
+#[tokio::test]
+async fn a_device_that_came_back_tells_who_left_only_that() {
+    for how in ["removed", "left", "device revoked"] {
+        let team = team(4).await;
+        let group = team.group;
+        let [a, b, c, d] = &team.phones[..] else {
+            panic!()
+        };
+        let take = async |entry: &[u8]| a.group_take(group, a.id, entry, 5_000).await.unwrap();
+        let commit = async || {
+            let made = a.group_commit(group, false, 5_000).await.unwrap().unwrap();
+            let hashes = &made.entries[..1];
+            a.group_handed(group, hashes, d.id).await.unwrap();
+            made
+        };
+        for _ in 0..7 {
+            step(b, group).await;
+        }
+        for _ in 0..8 {
+            let (_, commit) = step(a, group).await;
+            let hashes = [entry_hash(&commit)];
+            a.group_handed(group, &hashes, d.id).await.unwrap();
+        }
+        let end = match how {
+            "removed" => team.person(0).remove(group, c.id.peer),
+            "left" => team.person(2).leave(group, &[team.accepts[1].stay]),
+            _ => team.person(2).record(&[99], 20),
+        };
+        take(&end.entry).await;
+        let removal = commit().await;
+        let (_, guest, entries, _) = team.guest(10).await;
+        for entry in &entries {
+            take(entry).await;
+        }
+        let added = commit().await;
+        let text = a.group_seal(group, "after").await.unwrap();
+        take(&b.group_ask(group, 5_000).await.unwrap()).await;
+        let back = commit().await;
+        carry(group, a, b, 5_000).await.unwrap();
+        assert_eq!(tip(b, group).await, (12, back.commit), "{how}");
+
+        let secret = [&entries[0], &entries[1]].map(|entry| entry_hash(entry));
+        let mut later = vec![added.entries[0], text, back.entries[0]];
+        later.extend(&secret);
+        for giver in [a, b] {
+            let facts = giver.group_facts(group, c.id).await.unwrap();
+            assert!(facts.contains(&entry_hash(&end.entry)), "{how}");
+            assert!(!secret.iter().any(|hash| facts.contains(hash)), "{how}");
+            let heads = giver.group_heads(group, c.id).await.unwrap();
+            assert!(!heads.iter().any(|head| later.contains(&head.1)), "{how}");
+            let bodies = giver.group_bodies(group, c.id, &later).await.unwrap();
+            assert!(bodies.is_empty(), "{how}");
+            let shown = giver.group_shown(group, &later, &[c.id]).await.unwrap();
+            assert!(shown[0].is_empty(), "{how}");
+        }
+        assert_eq!(b.group_facts(group, c.id).await.unwrap().len(), 1, "{how}");
+        assert!(b.group_heads(group, c.id).await.unwrap().is_empty());
+        assert!(!b.group_heads(group, guest.id).await.unwrap().is_empty());
+
+        carry(group, b, c, 5_000).await.unwrap();
+        let status = c.group_status(group).await.unwrap();
+        assert!(!status.roster.allows(c.id), "{how}");
+        carry(group, a, c, 5_000).await.unwrap();
+        let status = c.group_status(group).await.unwrap();
+        assert_eq!(status.phase, GroupPhase::Left, "{how}");
+        let heads = a.group_heads(group, c.id).await.unwrap();
+        assert_eq!(heads.last().unwrap().1, removal.entries[0]);
+    }
+}
+
+/// `b` has heard of everything and could not follow yet, so `c` still has its leaf there. What the
+/// others did since is not for `c`, and `b` cannot tell what of it is from before `c` went.
+#[tokio::test]
+async fn a_device_that_is_behind_gives_nothing_new_to_who_was_removed() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    let take = async |entry: &[u8]| a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    let before = text(a, group, b.id, "before").await;
+    let removal = team.person(0).remove(group, c.id.peer);
+    take(&removal.entry).await;
+    let removed = a.group_commit(group, true, 2_000).await.unwrap().unwrap();
+    a.group_handed(group, &removed.entries, b.id).await.unwrap();
+    let (_, _, entries, _) = team.guest(10).await;
+    for entry in &entries {
+        take(entry).await;
+    }
+    let added = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let after = text(a, group, b.id, "after").await;
+    let added = body(a, group, &added).await;
+    let all = [
+        &before,
+        &removal.entry,
+        &entries[0],
+        &entries[1],
+        &added,
+        &after,
+    ];
+    for entry in all {
+        b.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    assert!(members(b, group).await.contains(&c.id));
+
+    let facts = b.group_facts(group, c.id).await.unwrap();
+    assert!(facts.contains(&entry_hash(&removal.entry)));
+    let secret = [&entries[0], &entries[1], &added, &after].map(|entry| entry_hash(entry));
+    assert!(!secret.iter().any(|hash| facts.contains(hash)));
+    let heads = b.group_heads(group, c.id).await.unwrap();
+    assert!(heads.iter().any(|head| head.1 == entry_hash(&before)));
+    assert!(!heads.iter().any(|head| secret.contains(&head.1)));
+    assert!(
+        b.group_bodies(group, c.id, &secret)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let removed = body(a, group, &removed).await;
+    b.group_take(group, a.id, &removed, 2_000).await.unwrap();
+    assert_eq!(tip(b, group).await, tip(a, group).await);
+    let taken = carry(group, b, c, 2_000).await.unwrap();
+    assert!(taken.iter().any(|taken| taken.removed_me));
+    let facts = b.group_facts(group, c.id).await.unwrap();
+    assert!(!secret.iter().any(|hash| facts.contains(hash)));
 }
 
 /// `b` never has the state before the Commit that brings it back, so it cannot tell which entry of
@@ -1862,7 +1994,7 @@ async fn a_device_that_came_back_passes_on_the_real_commit() {
             let heads = b.group_heads(group, to).await.unwrap();
             heads.into_iter().map(|head| head.1).collect::<Vec<_>>()
         };
-        assert!(given(gone.id).await.contains(&made.entries[0]), "{case}");
+        assert_eq!(given(gone.id).await, [], "{case}");
         assert!(given(guest.id).await.contains(&made.entries[0]), "{case}");
         assert!(
             !given(guest.id).await.contains(&entry_hash(&before)),
@@ -1968,7 +2100,8 @@ async fn a_guest_gets_nothing_from_before_its_time_when_the_record_breaks_off() 
             let heads = b.group_heads(group, guest.id).await.unwrap();
             let given = |hash| heads.iter().any(|head| head.1 == hash);
             assert!(!given(entry_hash(&before)), "{epoch} {stays}");
-            assert!(given(made.entries[0]), "{epoch} {stays}");
+            // By which Commit a guest left, `b` cannot tell, so then it gives it none.
+            assert_eq!(given(made.entries[0]), stays, "{epoch}");
             let bodies = b
                 .group_bodies(group, guest.id, &[entry_hash(&before)])
                 .await

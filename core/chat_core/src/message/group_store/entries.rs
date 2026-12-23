@@ -796,7 +796,7 @@ fn take_commit(
     Ok(match followed {
         Followed::To { by, leaves } => {
             followed_by(g, hash, by)?;
-            self::followed(g, hash, &leaves)?;
+            self::followed(g, hash, &leaves, Some(Entry::hash(&row.body)))?;
             if by != g.me {
                 states::prove(g, parent.hash)?;
             }
@@ -836,8 +836,15 @@ fn followed_by(g: &Group<'_>, commit: CommitHash, by: DeviceId) -> R<()> {
     )?;
     Ok(())
 }
-/// Notes on a Commit's entry whose leaves it added and removed.
-pub(super) fn followed(g: &Group<'_>, commit: CommitHash, (came, went): &Leaves) -> R<()> {
+/// Notes on a Commit's entries whose leaves it added. Whose it removed is noted only on `real`, the
+/// entry this device made the state from. A Welcome has no such entry: who is gone then may have
+/// left by any of the Commits that this device missed.
+pub(super) fn followed(
+    g: &Group<'_>,
+    commit: CommitHash,
+    (came, went): &Leaves,
+    real: Option<EntryHash>,
+) -> R<()> {
     let packed = |devices: &[DeviceId]| -> Vec<u8> {
         devices
             .iter()
@@ -847,14 +854,16 @@ pub(super) fn followed(g: &Group<'_>, commit: CommitHash, (came, went): &Leaves)
     };
     write(
         g.tx,
-        "UPDATE group_entry SET came=?3,went=?4 WHERE conversation=?1 AND commit_hash=?2 AND kind=3",
-        params![
-            g.id.0.as_slice(),
-            commit.0.as_slice(),
-            packed(came),
-            packed(went)
-        ],
+        "UPDATE group_entry SET came=?3 WHERE conversation=?1 AND commit_hash=?2 AND kind=3",
+        params![g.id.0.as_slice(), commit.0.as_slice(), packed(came)],
     )?;
+    if let Some(real) = real {
+        write(
+            g.tx,
+            "UPDATE group_entry SET went=?3 WHERE conversation=?1 AND hash=?2",
+            params![g.id.0.as_slice(), real.0.as_slice(), packed(went)],
+        )?;
+    }
     Ok(())
 }
 /// Looks again at what no state could take before: texts sealed in the new state and Commits on it.
@@ -969,7 +978,7 @@ fn take_welcome(
     }
     Ok(match states::join(g, commits, welcome, &ways, pass.wall)? {
         Joined::Yes { leaves, reseal } => {
-            followed(g, hash, &leaves)?;
+            followed(g, hash, &leaves, None)?;
             passed(g, commits)?;
             reached(g, hash, commit.epoch)?;
             pass.states = true;
