@@ -15,7 +15,7 @@ pub(super) fn recover(words: &str, revision: u64) -> Result<LocalAccount, CoreEr
     )
 }
 
-pub(super) fn local_account(
+pub(crate) fn local_account(
     keys: super::AccountKeys,
     intent: PublishIntent,
     revision: u64,

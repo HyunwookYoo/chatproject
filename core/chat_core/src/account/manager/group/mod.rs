@@ -7,6 +7,7 @@
 //! link that drops, a group that ends or a peer that restarts loses nothing by forgetting it here.
 use super::*;
 use crate::account::connection::{Input, Session};
+use crate::account::publication::SignedRecord;
 use crate::group::roster::Roster;
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
 use crate::group::{CommitHash, DeviceId, EntryHash, GroupId, MAX_HELLOS, MAX_ONLINE, MAX_PAGE};
@@ -17,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio::time::Instant;
 
 mod commit;
+mod join;
 pub(super) mod sync;
 use commit::Plan;
 pub(crate) use sync::GroupEvent;
@@ -287,7 +289,7 @@ impl Manager {
     /// goes on, and that member is heard through the others.
     pub(super) async fn keep_member_records(
         &mut self,
-        records: Vec<crate::account::publication::SignedRecord>,
+        records: Vec<SignedRecord>,
         request: Request,
     ) -> Result<(), CoreError> {
         let mut remote = self.local()?.remote.clone();

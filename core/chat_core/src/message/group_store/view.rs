@@ -3,7 +3,9 @@ use super::super::{
     store::{invalid, sql_error},
     types::{ConversationId, GroupPhase, GroupSummary},
 };
+use super::{Group, invite, states};
 use crate::CoreError;
+use crate::group::service::{GroupMember, GroupView};
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(in crate::message) fn summary(
@@ -22,6 +24,27 @@ pub(in crate::message) fn summary(
         title,
         members,
         phase,
+    })
+}
+
+/// The group as this person sees it.
+pub(super) fn view(g: &Group<'_>, wall: u64) -> Result<GroupView, CoreError> {
+    let members = g.now.people.iter().map(|(peer, person)| GroupMember {
+        peer: *peer,
+        name: person.name.clone(),
+        owner: g.now.owner == Some(*peer),
+        me: *peer == g.me.peer,
+        contact: invite::is_contact(g, *peer),
+    });
+    Ok(GroupView {
+        id: g.id,
+        title: g.now.title.clone(),
+        phase: g.phase,
+        connecting: g.now.people.contains_key(&g.me.peer) && states::current(g)?.is_none(),
+        i_am_owner: g.now.owner == Some(g.me.peer),
+        members: members.collect(),
+        invited: invite::invited(g, wall)?,
+        full: invite::is_full(g),
     })
 }
 

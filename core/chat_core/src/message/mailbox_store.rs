@@ -1472,9 +1472,9 @@ fn drop_handoff(
     .map_err(sql)
 }
 
-/// The text logged as entry `seq` (only an App Text entry names its message), from its message
-/// row: `None` for any other entry, an entry no longer kept, or a message no longer here (its
-/// conversation was deleted).
+/// The text logged as entry `seq`, from its message row: `None` for any other entry, an entry no
+/// longer kept, or a message no longer here (its conversation was deleted). An invite and its
+/// answer are not handed over like this: a device before M9 would show their row as a text.
 fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
     let Some((conversation, sender_peer, sender_install, msg_id)) = c
         .query_row(
@@ -1495,7 +1495,7 @@ fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
         return Ok(None);
     };
     c.query_row(
-        "SELECT lamport,prev_hash,sent_at_ms,body FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
+        "SELECT lamport,prev_hash,sent_at_ms,body FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND kind=1",
         params![
             conversation.as_slice(),
             sender_peer.as_slice(),
@@ -1511,7 +1511,6 @@ fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
                 lamport: uint(r, 0)?,
                 prev_hash: bytes(r, 1)?,
                 sent_at_ms: uint(r, 2)?,
-                // Text, the only kind of message an entry names.
                 kind: 1,
                 body: r.get(3)?,
             })

@@ -300,8 +300,8 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<MessageView> {
             _ => return Err(rusqlite::Error::InvalidQuery),
         },
         kind: match row.get(13)? {
-            1 => MessageKind::Text,
-            2 => MessageKind::Invite,
+            TEXT_KIND => MessageKind::Text,
+            INVITE_KIND | ANSWER_KIND => MessageKind::Invite,
             3 => MessageKind::Joined,
             4 => MessageKind::Left,
             5 => MessageKind::Removed,
@@ -327,7 +327,7 @@ fn revision(c: &Connection) -> R<u64> {
 }
 /// Cancels one own text not cancelled yet: no attempt starts again, its outbox job goes, and a
 /// mailbox this device may have handed the ciphertext to stops trying it (Ruling 26).
-fn cancel_row(tx: &Transaction<'_>, key: MessageKey, now: u64) -> R<()> {
+pub(super) fn cancel_row(tx: &Transaction<'_>, key: MessageKey, now: u64) -> R<()> {
     tx.execute("UPDATE message SET cancel_requested=1 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice()]).map_err(sql_error)?;
     let queued=tx.execute("DELETE FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice()]).map_err(sql_error)?;
     if queued>0 {
@@ -382,7 +382,7 @@ fn conversation(c: &Connection, id: ConversationId) -> R<ConversationView> {
         .optional()
         .map_err(sql_error)?
         .ok_or_else(|| CoreError::new(ErrorCode::MessageNotFound, "conversation_not_found"))?;
-    let last=c.query_row(&format!("SELECT {COLUMNS} FROM message WHERE conversation=?1 ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT 1"),params![id.0.as_slice()],message_row).optional().map_err(sql_error)?;
+    let last=c.query_row(&format!("SELECT {COLUMNS} FROM message WHERE conversation=?1 AND kind<>{ANSWER_KIND} ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT 1"),params![id.0.as_slice()],message_row).optional().map_err(sql_error)?;
     Ok(ConversationView {
         id,
         peer: peer.map(PeerId),
@@ -448,6 +448,10 @@ pub(crate) fn execute(
             // when it moved (M6 `Notify`).
             let head = super::mailbox_store::high_water(c)?;
             let mut events = Vec::new();
+            if after > before && let MessageDbReply::GroupDb(reply) = &reply {
+                let others = reply.others().into_iter();
+                events.extend(others.map(|conversation| crate::CoreEvent::MessagesChanged { revision: after, conversation }));
+            }
             if after > before && let Some(conversation) = cid {
                 events.push(crate::CoreEvent::MessagesChanged { revision: after, conversation });
                 if let Some(key) = key && let Some(view) = find(c, key)?
@@ -645,46 +649,7 @@ pub(crate) fn execute(
                     .map_err(sql_error)?;
             }
             let tx = c.transaction().map_err(sql_error)?;
-            ensure_conversation(&tx, cid, peer)?;
-            let (maximum, prev): (u64, Vec<u8>) = tx
-                .query_row(
-                    "SELECT lamport_max,local_prev_hash FROM conversation WHERE id=?1",
-                    params![cid.0.as_slice()],
-                    |r| Ok((uint(r, 0)?, r.get(1)?)),
-                )
-                .map_err(sql_error)?;
-            let lamport = maximum
-                .checked_add(1)
-                .filter(|n| *n <= i64::MAX as u64)
-                .ok_or_else(invalid)?;
-            let frame = TextFrame {
-                key,
-                lamport,
-                prev_hash: prev.try_into().map_err(|_| invalid())?,
-                sent_at_ms: now as u64,
-                body,
-            };
-            // The canonical M4 text frame is never sent (the row is sealed with MLS), but its
-            // hash is the message's `payload_hash` and chain hash, one rule for rows promoted
-            // from M4 and rows made now: M4 receipts for promoted rows keep matching, and
-            // `reconcile` checks a delivered row (outbox row gone) the same way for both.
-            let (wire, hash) = frame.encode();
-            if wire.len() > 61440 {
-                return Err(CoreError::new(
-                    ErrorCode::MessageTooLarge,
-                    "message_frame_too_large",
-                ));
-            }
-            // The row is enqueued awaiting encryption (codec 3); it reserves the size it will
-            // seal to, so sealing it later rarely finds the outbox full.
-            let (count, bytes) = super::mls_store::outbox_usage(&tx)?;
-            let reserved = super::mls_store::reserved_bytes(frame.body.len());
-            if count >= 10_000 || bytes + reserved > super::mls_store::outbox_cap() {
-                return Err(CoreError::new(ErrorCode::StorageFull, "message_queue_full"));
-            }
-            insert_outgoing(&tx, &frame, &hash, 3, &[])?;
-            let rev = bump(&tx)?;
-            tx.execute("UPDATE conversation SET lamport_max=?2,local_prev_hash=?3,change_revision=?4 WHERE id=?1",params![cid.0.as_slice(),lamport as i64,hash.as_slice(),rev as i64]).map_err(sql_error)?;
+            enqueue(&tx, key, peer, TEXT_KIND, body, None, now)?;
             let view = find(&tx, key)?.ok_or_else(invalid)?;
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             if fault == Some(crate::storage::worker::CommitFault::BeforeCommit) {
@@ -708,7 +673,7 @@ pub(crate) fn execute(
         MessageDbOp::SealPending(id, now) => super::mls_store::seal_pending(c, identity, local, id, now, mls_fault!(fault)),
         MessageDbOp::BlockPending(id, reason) => super::mls_store::block_pending(c, identity, id, reason, mls_fault!(fault)),
         MessageDbOp::Reencrypt(key, now, counted) => super::mls_store::reencrypt(c, identity, local, key, now, counted, mls_fault!(fault)),
-        MessageDbOp::OpenApp(from, id, ciphertext, now) => super::mls_store::open_app(c, identity, &from, id, ciphertext, now, mls_fault!(fault)),
+        MessageDbOp::OpenApp(from, id, ciphertext, now) => super::mls_store::open_app(c, identity, local, &from, id, ciphertext, now, mls_fault!(fault)),
         MessageDbOp::MarkWaitingPeerUpdate(key, waiting) => super::mls_store::mark_waiting(c, identity, key, waiting, mls_fault!(fault)),
         MessageDbOp::MlsAcked(key, recipient, now) => super::mls_store::acked(c, identity, key, recipient, now, None, mls_fault!(fault)),
         MessageDbOp::FirstAttempt(op, mut first) => {
@@ -747,7 +712,7 @@ pub(crate) fn execute(
                 Some(b) => (integer(b.lamport)?, b.installation.0, b.id.0),
                 None => (0, [0; 32], [0; 16]),
             };
-            let mut q=c.prepare(&format!("SELECT {COLUMNS} FROM message WHERE conversation=?1 AND (?2=0 OR (lamport,sender_install,msg_id)<(?3,?4,?5)) ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT ?6")).map_err(sql_error)?;
+            let mut q=c.prepare(&format!("SELECT {COLUMNS} FROM message WHERE conversation=?1 AND kind<>{ANSWER_KIND} AND (?2=0 OR (lamport,sender_install,msg_id)<(?3,?4,?5)) ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT ?6")).map_err(sql_error)?;
             let mut items = q
                 .query_map(
                     params![
@@ -828,16 +793,93 @@ pub(crate) fn execute(
         }
     }
 }
+/// `message.kind` of what goes from person to person.
+pub(super) const TEXT_KIND: u8 = 1;
+pub(super) const INVITE_KIND: u8 = 2;
+/// An answer to an invite. Its row is there for the way of a message only: it is never shown.
+pub(super) const ANSWER_KIND: u8 = 9;
+
+/// Puts a message of this installation into its 1:1 conversation with `peer` and into the outbox.
+/// `content` is what is sealed when that is not the text `body`.
+pub(super) fn enqueue(
+    tx: &Transaction<'_>,
+    key: MessageKey,
+    peer: PeerId,
+    kind: u8,
+    body: String,
+    content: Option<crate::mls::payload::Content>,
+    now: i64,
+) -> R<()> {
+    let cid = key.conversation;
+    ensure_conversation(tx, cid, peer)?;
+    let (maximum, prev): (u64, Vec<u8>) = tx
+        .query_row(
+            "SELECT lamport_max,local_prev_hash FROM conversation WHERE id=?1",
+            params![cid.0.as_slice()],
+            |r| Ok((uint(r, 0)?, r.get(1)?)),
+        )
+        .map_err(sql_error)?;
+    let lamport = maximum
+        .checked_add(1)
+        .filter(|n| *n <= i64::MAX as u64)
+        .ok_or_else(invalid)?;
+    let frame = TextFrame {
+        key,
+        lamport,
+        prev_hash: prev.try_into().map_err(|_| invalid())?,
+        sent_at_ms: now as u64,
+        body,
+    };
+    // The canonical M4 text frame is never sent (the row is sealed with MLS), but its
+    // hash is the message's `payload_hash` and chain hash, one rule for rows promoted
+    // from M4 and rows made now: M4 receipts for promoted rows keep matching, and
+    // `reconcile` checks a delivered row (outbox row gone) the same way for both.
+    let (wire, hash) = frame.encode();
+    if wire.len() > 61440 {
+        return Err(CoreError::new(
+            ErrorCode::MessageTooLarge,
+            "message_frame_too_large",
+        ));
+    }
+    let payload = content
+        .map(|content| {
+            crate::mls::payload::ChatMessage {
+                msg_id: key.id,
+                lamport,
+                prev_hash: frame.prev_hash,
+                sent_at_ms: frame.sent_at_ms,
+                content,
+            }
+            .encode_padded()
+        })
+        .transpose()?;
+    // The row is enqueued awaiting encryption (codec 3); it reserves the size it will
+    // seal to, so sealing it later rarely finds the outbox full.
+    let (count, bytes) = super::mls_store::outbox_usage(tx)?;
+    let reserved = match &payload {
+        Some(payload) => super::mls_store::sealed_bytes(payload.len()),
+        None => super::mls_store::reserved_bytes(frame.body.len()),
+    };
+    if count >= 10_000 || bytes + reserved > super::mls_store::outbox_cap() {
+        return Err(CoreError::new(ErrorCode::StorageFull, "message_queue_full"));
+    }
+    insert_outgoing(tx, &frame, &hash, 3, &[], kind, payload.as_ref().map(|p| p.as_slice()))?;
+    let rev = bump(tx)?;
+    tx.execute("UPDATE conversation SET lamport_max=?2,local_prev_hash=?3,change_revision=?4 WHERE id=?1",params![cid.0.as_slice(),lamport as i64,hash.as_slice(),rev as i64]).map_err(sql_error)?;
+    Ok(())
+}
 fn insert_outgoing(
     tx: &Transaction<'_>,
     frame: &TextFrame,
     hash: &[u8; 32],
     codec: u8,
     wire: &[u8],
+    kind: u8,
+    payload: Option<&[u8]>,
 ) -> R<()> {
     let k = frame.key;
     tx.execute(
-        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,1,0,NULL,NULL,1,0,NULL,NULL,?10,1)",
+        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,1,0,NULL,NULL,1,0,NULL,NULL,?10,?11)",
         params![
             k.conversation.0.as_slice(),
             k.sender.0.as_slice(),
@@ -848,19 +890,21 @@ fn insert_outgoing(
             hash.as_slice(),
             integer(frame.sent_at_ms)?,
             frame.body,
-            [].as_slice() as &[u8]
+            [].as_slice() as &[u8],
+            kind
         ],
     )
     .map_err(sql_error)?;
     tx.execute(
-        "INSERT INTO outbox(conversation,sender_peer,sender_install,msg_id,codec,wire,attempts,retry_delay_ms,next_retry_at_ms,dispatch_state) VALUES(?1,?2,?3,?4,?5,?6,0,1000,0,0)",
+        "INSERT INTO outbox(conversation,sender_peer,sender_install,msg_id,codec,wire,attempts,retry_delay_ms,next_retry_at_ms,dispatch_state,payload) VALUES(?1,?2,?3,?4,?5,?6,0,1000,0,0,?7)",
         params![
             k.conversation.0.as_slice(),
             k.sender.0.as_slice(),
             k.installation.0.as_slice(),
             k.id.0.as_slice(),
             codec,
-            wire
+            wire,
+            payload
         ],
     )
     .map_err(sql_error)?;
@@ -1282,7 +1326,7 @@ fn fill(c: &mut Connection, key: MessageKey, count: u64, target: Option<u64>) ->
             }
         }
         // Stand-in sealed rows (codec 2) of an exact wire size: the quota counts their frames.
-        insert_outgoing(&tx, &frame, &hash, 2, &wire)?;
+        insert_outgoing(&tx, &frame, &hash, 2, &wire, TEXT_KIND, None)?;
         prev = hash;
         jobs += 1;
         total += wire.len() as u64;
@@ -1323,6 +1367,12 @@ pub(crate) enum MessageDbReply {
     /// The reply for a received MLS ciphertext that carried (or carried before) this text; true
     /// when the text came from the other account and was stored just now.
     OpenedText(crate::mls::wire::MlsReply, MessageKey, bool),
+    /// An answer to an invite, stored just now, and what of it the group's log did not have.
+    OpenedAnswer {
+        reply: crate::mls::wire::MlsReply,
+        key: MessageKey,
+        answered: (crate::group::GroupId, Vec<crate::group::EntryHash>),
+    },
     /// The reply for my `Read` receipt from another of my devices that made messages of the
     /// conversation read here just now (M6, spec 6.4), or ended its generic push notification
     /// (Ruling R21).

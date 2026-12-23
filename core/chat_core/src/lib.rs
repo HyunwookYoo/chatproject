@@ -44,6 +44,8 @@ pub mod group_fixture {
     pub use crate::group::{ChangeId, CommitHash, DeviceId, EntryHash, GroupId, MAX_PEOPLE, StayId, TIP_COMMITS};
 }
 
+pub use group::GroupId;
+pub use group::service::{GroupHandle, GroupMember, GroupView, InviteCard, InviteState};
 pub use message::{
     BlockReason, ConversationCursor, ConversationId, ConversationPage, ConversationView,
     DeliveryState, GroupPhase, GroupSummary, MessageCursor, MessageHandle, MessageId, MessageKey,

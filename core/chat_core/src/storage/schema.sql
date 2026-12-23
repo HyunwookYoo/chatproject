@@ -20,7 +20,8 @@ CREATE TABLE conversation (
     CHECK((peer IS NULL) = (kind=2))
 ) STRICT;
 
--- kind: 1 text, 2 invite, 3 joined, 4 left, 5 removed, 6 renamed, 7 texts missing, 8 start.
+-- kind: 1 text, 2 invite, 3 joined, 4 left, 5 removed, 6 renamed, 7 texts missing, 8 start,
+-- 9 answer to an invite (never shown).
 CREATE TABLE message (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     sender_peer BLOB NOT NULL CHECK(length(sender_peer)=32),
@@ -49,7 +50,7 @@ CREATE TABLE message (
          'InvalidMessage','MessageConflict','MessageNotFound','ContactRequired',
          'UnsupportedMessageVersion','StorageUncertain')),
     attempted_receivers BLOB NOT NULL CHECK(length(attempted_receivers)<=160 AND length(attempted_receivers)%32=0),
-    kind INTEGER NOT NULL DEFAULT 1 CHECK(kind BETWEEN 1 AND 8),
+    kind INTEGER NOT NULL DEFAULT 1 CHECK(kind BETWEEN 1 AND 9),
     PRIMARY KEY(conversation,sender_peer,sender_install,msg_id),
     UNIQUE(conversation,lamport,sender_install,msg_id),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
@@ -69,6 +70,7 @@ CREATE TABLE outbox (
     reencrypts INTEGER NOT NULL DEFAULT 0 CHECK(reencrypts BETWEEN 0 AND 3),
     waiting_peer_update INTEGER NOT NULL DEFAULT 0 CHECK(waiting_peer_update IN (0,1)),
     pushed INTEGER NOT NULL DEFAULT 0 CHECK(pushed IN (0,1)),
+    payload BLOB CHECK(payload IS NULL OR length(payload) BETWEEN 1 AND 60416),
     PRIMARY KEY(conversation,sender_peer,sender_install,msg_id),
     FOREIGN KEY(conversation,sender_peer,sender_install,msg_id)
         REFERENCES message(conversation,sender_peer,sender_install,msg_id)
@@ -491,7 +493,7 @@ CREATE TABLE group_budget (
     at_ms INTEGER NOT NULL CHECK(at_ms>=0)
 ) STRICT;
 INSERT INTO group_budget VALUES(1,16777216,0);
--- Invites received in a 1:1 conversation. state: 0 open, 1 joined, 2 declined.
+-- Invites that came with a 1:1 message, also those this account sent. state: 0 open, 1 joined, 2 declined.
 CREATE TABLE group_invite (
     invite BLOB PRIMARY KEY NOT NULL CHECK(length(invite)=32),
     conversation BLOB NOT NULL CHECK(length(conversation)=32),

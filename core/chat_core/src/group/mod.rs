@@ -9,6 +9,7 @@ pub(crate) mod change;
 pub(crate) mod choose;
 pub(crate) mod mls;
 pub(crate) mod roster;
+pub(crate) mod service;
 pub(crate) mod valid;
 pub(crate) mod wire;
 pub(crate) mod work;
@@ -53,6 +54,11 @@ pub(crate) const KEEP_MS: u64 = 30 * 86_400_000;
 /// States are kept this many epochs back from the newest, and this many in all.
 pub(crate) const KEEP_BACK: u64 = 5;
 pub(crate) const KEEP_STATES: usize = 12;
+/// How long an invite can be accepted, and how long after that the inviter still takes the answer.
+pub(crate) const INVITE_MS: u64 = 7 * 86_400_000;
+pub(crate) const LATE_ANSWER_MS: u64 = 7 * 86_400_000;
+/// How long a device that came in keeps the private keys of the KeyPackage it came in with.
+pub(crate) const JOIN_KEY_MS: u64 = 7 * 86_400_000;
 /// MLS extension numbers from the private range: ours in the GroupContext and in every leaf.
 pub(crate) const CONTEXT_EXTENSION: u16 = 0xF0C9;
 pub(crate) const LEAF_EXTENSION: u16 = 0xF0CA;

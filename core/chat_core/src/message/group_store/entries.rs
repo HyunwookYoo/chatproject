@@ -9,9 +9,9 @@ use super::states::{self, Followed, Joined, Leaves, State, hash_or_null};
 use super::*;
 use crate::account::{InstallationId, PeerId};
 use crate::group::card::{DeviceCard, DeviceJoin};
-use crate::group::change::ChangeBody;
+use crate::group::change::{Change, ChangeBody};
 use crate::group::wire::Entry;
-use crate::group::{KEEP_MS, MAX_JOIN_PACKAGE, MAX_REFLECTED, StayId, mls};
+use crate::group::{JOIN_KEY_MS, KEEP_MS, MAX_JOIN_PACKAGE, MAX_REFLECTED, StayId, mls};
 use crate::mls::MAX_PAST_EPOCHS;
 use crate::mls::group::{Opened, open};
 use crate::mls::identity::verify_leaf;
@@ -38,6 +38,8 @@ const JOINED_LINE: u8 = 3;
 const LEFT_LINE: u8 = 4;
 const REMOVED_LINE: u8 = 5;
 const RENAMED_LINE: u8 = 6;
+/// What was before this one cannot be seen.
+const START_LINE: u8 = 8;
 /// How many ways to put a list of reflected changes together are tried.
 const MAX_WAYS: usize = 256;
 /// A text that says it is further ahead of the last known lamport than this is only this far ahead.
@@ -96,6 +98,20 @@ fn head(group: GroupId, entry: &Entry) -> R<Head> {
 
 fn blob(hash: &Option<CommitHash>) -> Option<&[u8]> {
     hash.as_ref().map(|hash| hash.0.as_slice())
+}
+/// Puts an entry in to wait for `settle`, unless it is here.
+pub(super) fn put(g: &Group<'_>, entry: &Entry, wall: u64) -> R<Option<EntryHash>> {
+    let body = entry.encode();
+    if known(g, entry, Entry::hash(&body))? {
+        return Ok(None);
+    }
+    insert(g, &head(g.id, entry)?, &body, WAITING, wall).map(Some)
+}
+/// Takes an entry of this device. Its hash, unless it was here.
+pub(super) fn take_own(g: &mut Group<'_>, entry: &Entry, wall: u64) -> R<Option<EntryHash>> {
+    let body = entry.encode();
+    let taken = take(g, g.me, None, &body, wall)?;
+    Ok(taken.fresh.then(|| Entry::hash(&body)))
 }
 fn insert(g: &Group<'_>, head: &Head, body: &[u8], state: u8, wall: u64) -> R<EntryHash> {
     let hash = Entry::hash(body);
@@ -484,7 +500,7 @@ fn commit_row(g: &Group<'_>, hash: CommitHash) -> R<Option<CommitRow>> {
 
 // Changes
 
-fn person(fact: &Fact) -> PeerId {
+pub(super) fn person(fact: &Fact) -> PeerId {
     match fact {
         Fact::Change(change) => change.signer,
         Fact::Record(record) => PeerId(record.packet.public_key().to_bytes()),
@@ -511,6 +527,15 @@ pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
 fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<()> {
     store_fact(g, &fact, body)?;
     g.facts.insert(fact.clone())?;
+    if let Fact::Change(Change {
+        body: ChangeBody::Accept {
+            invite: accepted, ..
+        },
+        ..
+    }) = &fact
+    {
+        invite::accepted(g, accepted)?;
+    }
     let before = std::mem::replace(&mut g.now, g.facts.roster());
     // What the group was before this device came in is no news.
     if g.phase == GroupPhase::Member && matches!(fact, Fact::Change(_)) {
@@ -562,6 +587,16 @@ fn lines(g: &Group<'_>, before: &Roster, fact: &Fact, wall: u64) -> R<()> {
         )?;
     }
     Ok(())
+}
+/// The line over everything this device will ever see of the group. It comes from the stay, so
+/// there is one for each time the person is in the group.
+fn start(g: &Group<'_>, wall: u64) -> R<()> {
+    // Nobody, if the Welcome came after the person was removed again.
+    let me = g.now.people.get(&g.me.peer);
+    let Some((me, stay)) = me.and_then(|me| Some((me, me.stays.first()?))) else {
+        return Ok(());
+    };
+    line(g, START_LINE, g.me.peer, ChangeId(stay.0), &me.name, wall)
 }
 /// The id of the line comes from the change, so a change makes it once.
 fn line(g: &Group<'_>, kind: u8, peer: PeerId, change: ChangeId, text: &str, wall: u64) -> R<()> {
@@ -984,6 +1019,9 @@ fn take_welcome(
             followed(g, hash, &leaves, None)?;
             passed(g, commits)?;
             reached(g, hash, commit.epoch)?;
+            if g.phase == GroupPhase::Joining {
+                start(g, pass.wall)?;
+            }
             pass.states = true;
             pass.taken.moved = true;
             pass.taken.reseal.extend(reseal);
@@ -1205,13 +1243,30 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
 /// stay that are the newest or that a kept state or entry needs. While nobody is known to have this
 /// device's last Commit, everything stays that it takes to follow its own ones.
 pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
+    let oldest = wall.saturating_sub(KEEP_MS);
+    // What this device came in with. A Welcome of a branch that wins later may need its keys for a
+    // while (design 8.3).
+    let in_since = one(
+        g.tx,
+        "SELECT joined_at_ms FROM group_chat WHERE conversation=?1 AND joined_at_ms<=?2",
+        params![
+            g.id.0.as_slice(),
+            integer(wall.saturating_sub(JOIN_KEY_MS))?
+        ],
+        |r| uint(r, 0),
+    )?;
+    let mine = leaves(g)?.into_iter().find(|leaf| leaf.device == g.me);
+    let used = in_since.and(mine).map(|leaf| leaf.join_at);
+    join::forget_keys(g.tx, g.id, g.me, |join_at, made_at| {
+        made_at < oldest || Some(join_at) <= used
+    })?;
     let alone = states::current(g)?.is_some_and(|state| state.unproven);
     write(
         g.tx,
         "DELETE FROM group_entry WHERE conversation=?1 AND recorded_at_ms<?2 AND NOT (?3 AND kind IN (3,4,5) AND maker_peer IS ?4 AND maker_install IS ?5)",
         params![
             g.id.0.as_slice(),
-            integer(wall.saturating_sub(KEEP_MS))?,
+            integer(oldest)?,
             alone,
             g.me.peer.0.as_slice(),
             g.me.installation.0.as_slice()

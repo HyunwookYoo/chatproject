@@ -35,6 +35,7 @@ const JOINED: u8 = 3;
 const LEFT: u8 = 4;
 const REMOVED: u8 = 5;
 const RENAMED: u8 = 6;
+const START: u8 = 8;
 
 /// One device's database.
 struct Phone {
@@ -943,7 +944,7 @@ async fn an_entry_is_taken_once() {
         1
     );
     assert_eq!(after.entries.len(), look.entries.len() + 1);
-    assert_eq!(after.messages[0], (TEXT, "hello".into(), true));
+    assert_eq!(after.messages[1], (TEXT, "hello".into(), true));
     assert_eq!((after.unread, after.direct), (1, 0));
 
     // The cursor follows the giver's log, also past what came another way.
@@ -1067,8 +1068,8 @@ async fn a_text_of_my_other_device_is_mine() {
         assert_eq!(taken.stored.len(), 1);
     }
     let look = tablet.group_look(group).await.unwrap();
-    assert_eq!(look.messages[0], (TEXT, "from my phone".into(), false));
-    assert_eq!((look.messages.len(), look.unread), (2, 1));
+    assert_eq!(look.messages[1], (TEXT, "from my phone".into(), false));
+    assert_eq!((look.messages.len(), look.unread), (3, 1));
     let messages = tablet.messages().await.unwrap();
     let page = messages.load_messages(group, None, 50).await.unwrap();
     let view = page.items.iter().find(|view| view.outgoing).unwrap();
@@ -1617,10 +1618,15 @@ async fn a_death_at_any_write_ends_the_same() {
         assert!(dying(dies, group, a.id, entry).await > 2);
         dies.restart().await;
         lives.group_take(group, a.id, entry, 2_000).await.unwrap();
-        assert_eq!(
+        let mut looks = [
             dies.group_look(group).await.unwrap(),
-            lives.group_look(group).await.unwrap()
-        );
+            lives.group_look(group).await.unwrap(),
+        ];
+        for look in &mut looks {
+            // The only line that is about the device's own person.
+            assert_eq!(look.messages.remove(0).0, START);
+        }
+        assert_eq!(looks[0], looks[1]);
     }
     for fact in a.group_facts(group, guest.id).await.unwrap() {
         guest
@@ -1670,14 +1676,17 @@ async fn change_lines_appear_once() {
         team.person(1).rename(group, 3, "mine").entry,
         team.person(1).remove(group, team.peer(0)).entry,
     ];
-    let start = b.group_look(group).await.unwrap().messages.len();
-    assert_eq!(start, 0, "what the group was when it came in is no news");
+    let start = (START, "person 2".to_owned(), false);
+    let look = b.group_look(group).await.unwrap();
+    // What the group was when it came in is no news.
+    assert_eq!(look.messages, [start.clone()]);
     for change in changes.iter().chain(&changes) {
         for phone in [a, b] {
             phone.group_take(group, a.id, change, 2_000).await.unwrap();
         }
     }
     let lines = [
+        start,
         (JOINED, "guest 10".to_owned(), false),
         (RENAMED, "climbing".to_owned(), false),
         (LEFT, "person 3".to_owned(), false),

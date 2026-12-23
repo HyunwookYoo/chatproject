@@ -1,0 +1,420 @@
+//! Invites and answers. They go from person to person as messages of the 1:1 conversation, so an
+//! invite that nobody accepted never comes near the group's own entries (design 8.1).
+use super::super::store::{
+    ANSWER_KIND, INVITE_KIND, bytes, cancel_row, enqueue, integer, invalid, uint,
+};
+use super::super::types::ConversationId;
+use super::entries;
+use super::*;
+use crate::account::{PeerId, random_secret};
+use crate::group::card::DeviceJoin;
+use crate::group::change::{Change, ChangeBody};
+use crate::group::service::{InviteCard, InviteState};
+use crate::group::{INVITE_MS, LATE_ANSWER_MS, MAX_DEVICES, MAX_PEOPLE, StayId};
+use crate::mls::payload::Content;
+use minicbor::{Decoder, Encoder};
+use std::collections::BTreeSet;
+
+/// What the 1:1 conversation shows of an invite to a group that has no name yet.
+const NO_TITLE: &str = "그룹";
+/// `group_invite.state`.
+const OPEN: u8 = 0;
+const JOINED: u8 = 1;
+const DECLINED: u8 = 2;
+
+fn random<const N: usize>() -> R<[u8; N]> {
+    let secret = random_secret()?;
+    secret.as_bytes().first_chunk().copied().ok_or_else(corrupt)
+}
+/// A new message of this installation to `peer`.
+pub(super) fn new_key(g: &Group<'_>, peer: PeerId) -> R<MessageKey> {
+    Ok(MessageKey {
+        conversation: super::super::store::conversation_id(g.me.peer, peer)?,
+        sender: g.me.peer,
+        installation: g.me.installation,
+        id: MessageId(random()?),
+    })
+}
+pub(super) fn is_contact(g: &Group<'_>, peer: PeerId) -> bool {
+    g.local.contacts.iter().any(|contact| contact.peer == peer)
+}
+pub(super) fn is_full(g: &Group<'_>) -> bool {
+    g.now.people.len() >= MAX_PEOPLE || g.now.devices().len() >= MAX_DEVICES
+}
+
+/// Invites these people, all or none. Returns their 1:1 conversations.
+pub(super) fn send(g: &Group<'_>, peers: &[PeerId], wall: u64) -> R<Vec<ConversationId>> {
+    let me = g.now.people.get(&g.me.peer);
+    let Some(me) = me.filter(|_| matches!(g.phase, GroupPhase::Joining | GroupPhase::Member))
+    else {
+        return Err(CoreError::new(ErrorCode::NotAvailable, "group_not_member"));
+    };
+    // Only the founder's first stay can bring back somebody the founder removed.
+    let first = StayId(g.id.0);
+    let by = if me.stays.contains(&first) {
+        first
+    } else {
+        *me.stays.first().ok_or_else(corrupt)?
+    };
+    let mut names: Vec<_> = g.now.people.values().map(|p| p.name.clone()).collect();
+    // In the order of the account ids they would say something about those.
+    names.sort();
+    let mut conversations = Vec::new();
+    for peer in BTreeSet::from_iter(peers) {
+        if *peer == g.me.peer || !is_contact(g, *peer) {
+            return Err(CoreError::new(
+                ErrorCode::ContactRequired,
+                "group_invite_needs_contact",
+            ));
+        }
+        if is_full(g) && !g.now.people.contains_key(peer) {
+            return Err(CoreError::new(ErrorCode::NotAvailable, "group_full"));
+        }
+        let lifts = if by == first {
+            g.facts.removals(*peer)
+        } else {
+            Vec::new()
+        };
+        let body = ChangeBody::Invite {
+            by,
+            to: *peer,
+            random: random()?,
+            lifts,
+            expires_at_ms: wall.saturating_add(INVITE_MS),
+        };
+        let invite = Change::sign(g.id, &g.local.keys, body)?;
+        let key = new_key(g, *peer)?;
+        let content = Content::GroupInvite {
+            invite: invite.encode(),
+            title: g.now.title.clone(),
+            names: names.clone(),
+            count: names.len() as u32,
+        };
+        count_write()?;
+        let (body, now) = (shown_as(&g.now.title), integer(wall)?);
+        keep(g.tx, key, &invite, &g.now.title, &names, names.len() as u32)?;
+        enqueue(g.tx, key, *peer, INVITE_KIND, body, Some(content), now)?;
+        conversations.push(key.conversation);
+    }
+    Ok(conversations)
+}
+
+/// The text of an invite's row in the 1:1 conversation.
+pub(in crate::message) fn shown_as(title: &str) -> String {
+    if title.is_empty() { NO_TITLE } else { title }.to_owned()
+}
+/// The `Invite` in a message from `from` to `to`. `None` if it is not that, or if it came with
+/// another message already: one invite is one card.
+pub(in crate::message) fn read(
+    tx: &Transaction<'_>,
+    key: MessageKey,
+    invite: &[u8],
+    to: PeerId,
+) -> R<Option<Change>> {
+    let Ok(invite) = Change::decode(invite) else {
+        return Ok(None);
+    };
+    let fine = invite.signer == key.sender
+        && matches!(&invite.body, ChangeBody::Invite { to: named, .. } if *named == to);
+    let other = one(
+        tx,
+        "SELECT 1 FROM group_invite WHERE invite=?1 AND NOT (conversation=?2 AND msg_id=?3)",
+        params![
+            invite.id().0.as_slice(),
+            key.conversation.0.as_slice(),
+            key.id.0.as_slice()
+        ],
+        |_| Ok(()),
+    )?;
+    Ok((fine && other.is_none()).then_some(invite))
+}
+/// Keeps the card of an invite.
+pub(in crate::message) fn keep(
+    tx: &Transaction<'_>,
+    key: MessageKey,
+    invite: &Change,
+    title: &str,
+    names: &[String],
+    count: u32,
+) -> R<()> {
+    let ChangeBody::Invite { expires_at_ms, .. } = invite.body else {
+        return Err(corrupt());
+    };
+    let mut e = Encoder::new(Vec::new());
+    e.encode(names).map_err(|_| corrupt())?;
+    write(
+        tx,
+        "INSERT INTO group_invite VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            invite.id().0.as_slice(),
+            key.conversation.0.as_slice(),
+            key.id.0.as_slice(),
+            invite.group.0.as_slice(),
+            invite.signer.0.as_slice(),
+            title,
+            e.into_writer(),
+            count,
+            invite.encode(),
+            i64::try_from(expires_at_ms).unwrap_or(i64::MAX),
+            OPEN
+        ],
+    )?;
+    Ok(())
+}
+/// The invite of this `Accept` was taken up, wherever that was.
+pub(super) fn accepted(g: &Group<'_>, invite: &Change) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_invite SET state=?2 WHERE invite=?1",
+        params![invite.id().0.as_slice(), JOINED],
+    )?;
+    Ok(())
+}
+/// An invite may come here after its `Accept`: to a device that gets the group's changes first.
+pub(in crate::message) fn catch_up(
+    tx: &Transaction<'_>,
+    local: &LocalAccount,
+    me: DeviceId,
+    invite: &Change,
+) -> R<()> {
+    if view::phase(tx, invite.group)?.is_some() {
+        let g = Group::load(tx, invite.group, local, me)?;
+        if g.facts.accept(StayId(invite.id().0)).is_some() {
+            accepted(&g, invite)?;
+        }
+    }
+    Ok(())
+}
+
+struct Row {
+    invite: Change,
+    card: InviteCard,
+}
+fn row(tx: &Transaction<'_>, key: MessageKey, wall: u64) -> R<Row> {
+    let found = one(
+        tx,
+        "SELECT body,inviter,title,names,count,expires_at_ms,state FROM group_invite WHERE conversation=?1 AND msg_id=?2 AND inviter=?3",
+        params![
+            key.conversation.0.as_slice(),
+            key.id.0.as_slice(),
+            key.sender.0.as_slice()
+        ],
+        |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, u8>(6)?,
+                InviteCard {
+                    inviter: PeerId(bytes(r, 1)?),
+                    title: r.get(2)?,
+                    names: Vec::new(),
+                    count: r.get(4)?,
+                    expires_at_ms: uint(r, 5)?,
+                    state: InviteState::Open,
+                },
+            ))
+        },
+    )?;
+    let (body, names, state, mut card) = found
+        .ok_or_else(|| CoreError::new(ErrorCode::MessageNotFound, "group_invite_not_found"))?;
+    card.names = Decoder::new(&names).decode().map_err(|_| corrupt())?;
+    card.state = match state {
+        OPEN if card.expires_at_ms <= wall => InviteState::Expired,
+        OPEN => InviteState::Open,
+        JOINED => InviteState::Joined,
+        DECLINED => InviteState::Declined,
+        _ => return Err(corrupt()),
+    };
+    Ok(Row {
+        invite: Change::decode(&body)?,
+        card,
+    })
+}
+pub(super) fn card(tx: &Transaction<'_>, key: MessageKey, wall: u64) -> R<InviteCard> {
+    Ok(row(tx, key, wall)?.card)
+}
+/// An invite this person got and can still answer, or has accepted already.
+pub(super) fn answerable(
+    tx: &Transaction<'_>,
+    me: PeerId,
+    key: MessageKey,
+    wall: u64,
+) -> R<(Change, InviteState)> {
+    let Row { invite, card } = row(tx, key, wall)?;
+    let refused = |code, detail| Err(CoreError::new(code, detail));
+    match card.state {
+        _ if invite.signer == me => refused(ErrorCode::NotAvailable, "group_invite_own"),
+        InviteState::Expired => refused(ErrorCode::InviteExpired, "group_invite_expired"),
+        InviteState::Declined => refused(ErrorCode::NotAvailable, "group_invite_declined"),
+        state => Ok((invite, state)),
+    }
+}
+/// The inviter is not told (design 5).
+pub(super) fn decline(tx: &Transaction<'_>, me: PeerId, key: MessageKey, wall: u64) -> R<()> {
+    let (invite, state) = answerable(tx, me, key, wall)?;
+    if state != InviteState::Open {
+        return Err(CoreError::new(ErrorCode::NotAvailable, "group_joined"));
+    }
+    write(
+        tx,
+        "UPDATE group_invite SET state=?2 WHERE invite=?1",
+        params![invite.id().0.as_slice(), DECLINED],
+    )?;
+    let revision = integer(bump(tx)?)?;
+    write(
+        tx,
+        "UPDATE conversation SET change_revision=?2 WHERE id=?1",
+        params![key.conversation.0.as_slice(), revision],
+    )?;
+    Ok(())
+}
+
+/// Who has an invite from this account that can still be accepted.
+pub(super) fn invited(g: &Group<'_>, wall: u64) -> R<Vec<PeerId>> {
+    let invites = rows(
+        g.tx,
+        "SELECT i.body FROM group_invite i JOIN message m ON m.conversation=i.conversation AND m.msg_id=i.msg_id AND m.sender_peer=i.inviter WHERE i.group_id=?1 AND i.inviter=?2 AND i.state=0 AND i.expires_at_ms>?3 AND m.cancel_requested=0",
+        params![g.id.0.as_slice(), g.me.peer.0.as_slice(), integer(wall)?],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    let mut invited = BTreeSet::new();
+    for invite in invites {
+        if let ChangeBody::Invite { to, .. } = Change::decode(&invite)?.body
+            && !g.now.people.contains_key(&to)
+        {
+            invited.insert(to);
+        }
+    }
+    Ok(invited.into_iter().collect())
+}
+
+/// Gives each inviter what its devices need to take this one in: the `Accept`, the account record
+/// and `join`. It takes the place of an older answer that is still on its way.
+pub(super) fn answer(g: &Group<'_>, join: &DeviceJoin, wall: u64) -> R<()> {
+    let record = g.facts.record(g.me.peer).ok_or_else(corrupt)?.clone();
+    let record = Fact::Record(record).encode();
+    for (inviter, accepts) in inviters(g) {
+        let key = new_key(g, inviter)?;
+        for old in on_the_way(g, key.conversation)? {
+            cancel_row(g.tx, MessageKey { id: old, ..key }, wall)?;
+        }
+        let content = Content::GroupAnswer {
+            group: g.id,
+            changes: accepts,
+            record: record.clone(),
+            join: Some(join.encode()),
+        };
+        count_write()?;
+        let (body, now) = (g.id.to_string(), integer(wall)?);
+        enqueue(g.tx, key, inviter, ANSWER_KIND, body, Some(content), now)?;
+    }
+    Ok(())
+}
+/// The contacts whose invites this person accepted, with those `Accept`s, as far as they are not
+/// known to be over.
+fn inviters(g: &Group<'_>) -> BTreeMap<PeerId, Vec<Vec<u8>>> {
+    let mut inviters: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for accept in g.facts.accepts(g.me.peer) {
+        if let ChangeBody::Accept { invite, .. } = &accept.body
+            && is_contact(g, invite.signer)
+        {
+            let accept = Fact::Change(accept.clone()).encode();
+            inviters.entry(invite.signer).or_default().push(accept);
+        }
+    }
+    inviters
+}
+/// The answers of this device that a contact does not have yet and may still get.
+fn on_the_way(g: &Group<'_>, conversation: ConversationId) -> R<Vec<MessageId>> {
+    rows(
+        g.tx,
+        "SELECT o.msg_id FROM outbox o JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE o.conversation=?1 AND o.sender_install=?2 AND m.kind=?3 AND m.body=?4",
+        params![
+            conversation.0.as_slice(),
+            g.me.installation.0.as_slice(),
+            ANSWER_KIND,
+            g.id.to_string()
+        ],
+        |r| bytes(r, 0).map(MessageId),
+    )
+}
+
+/// An answer that says of itself nothing but the truth: everything in it is its sender's.
+pub(in crate::message) struct Answer {
+    group: GroupId,
+    accepts: Vec<Change>,
+    record: Fact,
+    join: Option<DeviceJoin>,
+}
+impl Answer {
+    pub fn read(
+        sender: PeerId,
+        group: GroupId,
+        changes: &[Vec<u8>],
+        record: &[u8],
+        join: Option<&[u8]>,
+    ) -> R<Self> {
+        let mut accepts = Vec::new();
+        for change in changes {
+            match Fact::decode(change)? {
+                Fact::Change(change) if change.signer == sender && change.group == group => {
+                    if matches!(change.body, ChangeBody::Accept { .. }) {
+                        accepts.push(change);
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        let record = Fact::decode(record)?;
+        let join = join.map(DeviceJoin::decode).transpose()?;
+        let theirs = |join: &DeviceJoin| join.device.peer == sender && join.card.group == group;
+        let fine = matches!(&record, Fact::Record(_))
+            && entries::person(&record) == sender
+            && join.iter().all(theirs);
+        if !fine {
+            return Err(invalid());
+        }
+        Ok(Self {
+            group,
+            accepts,
+            record,
+            join,
+        })
+    }
+
+    /// Puts what the group does not have into its log, to be applied by a `Settle`. An `Accept` of
+    /// somebody else's invite does not come in here, nor one that is too late.
+    pub fn put(
+        self,
+        tx: &Transaction<'_>,
+        local: &LocalAccount,
+        me: DeviceId,
+        wall: u64,
+    ) -> R<Vec<EntryHash>> {
+        if matches!(view::phase(tx, self.group)?, None | Some(GroupPhase::Left)) {
+            return Ok(Vec::new());
+        }
+        let g = Group::load(tx, self.group, local, me)?;
+        let counts = |accept: &Change| match &accept.body {
+            ChangeBody::Accept { invite, .. } => match invite.body {
+                ChangeBody::Invite { expires_at_ms, .. } => {
+                    let last = expires_at_ms.saturating_add(LATE_ANSWER_MS);
+                    invite.signer == me.peer && (wall <= last || g.facts.contains(accept.id()))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let accepts: Vec<_> = self.accepts.into_iter().filter(counts).collect();
+        if accepts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let facts = accepts.into_iter().map(Fact::Change).chain([self.record]);
+        let entries = facts.map(Entry::Fact).chain(self.join.map(Entry::Join));
+        let mut put = Vec::new();
+        for entry in entries {
+            put.extend(entries::put(&g, &entry, wall)?);
+        }
+        Ok(put)
+    }
+}

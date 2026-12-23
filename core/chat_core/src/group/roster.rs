@@ -135,6 +135,31 @@ impl ChangeSet {
         accepts.next().map(|(id, _)| id)
     }
 
+    /// The founder's `Remove`s of a person.
+    pub fn removals(&self, person: PeerId) -> Vec<ChangeId> {
+        let removals = self
+            .stays()
+            .and_then(|mut stays| stays.removals.remove(&person));
+        let removals = removals.into_iter().flatten();
+        removals.map(|removal| removal.id).collect()
+    }
+
+    /// The `Accept`s of a person whose stays are not known to have ended.
+    pub fn accepts(&self, person: PeerId) -> Vec<&Change> {
+        let stays = self.stays();
+        let over = |stay| {
+            stays
+                .as_ref()
+                .is_some_and(|stays| stays.end(stay).is_some())
+        };
+        let own = self.changes().filter(|(_, change)| change.signer == person);
+        let accepts = own.filter(|(_, change)| match &change.body {
+            ChangeBody::Accept { invite, .. } => !over(StayId(invite.id().0)),
+            _ => false,
+        });
+        accepts.map(|(_, change)| change).collect()
+    }
+
     /// The sorted ids that a Commit adds to a state that reflects `held`. A record comes with it
     /// only when it changes a member's devices, because each device signs a new one every day.
     pub fn unreflected(&self, held: &[ChangeId]) -> Vec<ChangeId> {

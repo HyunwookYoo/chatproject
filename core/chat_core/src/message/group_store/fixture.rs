@@ -21,6 +21,7 @@ use crate::storage_fixture::Fixture;
 use ed25519_dalek::{Signer, SigningKey};
 use openmls::prelude::{Capabilities, ExtensionType, KeyPackage, KeyPackageBuilder, Lifetime};
 use openmls_basic_credential::SignatureKeyPair;
+use sha2::{Digest, Sha256};
 use std::cell::Cell;
 
 /// Rows of no group.
@@ -73,6 +74,8 @@ pub(crate) enum GroupTestOp {
         ids: Vec<ChangeId>,
         wall: u64,
     },
+    /// Drops a device's request, as when MLS refuses it.
+    Forget(DeviceId),
     Look,
     /// The write after this many others fails, once.
     FailIn(Option<u32>),
@@ -208,6 +211,10 @@ pub(super) fn test_op(
                 })
                 .collect::<R<Vec<_>>>()?;
             GroupTestReply::Made(states::make(&g, &add, &remove, &ids, wall)?)
+        }
+        GroupTestOp::Forget(device) => {
+            entries::forget_join(&Group::load(tx, group, local, me)?, device)?;
+            GroupTestReply::Known
         }
         GroupTestOp::Look => GroupTestReply::Look(Box::new(look(tx, group)?)),
         GroupTestOp::FailIn(writes) => GroupTestReply::Left(FAIL_IN.replace(writes)),
@@ -585,6 +592,30 @@ impl Rogue {
         let card = DeviceCard::sign(self.group, id, serial, None, push, None, &self.signer);
         Entry::Card(card.unwrap()).encode()
     }
+    /// Makes a first state with the group's id and takes the device of a `DeviceJoin` entry in with
+    /// a Commit: that one, its Welcome and what it says the state reflects.
+    pub fn found(&self, join: &[u8], ids: &[ChangeId]) -> Vec<Vec<u8>> {
+        let Entry::Join(join) = Entry::decode(self.group, join).unwrap() else {
+            panic!("not a join")
+        };
+        let (group, signer) = (self.group, &self.signer);
+        mls::create(&self.provider, signer, &self.credential, group, &[], 1).unwrap();
+        let add = [join.key_package];
+        let made = mls::commit(&self.provider, signer, group, &add, &[], ids).unwrap();
+        let hash = CommitHash(Sha256::digest(&made.commit).into());
+        let first = CommitHash(group.0);
+        let commit = Entry::Commit {
+            parent: first,
+            commit: made.commit,
+            ids: ids.to_vec(),
+        };
+        let welcome = Entry::Welcome {
+            commits: vec![(0, first), (made.epoch, hash)],
+            welcome: made.welcome.unwrap(),
+        };
+        let reflected = reflected_entry(hash, 0, 1, ids.to_vec());
+        vec![commit.encode(), welcome.encode(), reflected]
+    }
     pub fn enter(&self, welcome: &[u8]) {
         let Entry::Welcome { welcome, .. } = Entry::decode(self.group, welcome).unwrap() else {
             panic!("not a welcome")
@@ -660,6 +691,13 @@ pub fn reflected_entry(commit: CommitHash, part: u8, parts: u8, ids: Vec<ChangeI
     }
     .encode()
 }
+/// What Commits name a change or a record by. `None` for another entry.
+pub fn fact_id(group: GroupId, entry: &[u8]) -> Option<ChangeId> {
+    match Entry::decode(group, entry).unwrap() {
+        Entry::Fact(fact) => Some(fact.id()),
+        _ => None,
+    }
+}
 pub fn entry_hash(entry: &[u8]) -> EntryHash {
     Entry::hash(entry)
 }
@@ -689,9 +727,10 @@ impl Fixture {
         let op = GroupDbOp::Create {
             title: title.into(),
             name: name.into(),
+            invite: Vec::new(),
             wall,
         };
-        answer!(self.group(ConversationId([0; 32]), op).await?, GroupDbReply::Created(group) => group)
+        answer!(self.group(ConversationId([0; 32]), op).await?, GroupDbReply::Created { group, .. } => group)
     }
     pub async fn group_take(
         &self,
@@ -879,6 +918,10 @@ impl Fixture {
             wall,
         };
         answer!(self.group_test(group, op).await?, GroupTestReply::Made(made) => made)
+    }
+    pub async fn group_forget(&self, group: GroupId, device: DeviceId) -> R<()> {
+        let op = GroupTestOp::Forget(device);
+        answer!(self.group_test(group, op).await?, GroupTestReply::Known => ())
     }
     pub async fn group_look(&self, group: GroupId) -> R<GroupLook> {
         answer!(self.group_test(group, GroupTestOp::Look).await?, GroupTestReply::Look(look) => *look)

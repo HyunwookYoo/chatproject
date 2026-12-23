@@ -3044,6 +3044,18 @@ impl Manager {
                     text: Some((key, new)),
                 })
             }
+            Ok(MessageDbReply::OpenedAnswer {
+                reply,
+                key,
+                answered,
+            }) => {
+                self.text_stored(key, via, request).await;
+                self.group_answered(key.sender, answered, request).await;
+                Ok(Received {
+                    reply: Some(reply),
+                    text: Some((key, true)),
+                })
+            }
             // My read on another own device: shown here as read, its notification cleared.
             Ok(MessageDbReply::OpenedRead(reply, conversation)) => {
                 self.read_synced(conversation, via, request).await;

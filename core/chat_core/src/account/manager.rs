@@ -1424,8 +1424,9 @@ impl Manager {
                     }
                     match queued.command {
                         Command::Message(operation, reply) => {
-                            // A queued text goes out at the next turn, not at the next tick.
-                            let queued = matches!(operation, crate::message::service::MessageRequest::Send(..));
+                            // A queued message goes out at the next turn, not at the next tick.
+                            use crate::message::service::MessageRequest as Asked;
+                            let queued = matches!(operation, Asked::Send(..) | Asked::Group(_));
                             let result = self.message_request(operation).await;
                             if queued && result.is_ok() { message_wake.notify_one(); }
                             let _ = reply.send(result);

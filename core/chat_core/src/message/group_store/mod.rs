@@ -2,27 +2,33 @@
 //! messages and its roster change together or not at all.
 //!
 //! `entries` takes entries, `serve` gives them to others, `states` follows the group's MLS states.
+//! `invite` has the invites and answers, which go from person to person, and `join` brings this
+//! device into a group.
 //! The rules they apply are in `crate::group`.
 mod entries;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) mod fixture;
+pub(super) mod invite;
+pub(crate) mod join;
 mod serve;
 mod states;
 pub(super) mod view;
 
 use super::mls_store::{Fault, finish};
 use super::store::{Identity, MessageDbReply, bump, integer, sql_error};
-use super::types::{GroupPhase, MessageId, MessageKey};
-use crate::account::SignedRecord;
+use super::types::{ConversationId, GroupPhase, MessageId, MessageKey};
 use crate::account::storage::schema::LocalAccount;
+use crate::account::{PeerId, SignedRecord};
 use crate::group::change::Fact;
 use crate::group::choose::Tip;
 use crate::group::mls::Leaf;
 use crate::group::roster::{ChangeSet, Roster};
+use crate::group::service::{GroupView, InviteCard};
 use crate::group::wire::Entry;
 use crate::group::{ChangeId, CommitHash, DeviceId, EntryHash, GroupId};
 use crate::mls::MlsProvider;
 use crate::{CoreError, ErrorCode};
+use join::Times;
 use openmls_traits::OpenMlsProvider as _;
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
 use std::collections::BTreeMap;
@@ -30,10 +36,33 @@ use std::collections::BTreeMap;
 type R<T> = Result<T, CoreError>;
 
 pub(crate) enum GroupDbOp {
-    /// Founds a group. It has no id yet, so the operation's is zero.
+    /// Founds a group and invites these contacts. It has no id yet, so the operation's is zero.
     Create {
         title: String,
         name: String,
+        invite: Vec<PeerId>,
+        wall: u64,
+    },
+    Invite {
+        peers: Vec<PeerId>,
+        wall: u64,
+    },
+    /// This and the next two are of an invite's message, so the operation's id is that of its
+    /// conversation.
+    Card {
+        key: MessageKey,
+        wall: u64,
+    },
+    Accept {
+        key: MessageKey,
+        name: String,
+        at: Times,
+    },
+    Decline {
+        key: MessageKey,
+        wall: u64,
+    },
+    View {
         wall: u64,
     },
     /// Takes one entry. `seq` is its place in the giver's log, and the cursor for the giver moves
@@ -114,6 +143,7 @@ impl GroupDbOp {
         match self {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List | Self::Cursor { .. } | Self::Shown { .. } => false,
+            Self::Card { .. } | Self::View { .. } => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -122,7 +152,19 @@ impl GroupDbOp {
 }
 
 pub(crate) enum GroupDbReply {
-    Created(GroupId),
+    Created {
+        group: GroupId,
+        /// The conversations that the invites went into.
+        invites: Vec<ConversationId>,
+    },
+    Invited(Vec<ConversationId>),
+    Card(InviteCard),
+    /// What the group's other devices do not have yet.
+    Accepted {
+        group: GroupId,
+        entries: Vec<EntryHash>,
+    },
+    View(Box<GroupView>),
     /// `Take` and `Settle`.
     Taken(Taken),
     /// `None`: there is no work, or this device may not do it now.
@@ -148,6 +190,18 @@ pub(crate) enum GroupDbReply {
     Done,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     Test(fixture::GroupTestReply),
+}
+
+impl GroupDbReply {
+    /// The conversations that changed besides the operation's own.
+    pub(crate) fn others(&self) -> Vec<ConversationId> {
+        match self {
+            Self::Created { group, invites } => [&[*group], &invites[..]].concat(),
+            Self::Invited(invites) => invites.clone(),
+            Self::Accepted { group, .. } => vec![*group],
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// What one entry changed. `Settle` answers with it too, for all waiting entries together.
@@ -279,6 +333,15 @@ impl<'a> Group<'a> {
     }
 }
 
+impl From<Identity> for DeviceId {
+    fn from(identity: Identity) -> Self {
+        Self {
+            installation: identity.installation,
+            peer: identity.peer,
+        }
+    }
+}
+
 fn corrupt() -> CoreError {
     CoreError::new(ErrorCode::StorageCorrupt, "group_storage_invalid")
 }
@@ -324,16 +387,33 @@ pub(super) fn group_op(
     op: GroupDbOp,
     fault: Fault,
 ) -> R<MessageDbReply> {
-    let me = DeviceId {
-        installation: identity.installation,
-        peer: identity.peer,
-    };
+    let me = DeviceId::from(identity);
     let tx = c.transaction().map_err(sql_error)?;
     let load = || Group::load(&tx, group, local, me);
     let reply = match op {
-        GroupDbOp::Create { title, name, wall } => {
-            GroupDbReply::Created(states::create(&tx, local, me, title, name, wall)?)
+        GroupDbOp::Create {
+            title,
+            name,
+            invite,
+            wall,
+        } => {
+            let group = states::create(&tx, local, me, title, name, wall)?;
+            let invites = invite::send(&Group::load(&tx, group, local, me)?, &invite, wall)?;
+            GroupDbReply::Created { group, invites }
         }
+        GroupDbOp::Invite { peers, wall } => {
+            GroupDbReply::Invited(invite::send(&load()?, &peers, wall)?)
+        }
+        GroupDbOp::Card { key, wall } => GroupDbReply::Card(invite::card(&tx, key, wall)?),
+        GroupDbOp::Accept { key, name, at } => {
+            let (group, entries) = join::accept(&tx, local, me, key, name, at)?;
+            GroupDbReply::Accepted { group, entries }
+        }
+        GroupDbOp::Decline { key, wall } => {
+            invite::decline(&tx, me.peer, key, wall)?;
+            GroupDbReply::Done
+        }
+        GroupDbOp::View { wall } => GroupDbReply::View(Box::new(view::view(&load()?, wall)?)),
         GroupDbOp::Take {
             from,
             seq,

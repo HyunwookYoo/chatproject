@@ -200,7 +200,8 @@ pub(super) fn enter(g: &Group<'_>, to: CommitHash, wall: u64) -> R<()> {
     at(g, to.hash, to.epoch)
 }
 
-/// The rows of a group this device founds or wants to join.
+/// The rows of a group this device founds or wants to join. The conversation of an earlier time in
+/// it goes on.
 pub(super) fn begin(
     tx: &Transaction<'_>,
     group: GroupId,
@@ -211,7 +212,7 @@ pub(super) fn begin(
     let revision = integer(bump(tx)?)?;
     write(
         tx,
-        "INSERT INTO conversation VALUES(?1,NULL,0,zeroblob(32),?2,0,2)",
+        "INSERT INTO conversation VALUES(?1,NULL,0,zeroblob(32),?2,0,2) ON CONFLICT DO UPDATE SET change_revision=excluded.change_revision",
         params![group.0.as_slice(), revision],
     )?;
     let wall = integer(wall)?;

@@ -5,7 +5,7 @@ pub use crate::account::storage::migration_fixtures::{
 pub use crate::message::group_store::{
     GroupStatus, MadeCommit, Taken,
     fixture::{
-        GroupLook, Rogue, StateLook, TestChange, TestPerson, carry, entry_hash, reflected_by,
+        GroupLook, Rogue, StateLook, TestChange, TestPerson, carry, entry_hash, fact_id, reflected_by,
         reflected_entry, with_commits, with_ids, with_parent,
     },
 };
@@ -312,7 +312,8 @@ impl Messages {
             MessageDbReply::Opened(reply)
             | MessageDbReply::OpenedText(reply, ..)
             | MessageDbReply::OpenedRead(reply, _)
-            | MessageDbReply::OpenedPushHandle { reply, .. } => Ok(reply),
+            | MessageDbReply::OpenedPushHandle { reply, .. }
+            | MessageDbReply::OpenedAnswer { reply, .. } => Ok(reply),
             // Without the actor no new epoch is made: the sender is told it is out of order.
             MessageDbReply::FarAhead { epoch } => Ok(crate::mls::wire::MlsReply::DecryptFailed {
                 class: crate::mls::group::CLASS_OUT_OF_ORDER,
@@ -610,7 +611,7 @@ pub struct DbProbe {
     pub outbox: Vec<OutboxProbe>,
     /// Canonical dump of every table that exists in v2 (all columns, row order), keyed by name.
     /// Omits the columns a later upgrade rewrites or adds: `storage_meta.schema_version`,
-    /// `outbox.pushed`, `conversation.kind` and `message.kind`.
+    /// `outbox.pushed`, `outbox.payload`, `conversation.kind` and `message.kind`.
     pub v2_rows: Vec<(String, Vec<u8>)>,
     /// `mailbox_local` rows as (singleton, enabled, first_link_shown); empty before v3.
     pub mailbox_local: Vec<(i64, i64, i64)>,
@@ -844,6 +845,7 @@ DROP TABLE group_queued;
 DROP TABLE group_budget;
 DROP TABLE group_invite;
 ALTER TABLE message DROP COLUMN kind;
+ALTER TABLE outbox DROP COLUMN payload;
 CREATE TABLE conversation_v8 (
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id)=32),
     peer BLOB UNIQUE NOT NULL CHECK(length(peer)=32),
@@ -951,7 +953,7 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
         }
         let later = |column: &String| {
             (table == "storage_meta" && column == "schema_version")
-                || (table == "outbox" && column == "pushed")
+                || (table == "outbox" && (column == "pushed" || column == "payload"))
                 || ((table == "conversation" || table == "message") && column == "kind")
         };
         let columns: Vec<String> = names(&format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"))?
@@ -1680,7 +1682,7 @@ impl Fixture {
         downgrade(root, p, 7, &[V7_DOWNGRADE])
     }
     /// Rewrite a closed, migrated store without group conversations into the exact v8 shape: the
-    /// group tables and both `kind` columns go away, and `conversation.peer` is required again.
+    /// group tables, both `kind` columns and `outbox.payload` go away, and `conversation.peer` is required again.
     pub fn downgrade_to_v8(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         downgrade(root, p, 8, &[])
     }

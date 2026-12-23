@@ -16,7 +16,10 @@ DROP TABLE conversation;
 ALTER TABLE conversation_v9 RENAME TO conversation;
 CREATE INDEX conversation_recency ON conversation(change_revision DESC,id DESC);
 
-ALTER TABLE message ADD COLUMN kind INTEGER NOT NULL DEFAULT 1 CHECK(kind BETWEEN 1 AND 8);
+-- kind: 1 text, 2 invite to a group, 3 to 8 lines of a group, 9 answer to an invite (never shown).
+ALTER TABLE message ADD COLUMN kind INTEGER NOT NULL DEFAULT 1 CHECK(kind BETWEEN 1 AND 9);
+-- The message to seal (mls/payload.rs). NULL for a text, whose words are in message.body.
+ALTER TABLE outbox ADD COLUMN payload BLOB CHECK(payload IS NULL OR length(payload) BETWEEN 1 AND 60416);
 
 -- Group conversations (M9). A device is (peer, installation): two people may use the same
 -- installation id. The keys of a group's current state are in mls_kv under its id.
@@ -145,7 +148,7 @@ CREATE TABLE group_budget (
     at_ms INTEGER NOT NULL CHECK(at_ms>=0)
 ) STRICT;
 INSERT INTO group_budget VALUES(1,16777216,0);
--- Invites received in a 1:1 conversation. state: 0 open, 1 joined, 2 declined.
+-- Invites that came with a 1:1 message, also those this account sent. state: 0 open, 1 joined, 2 declined.
 CREATE TABLE group_invite (
     invite BLOB PRIMARY KEY NOT NULL CHECK(length(invite)=32),
     conversation BLOB NOT NULL CHECK(length(conversation)=32),

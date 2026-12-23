@@ -42,6 +42,8 @@ pub(super) struct Link {
     /// It did not answer: nothing is asked before `rest_until` (scheduler time).
     rest_until: u64,
     rest: u64,
+    /// Groups whose changes it was given without asking, as it does not know the group yet.
+    given: BTreeSet<GroupId>,
 }
 impl Link {
     fn new(conn: usize, say: BTreeSet<GroupId>) -> Self {
@@ -53,6 +55,7 @@ impl Link {
             left_out: BTreeSet::new(),
             rest_until: 0,
             rest: 0,
+            given: BTreeSet::new(),
         }
     }
     /// Whether there is still room for more.
@@ -62,6 +65,11 @@ impl Link {
     }
     pub(super) fn say(&mut self, group: GroupId) {
         self.say.insert(group);
+    }
+    /// It knows the group now, or did not take what it was given.
+    pub(super) fn tell_again(&mut self, group: GroupId) {
+        self.given.remove(&group);
+        self.say(group);
     }
 }
 enum Out {
@@ -678,6 +686,7 @@ impl Manager {
         link.rest = (link.rest * 2).clamp(REST_MS, REST_MAX_MS);
         link.rest_until = now.saturating_add(link.rest);
         link.say.extend(about);
+        link.given.clear();
         let pushes = std::mem::take(&mut link.pushes);
         link.say.extend(pushes.iter().map(Push::group));
     }
@@ -960,10 +969,14 @@ impl Manager {
     ) -> Result<(), CoreError> {
         match (out, reply) {
             (Out::Hello(named), GroupReply::Hello(hellos)) => {
+                let mut silent = BTreeSet::from_iter(named);
                 for hello in hellos {
-                    if named.contains(&hello.group) {
+                    if silent.remove(&hello.group) {
                         self.greeted(device, &hello);
                     }
+                }
+                for group in silent {
+                    self.give_facts(device, group, request).await?;
                 }
             }
             (Out::Push(Push::Put(group, hashes)), GroupReply::Ok) => {
@@ -987,6 +1000,40 @@ impl Manager {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+    /// A member's device did not say where it stands. It may have asked to get in and not know the
+    /// members yet, so it cannot tell that it may ask this one: it gets all the changes, once.
+    async fn give_facts(
+        &mut self,
+        device: DeviceId,
+        group: GroupId,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let known = self.known_group(group);
+        let member = known.is_some_and(|known| known.members.contains(&device));
+        let link = self.link_of(device).filter(|_| member);
+        if !link.is_some_and(|link| link.given.insert(group)) {
+            return Ok(());
+        }
+        let mut all: Vec<EntryHash> = Vec::new();
+        loop {
+            let (to, skip) = (device, all.len() as u32);
+            let op = GroupDbOp::Facts { to, skip };
+            let GroupDbReply::Facts { hashes, more } = self.groups_db(group, op, request).await?
+            else {
+                return Err(unavailable(ErrorCode::InvalidMessage));
+            };
+            all.extend(hashes);
+            if !more {
+                break;
+            }
+        }
+        if let Some(link) = self.link_of(device) {
+            for some in all.chunks(TURN_ENTRIES) {
+                link.pushes.push_back(Push::Put(group, some.to_vec()));
+            }
         }
         Ok(())
     }
@@ -1062,7 +1109,8 @@ impl Manager {
         let runtime = &self.messages.group;
         let quiet = |(device, link): (&DeviceId, &Link)| {
             let older = matches!(runtime.versions.get(device), Some(Version::Older { .. }));
-            link.out.is_none() && (older || (link.pushes.is_empty() && link.say.is_empty()))
+            let quiet = link.pushes.is_empty() && link.say.is_empty();
+            link.out.is_none() && (older || quiet)
         };
         let settled = |known: &Known| {
             !known.stale && known.pull.is_none() && known.due.is_empty() && known.news.is_empty()

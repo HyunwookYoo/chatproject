@@ -541,8 +541,12 @@ async fn my_own_devices_keep_their_session_when_i_leave() {
     net.link(2, 1).await;
     net.settle().await;
     // `1` answers it as one that is out of the group.
-    let hello = &net.asked(2, 1).await[asked];
-    assert!(matches!(hello, GroupFrame::Hello(_)));
+    let since = &net.asked(2, 1).await[asked..];
+    assert!(
+        since
+            .iter()
+            .any(|frame| matches!(frame, GroupFrame::Hello(_)))
+    );
     net.advance(10_001);
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(50)).await;
