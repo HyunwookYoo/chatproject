@@ -1,17 +1,17 @@
-//! The group's log: taking an entry, looking again at the ones that wait, and what another device
-//! may have of it.
+//! The group's log: taking an entry, and looking again at the ones that wait.
 //!
 //! An entry goes in waiting, and `settle` applies what it can until nothing moves any more. So a
 //! device that dies in between, or gets entries in any order, ends in the same place.
 use super::super::mls_store::TEXT_LIMIT;
 use super::super::store::{bytes, find, integer, invalid, uint};
+use super::serve::may_give;
 use super::states::{self, Followed, Joined, Leaves, State, hash_or_null};
 use super::*;
 use crate::account::{InstallationId, PeerId};
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::ChangeBody;
-use crate::group::wire::{Entry, one_frame};
-use crate::group::{KEEP_MS, MAX_PAGE, StayId, mls};
+use crate::group::wire::Entry;
+use crate::group::{KEEP_MS, StayId, mls};
 use crate::mls::MAX_PAST_EPOCHS;
 use crate::mls::group::{Opened, open};
 use crate::mls::identity::verify_leaf;
@@ -20,18 +20,18 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// `group_entry.kind`, the number that starts the entry (`wire::Entry`).
-const FACT: u8 = 1;
-const APP: u8 = 2;
-const COMMIT: u8 = 3;
+pub(super) const FACT: u8 = 1;
+pub(super) const APP: u8 = 2;
+pub(super) const COMMIT: u8 = 3;
 const WELCOME: u8 = 4;
-const REFLECTED: u8 = 5;
-const JOIN: u8 = 6;
+pub(super) const REFLECTED: u8 = 5;
+pub(super) const JOIN: u8 = 6;
 const CARD: u8 = 7;
 /// `group_entry.state`.
 const WAITING: u8 = 0;
 pub(super) const DONE: u8 = 1;
 const NOT_OPENED: u8 = 2;
-const DROPPED: u8 = 3;
+pub(super) const DROPPED: u8 = 3;
 /// `message.kind` of the lines a change makes.
 const JOINED_LINE: u8 = 3;
 const LEFT_LINE: u8 = 4;
@@ -494,7 +494,7 @@ fn line(g: &Group<'_>, kind: u8, peer: PeerId, change: ChangeId, text: &str, wal
 
 // Joins and cards
 
-fn device_body(g: &Group<'_>, device: DeviceId) -> R<Option<DeviceJoin>> {
+pub(super) fn device_body(g: &Group<'_>, device: DeviceId) -> R<Option<DeviceJoin>> {
     let body: Option<Vec<u8>> = one(
         g.tx,
         "SELECT body FROM group_join WHERE conversation=?1 AND peer=?2 AND installation=?3",
@@ -526,7 +526,7 @@ pub(super) fn forget_join(g: &Group<'_>, device: DeviceId) -> R<()> {
     )?;
     Ok(())
 }
-fn device(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceId> {
+pub(super) fn device(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceId> {
     Ok(DeviceId {
         peer: PeerId(bytes(row, 0)?),
         installation: InstallationId(bytes(row, 1)?),
@@ -615,7 +615,7 @@ fn put_card(g: &Group<'_>, card: &DeviceCard) -> R<()> {
 
 // Commits and Welcomes
 
-fn leaves(g: &Group<'_>) -> R<Vec<Leaf>> {
+pub(super) fn leaves(g: &Group<'_>) -> R<Vec<Leaf>> {
     match states::current(g)? {
         Some(state) => Ok(mls::seen(&states::open(g, &state)?, g.id)?.leaves),
         None => Ok(Vec::new()),
@@ -999,261 +999,6 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
         g.changed()?;
     }
     Ok(sent)
-}
-
-// What another device may have
-
-/// How a device stands to the group, as far as this device knows.
-enum Standing {
-    Stranger,
-    /// A member's device that no Commit on this branch gave a leaf yet.
-    Waiting,
-    /// It has a leaf since the state of epoch `from`. A device that is no longer `allowed` has it
-    /// until the next Commit.
-    Leaf {
-        from: u64,
-        allowed: bool,
-    },
-    /// The Commit to `until` took its leaf.
-    Gone {
-        from: u64,
-        until: u64,
-    },
-}
-fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
-    let allowed = g.now.allows(device);
-    let Some(state) = states::current(g)? else {
-        return Ok(if allowed {
-            Standing::Waiting
-        } else {
-            Standing::Stranger
-        });
-    };
-    let has_leaf = leaves(g)?.iter().any(|leaf| leaf.device == device);
-    let id = [device.installation.0, device.peer.0].concat();
-    let log = rows(
-        g.tx,
-        "SELECT commit_hash,parent,epoch,came,went FROM group_entry WHERE conversation=?1 AND kind=3 AND state=1",
-        params![g.id.0.as_slice()],
-        |r| {
-            let has = |n| {
-                let devices: Option<Vec<u8>> = r.get(n)?;
-                Ok::<_, rusqlite::Error>(
-                    devices.is_some_and(|all| all.chunks(64).any(|one| one == id)),
-                )
-            };
-            Ok((
-                hash_or_null(r, 0)?,
-                (hash_or_null(r, 1)?, uint(r, 2)?, has(3)?, has(4)?),
-            ))
-        },
-    )?;
-    let log: BTreeMap<_, _> = log.into_iter().collect();
-    // Without a Commit that gave it the leaf, everything here is from its time.
-    let (mut from, mut until) = (0, None);
-    let (mut at, mut below) = (Some(state.hash), u64::MAX);
-    while let Some(&(parent, epoch, came, went)) = at.and_then(|hash| log.get(&Some(hash)))
-        && epoch < below
-    {
-        if !has_leaf && until.is_none() {
-            until = went.then_some(epoch);
-        } else if came {
-            from = epoch;
-            break;
-        }
-        (at, below) = (parent, epoch);
-    }
-    Ok(match (has_leaf, until) {
-        (true, _) => Standing::Leaf { from, allowed },
-        (false, _) if allowed => Standing::Waiting,
-        (false, Some(until)) => Standing::Gone { from, until },
-        (false, None) => Standing::Stranger,
-    })
-}
-
-fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
-    if g.phase == GroupPhase::Left {
-        return Ok(false);
-    }
-    if states::current(g)?.is_none() {
-        // While it gets in, this device cannot tell who the members are. A change proves itself.
-        return Ok(kind == FACT || from == g.me || g.now.allows(from));
-    }
-    Ok(match standing(g, from)? {
-        Standing::Stranger => false,
-        Standing::Waiting => matches!(kind, FACT | JOIN),
-        Standing::Leaf { .. } => true,
-        Standing::Gone { .. } => kind == FACT,
-    })
-}
-
-/// The changes, then the cards and joins for those who may have them, each part by hash. The
-/// changes come first because a device that is coming in knows from them whose cards it can take.
-/// Only cards and joins of members count, so devices with the same changes agree on them.
-fn fact_entries(g: &Group<'_>, cards: bool) -> R<Vec<(EntryHash, Vec<u8>)>> {
-    let by_hash = |bodies: Vec<Vec<u8>>| {
-        let entries: BTreeMap<_, _> = bodies
-            .into_iter()
-            .map(|body| (Entry::hash(&body), body))
-            .collect();
-        entries.into_iter()
-    };
-    let changes = rows(
-        g.tx,
-        "SELECT body FROM group_change WHERE conversation=?1",
-        params![g.id.0.as_slice()],
-        |r| r.get(0),
-    )?;
-    let mut entries: Vec<_> = by_hash(changes).collect();
-    if cards {
-        let cards = rows(
-            g.tx,
-            "SELECT peer,installation,body FROM group_card WHERE conversation=?1
-                UNION ALL SELECT peer,installation,body FROM group_join WHERE conversation=?1",
-            params![g.id.0.as_slice()],
-            |r| Ok((device(r)?, r.get(2)?)),
-        )?;
-        let cards = cards
-            .into_iter()
-            .filter(|(device, _)| g.now.allows(*device));
-        entries.extend(by_hash(cards.map(|(_, body)| body).collect()));
-    }
-    Ok(entries)
-}
-fn facts_for(g: &Group<'_>, standing: &Standing) -> R<Vec<(EntryHash, Vec<u8>)>> {
-    match standing {
-        _ if g.phase == GroupPhase::Left => Ok(Vec::new()),
-        Standing::Stranger => Ok(Vec::new()),
-        Standing::Leaf { allowed, .. } => fact_entries(g, *allowed),
-        Standing::Gone { .. } => fact_entries(g, false),
-        Standing::Waiting => {
-            let mut facts = fact_entries(g, false)?;
-            // A device that is coming in itself also gives what it asks with.
-            if states::current(g)?.is_none()
-                && let Some(join) = device_body(g, g.me)?
-            {
-                let body = Entry::Join(join).encode();
-                facts.push((Entry::hash(&body), body));
-            }
-            Ok(facts)
-        }
-    }
-}
-/// Whether a device gets an entry of the log. It never gets one that was dropped.
-fn visible(g: &Group<'_>, standing: &Standing, kind: u8, epoch: Option<u64>, state: u8) -> bool {
-    let (from, until) = match standing {
-        _ if g.phase == GroupPhase::Left => return false,
-        Standing::Stranger | Standing::Waiting => return false,
-        Standing::Leaf { from, .. } => (*from, u64::MAX),
-        Standing::Gone { from, until } => (*from, *until),
-    };
-    let Some(epoch) = epoch else {
-        return false;
-    };
-    let ended = if kind == COMMIT {
-        epoch > until
-    } else {
-        epoch >= until
-    };
-    (APP..=REFLECTED).contains(&kind) && state != DROPPED && epoch >= from && !ended
-}
-/// A `Reflected` has the epoch of its Commit.
-const EPOCH: &str = "coalesce(e.epoch,(SELECT c.epoch FROM group_entry c WHERE c.conversation=e.conversation AND c.commit_hash=e.commit_hash AND c.kind=3 LIMIT 1))";
-fn epoch(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Option<u64>> {
-    Ok(row.get::<_, Option<i64>>(n)?.map(|epoch| epoch as u64))
-}
-
-pub(super) fn facts(g: &Group<'_>, to: DeviceId, skip: u32) -> R<GroupDbReply> {
-    let all = facts_for(g, &standing(g, to)?)?;
-    let more = all.len() > skip as usize + MAX_PAGE;
-    let page = all.into_iter().skip(skip as usize).take(MAX_PAGE);
-    Ok(GroupDbReply::Facts {
-        hashes: page.map(|entry| entry.0).collect(),
-        more,
-    })
-}
-pub(super) fn heads(g: &Group<'_>, to: DeviceId, after: u64) -> R<GroupDbReply> {
-    let standing = standing(g, to)?;
-    let log = rows(
-        g.tx,
-        &format!(
-            "SELECT seq,hash,kind,{EPOCH},state FROM group_entry e WHERE conversation=?1 AND seq>?2 ORDER BY seq"
-        ),
-        params![g.id.0.as_slice(), integer(after)?],
-        |r| {
-            Ok((
-                uint(r, 0)?,
-                EntryHash(bytes(r, 1)?),
-                r.get(2)?,
-                epoch(r, 3)?,
-                r.get(4)?,
-            ))
-        },
-    )?;
-    let mut heads: Vec<_> = log
-        .into_iter()
-        .filter(|(.., kind, epoch, state)| visible(g, &standing, *kind, *epoch, *state))
-        .map(|(seq, hash, ..)| (seq, hash))
-        .take(MAX_PAGE + 1)
-        .collect();
-    let more = heads.len() > MAX_PAGE;
-    heads.truncate(MAX_PAGE);
-    let next = heads.last().map_or(after, |head| head.0);
-    Ok(GroupDbReply::Heads { heads, next, more })
-}
-pub(super) fn bodies(g: &Group<'_>, to: DeviceId, hashes: &[EntryHash]) -> R<Vec<Vec<u8>>> {
-    let standing = standing(g, to)?;
-    let mut facts: BTreeMap<_, _> = facts_for(g, &standing)?.into_iter().collect();
-    let mut found = Vec::new();
-    for hash in hashes.iter().take(MAX_PAGE) {
-        if let Some(body) = facts.remove(hash) {
-            found.push(body);
-            continue;
-        }
-        let entry = one(
-            g.tx,
-            &format!(
-                "SELECT kind,{EPOCH},state,body FROM group_entry e WHERE conversation=?1 AND hash=?2"
-            ),
-            params![g.id.0.as_slice(), hash.0.as_slice()],
-            |r| Ok((r.get(0)?, epoch(r, 1)?, r.get(2)?, r.get(3)?)),
-        )?;
-        if let Some((kind, epoch, state, body)) = entry
-            && visible(g, &standing, kind, epoch, state)
-        {
-            found.push(body);
-        }
-    }
-    Ok(one_frame(found))
-}
-
-pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
-    let state = states::current(g)?;
-    let leaves = leaves(g)?;
-    let hashes: BTreeSet<_> = fact_entries(g, true)?
-        .into_iter()
-        .map(|entry| entry.0)
-        .collect();
-    let mut facts = Sha256::new();
-    for hash in hashes {
-        facts.update(hash.0);
-    }
-    Ok(GroupStatus {
-        tip: Tip {
-            commits: state
-                .as_ref()
-                .map(|state| state.commits.clone())
-                .unwrap_or_default(),
-            leaves: leaves.iter().map(|leaf| leaf.device).collect(),
-        },
-        leaves,
-        roster: g.now.clone(),
-        joins: joins(g)?,
-        phase: g.phase,
-        state: state.is_some(),
-        unproven: state.is_some_and(|state| state.unproven),
-        facts: facts.finalize().into(),
-    })
 }
 
 /// Forgets what is older than `KEEP_MS`: entries and left states. Changes, texts and the cards and

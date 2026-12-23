@@ -1,11 +1,12 @@
 //! The group tables of a group conversation. One entry is one transaction: the group's state, its
 //! messages and its roster change together or not at all.
 //!
-//! `entries` takes and serves entries, `states` follows the group's MLS states. The rules they
-//! apply are in `crate::group`.
+//! `entries` takes entries, `serve` gives them to others, `states` follows the group's MLS states.
+//! The rules they apply are in `crate::group`.
 mod entries;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) mod fixture;
+mod serve;
 mod states;
 pub(super) mod view;
 
@@ -308,11 +309,11 @@ pub(super) fn group_op(
             by,
             wall: _,
         } => GroupDbReply::Handed(entries::handed(&load()?, &hashes, by)?),
-        GroupDbOp::Status => GroupDbReply::Status(Box::new(entries::status(&load()?)?)),
-        GroupDbOp::Facts { to, skip } => entries::facts(&load()?, to, skip)?,
-        GroupDbOp::Heads { to, after } => entries::heads(&load()?, to, after)?,
+        GroupDbOp::Status => GroupDbReply::Status(Box::new(serve::status(&load()?)?)),
+        GroupDbOp::Facts { to, skip } => serve::facts(&load()?, to, skip)?,
+        GroupDbOp::Heads { to, after } => serve::heads(&load()?, to, after)?,
         GroupDbOp::Bodies { to, hashes } => {
-            GroupDbReply::Bodies(entries::bodies(&load()?, to, &hashes)?)
+            GroupDbReply::Bodies(serve::bodies(&load()?, to, &hashes)?)
         }
         GroupDbOp::Prune { wall } => {
             entries::prune(&load()?, wall)?;
