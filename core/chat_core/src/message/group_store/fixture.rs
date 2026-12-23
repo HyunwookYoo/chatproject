@@ -466,6 +466,12 @@ impl Rogue {
             DeviceCard::sign(self.group, self.id(), join_at, None, None, None, signer).unwrap();
         Entry::Join(DeviceJoin::sign(key_package, join_at, card, signer).unwrap()).encode()
     }
+    /// A `Card` entry. Two with one `serial` differ in `push`.
+    pub fn card(&self, serial: u64, push: &[u8]) -> Vec<u8> {
+        let (id, push) = (self.id(), Some(push.to_vec()));
+        let card = DeviceCard::sign(self.group, id, serial, None, push, None, &self.signer);
+        Entry::Card(card.unwrap()).encode()
+    }
     pub fn enter(&self, welcome: &[u8]) {
         let Entry::Welcome { welcome, .. } = Entry::decode(self.group, welcome).unwrap() else {
             panic!("not a welcome")

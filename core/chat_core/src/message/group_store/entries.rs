@@ -17,6 +17,7 @@ use crate::mls::group::{Opened, open};
 use crate::mls::identity::verify_leaf;
 use crate::mls::payload::{ChatMessage, Content};
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 /// `group_entry.kind`, the number that starts the entry (`wire::Entry`).
@@ -179,20 +180,6 @@ fn known(g: &Group<'_>, entry: &Entry, hash: EntryHash) -> R<bool> {
         params![g.id.0.as_slice(), hash.0.as_slice()],
         |_| Ok(()),
     )?;
-    let newest = |table: &str, column: &str, device: DeviceId| {
-        one(
-            g.tx,
-            &format!(
-                "SELECT {column} FROM {table} WHERE conversation=?1 AND peer=?2 AND installation=?3"
-            ),
-            params![
-                g.id.0.as_slice(),
-                device.peer.0.as_slice(),
-                device.installation.0.as_slice()
-            ],
-            |r| uint(r, 0),
-        )
-    };
     Ok(logged.is_some()
         || match entry {
             Entry::Fact(Fact::Record(record)) if g.facts.outdated(record) => {
@@ -200,12 +187,37 @@ fn known(g: &Group<'_>, entry: &Entry, hash: EntryHash) -> R<bool> {
                 g.facts.contains(id) || (states::current(g)?.is_some() && !named(g)?.contains(&id))
             }
             Entry::Fact(fact) => g.facts.contains(fact.id()),
-            Entry::Join(join) => {
-                newest("group_join", "join_at", join.device)? >= Some(join.join_at)
-            }
-            Entry::Card(card) => newest("group_card", "serial", card.device)? >= Some(card.serial),
+            Entry::Join(join) => !newer(g, JOINS, join.device, join.join_at, hash)?,
+            Entry::Card(card) => !newer(g, CARDS, card.device, card.serial, hash)?,
             _ => false,
         })
+}
+
+/// The two tables that keep one entry of each device, and the column with its number.
+const JOINS: (&str, &str) = ("group_join", "join_at");
+const CARDS: (&str, &str) = ("group_card", "serial");
+/// Whether an entry is newer than the one a table has of the device. A device may sign two with one
+/// number; of those all keep the one with the smaller hash.
+fn newer(
+    g: &Group<'_>,
+    (table, column): (&str, &str),
+    device: DeviceId,
+    number: u64,
+    hash: EntryHash,
+) -> R<bool> {
+    let held = one(
+        g.tx,
+        &format!(
+            "SELECT {column},body FROM {table} WHERE conversation=?1 AND peer=?2 AND installation=?3"
+        ),
+        params![
+            g.id.0.as_slice(),
+            device.peer.0.as_slice(),
+            device.installation.0.as_slice()
+        ],
+        |r| Ok((uint(r, 0)?, Reverse(Entry::hash(&r.get::<_, Vec<u8>>(1)?)))),
+    )?;
+    Ok(held.is_none_or(|held| (number, Reverse(hash)) > held))
 }
 
 struct Row {
@@ -569,17 +581,19 @@ fn take_join(g: &Group<'_>, join: &DeviceJoin, body: &[u8]) -> R<Option<u8>> {
     if !fine {
         return Ok(Some(DROPPED));
     }
-    write(
-        g.tx,
-        "INSERT INTO group_join VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO UPDATE SET join_at=excluded.join_at,body=excluded.body WHERE excluded.join_at>join_at",
-        params![
-            g.id.0.as_slice(),
-            peer.0.as_slice(),
-            installation.0.as_slice(),
-            integer(join.join_at)?,
-            body
-        ],
-    )?;
+    if newer(g, JOINS, join.device, join.join_at, Entry::hash(body))? {
+        write(
+            g.tx,
+            "INSERT OR REPLACE INTO group_join VALUES(?1,?2,?3,?4,?5)",
+            params![
+                g.id.0.as_slice(),
+                peer.0.as_slice(),
+                installation.0.as_slice(),
+                integer(join.join_at)?,
+                body
+            ],
+        )?;
+    }
     put_card(g, &join.card)?;
     Ok(Some(DONE))
 }
@@ -604,17 +618,20 @@ fn take_card(g: &Group<'_>, card: &DeviceCard) -> R<Option<u8>> {
     Ok(Some(DONE))
 }
 fn put_card(g: &Group<'_>, card: &DeviceCard) -> R<()> {
-    write(
-        g.tx,
-        "INSERT INTO group_card VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO UPDATE SET serial=excluded.serial,body=excluded.body WHERE excluded.serial>serial",
-        params![
-            g.id.0.as_slice(),
-            card.device.peer.0.as_slice(),
-            card.device.installation.0.as_slice(),
-            integer(card.serial)?,
-            Entry::Card(card.clone()).encode()
-        ],
-    )?;
+    let body = Entry::Card(card.clone()).encode();
+    if newer(g, CARDS, card.device, card.serial, Entry::hash(&body))? {
+        write(
+            g.tx,
+            "INSERT OR REPLACE INTO group_card VALUES(?1,?2,?3,?4,?5)",
+            params![
+                g.id.0.as_slice(),
+                card.device.peer.0.as_slice(),
+                card.device.installation.0.as_slice(),
+                integer(card.serial)?,
+                body
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -636,17 +653,25 @@ fn take_commit(
 ) -> R<Option<u8>> {
     let states = states::held(g)?;
     let (hash, parent) = row.commit.zip(row.parent).ok_or_else(corrupt)?;
+    // The parent that this device knows may come from the list of a Welcome, which nothing signs
+    // either. So an entry with another one is only put aside.
+    let agrees = |known: Option<CommitHash>| known.is_none_or(|known| known == parent);
+    let filed = |known| Some(if agrees(known) { DONE } else { NOT_OPENED });
     if let Some(state) = states.iter().find(|state| state.hash == hash) {
-        let other_parent = state.parent.is_some_and(|known| known != parent);
-        return if other_parent || is_done(g, hash)? {
+        return if is_done(g, hash)? {
             not_its_entry(g, row)
         } else {
-            Ok(Some(DONE))
+            Ok(filed(state.parent))
         };
     }
     let Some(current) = states.iter().find(|state| state.current) else {
         return Ok(None);
     };
+    // This device's branch went past it, and its state is gone.
+    if let Some(at) = current.commits.iter().position(|commit| commit.1 == hash) {
+        let before = at.checked_sub(1).map(|before| current.commits[before].1);
+        return Ok(filed(before));
+    }
     if commit_row(g, hash)?.is_some_and(|commit| commit.state == DROPPED) {
         return Ok(Some(DROPPED));
     }
@@ -752,6 +777,18 @@ fn reached(g: &Group<'_>, hash: CommitHash, epoch: u64) -> R<()> {
     Ok(())
 }
 
+/// Looks again at the Commits up to a state that a Welcome gave. This device could not follow them.
+fn passed(g: &Group<'_>, commits: &[(u64, CommitHash)]) -> R<()> {
+    for (_, commit) in commits {
+        write(
+            g.tx,
+            "UPDATE group_entry SET state=0 WHERE conversation=?1 AND commit_hash=?2 AND kind=3 AND state=2",
+            params![g.id.0.as_slice(), commit.0.as_slice()],
+        )?;
+    }
+    Ok(())
+}
+
 /// Whether this device asked for a leaf that it does not have yet.
 fn wants_in(g: &Group<'_>) -> R<bool> {
     let mine = leaves(g)?.into_iter().find(|leaf| leaf.device == g.me);
@@ -843,6 +880,7 @@ fn take_welcome(
     Ok(match states::join(g, commits, welcome, &ways, pass.wall)? {
         Joined::Yes { leaves, reseal } => {
             followed(g, hash, &leaves)?;
+            passed(g, commits)?;
             reached(g, hash, commit.epoch)?;
             pass.states = true;
             pass.taken.moved = true;

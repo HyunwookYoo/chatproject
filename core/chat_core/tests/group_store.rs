@@ -1686,6 +1686,110 @@ async fn a_device_that_lost_its_state_comes_back_with_a_new_welcome() {
     assert_eq!(members(c, group).await, members(b, group).await);
 }
 
+/// `b` went so far on a branch of its own that it has no state left to follow the others from. The
+/// Commit that brings it back still tells it who else came and went.
+#[tokio::test]
+async fn a_device_that_came_back_serves_everyone_their_part() {
+    let team = team(4).await;
+    let group = team.group;
+    let [a, b, gone, d] = &team.phones[..] else {
+        panic!()
+    };
+    let before = text(a, group, b.id, "before").await;
+    b.group_take(group, a.id, &before, 2_000).await.unwrap();
+    for _ in 0..7 {
+        step(b, group).await;
+    }
+    for _ in 0..8 {
+        let (_, commit) = step(a, group).await;
+        a.group_handed(group, &[entry_hash(&commit)], d.id)
+            .await
+            .unwrap();
+    }
+    let ask = b.group_ask(group, 5_000).await.unwrap();
+    let (_, guest, entries, _) = team.guest(10).await;
+    let removal = team.person(0).remove(group, team.peer(2));
+    for entry in entries.iter().chain([&ask, &removal.entry]) {
+        a.group_take(group, a.id, entry, 5_000).await.unwrap();
+    }
+    let made = a.group_commit(group, false, 5_000).await.unwrap().unwrap();
+    let after = text(a, group, b.id, "after").await;
+    let taken = carry(group, a, b, 5_000).await.unwrap();
+    assert!(taken.iter().any(|taken| taken.cannot_follow));
+    assert_eq!(tip(b, group).await, (10, made.commit));
+    assert_eq!(states_of(b, group, COMMIT).await, [DONE; 17]);
+
+    let given = async |to: DeviceId| {
+        let heads = b.group_heads(group, to).await.unwrap();
+        heads.into_iter().map(|head| head.1).collect::<Vec<_>>()
+    };
+    let (before, after) = (entry_hash(&before), entry_hash(&after));
+    let to_guest = given(guest.id).await;
+    assert!(!to_guest.contains(&before), "it is from before its time");
+    assert!(to_guest.contains(&made.entries[0]) && to_guest.contains(&after));
+    let to_gone = given(gone.id).await;
+    assert!(to_gone.contains(&before) && to_gone.contains(&made.entries[0]));
+    assert!(!to_gone.contains(&after), "it is from after its time");
+    let to_member = given(d.id).await;
+    assert!(
+        [before, made.entries[0], after]
+            .iter()
+            .all(|hash| to_member.contains(hash))
+    );
+}
+
+/// The log forgets a Commit after 30 days, and another device may still have it a bit longer.
+#[tokio::test]
+async fn old_commits_of_my_own_branch_are_done() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let mut old = Vec::new();
+    for _ in 0..8 {
+        old.push(step(a, group).await);
+    }
+    for (_, commit) in &old {
+        b.group_take(group, a.id, commit, 20 * DAY).await.unwrap();
+    }
+    a.group_prune(group, 40 * DAY).await.unwrap();
+    assert!(a.group_look(group).await.unwrap().entries.is_empty());
+    let fake = with_parent(group, &old[3].1, old[0].0);
+    let taken = a.group_take(group, b.id, &fake, 40 * DAY).await.unwrap();
+    assert!(!taken.cannot_follow);
+    for taken in carry(group, b, a, 40 * DAY).await.unwrap() {
+        assert!(!taken.cannot_follow && !taken.moved && taken.parent.is_none());
+    }
+    let states = states_of(a, group, COMMIT).await;
+    assert_eq!((states[0], &states[1..]), (NOT_OPENED, &[DONE; 9][..]));
+}
+
+/// A device may sign two cards or two requests with one number.
+#[tokio::test]
+async fn of_two_with_one_number_all_keep_the_same() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let person = TestPerson::new(9);
+    let rogue = person.rogue(group, 109, person.device(109).installation, 109);
+    admit(&team, &person, &rogue).await;
+    for pair in [
+        [rogue.card(5_000, b"one"), rogue.card(5_000, b"two")],
+        [rogue.ask(5_000, 3_600), rogue.ask(5_000, 3_600)],
+    ] {
+        for (phone, order) in [(a, [0, 1]), (b, [1, 0])] {
+            for n in order {
+                phone
+                    .group_take(group, rogue.id(), &pair[n], 2_000)
+                    .await
+                    .unwrap();
+            }
+        }
+        let status = [a, b].map(|phone| phone.group_status(group));
+        let [first, second] = status;
+        assert!(first.await.unwrap().facts == second.await.unwrap().facts);
+    }
+}
+
 /// A small generator, so that a failure can be run again.
 struct Dice(u64);
 impl Dice {
