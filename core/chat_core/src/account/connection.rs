@@ -85,6 +85,32 @@ impl RemoteRecord {
             Err(conflict(comparison))
         }
     }
+    /// The record of a group member this account does not have as a contact, as the group keeps it.
+    pub(crate) fn kept(peer: PeerId, found: SignedRecord) -> Self {
+        Self {
+            peer,
+            floor: found.seq,
+            conflict: None,
+            accepted: found,
+        }
+    }
+    /// Takes the newest record by its signed sequence, whatever generation and devices it names:
+    /// that is how a group picks the record of a member, and all member devices must agree on it.
+    /// Nobody confirmed a safety number that a change could put in doubt. Whether that changed what
+    /// is kept.
+    pub(crate) fn follow(&mut self, found: SignedRecord) -> bool {
+        let position = |record: &SignedRecord| (record.seq, std::cmp::Reverse(record.hash));
+        let newer = position(&found) > position(&self.accepted);
+        if !newer && self.conflict.is_none() && self.floor == self.accepted.seq {
+            return false;
+        }
+        if newer {
+            self.accepted = found;
+        }
+        self.floor = self.accepted.seq;
+        self.conflict = None;
+        true
+    }
 }
 fn conflict(comparison: RemoteRecordComparison) -> CoreError {
     use std::io::Write;
@@ -184,6 +210,8 @@ pub(crate) enum Input {
     Mailbox(super::manager::mailbox::MailboxEvent),
     /// A push proxy reply, or how a sent `PushHandle` frame ended (M7).
     Push(super::manager::push::PushEvent),
+    /// The answer to a question of the group work (M9).
+    Group(super::manager::group::GroupEvent),
     /// A queue server reply (M8).
     Queue(super::manager::queue::QueueEvent),
     /// A read or write of the relays stored for the devices this account keeps.

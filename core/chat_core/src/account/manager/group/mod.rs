@@ -1,0 +1,492 @@
+//! The group conversations of the account actor (frame kind 19): which groups there are, who
+//! shares them, and `sync`, which brings the entries of member devices to each other (M9 design
+//! 9.1). The rules are in `crate::group`, the rows in `message::group_store`.
+//!
+//! What this keeps is only about sessions that are up. How far a pull came is in the database, so a
+//! link that drops, a group that ends or a peer that restarts loses nothing by forgetting it here.
+use super::*;
+use crate::account::connection::{Input, Session};
+use crate::group::roster::Roster;
+use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
+use crate::group::{CommitHash, DeviceId, EntryHash, GroupId, MAX_HELLOS, MAX_ONLINE, MAX_PAGE};
+use crate::message::group_store::{GroupDbOp, GroupDbReply, GroupStatus, Taken};
+use crate::message::store::{MessageDbOp, MessageDbReply};
+use crate::message::types::GroupPhase;
+use std::collections::{BTreeMap, BTreeSet};
+use tokio::time::Instant;
+
+pub(super) mod sync;
+pub(crate) use sync::GroupEvent;
+use sync::{Link, Pull, Want};
+
+/// Work that is not about one group.
+const NO_GROUP: GroupId = crate::message::ConversationId([0; 32]);
+/// How long a person who shares no group any more may still fetch the Commit that says so.
+const END_MS: u64 = 10_000;
+/// Between two looks at what a group may forget.
+const UPKEEP_MS: u64 = 86_400_000;
+
+#[derive(Default)]
+pub(crate) struct Runtime {
+    /// The lifecycle that everything here belongs to: a new one starts over.
+    ticket: u64,
+    /// `None` until they are read.
+    groups: Option<BTreeMap<GroupId, Known>>,
+    /// One for each session with a device that shares a group.
+    links: BTreeMap<DeviceId, Link>,
+    /// Which devices take frame kind 19. A dropped link does not change that.
+    versions: BTreeMap<DeviceId, Version>,
+    /// People who share no group any more, and when their sessions end (scheduler time).
+    ends: BTreeMap<PeerId, u64>,
+    /// How many pulls there were.
+    pulls: u64,
+    /// When there is work again before the next tick.
+    pub(super) turn_at: Option<Instant>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    trace: GroupTrace,
+    /// This core behaves like a released M8 app.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    m8: bool,
+}
+
+/// What a device's app understands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    M9,
+    /// It did not know the question. It is asked again when its account's record is another one.
+    Older {
+        record: Option<[u8; 32]>,
+    },
+}
+
+/// A group as this device has it, without its content.
+struct Known {
+    tip: CommitHash,
+    epoch: u64,
+    facts: [u8; 32],
+    people: BTreeSet<PeerId>,
+    /// The other devices of the members, with or without a leaf.
+    members: BTreeSet<DeviceId>,
+    /// Who was in `members` since the start. The database decides what one of them still gets.
+    seen: BTreeSet<DeviceId>,
+    /// An entry came since this was read.
+    stale: bool,
+    upkeep_at: u64,
+    /// Entries come from one device at a time, or two would give the same ones.
+    pull: Option<Pull>,
+    /// Who has something for this device, in turn. At most one item for each device.
+    due: VecDeque<(DeviceId, Want)>,
+    /// Who gave something that is not theirs to give as far as this device knows. A change of the
+    /// group may tell otherwise, so they are asked again then and not before.
+    refused: BTreeSet<DeviceId>,
+    /// New entries that the others have not heard of, and who has each of them already.
+    news: BTreeMap<EntryHash, BTreeSet<DeviceId>>,
+    news_at: Option<Instant>,
+}
+impl Known {
+    fn new(group: GroupId, status: &GroupStatus, me: DeviceId) -> Self {
+        let mut known = Self {
+            tip: CommitHash(group.0),
+            epoch: 0,
+            facts: [0; 32],
+            people: BTreeSet::new(),
+            members: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            stale: false,
+            upkeep_at: 0,
+            pull: None,
+            due: VecDeque::new(),
+            refused: BTreeSet::new(),
+            news: BTreeMap::new(),
+            news_at: None,
+        };
+        known.read(status, me);
+        known
+    }
+    fn read(&mut self, status: &GroupStatus, me: DeviceId) {
+        if let Some((epoch, tip)) = status.tip.commits.last() {
+            (self.epoch, self.tip) = (*epoch, *tip);
+        }
+        self.facts = status.facts;
+        self.people = people(&status.roster, status);
+        self.members = status.roster.devices().into_iter().collect();
+        self.members.extend(status.tip.leaves.iter().copied());
+        self.members.remove(&me);
+        self.seen.extend(self.members.iter().copied());
+        self.stale = false;
+    }
+}
+/// The members, and whoever still has a leaf.
+fn people(roster: &Roster, status: &GroupStatus) -> BTreeSet<PeerId> {
+    let leaves = status.tip.leaves.iter().map(|device| device.peer);
+    roster.people.keys().copied().chain(leaves).collect()
+}
+
+impl Manager {
+    /// `group_db` is the name of the same step for 1:1 conversations (`manager/mls.rs`).
+    pub(super) async fn groups_db(
+        &mut self,
+        group: GroupId,
+        op: GroupDbOp,
+        request: Request,
+    ) -> Result<GroupDbReply, CoreError> {
+        match self
+            .message_db(MessageDbOp::Group(group, op), request)
+            .await?
+        {
+            MessageDbReply::GroupDb(reply) => Ok(reply),
+            _ => Err(unavailable(ErrorCode::InvalidMessage)),
+        }
+    }
+
+    /// Whether `peer` is in a group with this account.
+    pub(super) fn group_shared(&self, peer: PeerId) -> bool {
+        let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
+        groups.into_iter().any(|known| known.people.contains(&peer))
+    }
+    fn is_contact(&self, peer: PeerId) -> bool {
+        self.local()
+            .is_ok_and(|local| local.contacts.iter().any(|c| c.peer == peer))
+    }
+    /// Whether `peer`'s record goes by the groups' rule (`RemoteRecord::follow`) and not by the
+    /// one for contacts.
+    pub(super) fn follows_group_record(&self, peer: PeerId) -> bool {
+        self.group_shared(peer) && !self.is_contact(peer)
+    }
+
+    fn group_me(&self) -> Result<DeviceId, CoreError> {
+        let local = self.local()?;
+        Ok(DeviceId {
+            installation: local.device.installation_id(),
+            peer: local.keys.peer_id(),
+        })
+    }
+
+    /// Reads the groups, once for each lifecycle.
+    pub(super) async fn load_groups(&mut self, request: Request) -> Result<(), CoreError> {
+        self.group_me()?;
+        let runtime = &mut self.messages.group;
+        if runtime.ticket != request.ticket {
+            runtime.ticket = request.ticket;
+            runtime.groups = None;
+            runtime.links.clear();
+            runtime.ends.clear();
+        }
+        if runtime.groups.is_some() {
+            return Ok(());
+        }
+        let GroupDbReply::Groups(ids) = self.groups_db(NO_GROUP, GroupDbOp::List, request).await?
+        else {
+            return Err(unavailable(ErrorCode::InvalidMessage));
+        };
+        self.messages.group.groups = Some(BTreeMap::new());
+        for id in ids {
+            if let Err(error) = self.refresh_group(id, request).await {
+                self.messages.group.groups = None;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads one group again after it changed, and lets that take effect: who is told of it, whose
+    /// account record is kept, whose sessions end.
+    async fn refresh_group(&mut self, group: GroupId, request: Request) -> Result<(), CoreError> {
+        let me = self.group_me()?;
+        let GroupDbReply::Status(status) =
+            self.groups_db(group, GroupDbOp::Status, request).await?
+        else {
+            return Err(unavailable(ErrorCode::InvalidMessage));
+        };
+        let ends_at = self.schedule_now().saturating_add(END_MS);
+        let runtime = &mut self.messages.group;
+        let Some(groups) = &mut runtime.groups else {
+            return Ok(());
+        };
+        let before;
+        if status.phase == GroupPhase::Left {
+            before = groups
+                .remove(&group)
+                .map_or_else(BTreeSet::new, |known| known.people);
+        } else {
+            // A device with a leaf, or one that asked for it, runs this version.
+            let proven = status.tip.leaves.iter().chain(status.joins.keys());
+            for device in proven {
+                runtime.versions.insert(*device, Version::M9);
+            }
+            let known = match groups.entry(group) {
+                std::collections::btree_map::Entry::Occupied(known) => {
+                    let known = known.into_mut();
+                    before = std::mem::take(&mut known.people);
+                    let (members, stood) = (known.members.clone(), (known.tip, known.facts));
+                    known.read(&status, me);
+                    if stood != (known.tip, known.facts) {
+                        for device in std::mem::take(&mut known.refused) {
+                            known.want(device, Want::All { facts: true });
+                        }
+                    }
+                    for device in known.members.difference(&members) {
+                        if let Some(link) = runtime.links.get_mut(device) {
+                            link.say(group);
+                        }
+                    }
+                    known
+                }
+                std::collections::btree_map::Entry::Vacant(place) => {
+                    before = BTreeSet::new();
+                    let known = place.insert(Known::new(group, &status, me));
+                    for device in &known.members {
+                        if let Some(link) = runtime.links.get_mut(device) {
+                            link.say(group);
+                        }
+                    }
+                    known
+                }
+            };
+            for person in &known.people {
+                runtime.ends.remove(person);
+            }
+        }
+        for person in before {
+            if person != me.peer && !self.group_shared(person) {
+                self.messages.group.ends.entry(person).or_insert(ends_at);
+            }
+        }
+        self.keep_member_records(status.records, request).await
+    }
+
+    /// Keeps the account records of members in the account state, so that this device can reach
+    /// people it does not have as contacts.
+    pub(super) async fn keep_member_records(
+        &mut self,
+        records: Vec<crate::account::publication::SignedRecord>,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let mut remote = self.local()?.remote.clone();
+        let (mut met, mut changed) = (Vec::new(), false);
+        for record in records {
+            let peer = PeerId(record.packet.public_key().to_bytes());
+            if peer == self.local()?.keys.peer_id() || !self.follows_group_record(peer) {
+                continue;
+            }
+            match remote.binary_search_by_key(&peer, |r| r.peer) {
+                Ok(at) => changed |= remote[at].follow(record),
+                Err(at) if remote.len() < 1000 => {
+                    remote.insert(
+                        at,
+                        crate::account::connection::RemoteRecord::kept(peer, record),
+                    );
+                    met.push(peer);
+                    changed = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if changed {
+            self.commit_remote(remote, request).await?;
+            self.auth.strangers.retain(|r| !met.contains(&r.peer));
+        }
+        Ok(())
+    }
+    /// `peer` is no contact any more: its record goes by the groups they share from now on.
+    pub(super) fn follow_group_record_of(&mut self, peer: PeerId) {
+        let groups = self.messages.group.groups.iter_mut();
+        for known in groups.flat_map(BTreeMap::values_mut) {
+            known.stale |= known.people.contains(&peer);
+        }
+        self.group_soon();
+    }
+
+    /// The last group with these people ended a while ago.
+    async fn end_sessions(&mut self, request: Request) -> Result<(), CoreError> {
+        let now = self.schedule_now();
+        let ends = self.messages.group.ends.iter();
+        let due: Vec<_> = ends.filter(|end| *end.1 <= now).map(|end| *end.0).collect();
+        for peer in due {
+            if !self.group_shared(peer) && !self.is_contact(peer) {
+                // A 1:1 conversation keeps the record and the session, as it does for a contact
+                // that was deleted.
+                if !self.group_peers(request).await?.contains(&peer) {
+                    self.restrict_peer_grants(peer);
+                    let mut remote = self.local()?.remote.clone();
+                    remote.retain(|r| r.peer != peer);
+                    self.commit_remote(remote, request).await?;
+                }
+            }
+            self.messages.group.ends.remove(&peer);
+        }
+        Ok(())
+    }
+
+    /// One turn of the group work, also between two ticks: a long catch-up is many short turns, and
+    /// everything else goes between them.
+    pub(super) async fn poll_group(&mut self) {
+        self.messages.group.turn_at = None;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if self.messages.mls.m4_peer || self.messages.group.m8 {
+            return;
+        }
+        let Ok(request) = self.ready() else { return };
+        // A failure leaves the rest to the next tick.
+        if self.group_turn(request).await.is_err() {
+            return;
+        }
+        let runtime = &mut self.messages.group;
+        let groups = || runtime.groups.iter().flat_map(BTreeMap::values);
+        runtime.turn_at = if groups().any(Known::can_go_on) {
+            Some(Instant::now())
+        } else {
+            groups().filter_map(|known| known.news_at).min()
+        };
+    }
+    async fn group_turn(&mut self, request: Request) -> Result<(), CoreError> {
+        self.load_groups(request).await?;
+        self.end_sessions(request).await?;
+        self.keep_up(request).await?;
+        self.link_sessions();
+        self.take_entries(request).await?;
+        self.start_pulls(request).await?;
+        self.refresh_stale(request).await?;
+        self.spread_news(request).await?;
+        self.ask(request).await
+    }
+    /// There is work now.
+    pub(super) fn group_soon(&mut self) {
+        self.messages.group.turn_at = Some(Instant::now());
+    }
+
+    async fn refresh_stale(&mut self, request: Request) -> Result<(), CoreError> {
+        let groups = self.messages.group.groups.iter().flatten();
+        let stale: Vec<_> = groups.filter(|g| g.1.stale).map(|g| *g.0).collect();
+        for group in stale {
+            self.refresh_group(group, request).await?;
+        }
+        Ok(())
+    }
+    /// At the start and once a day: applies what waited when the app ended, and forgets what is old.
+    /// One group a turn.
+    async fn keep_up(&mut self, request: Request) -> Result<(), CoreError> {
+        let (now, wall) = (self.schedule_now(), self.services.clock.wall_ms());
+        let groups = self.messages.group.groups.iter_mut().flatten();
+        let mut due = groups.filter(|g| g.1.upkeep_at <= now);
+        let Some((group, known)) = due.next() else {
+            return Ok(());
+        };
+        let group = *group;
+        known.upkeep_at = now.saturating_add(UPKEEP_MS);
+        known.stale = true;
+        self.groups_db(group, GroupDbOp::Settle { wall }, request)
+            .await?;
+        self.groups_db(group, GroupDbOp::Prune { wall }, request)
+            .await?;
+        Ok(())
+    }
+}
+
+/// What the group work of a core did (`group_test_trace`).
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+#[derive(Clone, Default)]
+pub struct GroupTrace {
+    /// Every kind 19 request it sent, as the frame's inner body, and to whom.
+    pub sent: Vec<(DeviceId, Vec<u8>)>,
+    /// Whom it asked whether they know kind 19.
+    pub queries: Vec<DeviceId>,
+    /// Every entry body that came, by whichever way.
+    pub came: Vec<EntryHash>,
+    /// Every entry given to the store, in order.
+    pub taken: Vec<EntryHash>,
+}
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub(crate) enum GroupTest {
+    /// `group_spread`, also of nothing: reads the group again.
+    Spread(GroupId, Vec<EntryHash>),
+    Trace,
+    M8(bool),
+    /// Sends an account envelope of any kind.
+    Exchange(DeviceId, Vec<u8>),
+    Idle,
+}
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub(crate) enum GroupTestReply {
+    Done,
+    Trace(GroupTrace),
+    Answer(Vec<u8>),
+    Idle(bool),
+}
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+impl AccountHandle {
+    async fn group_test(&self, test: GroupTest) -> Result<GroupTestReply, CoreError> {
+        self.send(|reply| Command::Group(test, reply)).await
+    }
+    /// The store got these new entries of its own from the test: reads the group again and gives
+    /// them to the members with a session.
+    pub async fn group_test_spread(
+        &self,
+        group: GroupId,
+        hashes: Vec<EntryHash>,
+    ) -> Result<(), CoreError> {
+        self.group_test(GroupTest::Spread(group, hashes)).await?;
+        Ok(())
+    }
+    pub async fn group_test_trace(&self) -> Result<GroupTrace, CoreError> {
+        match self.group_test(GroupTest::Trace).await? {
+            GroupTestReply::Trace(trace) => Ok(trace),
+            _ => unreachable!(),
+        }
+    }
+    /// From now on this core behaves like a released M8 app: it does not know the question for
+    /// groups, and a kind 19 frame ends the session.
+    pub async fn group_test_m8_peer(&self, m8: bool) -> Result<(), CoreError> {
+        self.group_test(GroupTest::M8(m8)).await.map(|_| ())
+    }
+    /// The answer to any account envelope, as it came.
+    pub async fn group_test_exchange(
+        &self,
+        device: DeviceId,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, CoreError> {
+        match self.group_test(GroupTest::Exchange(device, body)).await? {
+            GroupTestReply::Answer(body) => Ok(body),
+            _ => unreachable!(),
+        }
+    }
+    /// Whether the group work waits for nothing but the clock.
+    pub async fn group_test_idle(&self) -> Result<bool, CoreError> {
+        match self.group_test(GroupTest::Idle).await? {
+            GroupTestReply::Idle(idle) => Ok(idle),
+            _ => unreachable!(),
+        }
+    }
+}
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+impl Manager {
+    pub(super) async fn group_test_op(
+        &mut self,
+        test: GroupTest,
+    ) -> Result<GroupTestReply, CoreError> {
+        let request = self.ready()?;
+        Ok(match test {
+            GroupTest::Spread(group, hashes) => {
+                self.group_spread(group, hashes, request).await;
+                GroupTestReply::Done
+            }
+            GroupTest::Trace => GroupTestReply::Trace(self.messages.group.trace.clone()),
+            GroupTest::M8(m8) => {
+                self.messages.group.m8 = m8;
+                GroupTestReply::Done
+            }
+            GroupTest::Exchange(device, body) => {
+                let session = self.group_session(device);
+                let session = session.ok_or_else(|| unavailable(ErrorCode::PeerNotConnected))?;
+                let reply = sync::exchange_raw(&session, &body)
+                    .await
+                    .map_err(unavailable)?;
+                GroupTestReply::Answer(reply)
+            }
+            GroupTest::Idle => GroupTestReply::Idle(self.group_idle()),
+        })
+    }
+    pub(super) fn is_m8_peer(&self) -> bool {
+        self.messages.group.m8
+    }
+}

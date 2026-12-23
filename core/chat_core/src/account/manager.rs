@@ -125,6 +125,8 @@ enum Command {
     Mls(mls::MlsTest,oneshot::Sender<Result<mls::MlsTestReply,CoreError>>),
     #[cfg(all(feature="test-hooks",debug_assertions))]
     MailboxTest(mailbox::MailboxTest,oneshot::Sender<Result<mailbox::MailboxTestReply,CoreError>>),
+    #[cfg(all(feature="test-hooks",debug_assertions))]
+    Group(group::GroupTest,oneshot::Sender<Result<group::GroupTestReply,CoreError>>),
     MailboxSyncNow(oneshot::Sender<Result<(),CoreError>>),
     MailboxBackground(oneshot::Sender<Result<u32,CoreError>>),
     MailboxState(oneshot::Sender<Result<MailboxStateView,CoreError>>),
@@ -229,6 +231,8 @@ impl Command {
             Self::Mls(_,reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
             Self::MailboxTest(_,reply)=>{let _=reply.send(Err(error));}
+            #[cfg(all(feature="test-hooks",debug_assertions))]
+            Self::Group(_,reply)=>{let _=reply.send(Err(error));}
             Self::MailboxSyncNow(reply)=>{let _=reply.send(Err(error));}
             Self::MailboxBackground(reply)=>{let _=reply.send(Err(error));}
             Self::MailboxState(reply)=>{let _=reply.send(Err(error));}
@@ -1446,6 +1450,8 @@ impl Manager {
                         Command::Mls(test,reply)=>{let result=self.mls_test(test).await;let _=reply.send(result);}
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::MailboxTest(test,reply)=>{let result=self.mailbox_test(test).await;let _=reply.send(result);}
+                        #[cfg(all(feature="test-hooks",debug_assertions))]
+                        Command::Group(test,reply)=>{let result=self.group_test_op(test).await;let _=reply.send(result);}
                         Command::MailboxSyncNow(reply)=>{let result=self.mailbox_sync_now().await;let _=reply.send(result);}
                         Command::MailboxBackground(reply)=>{let result=self.mailbox_background().await;let _=reply.send(result);}
                         Command::MailboxState(reply)=>{let result=self.mailbox_state().await;let _=reply.send(result);}
@@ -1509,6 +1515,8 @@ impl Manager {
                         self.schedule_publish(Duration::ZERO);
                     }
                 }
+                // Below everything else: a long catch-up is many short turns.
+                _ = until(self.messages.group.turn_at) => { self.poll_group().await; }
             }
             self.next_publication().await;
             self.next_connect();
@@ -3265,14 +3273,15 @@ impl Manager {
         let durable = self.local().ok()?.remote.iter().find(|r| r.peer == peer);
         durable.or_else(|| self.auth.strangers.iter().find(|r| r.peer == peer))
     }
-    /// Whether `peer`'s record belongs in account state: this account, a contact, or an account
-    /// whose record is kept for a conversation with it (`delete_contact`, `prune_remote`).
+    /// Whether `peer`'s record belongs in account state: this account, a contact, someone in a
+    /// group with this account, or an account whose record is kept for a conversation with it
+    /// (`delete_contact`, `prune_remote`).
     fn known(&self, peer: PeerId) -> bool {
         self.local().is_ok_and(|local| {
             peer == local.keys.peer_id()
                 || local.contacts.binary_search_by_key(&peer, |c| c.peer).is_ok()
                 || local.remote.binary_search_by_key(&peer, |r| r.peer).is_ok()
-        })
+        }) || self.group_shared(peer)
     }
     /// Whether `conn` comes from a device of a known account, by the transport key the
     /// transport authenticated: one of this account's devices that is not revoked, or one the
@@ -3380,12 +3389,14 @@ impl Manager {
         }
     }
     /// Drops the stored records of accounts that are not known: neither a contact nor the peer
-    /// of a conversation with a group. Run when the account loads; a failure leaves them to the
-    /// next load.
+    /// of a conversation with a group nor in a group with this account. Run when the account
+    /// loads; a failure leaves them to the next load.
     async fn prune_remote(&mut self) {
-        let (Ok(request), Ok(local)) = (self.ready(), self.local()) else {
+        let Ok(request) = self.ready() else { return };
+        if self.load_groups(request).await.is_err() {
             return;
-        };
+        }
+        let Ok(local) = self.local() else { return };
         // Both in peer order, as the account keeps its contacts.
         let contacts: Vec<PeerId> = local.contacts.iter().map(|c| c.peer).collect();
         if local.remote.iter().all(|r| contacts.binary_search(&r.peer).is_ok()) {
@@ -3396,7 +3407,11 @@ impl Manager {
         };
         grouped.sort();
         let Ok(local) = self.local() else { return };
-        let known = |peer| contacts.binary_search(peer).is_ok() || grouped.binary_search(peer).is_ok();
+        let known = |peer: &PeerId| {
+            contacts.binary_search(peer).is_ok()
+                || grouped.binary_search(peer).is_ok()
+                || self.group_shared(*peer)
+        };
         let remote = local.remote.iter().filter(|r| known(&r.peer)).cloned().collect();
         let _ = self.commit_remote(remote, request).await;
     }
@@ -3439,6 +3454,9 @@ impl Manager {
         request: Request,
         durable: bool,
     ) -> Result<(), CoreError> {
+        if self.follows_group_record(peer) {
+            return self.keep_member_records(vec![signed], request).await;
+        }
         let now = self.services.clock.unix_seconds();
         let mut remote = self.local()?.remote.clone();
         let stranger = self.auth.strangers.iter().position(|r| r.peer == peer);
@@ -3922,6 +3940,7 @@ impl Manager {
         // Either side of a session with another own device pulls the other's log (M6).
         self.mailbox_session_ready(&grant);
         self.intro_session_up(grant.peer, grant.installation);
+        self.group_soon();
         Ok(())
     }
     async fn auth_input(&mut self, input: super::connection::Input) {
@@ -3939,6 +3958,7 @@ impl Manager {
             Input::Mls(event)=>self.mls_event(event).await,
             Input::Mailbox(event)=>self.mailbox_event(event).await,
             Input::Push(event)=>self.push_event(event).await,
+            Input::Group(event)=>self.group_event(event).await,
             Input::Queue(event)=>self.queue_event(event).await,
             Input::Relay(event) => self.relay_event(event),
             Input::Incoming(conn) => self.incoming(conn),
@@ -4294,6 +4314,10 @@ impl Manager {
         if let Ok(inner)=super::auth::payload(body,17) {
             return self.receive_mls(conn,&inner,request).await;
         }
+        // Kind 19: entries of shared groups (manager/group/), also with someone who is no contact.
+        if let Ok(inner)=super::auth::payload(body,crate::group::FRAME_KIND) {
+            return self.receive_group(conn,&inner,request).await;
+        }
         let mut frame = (body.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(body);
         let intent = super::RevokeIntent::from_frame(&frame)?;
@@ -4479,7 +4503,8 @@ impl Manager {
         self.message_db(cancel, request).await?;
         // Kept, its Welcome would be resent to the removed account for ever.
         self.drop_unjoined_group(conversation, peer, request).await?;
-        let grouped = self.group_peers(request).await?.contains(&peer);
+        self.load_groups(request).await?;
+        let grouped = self.group_peers(request).await?.contains(&peer) || self.group_shared(peer);
         let record = (!grouped)
             .then(|| self.local().ok()?.remote.iter().find(|r| r.peer == peer).cloned())
             .flatten();
@@ -4499,6 +4524,7 @@ impl Manager {
             self.prune_strangers();
         }
         self.intro_forget(peer);
+        self.follow_group_record_of(peer);
         // Left going, the setup could make a group with an account that is no contact.
         self.stop_group_setup(conversation);
         Ok(())
@@ -5067,6 +5093,9 @@ pub(super) mod messages;
 pub use messages::{MessageMutation,MessagePause,MessagePoint};
 pub(super) mod mls;
 pub use mls::GroupState;
+pub(super) mod group;
+#[cfg(all(feature="test-hooks",debug_assertions))]
+pub use group::GroupTrace;
 mod intro;
 mod publish_retry;
 pub(super) mod mailbox;

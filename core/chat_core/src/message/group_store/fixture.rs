@@ -58,6 +58,8 @@ pub(crate) enum GroupTestOp {
         body: String,
     },
     QueueTexts,
+    /// Puts bytes into the log that nobody can read, as an `App` of the current epoch.
+    Plant(Vec<u8>),
     /// Has these changes and records, as if it took them one by one, but in little time. No lines.
     Know(Vec<Vec<u8>>),
     /// Commits on the kept state `on`, or on the current one, without planning or checking it.
@@ -152,6 +154,19 @@ pub(super) fn test_op(
             )?;
             GroupTestReply::Known
         }
+        GroupTestOp::Plant(body) => {
+            write(
+                tx,
+                "INSERT INTO group_entry(conversation,hash,kind,epoch,body,state,recorded_at_ms) SELECT ?1,?2,2,epoch,?3,1,?4 FROM group_chat WHERE conversation=?1",
+                params![
+                    group.0.as_slice(),
+                    Entry::hash(&body).0.as_slice(),
+                    body,
+                    integer(newest(tx, group)?)?
+                ],
+            )?;
+            GroupTestReply::Known
+        }
         GroupTestOp::Know(changes) => {
             let g = Group::load(tx, group, local, me)?;
             for body in changes {
@@ -188,6 +203,16 @@ pub(super) fn test_op(
     }))
 }
 
+/// When the newest entry came. One that a test adds is no older, or `prune` would drop it.
+fn newest(tx: &Transaction<'_>, group: GroupId) -> R<u64> {
+    let newest = one(
+        tx,
+        "SELECT max(recorded_at_ms) FROM group_entry WHERE conversation=?1",
+        params![group.0.as_slice()],
+        |r| r.get::<_, Option<i64>>(0),
+    )?;
+    Ok(newest.flatten().unwrap_or(1) as u64)
+}
 /// Seals a text in the current state, as an entry and a sent message.
 fn seal(g: &Group<'_>, body: String) -> R<Vec<u8>> {
     let state = states::held(g)?
@@ -220,7 +245,7 @@ fn seal(g: &Group<'_>, body: String) -> R<Vec<u8>> {
         ciphertext,
     }
     .encode();
-    let hash = entries::keep(g, &entry, 1, Some(g.me), 1)?;
+    let hash = entries::keep(g, &entry, 1, Some(g.me), newest(g.tx, g.id)?)?;
     write(
         g.tx,
         "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?6,1,1,?7,1,0,NULL,NULL,1,0,NULL,NULL,X'',1)",
@@ -321,6 +346,16 @@ impl TestPerson {
             seed,
             keys: AccountKeys::from_identity(Secret32::from([seed; 32])),
         }
+    }
+    /// The person whose account the network fixtures derive from the seed.
+    pub fn of_account(seed: u8) -> Self {
+        let keys = crate::account::derive_account(&Secret32::from([seed; 32])).unwrap();
+        Self { seed, keys }
+    }
+    /// An account record that is out in the network, as a change.
+    pub fn published(&self, record: &pkarr::SignedPacket) -> TestChange {
+        let record = SignedRecord::new(record.clone(), self.peer()).unwrap();
+        Self::fact(Fact::Record(record), StayId([0; 32]))
     }
     pub fn peer(&self) -> PeerId {
         self.keys.peer_id()
@@ -772,6 +807,10 @@ impl Fixture {
     /// Its own texts wait again until another device has them.
     pub async fn group_queue_texts(&self, group: GroupId) -> R<()> {
         answer!(self.group_test(group, GroupTestOp::QueueTexts).await?, GroupTestReply::Known => ())
+    }
+    pub async fn group_plant(&self, group: GroupId, body: &[u8]) -> R<EntryHash> {
+        let op = GroupTestOp::Plant(body.to_vec());
+        answer!(self.group_test(group, op).await?, GroupTestReply::Known => entry_hash(body))
     }
     /// Seals a text in the current state and stores it as an entry and a sent message.
     pub async fn group_seal(&self, group: GroupId, body: &str) -> R<EntryHash> {

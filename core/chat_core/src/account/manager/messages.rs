@@ -89,6 +89,8 @@ pub(super) struct Runtime {
     pub(super) queue: super::queue::Runtime,
     /// Pending introductions being sent (`manager/intro.rs`).
     pub(super) intro: super::intro::IntroRuntime,
+    /// Group conversations (`manager/group/`).
+    pub(super) group: super::group::Runtime,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     writes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -2042,6 +2044,8 @@ impl Manager {
         // Server queues (`manager/queue/`): after the verdict `poll_mailbox` works out.
         stage!(poll_queue);
         stage!(poll_outbox);
+        // Group entries (`manager/group/`): last, so a catch-up never goes before a 1:1 text.
+        stage!(poll_group);
     }
 
     async fn poll_outbox(&mut self) {

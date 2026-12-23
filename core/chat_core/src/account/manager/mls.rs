@@ -2878,6 +2878,11 @@ impl Manager {
             MlsFrame::App { .. } => MlsReply::Busy,
             // Only a direct session proves who introduces itself; any other path changes nothing.
             MlsFrame::ContactIntro { .. } => MlsReply::Busy,
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            MlsFrame::GroupsQuery if self.is_m8_peer() => MlsReply::DecryptFailed {
+                class: CLASS_OTHER,
+                epoch: 0,
+            },
             MlsFrame::GroupsQuery => MlsReply::GroupsSpoken,
         })
     }
