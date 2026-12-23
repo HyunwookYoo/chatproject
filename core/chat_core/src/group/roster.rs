@@ -213,10 +213,10 @@ impl ChangeSet {
         })
     }
 
-    /// Each person's newest record. Of two at the same position the smaller id wins.
+    /// Each person's newest record, by its signed sequence. The generation gives no order: it is
+    /// drawn at random on every recovery. Of two with the same sequence the smaller id wins.
     fn records(&self) -> BTreeMap<PeerId, &SignedRecord> {
-        let position =
-            |r: &SignedRecord| (r.record.generation, r.record.issued_at, Reverse(r.hash));
+        let position = |r: &SignedRecord| (r.seq, Reverse(r.hash));
         let mut newest: BTreeMap<PeerId, &SignedRecord> = BTreeMap::new();
         for fact in self.facts.values() {
             let Fact::Record(record) = fact else { continue };
@@ -716,11 +716,20 @@ mod tests {
                 assert!(members.contains(who), "round {round}: {who} is gone");
             }
             assert!(roster.owner == Some(c.peer('O')), "round {round}");
-            for peer in roster.people.keys().filter(|p| **p != c.peer('O')) {
-                let accepted = c.changes.iter().any(|change| {
-                    change.signer == *peer && matches!(change.body, ChangeBody::Accept { .. })
-                });
-                assert!(accepted, "round {round}: a member never accepted");
+            let accepted: BTreeSet<_> = c
+                .changes
+                .iter()
+                .filter_map(|change| match &change.body {
+                    ChangeBody::Accept { invite, .. } => {
+                        Some((change.signer, StayId(invite.id().0)))
+                    }
+                    ChangeBody::Found { .. } => Some((change.signer, StayId(c.group.0))),
+                    _ => None,
+                })
+                .collect();
+            for (peer, person) in &roster.people {
+                let own = person.stays.iter().all(|s| accepted.contains(&(*peer, *s)));
+                assert!(own, "round {round}: a stay its member never accepted");
             }
             // A was a member and never removed, so only A can bring X or Y in.
             if members.contains(['X', 'Y']) {
@@ -837,7 +846,14 @@ mod tests {
         assert!(c.set().roster() == Roster::default());
     }
 
-    fn record(c: &Cast, who: char, generation: u8, issued_at: u64, devices: &[u8]) -> Fact {
+    fn record(
+        c: &Cast,
+        who: char,
+        generation: u8,
+        issued_at: u64,
+        seq: u64,
+        devices: &[u8],
+    ) -> Fact {
         let record = IdentityRecord {
             generation: Generation([generation; 16]),
             issued_at,
@@ -851,7 +867,7 @@ mod tests {
                 })
                 .collect(),
         };
-        let packet = record_packet(&c.keys[&who], &record, issued_at).unwrap();
+        let packet = record_packet(&c.keys[&who], &record, seq).unwrap();
         Fact::Record(SignedRecord::new(packet, c.peer(who)).unwrap())
     }
 
@@ -865,28 +881,38 @@ mod tests {
     #[test]
     fn newest_record_gives_the_devices() {
         let c = Cast::base();
-        let newest_of = |facts: &[&Fact]| {
-            let mut set = c.set();
-            for fact in facts {
-                assert!(set.insert((*fact).clone()).unwrap());
-                assert!(!set.insert((*fact).clone()).unwrap());
+        let check = |facts: [&Fact; 3], winner: &Fact, installation: u8| {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut set = c.set();
+                for i in order {
+                    assert!(set.insert(facts[i].clone()).unwrap());
+                    assert!(!set.insert(facts[i].clone()).unwrap());
+                }
+                assert!(set.roster().devices() == [device(&c, 'A', installation)]);
+                let kept = set.reflectable();
+                for fact in facts {
+                    assert_eq!(kept.contains(&fact.id()), fact.id() == winner.id());
+                }
             }
-            let devices = set.roster().devices();
-            let kept = set.reflectable();
-            let kept: Vec<_> = facts.iter().filter(|f| kept.contains(&f.id())).collect();
-            assert_eq!(kept.len(), 1);
-            devices
         };
-        let old = record(&c, 'A', 1, 900, &[1]);
-        let later = record(&c, 'A', 1, 901, &[1, 2]);
-        let recovered = record(&c, 'A', 2, 100, &[3]);
-        assert!(newest_of(&[&later, &old]) == [device(&c, 'A', 1), device(&c, 'A', 2)]);
-        assert!(newest_of(&[&old, &later, &recovered]) == [device(&c, 'A', 3)]);
+        // A recovery draws a new random generation, and its clock may be behind.
+        let old = record(&c, 'A', 9, 900, 10, &[1]);
+        let same_second = record(&c, 'A', 9, 900, 11, &[2]);
+        for issued_at in [900, 100] {
+            let recovered = record(&c, 'A', 1, issued_at, 12, &[3]);
+            check([&old, &same_second, &recovered], &recovered, 3);
+        }
 
-        let (one, two) = (record(&c, 'A', 1, 900, &[4]), record(&c, 'A', 1, 900, &[5]));
-        let winner = if one.id() < two.id() { 4 } else { 5 };
-        assert!(newest_of(&[&one, &two]) == [device(&c, 'A', winner)]);
-        assert!(newest_of(&[&two, &one]) == [device(&c, 'A', winner)]);
+        let tied = [4, 5].map(|d| record(&c, 'A', d, 900 + u64::from(d), 11, &[d]));
+        let smaller = usize::from(tied[1].id() < tied[0].id());
+        check([&old, &tied[0], &tied[1]], &tied[smaller], [4, 5][smaller]);
     }
 
     #[test]
@@ -895,7 +921,7 @@ mod tests {
         c.remove("rm", 'M', &[], 'O');
         let mut set = c.set();
         for (who, devices) in [('A', [1, 4]), ('P', [2, 3]), ('M', [5, 6]), ('Z', [7, 8])] {
-            set.insert(record(&c, who, 1, 900, &devices)).unwrap();
+            set.insert(record(&c, who, 1, 900, 1, &devices)).unwrap();
         }
         let roster = set.roster();
         let all = [('A', 1), ('P', 2), ('P', 3), ('A', 4)].map(|(who, d)| device(&c, who, d));
