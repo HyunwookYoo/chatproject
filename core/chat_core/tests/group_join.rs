@@ -6,6 +6,7 @@
 //! their way with what is in their databases.
 include!("support/group_network.rs");
 
+use chat_core::group_fixture::MyGroup;
 use chat_core::storage_fixture::{CommitFault, fact_id, reflected_entry};
 use chat_core::{GroupPhase, GroupView, InviteCard, InviteState, MessageKind};
 
@@ -311,6 +312,32 @@ async fn an_expired_invite_shows_no_join_and_a_late_answer_counts_for_7_days() {
 }
 
 #[tokio::test]
+async fn an_answer_reaches_an_offline_inviter_through_its_mailbox() {
+    // The inviter's phone is 0 and its computer 1.
+    let mut net = GroupNet::new(&[&[0, 1], &[2]]).await;
+    net.meet(0, 2).await;
+    net.link(0, 1).await;
+    let group = net.create(0, &[2]).await;
+    net.all_in(group, &[1]).await;
+    let key = net.invite_at(2, 0).await;
+    net.go_on(5).await;
+    net.stop(0).await;
+    net.core(1)
+        .account
+        .connect_account(net.id(2).peer)
+        .await
+        .unwrap();
+    net.accept(2, key).await;
+    net.all_in(group, &[2]).await;
+    assert_eq!(net.members(2, group).await, net.members(1, group).await);
+    net.start(0).await;
+    net.link(0, 1).await;
+    net.pass_until(async || net.leaves(0, group).await.len() == 3)
+        .await;
+    assert_eq!(net.members(0, group).await, net.members(1, group).await);
+}
+
+#[tokio::test]
 async fn the_adder_dies_and_the_welcome_comes_from_another_member() {
     // The first in turn is not the one who invites.
     let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
@@ -446,6 +473,28 @@ async fn the_join_key_goes_after_7_days() {
     assert!(net.is_in(2, group).await);
 }
 
+/// Every own device gives its request to whoever invited, so it needs no other own device.
+#[tokio::test]
+async fn my_other_device_gets_in_when_the_first_one_is_gone() {
+    let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    net.meet(0, 1).await;
+    net.link(1, 2).await;
+    net.settle_after(500).await;
+    net.never_commit(0, true).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    // The computer knows of the group as soon as the phone does, though neither is in.
+    net.pass_until(async || net.view(2, group).await.is_some())
+        .await;
+    net.stop(1).await;
+    net.never_commit(0, false).await;
+    let peer = net.id(0).peer;
+    net.core(2).account.connect_account(peer).await.unwrap();
+    net.all_in(group, &[2]).await;
+    assert!(net.leaves(0, group).await.contains(&net.id(2)));
+}
+
 #[tokio::test]
 async fn whoever_was_removed_comes_back_into_the_same_conversation() {
     let (net, group, key) = invited().await;
@@ -551,6 +600,55 @@ async fn a_full_group_makes_the_51st_wait() {
     net.spread(0, group, &[hash]).await;
     net.all_in(group, &[2]).await;
     assert_eq!(net.leaves(0, group).await.len(), 50);
+}
+
+#[tokio::test]
+async fn only_my_own_devices_hear_which_groups_i_have() {
+    let net = GroupNet::new(&[&[0, 1], &[2]]).await;
+    net.meet(0, 2).await;
+    net.link(0, 1).await;
+    net.go_on(5).await;
+    // Without a group nothing goes out, to own devices neither.
+    for n in [0, 1, 2] {
+        let trace = net.trace(n).await;
+        assert!(trace.queries.is_empty() && trace.sent.is_empty());
+    }
+    let first = net.create(0, &[]).await;
+    net.all_in(first, &[1]).await;
+    net.settle_after(500).await;
+    assert!(net.asked(0, 2).await.is_empty());
+    assert!(!net.trace(0).await.queries.contains(&net.id(2)));
+
+    // Not even of a group they share.
+    let second = net.create(1, &[]).await;
+    net.all_in(second, &[0]).await;
+    let groups = net.core(0).account.groups();
+    let guest = vec![net.id(2).peer];
+    groups.invite(first, guest).await.unwrap();
+    let key = net.invite_at(2, 0).await;
+    net.accept(2, key).await;
+    net.all_in(first, &[2]).await;
+    net.settle_after(500).await;
+    for n in [0, 1] {
+        let asked = net.asked(n, 2).await;
+        let lists = asked
+            .iter()
+            .any(|frame| matches!(frame, GroupFrame::MyGroups(_)));
+        assert!(!lists && (n == 1 || !asked.is_empty()));
+    }
+    // Nor does anybody else tell this device that it is in a group.
+    let mine = MyGroup {
+        group: ConversationId([7; 32]),
+        phase: 0,
+        accept: Vec::new(),
+    };
+    let frame = GroupFrame::MyGroups(vec![mine]).encode();
+    let account = &net.core(2).account;
+    let reply = account.group_test_exchange(net.id(0), frame.to_vec()).await;
+    let (kind, inner) = opened(&reply.unwrap());
+    assert_eq!(kind, 19);
+    assert!(GroupReply::decode(&inner).unwrap() == GroupReply::Refused);
+    assert_eq!(net.store(0).group_list().await.unwrap().len(), 2);
 }
 
 /// What `from` seals for one of its queued messages, as the other side gets it.

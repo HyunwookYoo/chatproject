@@ -256,10 +256,11 @@ impl Manager {
                 std::collections::btree_map::Entry::Vacant(place) => {
                     before = BTreeSet::new();
                     let known = place.insert(Known::new(group, &status, me));
-                    for device in &known.members {
-                        if let Some(link) = runtime.links.get_mut(device) {
+                    for (device, link) in &mut runtime.links {
+                        if known.members.contains(device) {
                             link.say(group);
                         }
+                        link.lists = device.peer == me.peer;
                     }
                     known
                 }

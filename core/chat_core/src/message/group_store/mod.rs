@@ -24,7 +24,7 @@ use crate::group::choose::Tip;
 use crate::group::mls::Leaf;
 use crate::group::roster::{ChangeSet, Roster};
 use crate::group::service::{GroupView, InviteCard};
-use crate::group::wire::Entry;
+use crate::group::wire::{Entry, MyGroup};
 use crate::group::{ChangeId, CommitHash, DeviceId, EntryHash, GroupId};
 use crate::mls::MlsProvider;
 use crate::{CoreError, ErrorCode};
@@ -64,6 +64,13 @@ pub(crate) enum GroupDbOp {
     },
     View {
         wall: u64,
+    },
+    /// The groups of this person, for the person's other devices. The operation's id is zero.
+    Mine,
+    /// One of the groups that another device of this account named.
+    Learn {
+        mine: MyGroup,
+        at: Times,
     },
     /// Takes one entry. `seq` is its place in the giver's log, and the cursor for the giver moves
     /// in the same transaction. A change this device made itself comes `from` this device.
@@ -143,7 +150,7 @@ impl GroupDbOp {
         match self {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List | Self::Cursor { .. } | Self::Shown { .. } => false,
-            Self::Card { .. } | Self::View { .. } => false,
+            Self::Card { .. } | Self::View { .. } | Self::Mine => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -165,6 +172,10 @@ pub(crate) enum GroupDbReply {
         entries: Vec<EntryHash>,
     },
     View(Box<GroupView>),
+    Mine(Vec<MyGroup>),
+    /// What the group's other devices do not have yet, after `Learn`, `Records` and
+    /// `AskAgain`.
+    Mended(Vec<EntryHash>),
     /// `Take` and `Settle`.
     Taken(Taken),
     /// `None`: there is no work, or this device may not do it now.
@@ -414,6 +425,10 @@ pub(super) fn group_op(
             GroupDbReply::Done
         }
         GroupDbOp::View { wall } => GroupDbReply::View(Box::new(view::view(&load()?, wall)?)),
+        GroupDbOp::Mine => GroupDbReply::Mine(join::mine(&tx, local, me)?),
+        GroupDbOp::Learn { mine, at } => {
+            GroupDbReply::Mended(join::learn(&tx, local, me, mine, at)?)
+        }
         GroupDbOp::Take {
             from,
             seq,

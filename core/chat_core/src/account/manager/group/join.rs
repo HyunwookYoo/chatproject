@@ -1,8 +1,10 @@
-//! What the app asks of groups, and what an answer to an invite brings to them (M9 design 8.1).
+//! What the app asks of groups, and how devices get into them (M9 design 8.1, 8.2): what an answer
+//! to an invite brought, and the group lists of this account's own devices.
 //!
 //! What a device still has to do to get in is in its rows (`group_store::join`).
 use super::*;
 use crate::group::service::{GroupRequest, GroupResponse};
+use crate::group::wire::MyGroup;
 use crate::message::group_store::join::Times;
 
 impl Manager {
@@ -76,5 +78,27 @@ impl Manager {
         for (_, link) in links.filter(|link| link.0.peer == from) {
             link.tell_again(group);
         }
+    }
+
+    /// Another device of this account says which groups there are.
+    pub(super) async fn learn_groups(
+        &mut self,
+        groups: Vec<MyGroup>,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        for mine in groups {
+            let (group, at) = (mine.group, self.group_times());
+            let op = GroupDbOp::Learn { mine, at };
+            match self.groups_db(group, op, request).await {
+                Ok(GroupDbReply::Mended(entries)) if !entries.is_empty() => {
+                    self.group_spread(group, entries, request).await;
+                }
+                Ok(_) => {}
+                // It is not for the others to wait for.
+                Err(error) if error.code == ErrorCode::InvalidMessage => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 }

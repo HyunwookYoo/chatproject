@@ -8,12 +8,13 @@
 //!   stays.
 use super::super::mls_group::signer_of;
 use super::super::mls_store::GLOBAL;
-use super::super::store::{integer, uint};
+use super::super::store::{integer, invalid, uint};
 use super::*;
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::mls;
 use crate::group::service::InviteState;
+use crate::group::wire::MyGroup;
 use crate::mls::group::forget_key_package;
 use crate::mls::kv::KvStore;
 use crate::mls::membership::REJOIN_MIN_GAP_MS;
@@ -46,6 +47,64 @@ pub(super) fn accept(
     let accept = Change::sign(group, &local.keys, ChangeBody::Accept { invite, name })?;
     let entries = come_in(tx, local, me, group, Some(accept), at)?;
     Ok((group, entries))
+}
+/// The groups this person is in or comes into, each with the `Accept` that says so. The founder
+/// needs none for the first stay.
+pub(super) fn mine(tx: &Transaction<'_>, local: &LocalAccount, me: DeviceId) -> R<Vec<MyGroup>> {
+    let mut mine = Vec::new();
+    for group in serve::list(tx)? {
+        let g = Group::load(tx, group, local, me)?;
+        if !matches!(g.phase, GroupPhase::Joining | GroupPhase::Member) {
+            continue;
+        }
+        let accept = g
+            .facts
+            .accepts(me.peer)
+            .last()
+            .map(|accept| accept.encode());
+        mine.push(MyGroup {
+            group,
+            phase: 0,
+            accept: accept.unwrap_or_default(),
+        });
+    }
+    Ok(mine)
+}
+/// Another device of this account is in this group, or comes into it.
+pub(super) fn learn(
+    tx: &Transaction<'_>,
+    local: &LocalAccount,
+    me: DeviceId,
+    mine: MyGroup,
+    at: Times,
+) -> R<Vec<EntryHash>> {
+    let accept = match mine.accept.as_slice() {
+        [] => None,
+        accept => Some(Change::decode(accept)?),
+    };
+    let own = |accept: &Change| {
+        accept.group == mine.group
+            && accept.signer == me.peer
+            && matches!(accept.body, ChangeBody::Accept { .. })
+    };
+    if !accept.iter().all(own) {
+        return Err(invalid());
+    }
+    // What another device says about leaving comes with leaving.
+    let phase = view::phase(tx, mine.group)?;
+    if mine.phase != 0 || phase == Some(GroupPhase::Leaving) {
+        return Ok(Vec::new());
+    }
+    if phase.is_some() {
+        let g = Group::load(tx, mine.group, local, me)?;
+        if accept
+            .as_ref()
+            .is_none_or(|accept| g.facts.contains(accept.id()))
+        {
+            return Ok(Vec::new());
+        }
+    }
+    come_in(tx, local, me, mine.group, accept, at)
 }
 
 /// The person is in the group by `accept`, or founded it: this device takes that as a change. If it

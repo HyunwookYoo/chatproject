@@ -11,6 +11,7 @@
 use super::*;
 use crate::account::auth;
 use crate::account::manager::mls;
+use crate::group::wire::MyGroup;
 use crate::mls::wire::{MlsFrame, MlsReply};
 
 /// Entries that one turn of the actor takes, and that one `Put` carries.
@@ -23,6 +24,9 @@ const PULL_TURN_MS: u64 = 5_000;
 const REST_MS: u64 = 5_000;
 const REST_MAX_MS: u64 = 300_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// What one `MyGroups` carries: each group's `Accept`, with this much for the rest of it.
+const MINE_BYTES: usize = 55_000;
+const MINE_HEAD: usize = 48;
 /// Longest frame, with its account envelope.
 const MAX_FRAME: usize = 61_440;
 
@@ -42,11 +46,13 @@ pub(super) struct Link {
     /// It did not answer: nothing is asked before `rest_until` (scheduler time).
     rest_until: u64,
     rest: u64,
+    /// It is a device of this account that is still to be told this account's groups.
+    pub(super) lists: bool,
     /// Groups whose changes it was given without asking, as it does not know the group yet.
     given: BTreeSet<GroupId>,
 }
 impl Link {
-    fn new(conn: usize, say: BTreeSet<GroupId>) -> Self {
+    fn new(conn: usize, say: BTreeSet<GroupId>, lists: bool) -> Self {
         Self {
             conn,
             out: None,
@@ -55,6 +61,7 @@ impl Link {
             left_out: BTreeSet::new(),
             rest_until: 0,
             rest: 0,
+            lists,
             given: BTreeSet::new(),
         }
     }
@@ -83,13 +90,8 @@ enum Out {
 enum Push {
     Put(GroupId, Vec<EntryHash>),
     News(GroupId, Vec<EntryHash>),
-}
-impl Push {
-    fn group(&self) -> GroupId {
-        match self {
-            Self::Put(group, _) | Self::News(group, _) => *group,
-        }
-    }
+    /// To a device of this account only.
+    Mine(Vec<MyGroup>),
 }
 
 /// What a device has for this one.
@@ -218,6 +220,23 @@ impl Known {
         self.want(from, Want::All { facts });
     }
 }
+/// This account's groups in as many frames as they need, at least one.
+fn in_frames(mine: Vec<MyGroup>) -> Vec<Vec<MyGroup>> {
+    let (mut frames, mut room) = (vec![Vec::new()], 0);
+    for mine in mine {
+        let size = mine.accept.len() + MINE_HEAD;
+        if size > room || frames[frames.len() - 1].len() == MAX_PAGE {
+            if !frames[0].is_empty() {
+                frames.push(Vec::new());
+            }
+            room = MINE_BYTES;
+        }
+        room = room.saturating_sub(size);
+        let last = frames.len() - 1;
+        frames[last].push(mine);
+    }
+    frames
+}
 /// Whether an entry waits for something another device can give.
 fn waits(taken: &Taken) -> bool {
     taken.parent.is_some() || !taken.changes.is_empty() || taken.ahead
@@ -338,6 +357,7 @@ impl Manager {
     /// Follows the sessions that came and went since the last turn.
     pub(super) fn link_sessions(&mut self) {
         let sessions = self.group_sessions();
+        let Ok(me) = self.group_me() else { return };
         let runtime = &mut self.messages.group;
         let Some(groups) = &mut runtime.groups else {
             return;
@@ -356,8 +376,10 @@ impl Manager {
         for (device, session) in &sessions {
             let shared = groups.iter().filter(|g| g.1.members.contains(device));
             let shared: BTreeSet<_> = shared.map(|g| *g.0).collect();
-            if !shared.is_empty() && !runtime.links.contains_key(device) {
-                let link = Link::new(session.conn.stable_id(), shared);
+            // An own device may lack a group, and only this account's devices can tell it.
+            let own = device.peer == me.peer && !groups.is_empty();
+            if (own || !shared.is_empty()) && !runtime.links.contains_key(device) {
+                let link = Link::new(session.conn.stable_id(), shared, own);
                 runtime.links.insert(*device, link);
             }
         }
@@ -687,8 +709,12 @@ impl Manager {
         link.rest_until = now.saturating_add(link.rest);
         link.say.extend(about);
         link.given.clear();
-        let pushes = std::mem::take(&mut link.pushes);
-        link.say.extend(pushes.iter().map(Push::group));
+        for push in std::mem::take(&mut link.pushes) {
+            match push {
+                Push::Put(group, _) | Push::News(group, _) => link.say(group),
+                Push::Mine(_) => link.lists = true,
+            }
+        }
     }
 
     /// Asks every device that has nothing to answer its next question.
@@ -718,11 +744,26 @@ impl Manager {
             _ if self.outdated_now(device.installation) => return Ok(None),
             _ => return Ok(Some((Out::Version, Question::Version))),
         }
+        // Before anything else, or it would not know the groups that the rest is about.
+        if self.link_of(device).is_some_and(|link| link.lists) {
+            let reply = self.groups_db(NO_GROUP, GroupDbOp::Mine, request).await;
+            let Ok(GroupDbReply::Mine(mine)) = reply else {
+                self.rest(device, []);
+                return reply.map(|_| None);
+            };
+            if let Some(link) = self.link_of(device) {
+                link.lists = false;
+                for mine in in_frames(mine).into_iter().rev() {
+                    link.pushes.push_front(Push::Mine(mine));
+                }
+            }
+        }
         while let Some(push) = self
             .link_of(device)
             .and_then(|link| link.pushes.pop_front())
         {
             let (group, frame) = match &push {
+                Push::Mine(mine) => (NO_GROUP, GroupFrame::MyGroups(mine.clone())),
                 Push::News(group, hashes) => (
                     *group,
                     GroupFrame::News {
@@ -926,7 +967,13 @@ impl Manager {
             (Answer::Group(Err(_) | Ok(GroupReply::Busy)), out) => {
                 let about = match out {
                     Out::Hello(groups) => groups,
-                    Out::Push(push) => vec![push.group()],
+                    Out::Push(Push::Put(group, _) | Push::News(group, _)) => vec![group],
+                    Out::Push(Push::Mine(_)) => {
+                        if let Some(link) = self.link_of(device) {
+                            link.lists = true;
+                        }
+                        Vec::new()
+                    }
                     Out::Pull(group, _) => vec![group],
                     Out::Version => Vec::new(),
                 };
@@ -987,6 +1034,12 @@ impl Manager {
                 };
                 self.groups_db(group, op, request).await?;
                 self.group_has_witness(group);
+            }
+            // It knows them now, and can be told what is in them.
+            (Out::Push(Push::Mine(mine)), GroupReply::MyGroups(_)) => {
+                if let Some(link) = self.link_of(device) {
+                    mine.iter().for_each(|mine| link.tell_again(mine.group));
+                }
             }
             // It lacks something of the group, which it can pull after a `Hello`.
             (Out::Push(Push::Put(group, _)), GroupReply::Refused) => {
@@ -1109,7 +1162,7 @@ impl Manager {
         let runtime = &self.messages.group;
         let quiet = |(device, link): (&DeviceId, &Link)| {
             let older = matches!(runtime.versions.get(device), Some(Version::Older { .. }));
-            let quiet = link.pushes.is_empty() && link.say.is_empty();
+            let quiet = link.pushes.is_empty() && link.say.is_empty() && !link.lists;
             link.out.is_none() && (older || quiet)
         };
         let settled = |known: &Known| {
@@ -1244,7 +1297,12 @@ impl Manager {
                 self.want_from(from, group, Want::News(hashes));
                 GroupReply::Ok
             }
-            // These come with the tasks that ask them.
+            // Nobody else may know which groups there are, nor say so.
+            GroupFrame::MyGroups(groups) if from.peer == self.group_me()?.peer => {
+                self.learn_groups(groups, request).await?;
+                GroupReply::MyGroups(Vec::new())
+            }
+            // The others come with the tasks that ask them.
             GroupFrame::MyGroups(_)
             | GroupFrame::NotOpened { .. }
             | GroupFrame::StateInfo { .. }
@@ -1359,6 +1417,31 @@ mod tests {
 
     const ASKED: GroupId = crate::message::ConversationId([1; 32]);
     const OTHER: GroupId = crate::message::ConversationId([2; 32]);
+
+    #[test]
+    fn many_groups_go_in_several_frames() {
+        let mine = |n: u16, accept: usize| {
+            let mut group = [0; 32];
+            group[..2].copy_from_slice(&n.to_be_bytes());
+            MyGroup {
+                group: crate::message::ConversationId(group),
+                phase: 0,
+                accept: vec![1; accept],
+            }
+        };
+        for (groups, accept, frames) in [(300, 560, 4), (600, 0, 2), (90, 560, 1)] {
+            let all: Vec<_> = (0..groups).map(|n| mine(n, accept)).collect();
+            let sent = in_frames(all.clone());
+            assert_eq!(sent.len(), frames, "{groups} of {accept} B");
+            for part in &sent {
+                let inner = GroupFrame::MyGroups(part.clone()).inner();
+                assert!(inner.len() < MAX_FRAME - 1_000, "{}", inner.len());
+            }
+            assert!(sent.concat() == all);
+        }
+        // A device that has none says so too: the other one may have some.
+        assert!(in_frames(Vec::new()) == [Vec::new()]);
+    }
 
     #[test]
     fn a_reply_about_another_group_is_no_answer() {
