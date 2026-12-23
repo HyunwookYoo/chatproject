@@ -1863,6 +1863,85 @@ async fn a_false_parent_takes_nothing_from_what_a_guest_gets() {
     assert!(heads.iter().any(|head| head.1 == made.entries[0]));
 }
 
+/// `b` comes back by a Welcome, and what it has of the branch breaks off before the Commit that took
+/// the guest in: the list is full, or one hash in it is false.
+#[tokio::test]
+async fn a_guest_gets_nothing_from_before_its_time_when_the_record_breaks_off() {
+    for (epoch, false_list) in [(34, false), (35, false), (20, true)] {
+        for stays in [true, false] {
+            let team = team(2).await;
+            let group = team.group;
+            let [a, b] = &team.phones[..] else { panic!() };
+            let before = text(a, group, b.id, "before").await;
+            b.group_take(group, a.id, &before, 2_000).await.unwrap();
+            let (person, guest, entries, _) = team.guest(10).await;
+            for entry in &entries {
+                a.group_take(group, a.id, entry, 2_000).await.unwrap();
+            }
+            a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+            carry(group, a, b, 2_000).await.unwrap();
+            for _ in 0..7 {
+                step(b, group).await;
+            }
+            for _ in 3..epoch {
+                let (_, commit) = step(a, group).await;
+                a.group_handed(group, &[entry_hash(&commit)], guest.id)
+                    .await
+                    .unwrap();
+            }
+            let ask = b.group_ask(group, 5_000).await.unwrap();
+            a.group_take(group, b.id, &ask, 5_000).await.unwrap();
+            if !stays {
+                let removal = team.person(0).remove(group, person.peer());
+                a.group_take(group, a.id, &removal.entry, 5_000)
+                    .await
+                    .unwrap();
+            }
+            let made = a.group_commit(group, false, 5_000).await.unwrap().unwrap();
+            if false_list {
+                let mut commits = a.group_status(group).await.unwrap().tip.commits;
+                commits[10].1 = CommitHash([7; 32]);
+                let bodies = a
+                    .group_bodies(group, b.id, &made.entries[1..2])
+                    .await
+                    .unwrap();
+                let welcome = with_commits(group, &bodies[0], commits);
+                b.group_take(group, a.id, &welcome, 5_000).await.unwrap();
+            }
+            carry(group, a, b, 5_000).await.unwrap();
+            assert_eq!(tip(b, group).await, (epoch, made.commit));
+
+            let heads = b.group_heads(group, guest.id).await.unwrap();
+            let given = |hash| heads.iter().any(|head| head.1 == hash);
+            assert!(!given(entry_hash(&before)), "{epoch} {stays}");
+            assert!(given(made.entries[0]), "{epoch} {stays}");
+            let bodies = b
+                .group_bodies(group, guest.id, &[entry_hash(&before)])
+                .await
+                .unwrap();
+            assert!(bodies.is_empty());
+        }
+    }
+}
+
+/// A group that made no Commit for a month has texts whose own Commit the log has forgotten.
+#[tokio::test]
+async fn a_text_outlives_the_commit_before_it() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, d] = &team.phones[..] else {
+        panic!()
+    };
+    let quiet = text(a, group, b.id, "quiet").await;
+    b.group_take(group, a.id, &quiet, 20 * DAY).await.unwrap();
+    b.group_prune(group, 32 * DAY).await.unwrap();
+    let (_, commit) = step(a, group).await;
+    b.group_take(group, a.id, &commit, 32 * DAY).await.unwrap();
+    assert_eq!(states_of(b, group, COMMIT).await, [DONE]);
+    let heads = b.group_heads(group, d.id).await.unwrap();
+    assert!(heads.iter().any(|head| head.1 == entry_hash(&quiet)));
+}
+
 /// `b` still has the state, but no longer the one before it nor any entry of its Commit.
 #[tokio::test]
 async fn a_forgotten_commit_comes_back_with_its_real_entry() {

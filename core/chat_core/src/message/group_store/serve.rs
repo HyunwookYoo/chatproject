@@ -40,7 +40,7 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
     let id = [device.installation.0, device.peer.0].concat();
     let log = rows(
         g.tx,
-        "SELECT commit_hash,parent,epoch,came,went,state=1 FROM group_entry WHERE conversation=?1 AND kind=3 AND state IN (1,2) ORDER BY epoch DESC",
+        "SELECT commit_hash,parent,epoch,came,went,state=1,came IS NOT NULL FROM group_entry WHERE conversation=?1 AND kind=3 AND state IN (1,2) ORDER BY epoch DESC",
         params![g.id.0.as_slice()],
         |r| {
             let has = |n| {
@@ -51,17 +51,30 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
             };
             Ok((
                 (hash_or_null(r, 0)?, hash_or_null(r, 1)?),
-                (uint(r, 2)?, has(3)?, has(4)?, r.get::<_, bool>(5)?),
+                (uint(r, 2)?, has(3)?, has(4)?),
+                (r.get::<_, bool>(5)?, r.get::<_, bool>(6)?),
             ))
         },
     )?;
-    // Without a Commit that gave it the leaf, everything here is from its time.
-    let (mut from, mut until) = (0, None);
+    // The way back ends at the first state, where everything here is from the device's time, or where
+    // a Commit is not here. What is older than that may be from before its time.
+    let (mut at, mut from, mut until) = (state.epoch, state.epoch, None);
     // Of several entries of one Commit each may lack what the others know, so all of them count.
     let mut branch = BTreeSet::from([Some(state.hash)]);
-    for ((commit, parent), (epoch, came, went, done)) in log {
+    for ((commit, parent), (epoch, came, went), (done, leaves_known)) in log {
+        if epoch + 1 < at {
+            break;
+        }
         if !branch.contains(&commit) {
             continue;
+        }
+        // A device whose leaf is not from this Commit had it in the state before.
+        (at, from) = (
+            epoch,
+            from.min(epoch.saturating_sub(u64::from(leaves_known))),
+        );
+        if done && parent == Some(CommitHash(g.id.0)) {
+            from = 0;
         }
         if done {
             branch.insert(parent);
