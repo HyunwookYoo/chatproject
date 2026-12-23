@@ -1,6 +1,7 @@
 //! The group conversations of the account actor (frame kind 19): which groups there are, who
-//! shares them, and `sync`, which brings the entries of member devices to each other (M9 design
-//! 9.1). The rules are in `crate::group`, the rows in `message::group_store`.
+//! shares them, `sync`, which brings the entries of member devices to each other (M9 design 9.1),
+//! and `commit`, which keeps the MLS state in step with the members (7.1). The rules are in
+//! `crate::group`, the rows in `message::group_store`.
 //!
 //! What this keeps is only about sessions that are up. How far a pull came is in the database, so a
 //! link that drops, a group that ends or a peer that restarts loses nothing by forgetting it here.
@@ -15,7 +16,9 @@ use crate::message::types::GroupPhase;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::time::Instant;
 
+mod commit;
 pub(super) mod sync;
+use commit::Plan;
 pub(crate) use sync::GroupEvent;
 use sync::{Link, Pull, Want};
 
@@ -50,6 +53,9 @@ pub(crate) struct Runtime {
     /// How many requests are answered before one that gets `Busy`.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     busy_after: Option<usize>,
+    /// Nothing comes of this core's Commits.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    never_commit: bool,
 }
 
 /// What a device's app understands.
@@ -86,6 +92,7 @@ struct Known {
     news: BTreeMap<EntryHash, Heard>,
     /// When the others were told last.
     told: Option<Instant>,
+    plan: Option<Plan>,
 }
 impl Known {
     fn new(group: GroupId, status: &GroupStatus, me: DeviceId) -> Self {
@@ -103,6 +110,7 @@ impl Known {
             refused: BTreeSet::new(),
             news: BTreeMap::new(),
             told: None,
+            plan: None,
         };
         known.read(status, me);
         known
@@ -117,6 +125,7 @@ impl Known {
         self.members.extend(status.tip.leaves.iter().copied());
         self.members.remove(&me);
         self.seen.extend(self.members.iter().copied());
+        self.plan = Plan::read(status, me, self.plan.take());
         self.stale = false;
     }
 }
@@ -366,6 +375,7 @@ impl Manager {
         self.take_entries(request).await?;
         self.start_pulls(request).await?;
         self.refresh_stale(request).await?;
+        self.take_turns(request).await?;
         self.spread_news(request).await?;
         self.ask(request).await
     }
@@ -416,6 +426,8 @@ pub struct GroupTrace {
     pub taken: Vec<EntryHash>,
     /// How many entries of pulls each turn took, without the turns that took none.
     pub turns: Vec<usize>,
+    /// How often its turn to commit came.
+    pub tries: usize,
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) enum GroupTest {
@@ -424,6 +436,8 @@ pub(crate) enum GroupTest {
     Trace,
     M8(bool),
     BusyAfter(usize),
+    NeverCommit(bool),
+    CommitRemovals(GroupId),
     Keep(Vec<pkarr::SignedPacket>),
     /// Sends an account envelope of any kind.
     Exchange(DeviceId, Vec<u8>),
@@ -465,6 +479,16 @@ impl AccountHandle {
     /// Answers `Busy` once, to the request after this many others.
     pub async fn group_test_busy_after(&self, requests: usize) -> Result<(), CoreError> {
         let test = GroupTest::BusyAfter(requests);
+        self.group_test(test).await.map(|_| ())
+    }
+    /// From now on nothing comes of this core's turns to commit, or it does again.
+    pub async fn group_test_never_commit(&self, never: bool) -> Result<(), CoreError> {
+        let test = GroupTest::NeverCommit(never);
+        self.group_test(test).await.map(|_| ())
+    }
+    /// What comes before a text is sealed.
+    pub async fn group_test_commit_removals(&self, group: GroupId) -> Result<(), CoreError> {
+        let test = GroupTest::CommitRemovals(group);
         self.group_test(test).await.map(|_| ())
     }
     /// Keeps these records of other accounts, as if this device had looked them up.
@@ -513,6 +537,14 @@ impl Manager {
             }
             GroupTest::BusyAfter(requests) => {
                 self.messages.group.busy_after = Some(requests);
+                GroupTestReply::Done
+            }
+            GroupTest::NeverCommit(never) => {
+                self.messages.group.never_commit = never;
+                GroupTestReply::Done
+            }
+            GroupTest::CommitRemovals(group) => {
+                self.group_commit_removals(group, request).await?;
                 GroupTestReply::Done
             }
             GroupTest::Keep(records) => {

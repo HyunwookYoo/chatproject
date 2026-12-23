@@ -444,7 +444,7 @@ impl Manager {
         }
         Ok(())
     }
-    fn known_group(&mut self, group: GroupId) -> Option<&mut Known> {
+    pub(super) fn known_group(&mut self, group: GroupId) -> Option<&mut Known> {
         self.messages.group.groups.as_mut()?.get_mut(&group)
     }
     fn pulling(&mut self, group: GroupId) -> Option<&mut Pull> {
@@ -640,7 +640,6 @@ impl Manager {
     }
 
     /// This device made these entries: every member with a session gets them now.
-    #[allow(dead_code)] // Called by what makes Commits (M9 Task 8).
     pub(super) async fn group_spread(
         &mut self,
         group: GroupId,
@@ -974,6 +973,7 @@ impl Manager {
                     wall: self.services.clock.wall_ms(),
                 };
                 self.groups_db(group, op, request).await?;
+                self.group_has_witness(group);
             }
             // It lacks something of the group, which it can pull after a `Hello`.
             (Out::Push(Push::Put(group, _)), GroupReply::Refused) => {
@@ -1159,6 +1159,7 @@ impl Manager {
                 }
                 let op = GroupDbOp::Fetched { by: from, after };
                 self.groups_db(group, op, request).await?;
+                self.group_has_witness(group);
                 let op = GroupDbOp::Heads { to: from, after };
                 match self.groups_db(group, op, request).await? {
                     GroupDbReply::Heads { heads, next, more } => {
