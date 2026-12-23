@@ -614,6 +614,47 @@ async fn the_join_key_goes_after_7_days() {
     assert!(net.is_in(2, group).await);
 }
 
+#[tokio::test]
+async fn my_other_device_and_a_device_linked_later_get_in() {
+    // The person's phone is 1 and the computer 2.
+    let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    net.meet(0, 1).await;
+    net.stop(2).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.all_in(group, &[1]).await;
+    net.settle_after(500).await;
+    // The computer has no session with the one who invited.
+    net.start(2).await;
+    net.link(1, 2).await;
+    net.all_in(group, &[2]).await;
+    let members = net.members(0, group).await;
+    assert_eq!(members.len(), 2);
+    assert_eq!(net.members(2, group).await, members);
+
+    let three = record(2, &[101, 102, 103], 1);
+    net.add_core(2, &three).await;
+    for n in [1, 2] {
+        net.renew(n).await;
+    }
+    net.link(1, 3).await;
+    net.all_in(group, &[3]).await;
+    // The session with the one who invited ended, whose user confirms the new device list.
+    let (inviter, peer) = (&net.core(0).account, net.id(1).peer);
+    let signed = net.backend.packets.lock().unwrap()[&peer].clone();
+    assert!(inviter.refresh_record(peer).await.is_err());
+    let hash = chat_core::account::record_hash(&signed);
+    inviter.confirm_remote_record(peer, hash).await.unwrap();
+    net.link(0, 1).await;
+    assert_eq!(net.members(3, group).await, members);
+    let all = BTreeSet::from([0, 1, 2, 3].map(|n| net.id(n)));
+    for n in [0, 1, 2, 3] {
+        net.pass_until(async || net.leaves(n, group).await == all)
+            .await;
+    }
+}
+
 /// Every own device gives its request to whoever invited, so it needs no other own device.
 #[tokio::test]
 async fn my_other_device_gets_in_when_the_first_one_is_gone() {
@@ -634,6 +675,75 @@ async fn my_other_device_gets_in_when_the_first_one_is_gone() {
     net.core(2).account.connect_account(peer).await.unwrap();
     net.all_in(group, &[2]).await;
     assert!(net.leaves(0, group).await.contains(&net.id(2)));
+}
+
+#[tokio::test]
+async fn a_removed_device_of_a_member_goes() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    net.meet(0, 1).await;
+    net.link(1, 2).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.all_in(group, &[1, 2]).await;
+    net.settle_after(500).await;
+    assert_eq!(net.leaves(0, group).await.len(), 3);
+    let members = net.members(0, group).await;
+
+    let gone = net.id(2).installation;
+    net.core(1).account.revoke_device(gone).await.unwrap();
+    // The record counts once it was found in the network.
+    net.core(1)
+        .account
+        .refresh_record(net.id(1).peer)
+        .await
+        .unwrap();
+    let left = BTreeSet::from([net.id(0), net.id(1)]);
+    net.pass_until(async || {
+        net.leaves(0, group).await == left && net.leaves(1, group).await == left
+    })
+    .await;
+    assert_eq!(net.members(0, group).await, members);
+    assert_eq!(net.members(1, group).await, members);
+}
+
+#[tokio::test]
+async fn a_recovered_account_is_out_until_invited_again() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    net.meet(0, 1).await;
+    net.meet(0, 2).await;
+    let group = net.create(0, &[1, 2]).await;
+    for n in [1, 2] {
+        let key = net.invite_at(n, 0).await;
+        net.accept(n, key).await;
+        net.all_in(group, &[n]).await;
+    }
+    net.settle_after(500).await;
+    net.stop(1).await;
+    let new = recovered(2, &[103], 1);
+    net.add_core(2, &new).await;
+    let person = net.id(1).peer;
+    // The contact's new record is not confirmed by hand yet. The group does not wait for that.
+    let looked = net.core(0).account.refresh_record(person).await;
+    assert!(looked.is_err(), "it differs from the known one");
+    let left = BTreeSet::from([net.id(0), net.id(2)]);
+    net.pass_until(async || {
+        net.leaves(0, group).await == left && net.leaves(2, group).await == left
+    })
+    .await;
+    assert!(net.view(3, group).await.is_none());
+
+    let hash = chat_core::account::record_hash(&new);
+    let inviter = &net.core(0).account;
+    inviter.confirm_remote_record(person, hash).await.unwrap();
+    net.meet(0, 3).await;
+    inviter.groups().invite(group, vec![person]).await.unwrap();
+    let key = net.invite_at(3, 0).await;
+    net.accept(3, key).await;
+    net.all_in(group, &[3]).await;
+    net.settle_after(500).await;
+    assert_eq!(net.members(3, group).await, net.members(2, group).await);
+    assert!(net.leaves(2, group).await.contains(&net.id(3)));
 }
 
 #[tokio::test]

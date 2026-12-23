@@ -1,6 +1,6 @@
 //! What the app asks of groups, and how devices get into them (M9 design 8.1, 8.2, 8.4): what an
-//! answer to an invite brought, the group lists of this account's own devices, and requests that
-//! nobody granted.
+//! answer to an invite brought, the group lists of this account's own devices, requests that nobody
+//! granted, and account records that changed.
 //!
 //! What a device still has to do to get in is in its rows (`group_store::join`). This only looks at
 //! them again, at the actor's ticks.
@@ -9,6 +9,7 @@ use crate::group::ASK_AGAIN_MS;
 use crate::group::service::{GroupRequest, GroupResponse};
 use crate::group::wire::MyGroup;
 use crate::message::group_store::join::Times;
+use sha2::{Digest, Sha256};
 
 impl Manager {
     fn group_times(&self) -> Times {
@@ -130,6 +131,70 @@ impl Manager {
             {
                 self.group_spread(group, entries, request).await;
             }
+        }
+        Ok(())
+    }
+
+    /// Reads the groups again after an account record changed here: it may be a member's.
+    pub(super) fn follow_records(&mut self) -> Result<(), CoreError> {
+        let mut records = Sha256::new();
+        for (_, record) in self.newest_records()? {
+            records.update(record.hash);
+        }
+        let records = records.finalize().into();
+        let runtime = &mut self.messages.group;
+        if std::mem::replace(&mut runtime.records, records) != records {
+            for known in runtime.groups.iter_mut().flat_map(BTreeMap::values_mut) {
+                known.stale = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// The newest record of every person this device knows, also one that a contact's user did not
+    /// confirm yet: whether a device is that person's is for the account's key to say.
+    fn newest_records(&self) -> Result<Vec<(PeerId, &SignedRecord)>, CoreError> {
+        let local = self.local()?;
+        let own = local.records.accepted.as_ref();
+        let own = own.map(|record| (local.keys.peer_id(), record));
+        let others = local.remote.iter().map(|remote| {
+            let newest = remote.conflict.iter().chain([&remote.accepted]);
+            let newest = newest.max_by_key(|record| record.seq);
+            (remote.peer, newest.unwrap_or(&remote.accepted))
+        });
+        Ok(own.into_iter().chain(others).collect())
+    }
+
+    /// Gives the group the records that name other devices of a member than the group's own do. The
+    /// others are about nothing the group needs, and each stays with every member.
+    pub(super) async fn mend_records(
+        &mut self,
+        group: GroupId,
+        known: &[SignedRecord],
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let mut newer = Vec::new();
+        for (peer, record) in self.newest_records()? {
+            let person = |known: &&SignedRecord| known.packet.public_key().to_bytes() == peer.0;
+            if let Some(known) = known.iter().find(person)
+                && known.seq < record.seq
+                && known.record.devices != record.record.devices
+            {
+                newer.push(record.clone());
+            }
+        }
+        if newer.is_empty() {
+            return Ok(());
+        }
+        let wall = self.services.clock.wall_ms();
+        let op = GroupDbOp::Records {
+            records: newer,
+            wall,
+        };
+        if let GroupDbReply::Mended(entries) = self.groups_db(group, op, request).await?
+            && !entries.is_empty()
+        {
+            Box::pin(self.group_spread(group, entries, request)).await;
         }
         Ok(())
     }

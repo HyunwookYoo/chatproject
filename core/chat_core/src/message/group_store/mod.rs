@@ -72,6 +72,11 @@ pub(crate) enum GroupDbOp {
         mine: MyGroup,
         at: Times,
     },
+    /// Newer account records of members, which name other devices.
+    Records {
+        records: Vec<SignedRecord>,
+        wall: u64,
+    },
     /// `linked`: a member's device is there to take a request.
     AskAgain {
         linked: bool,
@@ -436,6 +441,14 @@ pub(super) fn group_op(
         GroupDbOp::Mine => GroupDbReply::Mine(join::mine(&tx, local, me)?),
         GroupDbOp::Learn { mine, at } => {
             GroupDbReply::Mended(join::learn(&tx, local, me, mine, at)?)
+        }
+        GroupDbOp::Records { records, wall } => {
+            let (mut g, mut entries) = (load()?, Vec::new());
+            for record in records {
+                let entry = Entry::Fact(Fact::Record(record));
+                entries.extend(entries::take_own(&mut g, &entry, wall)?);
+            }
+            GroupDbReply::Mended(entries)
         }
         GroupDbOp::AskAgain { linked, at } => {
             let asked = join::ask_again(&mut load()?, linked, at)?;

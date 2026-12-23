@@ -45,6 +45,8 @@ pub(crate) struct Runtime {
     ends: BTreeMap<PeerId, u64>,
     /// How many pulls there were.
     pulls: u64,
+    /// Stands for the account records that the groups were read with.
+    records: [u8; 32],
     /// When there is work again before the next tick.
     pub(super) turn_at: Option<Instant>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -278,6 +280,7 @@ impl Manager {
         for person in before {
             self.end_later(person);
         }
+        self.mend_records(group, &status.records, request).await?;
         self.keep_member_records(status.records, request).await
     }
     /// The sessions with someone who shares no group any more end soon. This account's own devices
@@ -380,6 +383,7 @@ impl Manager {
         self.load_groups(request).await?;
         self.end_sessions(request).await?;
         self.keep_up(request).await?;
+        self.follow_records()?;
         self.link_sessions();
         self.take_entries(request).await?;
         self.start_pulls(request).await?;
