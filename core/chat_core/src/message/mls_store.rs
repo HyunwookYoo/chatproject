@@ -1069,8 +1069,12 @@ pub(super) fn open_app(
                 )?;
                 Stored::Yes
             }
-            // Content this version does not know is dropped (spec 5.1 `Custom` fallback).
-            Content::Custom { .. } => Stored::Yes,
+            // Nothing takes a group invitation or an answer yet, and a `GroupRead` belongs to a
+            // group. Content this version does not know is dropped (spec 5.1 `Custom` fallback).
+            Content::GroupInvite { .. }
+            | Content::GroupAnswer { .. }
+            | Content::GroupRead { .. }
+            | Content::Custom { .. } => Stored::Yes,
         };
     }
     tx.execute(
@@ -1773,8 +1777,9 @@ pub(super) fn fixture_state(c: &Connection, conversation: ConversationId) -> R<M
     })
 }
 
-/// Test-only: seals a `PushHandle` or `QueueRef` of this device in the conversation's group and
-/// returns the MLS ciphertext. Only the ratchet changes (no frame is queued or logged).
+/// Test-only: seals a `PushHandle`, `QueueRef` or `GroupRead` of this device in the
+/// conversation's group and returns the MLS ciphertext. Only the ratchet changes (no frame is
+/// queued or logged).
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(super) fn fixture_seal_routing(
     c: &mut Connection,
@@ -1790,6 +1795,13 @@ pub(super) fn fixture_seal_routing(
             push_handle_message(identity.installation, issued_at_ms, handle)
         }
         Content::QueueRef(queue) => queue_ref_message(identity.installation, issued_at_ms, queue),
+        content @ Content::GroupRead { .. } => ChatMessage {
+            msg_id: MessageId([7; 16]),
+            lamport: 0,
+            prev_hash: [0; 32],
+            sent_at_ms: issued_at_ms,
+            content,
+        },
         _ => return Err(invalid()),
     };
     let tx = c.transaction().map_err(sql)?;

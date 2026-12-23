@@ -201,7 +201,9 @@ fn entry_frame(held: QueueEntry, conversation: ConversationId) -> Option<(Origin
         | MlsFrame::JoinRequest { conversation, .. }
         | MlsFrame::Commit { conversation, .. }
         | MlsFrame::Welcome { conversation, .. } => *conversation,
-        MlsFrame::KeyPackageRequest | MlsFrame::ContactIntro { .. } => return None,
+        MlsFrame::KeyPackageRequest | MlsFrame::ContactIntro { .. } | MlsFrame::GroupsQuery => {
+            return None;
+        }
     };
     let from = Origin {
         peer: held.sender_peer,

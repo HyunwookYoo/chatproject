@@ -346,6 +346,19 @@ impl Messages {
             _ => unreachable!(),
         }
     }
+    /// The MLS ciphertext of a `GroupRead` this device seals in the 1:1 conversation's group,
+    /// where it has no meaning (nothing is queued or logged).
+    pub async fn mls_seal_group_read(
+        &self,
+        conversation: ConversationId,
+        lamport: u64,
+    ) -> Result<Vec<u8>, CoreError> {
+        let content = crate::mls::payload::Content::GroupRead { lamport };
+        match self.mls(MessageDbOp::SealRouting(conversation, content, 1_000)).await? {
+            MessageDbReply::Ciphertext(ciphertext) => Ok(ciphertext),
+            _ => unreachable!(),
+        }
+    }
     /// The ordinary M4 `Prepare` of an attempt to `receiver` (marks it in flight).
     pub async fn prepare_attempt(
         &self,

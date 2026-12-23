@@ -93,14 +93,17 @@ fn text(d: &mut Decoder<'_>) -> R<String> {
 fn ids<T>(d: &mut Decoder<'_>, id: fn([u8; 32]) -> T) -> R<Vec<T>> {
     (0..array(d)?).map(|_| Ok(id(fixed(d)?))).collect()
 }
-fn put_ids<'a>(e: &mut Encoder<Vec<u8>>, ids: impl ExactSizeIterator<Item = &'a [u8; 32]>) {
+pub(super) fn put_ids<'a>(
+    e: &mut Encoder<Vec<u8>>,
+    ids: impl ExactSizeIterator<Item = &'a [u8; 32]>,
+) {
     e.array(ids.len() as u64).unwrap();
     for id in ids {
         e.bytes(id).unwrap();
     }
 }
 
-fn shown(text: &str, max: usize) -> bool {
+pub(crate) fn shown(text: &str, max: usize) -> bool {
     text.len() <= max
         && !text.trim().is_empty()
         && !text
@@ -312,10 +315,15 @@ impl Change {
     }
 
     fn message(&self) -> Vec<u8> {
-        let mut message = format!("ChatProject/group/{}/v1\0", self.body.kind().1).into_bytes();
-        message.extend(self.array(false));
-        message
+        signed_bytes(self.body.kind().1, &self.array(false))
     }
+}
+
+/// What a group signature covers: the domain of its kind, then the array without the signature.
+pub(super) fn signed_bytes(kind: &str, array: &[u8]) -> Vec<u8> {
+    let mut message = format!("ChatProject/group/{kind}/v1\0").into_bytes();
+    message.extend(array);
+    message
 }
 
 /// What a group's members collect: changes, and the account records that name their devices.

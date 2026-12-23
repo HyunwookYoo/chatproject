@@ -4,6 +4,7 @@
 //! Application messages between accounts with more than one device, through the actors: a
 //! device that fell behind one sender recovers by itself (C1).
 include!("support/mls_messaging.rs");
+use chat_core::storage_fixture::MlsFrame;
 
 /// A = [A1, A2], B = [B1]. A1 and A2 each have B as a contact and dial B1 (B1 dials nobody, so
 /// no `connect_account` of B's takes A's sessions away). B1 makes the group with both.
@@ -666,6 +667,25 @@ async fn dialing_an_unreachable_member_does_not_block_inbound_requests() {
         answers.contains(&(installation(&b1).await, true)),
         "{answers:?}"
     );
+}
+
+/// What an M8 device does with a `GroupsQuery`: it answers a kind 17 op it does not know and keeps
+/// the session. Shown with an op that no version knows.
+#[tokio::test]
+async fn an_unknown_kind_17_command_is_answered_and_the_session_stays() {
+    let (a1, b1, _net, _conv) = setup(&[B1]).await;
+    let ib = installation(&b1).await;
+    // [1, 17, h'[1, 99]']
+    let unknown = vec![0x83, 1, 17, 0x44, 0x82, 1, 0x18, 99];
+    let reply = a1.account.mls_test_exchange_bytes(ib, unknown).await;
+    let expected = MlsReply::DecryptFailed { class: 5, epoch: 0 };
+    assert!(reply.unwrap() == expected);
+    // Over the same session: nothing dials while this asks.
+    let reply = a1
+        .account
+        .mls_test_exchange(ib, MlsFrame::GroupsQuery)
+        .await;
+    assert!(reply.unwrap() == MlsReply::GroupsSpoken);
 }
 
 /// `connect_account(A)` on B1 with A1 ready and A2 presenting another record of A's than the

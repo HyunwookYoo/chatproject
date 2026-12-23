@@ -427,6 +427,7 @@ fn label(body: &[u8]) -> String {
         MlsFrame::Commit { commit, .. } => format!("commit:{}", content_kind(&commit)),
         MlsFrame::Welcome { .. } => "welcome".into(),
         MlsFrame::ContactIntro { .. } => "contact_intro".into(),
+        MlsFrame::GroupsQuery => "groups_query".into(),
     }
 }
 
@@ -447,7 +448,8 @@ pub(crate) enum MlsTest {
     M4Peer(bool),
     M4Close(bool),
     Frames,
-    Exchange(InstallationId, MlsFrame),
+    /// A complete kind 17 envelope to an installation.
+    Exchange(InstallationId, Vec<u8>),
     /// An `Exchange` of the introduction an invite (and a name) makes.
     Intro(String, Option<String>),
     IntroHold(bool),
@@ -590,10 +592,16 @@ impl AccountHandle {
         installation: InstallationId,
         frame: MlsFrame,
     ) -> Result<MlsReply, CoreError> {
-        match self
-            .mls_test(MlsTest::Exchange(installation, frame))
-            .await?
-        {
+        self.mls_test_exchange_bytes(installation, frame.encode().to_vec())
+            .await
+    }
+    /// `mls_test_exchange` of an envelope that this version may not be able to make.
+    pub async fn mls_test_exchange_bytes(
+        &self,
+        installation: InstallationId,
+        body: Vec<u8>,
+    ) -> Result<MlsReply, CoreError> {
+        match self.mls_test(MlsTest::Exchange(installation, body)).await? {
             MlsTestReply::Reply(reply) => Ok(reply),
             _ => unreachable!(),
         }
@@ -706,12 +714,12 @@ impl Manager {
             MlsTest::Frames => {
                 MlsTestReply::Frames(self.messages.mls.frames.lock().unwrap().clone())
             }
-            MlsTest::Exchange(installation, frame) => self.test_exchange(installation, frame).await?,
+            MlsTest::Exchange(installation, body) => self.test_exchange(installation, &body).await?,
             MlsTest::Intro(invite, name) => {
                 let now = self.services.clock.unix_seconds();
                 let (preview, nonce) = crate::account::invite::parse_with_nonce(&invite, now)?;
                 let frame = MlsFrame::ContactIntro { nonce, name };
-                self.test_exchange(preview.issuing_cert.installation_id, frame)
+                self.test_exchange(preview.issuing_cert.installation_id, &frame.encode())
                     .await?
             }
             MlsTest::IntroHold(hold) => {
@@ -778,16 +786,14 @@ impl Manager {
     async fn test_exchange(
         &self,
         installation: InstallationId,
-        frame: MlsFrame,
+        body: &[u8],
     ) -> Result<MlsTestReply, CoreError> {
         let session = self
             .mls_sessions()
             .into_iter()
             .find(|s| s.grant.installation == installation)
             .ok_or_else(|| unavailable(ErrorCode::PeerNotConnected))?;
-        let reply = exchange(&session, &frame.encode())
-            .await
-            .map_err(unavailable)?;
+        let reply = exchange(&session, body).await.map_err(unavailable)?;
         Ok(MlsTestReply::Reply(reply))
     }
 
@@ -2872,6 +2878,7 @@ impl Manager {
             MlsFrame::App { .. } => MlsReply::Busy,
             // Only a direct session proves who introduces itself; any other path changes nothing.
             MlsFrame::ContactIntro { .. } => MlsReply::Busy,
+            MlsFrame::GroupsQuery => MlsReply::GroupsSpoken,
         })
     }
 

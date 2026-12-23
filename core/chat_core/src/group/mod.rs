@@ -4,10 +4,12 @@
 //! M9 tasks, hence the blanket `dead_code` allowance until they land.
 #![allow(dead_code)]
 
+pub(crate) mod card;
 pub(crate) mod change;
 pub(crate) mod choose;
 pub(crate) mod mls;
 pub(crate) mod roster;
+pub(crate) mod wire;
 pub(crate) mod work;
 
 use std::fmt;
@@ -25,6 +27,15 @@ pub(crate) const MAX_DEVICES: usize = 120;
 pub(crate) const MAX_ADDS: usize = 20;
 /// How many of its newest Commits a [`choose::Tip`] names.
 pub const TIP_COMMITS: usize = 32;
+/// Frame kind of `wire::GroupFrame` and `wire::GroupReply`.
+pub(crate) const FRAME_KIND: u8 = 19;
+/// Ids in one `wire::Entry::Reflected`.
+pub(crate) const MAX_REFLECTED: usize = 1_800;
+/// Hashes or entries in one frame.
+pub(crate) const MAX_PAGE: usize = 512;
+/// Groups in one `wire::GroupFrame::Hello`, and online devices named for each.
+pub(crate) const MAX_HELLOS: usize = 40;
+pub(crate) const MAX_ONLINE: usize = 16;
 /// How much longer each device waits than the one before it in the order of turns.
 pub(crate) const TURN_MS: u64 = 10_000;
 /// MLS extension numbers from the private range: ours in the GroupContext and in every leaf.

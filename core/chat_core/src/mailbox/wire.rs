@@ -179,21 +179,21 @@ fn unsupported() -> CoreError {
     )
 }
 /// An integer that fits an SQL INTEGER column.
-fn int(d: &mut Decoder<'_>) -> R<u64> {
+pub(crate) fn int(d: &mut Decoder<'_>) -> R<u64> {
     let n = d.u64().map_err(|_| invalid())?;
     if n > i64::MAX as u64 {
         return Err(invalid());
     }
     Ok(n)
 }
-fn fixed<const N: usize>(d: &mut Decoder<'_>) -> R<[u8; N]> {
+pub(crate) fn fixed<const N: usize>(d: &mut Decoder<'_>) -> R<[u8; N]> {
     d.bytes()
         .map_err(|_| invalid())?
         .try_into()
         .map_err(|_| invalid())
 }
 /// A non-empty byte string of at most `max` bytes, checked on the borrowed slice.
-fn blob(d: &mut Decoder<'_>, max: usize) -> R<Vec<u8>> {
+pub(crate) fn blob(d: &mut Decoder<'_>, max: usize) -> R<Vec<u8>> {
     let b = d.bytes().map_err(|_| invalid())?;
     if b.is_empty() || b.len() > max {
         return Err(invalid());
@@ -201,20 +201,20 @@ fn blob(d: &mut Decoder<'_>, max: usize) -> R<Vec<u8>> {
     Ok(b.to_vec())
 }
 /// A definite array head of at most `max` items.
-fn array(d: &mut Decoder<'_>, max: usize) -> R<usize> {
+pub(crate) fn array(d: &mut Decoder<'_>, max: usize) -> R<usize> {
     let n = d.array().map_err(|_| invalid())?.ok_or_else(invalid)?;
     if n > max as u64 {
         return Err(invalid());
     }
     Ok(n as usize)
 }
-fn conversation(d: &mut Decoder<'_>) -> R<ConversationId> {
+pub(crate) fn conversation(d: &mut Decoder<'_>) -> R<ConversationId> {
     Ok(ConversationId(fixed(d)?))
 }
-fn peer(d: &mut Decoder<'_>) -> R<PeerId> {
+pub(crate) fn peer(d: &mut Decoder<'_>) -> R<PeerId> {
     Ok(PeerId(fixed(d)?))
 }
-fn install(d: &mut Decoder<'_>) -> R<InstallationId> {
+pub(crate) fn install(d: &mut Decoder<'_>) -> R<InstallationId> {
     Ok(InstallationId(fixed(d)?))
 }
 fn msg_id(d: &mut Decoder<'_>) -> R<MessageId> {
@@ -222,7 +222,7 @@ fn msg_id(d: &mut Decoder<'_>) -> R<MessageId> {
 }
 
 /// Starts an encoder at `[1, op, ...]` with `fields` array items in total.
-fn start(fields: u64, op: u64) -> Encoder<Vec<u8>> {
+pub(crate) fn start(fields: u64, op: u64) -> Encoder<Vec<u8>> {
     let mut e = Encoder::new(Vec::new());
     e.array(fields)
         .unwrap()
@@ -232,11 +232,11 @@ fn start(fields: u64, op: u64) -> Encoder<Vec<u8>> {
         .unwrap();
     e
 }
-fn finish(e: Encoder<Vec<u8>>) -> Zeroizing<Vec<u8>> {
+pub(crate) fn finish(e: Encoder<Vec<u8>>) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(e.into_writer())
 }
 /// Checks size, array head, version and op before any field is read.
-fn open(inner: &[u8]) -> R<(Decoder<'_>, u64, u64)> {
+pub(crate) fn open(inner: &[u8]) -> R<(Decoder<'_>, u64, u64)> {
     if inner.len() > MAX_INNER {
         return Err(invalid());
     }
@@ -386,6 +386,57 @@ pub(crate) fn decode_note(kind: u64, bytes: &[u8]) -> R<EntryBody> {
     Ok(body)
 }
 
+/// Writes the 9 fields of a record, which stand in the caller's array.
+pub(crate) fn put_record(e: &mut Encoder<Vec<u8>>, record: &PlainRecord) {
+    e.bytes(&record.conversation.0)
+        .unwrap()
+        .bytes(&record.sender_peer.0)
+        .unwrap()
+        .bytes(&record.sender_install.0)
+        .unwrap()
+        .bytes(&record.msg_id.0)
+        .unwrap()
+        .u64(record.lamport)
+        .unwrap()
+        .bytes(&record.prev_hash)
+        .unwrap()
+        .u64(record.sent_at_ms)
+        .unwrap()
+        .u8(record.kind)
+        .unwrap()
+        .str(&record.body)
+        .unwrap();
+}
+
+/// Reads what `put_record` writes.
+pub(crate) fn take_record(d: &mut Decoder<'_>) -> R<PlainRecord> {
+    let conversation = conversation(d)?;
+    let sender_peer = peer(d)?;
+    let sender_install = install(d)?;
+    let msg_id = msg_id(d)?;
+    let lamport = int(d)?;
+    let prev_hash = fixed(d)?;
+    let sent_at_ms = int(d)?;
+    if d.u64().map_err(|_| invalid())? != PLAIN_TEXT {
+        return Err(invalid());
+    }
+    let body = d.str().map_err(|_| invalid())?;
+    if body.len() > MAX_PLAIN_BODY {
+        return Err(invalid());
+    }
+    Ok(PlainRecord {
+        conversation,
+        sender_peer,
+        sender_install,
+        msg_id,
+        lamport,
+        prev_hash,
+        sent_at_ms,
+        kind: PLAIN_TEXT as u8,
+        body: body.to_owned(),
+    })
+}
+
 impl MailboxFrame {
     /// The canonical CBOR body, without the account envelope.
     pub fn inner(&self) -> Zeroizing<Vec<u8>> {
@@ -533,24 +584,7 @@ impl MailboxReply {
             Self::Ok => e = start(2, OP_OK),
             Self::Plain(record) => {
                 e = start(11, OP_PLAIN);
-                e.bytes(&record.conversation.0)
-                    .unwrap()
-                    .bytes(&record.sender_peer.0)
-                    .unwrap()
-                    .bytes(&record.sender_install.0)
-                    .unwrap()
-                    .bytes(&record.msg_id.0)
-                    .unwrap()
-                    .u64(record.lamport)
-                    .unwrap()
-                    .bytes(&record.prev_hash)
-                    .unwrap()
-                    .u64(record.sent_at_ms)
-                    .unwrap()
-                    .u8(record.kind)
-                    .unwrap()
-                    .str(&record.body)
-                    .unwrap();
+                put_record(&mut e, record);
             }
             Self::NoPlain => e = start(2, OP_NO_PLAIN),
             Self::Busy => e = start(2, OP_BUSY),
@@ -578,33 +612,7 @@ impl MailboxReply {
                 }
             }
             (OP_OK, 2) => Self::Ok,
-            (OP_PLAIN, 11) => {
-                let conversation = conversation(&mut d)?;
-                let sender_peer = peer(&mut d)?;
-                let sender_install = install(&mut d)?;
-                let msg_id = msg_id(&mut d)?;
-                let lamport = int(&mut d)?;
-                let prev_hash = fixed(&mut d)?;
-                let sent_at_ms = int(&mut d)?;
-                if d.u64().map_err(|_| invalid())? != PLAIN_TEXT {
-                    return Err(invalid());
-                }
-                let body = d.str().map_err(|_| invalid())?;
-                if body.len() > MAX_PLAIN_BODY {
-                    return Err(invalid());
-                }
-                Self::Plain(PlainRecord {
-                    conversation,
-                    sender_peer,
-                    sender_install,
-                    msg_id,
-                    lamport,
-                    prev_hash,
-                    sent_at_ms,
-                    kind: PLAIN_TEXT as u8,
-                    body: body.to_owned(),
-                })
-            }
+            (OP_PLAIN, 11) => Self::Plain(take_record(&mut d)?),
             (OP_NO_PLAIN, 2) => Self::NoPlain,
             (OP_BUSY, 2) => Self::Busy,
             (OP_REFUSED, 2) => Self::Refused,

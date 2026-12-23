@@ -3,9 +3,10 @@
 //!
 //! Layout: `[1, msg_id, lamport, prev_hash, sent_at_ms, content, pad]` where `content` is
 //! `[1, body]` (Text), `[2, kind, [target, ...]]` (Receipt), `[3, handle]` (PushHandle, M7),
-//! `[4, null]` or `[4, [server_url, queue_id, sender_secret]]` (QueueRef, M8) or `[n, data]`
-//! (anything else: `Custom`), and `pad` is a byte string sized so the whole encoding is exactly
-//! one bucket.
+//! `[4, null]` or `[4, [server_url, queue_id, sender_secret]]` (QueueRef, M8), `[5, invite,
+//! title, [name, ...], count]` (GroupInvite, M9), `[6, group, [change, ...], record, join or
+//! null]` (GroupAnswer, M9), `[7, lamport]` (GroupRead, M9) or `[n, data]` (anything else:
+//! `Custom`), and `pad` is a byte string sized so the whole encoding is exactly one bucket.
 //! The padding lives inside the AEAD, so neither the ciphertext nor a push payload reveals the
 //! real length beyond the bucket.
 use std::fmt;
@@ -15,7 +16,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::account::InstallationId;
-use crate::message::types::MessageId;
+use crate::group::change::shown;
+use crate::group::{GroupId, MAX_NAME_BYTES, MAX_PEOPLE, MAX_TITLE_BYTES};
+use crate::message::types::{ConversationId, MessageId};
 use crate::message::wire::ReceiptKind;
 use crate::{CoreError, ErrorCode};
 
@@ -37,6 +40,9 @@ const TEXT: u64 = 1;
 const RECEIPT: u64 = 2;
 const PUSH_HANDLE: u64 = 3;
 const QUEUE_REF: u64 = 4;
+const GROUP_INVITE: u64 = 5;
+const GROUP_ANSWER: u64 = 6;
+const GROUP_READ: u64 = 7;
 /// Longest `QueueRefBody.server_url` in bytes, as `queue_peer.server_url` takes it (its CHECK in
 /// schema.sql).
 pub(crate) const MAX_SERVER_URL: usize = 2_048;
@@ -64,7 +70,31 @@ pub(crate) enum Content {
     /// The sender device's queue for this conversation (M8 spec 7.1), `None` when it was
     /// withdrawn. Not a message, like `PushHandle`.
     QueueRef(Option<QueueRefBody>),
-    /// Any content number this version does not know. 1 to 4 are reserved for the variants
+    /// An invitation to a group, for the 1:1 conversation with the invited person (M9 spec 8.1).
+    /// All but `invite` is what the inviter says of the group, for the invitation card only.
+    GroupInvite {
+        /// A signed `Invite` change.
+        invite: Vec<u8>,
+        /// Empty when the group has no name yet.
+        title: String,
+        names: Vec<String>,
+        count: u32,
+    },
+    /// The invited person's answer to the inviter (M9 spec 8.1). The byte strings are what group
+    /// entries hold; whoever puts them in the group decodes and checks them.
+    GroupAnswer {
+        group: GroupId,
+        changes: Vec<Vec<u8>>,
+        /// The account record that names the person's devices.
+        record: Vec<u8>,
+        join: Option<Vec<u8>>,
+    },
+    /// The sender has seen the group's messages up to `lamport` (M9 spec 10.2). Has no meaning in
+    /// a 1:1 conversation.
+    GroupRead {
+        lamport: u64,
+    },
+    /// Any content number this version does not know. 1 to 7 are reserved for the variants
     /// above.
     Custom {
         kind: u32,
@@ -81,6 +111,14 @@ impl fmt::Debug for Content {
             Self::PushHandle { handle } => write!(f, "PushHandle({} B)", handle.len()),
             Self::QueueRef(Some(body)) => write!(f, "QueueRef({body:?})"),
             Self::QueueRef(None) => write!(f, "QueueRef(withdrawn)"),
+            Self::GroupInvite { invite, .. } => write!(f, "GroupInvite({} B)", invite.len()),
+            Self::GroupAnswer { changes, join, .. } => write!(
+                f,
+                "GroupAnswer({} changes, join: {})",
+                changes.len(),
+                join.is_some()
+            ),
+            Self::GroupRead { lamport } => write!(f, "GroupRead({lamport})"),
             Self::Custom { kind, data } => write!(f, "Custom({kind}, {} B)", data.len()),
         }
     }
@@ -124,15 +162,17 @@ impl fmt::Debug for ChatMessage {
 }
 
 /// The content numbers a decoder knows: it reads 1 up to its last number as its own variants
-/// and any other as `Custom`, which it drops and acknowledges. `M6` and `M7` (tests only) decode
-/// as those devices do.
+/// and any other as `Custom`, which it drops and acknowledges. `M6`, `M7` and `M8` (tests only)
+/// decode as those devices do.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Known {
     #[cfg(test)]
     M6,
     #[cfg(test)]
     M7,
+    #[cfg(test)]
     M8,
+    M9,
 }
 
 impl Known {
@@ -142,7 +182,9 @@ impl Known {
             Self::M6 => RECEIPT,
             #[cfg(test)]
             Self::M7 => PUSH_HANDLE,
+            #[cfg(test)]
             Self::M8 => QUEUE_REF,
+            Self::M9 => GROUP_READ,
         };
         (TEXT..=last).contains(&number)
     }
@@ -219,6 +261,66 @@ fn server_url_fits(server_url: &str) -> bool {
     (1..=MAX_SERVER_URL).contains(&server_url.len())
 }
 
+/// Writes `null` or `[server_url, queue_id, sender_secret]`.
+pub(crate) fn put_queue<W: minicbor::encode::Write>(
+    e: &mut Encoder<W>,
+    queue: Option<&QueueRefBody>,
+) -> Result<(), minicbor::encode::Error<W::Error>> {
+    match queue {
+        None => e.null()?,
+        Some(queue) => e
+            .array(3)?
+            .str(&queue.server_url)?
+            .bytes(&queue.queue_id)?
+            .bytes(queue.sender_secret.as_slice())?,
+    };
+    Ok(())
+}
+
+/// Reads what `put_queue` writes.
+pub(crate) fn take_queue(
+    d: &mut Decoder<'_>,
+) -> Result<Option<QueueRefBody>, minicbor::decode::Error> {
+    if d.datatype()? == Type::Null {
+        d.null()?;
+        return Ok(None);
+    }
+    if d.array()? != Some(3) {
+        return Err(bad("queue ref"));
+    }
+    // Checked on the borrowed text, before it is copied.
+    let server_url = d.str()?;
+    if !server_url_fits(server_url) {
+        return Err(bad("queue server url"));
+    }
+    Ok(Some(QueueRefBody {
+        server_url: server_url.to_owned(),
+        queue_id: fixed(d)?,
+        sender_secret: Zeroizing::new(fixed(d)?),
+    }))
+}
+
+fn invite_fits(title: &str, names: &[String]) -> bool {
+    (title.is_empty() || shown(title, MAX_TITLE_BYTES))
+        && names.len() <= MAX_PEOPLE
+        && names.iter().all(|name| shown(name, MAX_NAME_BYTES))
+}
+
+fn bad(detail: &'static str) -> minicbor::decode::Error {
+    minicbor::decode::Error::message(detail)
+}
+fn fixed<const N: usize>(d: &mut Decoder<'_>) -> Result<[u8; N], minicbor::decode::Error> {
+    d.bytes()?.try_into().map_err(|_| bad("wrong length"))
+}
+/// A definite array of `item`s. Nothing is allocated from the length it claims.
+fn list<T>(
+    d: &mut Decoder<'_>,
+    mut item: impl FnMut(&mut Decoder<'_>) -> Result<T, minicbor::decode::Error>,
+) -> Result<Vec<T>, minicbor::decode::Error> {
+    let count = d.array()?.ok_or_else(|| bad("indefinite"))?;
+    (0..count).map(|_| item(d)).collect()
+}
+
 impl ChatMessage {
     /// CBOR encoding padded with zeros to exactly the smallest bucket that holds it.
     /// `MessageTooLarge` if even `MAX_BUCKET` cannot, `InvalidMessage` for malformed content.
@@ -229,6 +331,9 @@ impl ChatMessage {
                 Content::Receipt { targets, .. } => 17 * targets.len(),
                 Content::PushHandle { handle } => handle.len(),
                 Content::QueueRef(queue) => queue.as_ref().map_or(0, |q| q.server_url.len() + 70),
+                Content::GroupInvite { invite, .. } => invite.len(),
+                Content::GroupAnswer { join, .. } => join.as_ref().map_or(0, Vec::len),
+                Content::GroupRead { .. } => 0,
                 Content::Custom { data, .. } => data.len(),
             };
         let mut e = Encoder::new(Vec::with_capacity(estimate));
@@ -262,7 +367,13 @@ impl ChatMessage {
             Content::QueueRef(Some(queue)) if !server_url_fits(&queue.server_url) => {
                 return Err(invalid("queue server url length"));
             }
-            Content::Custom { kind, .. } if Known::M8.knows(u64::from(*kind)) => {
+            Content::GroupInvite { title, names, .. } if !invite_fits(title, names) => {
+                return Err(invalid("group invite names"));
+            }
+            Content::GroupRead { lamport } if i64::try_from(*lamport).is_err() => {
+                return Err(invalid("group read position"));
+            }
+            Content::Custom { kind, .. } if Known::M9.knows(u64::from(*kind)) => {
                 return Err(invalid("reserved content number"));
             }
             _ => {}
@@ -292,16 +403,42 @@ impl ChatMessage {
                 Content::PushHandle { handle } => {
                     e.array(2)?.u64(PUSH_HANDLE)?.bytes(handle)?;
                 }
-                Content::QueueRef(None) => {
-                    e.array(2)?.u64(QUEUE_REF)?.null()?;
+                Content::QueueRef(queue) => {
+                    e.array(2)?.u64(QUEUE_REF)?;
+                    put_queue(e, queue.as_ref())?;
                 }
-                Content::QueueRef(Some(queue)) => {
-                    e.array(2)?
-                        .u64(QUEUE_REF)?
-                        .array(3)?
-                        .str(&queue.server_url)?
-                        .bytes(&queue.queue_id)?
-                        .bytes(queue.sender_secret.as_slice())?;
+                Content::GroupInvite {
+                    invite,
+                    title,
+                    names,
+                    count,
+                } => {
+                    e.array(5)?.u64(GROUP_INVITE)?.bytes(invite)?.str(title)?;
+                    e.array(names.len() as u64)?;
+                    for name in names {
+                        e.str(name)?;
+                    }
+                    e.u32(*count)?;
+                }
+                Content::GroupAnswer {
+                    group,
+                    changes,
+                    record,
+                    join,
+                } => {
+                    e.array(5)?.u64(GROUP_ANSWER)?.bytes(&group.0)?;
+                    e.array(changes.len() as u64)?;
+                    for change in changes {
+                        e.bytes(change)?;
+                    }
+                    e.bytes(record)?;
+                    match join {
+                        Some(join) => e.bytes(join)?,
+                        None => e.null()?,
+                    };
+                }
+                Content::GroupRead { lamport } => {
+                    e.array(2)?.u64(GROUP_READ)?.u64(*lamport)?;
                 }
                 Content::Custom { kind, data } => {
                     e.array(2)?.u64(u64::from(*kind))?.bytes(data)?;
@@ -314,7 +451,7 @@ impl ChatMessage {
 
     /// Inverse of `encode_padded`. The input must be exactly one bucket long.
     pub(crate) fn decode_padded(input: &[u8]) -> R<ChatMessage> {
-        Self::decode_padded_as(input, Known::M8)
+        Self::decode_padded_as(input, Known::M9)
     }
 
     /// `decode_padded` as a device that knows the content numbers of `known`.
@@ -335,12 +472,6 @@ impl ChatMessage {
         d: &mut Decoder<'_>,
         known: Known,
     ) -> Result<ChatMessage, minicbor::decode::Error> {
-        fn fixed<const N: usize>(d: &mut Decoder<'_>) -> Result<[u8; N], minicbor::decode::Error> {
-            d.bytes()?
-                .try_into()
-                .map_err(|_| minicbor::decode::Error::message("wrong length"))
-        }
-        let bad = |m: &'static str| minicbor::decode::Error::message(m);
         if d.array()? != Some(7) || d.u64()? != VERSION {
             return Err(bad("version"));
         }
@@ -375,25 +506,38 @@ impl ChatMessage {
             PUSH_HANDLE if known.knows(PUSH_HANDLE) && items == 2 => Content::PushHandle {
                 handle: d.bytes()?.to_vec(),
             },
-            QUEUE_REF if known.knows(QUEUE_REF) && items == 2 => {
-                Content::QueueRef(if d.datatype()? == Type::Null {
+            QUEUE_REF if known.knows(QUEUE_REF) && items == 2 => Content::QueueRef(take_queue(d)?),
+            GROUP_INVITE if known.knows(GROUP_INVITE) && items == 5 => {
+                let invite = d.bytes()?.to_vec();
+                let title = d.str()?.to_owned();
+                let names = list(d, |d| Ok(d.str()?.to_owned()))?;
+                if !invite_fits(&title, &names) {
+                    return Err(bad("group invite names"));
+                }
+                Content::GroupInvite {
+                    invite,
+                    title,
+                    names,
+                    count: d.u32()?,
+                }
+            }
+            GROUP_ANSWER if known.knows(GROUP_ANSWER) && items == 5 => Content::GroupAnswer {
+                group: ConversationId(fixed(d)?),
+                changes: list(d, |d| Ok(d.bytes()?.to_vec()))?,
+                record: d.bytes()?.to_vec(),
+                join: if d.datatype()? == Type::Null {
                     d.null()?;
                     None
                 } else {
-                    if d.array()? != Some(3) {
-                        return Err(bad("queue ref"));
-                    }
-                    // Checked on the borrowed text, before it is copied.
-                    let server_url = d.str()?;
-                    if !server_url_fits(server_url) {
-                        return Err(bad("queue server url"));
-                    }
-                    Some(QueueRefBody {
-                        server_url: server_url.to_owned(),
-                        queue_id: fixed(d)?,
-                        sender_secret: Zeroizing::new(fixed(d)?),
-                    })
-                })
+                    Some(d.bytes()?.to_vec())
+                },
+            },
+            GROUP_READ if known.knows(GROUP_READ) && items == 2 => {
+                let lamport = d.u64()?;
+                if i64::try_from(lamport).is_err() {
+                    return Err(bad("group read position"));
+                }
+                Content::GroupRead { lamport }
             }
             number if known.knows(number) => return Err(bad("content shape")),
             number => {
@@ -569,8 +713,186 @@ mod tests {
         );
     }
 
+    fn group_contents() -> [Content; 3] {
+        [
+            Content::GroupInvite {
+                invite: b"secret invite".to_vec(),
+                title: "secret trip".into(),
+                names: vec!["secret Olive".into(), "민준".into()],
+                count: 2,
+            },
+            Content::GroupAnswer {
+                group: ConversationId([0xab; 32]),
+                changes: vec![b"secret accept".to_vec()],
+                record: b"secret record".to_vec(),
+                join: Some(b"secret join".to_vec()),
+            },
+            Content::GroupRead { lamport: 300 },
+        ]
+    }
+
+    #[test]
+    fn invite_answer_and_read_round_trip() {
+        let no_join = Content::GroupAnswer {
+            group: ConversationId([0xab; 32]),
+            changes: vec![],
+            record: vec![1],
+            join: None,
+        };
+        // A group that was never named.
+        let unnamed = Content::GroupInvite {
+            invite: vec![1],
+            title: String::new(),
+            names: vec![],
+            count: 0,
+        };
+        for content in group_contents().into_iter().chain([no_join, unnamed]) {
+            let m = message(content);
+            let encoded = m.encode_padded().unwrap();
+            assert_eq!(ChatMessage::decode_padded(&encoded).unwrap(), m);
+        }
+        // [5, invite, title, [name, ...], count]
+        let invite = message(Content::GroupInvite {
+            invite: vec![9, 8],
+            title: "Trip".into(),
+            names: vec!["Al".into()],
+            count: 30,
+        });
+        let expected = [
+            &[0x85, 5, 0x42, 9, 8, 0x64][..],
+            b"Trip",
+            &[0x81, 0x62],
+            b"Al",
+            &[0x18, 30],
+        ];
+        let encoded = invite.encode_padded().unwrap();
+        assert!(encoded[CONTENT_AT..].starts_with(&expected.concat()));
+        // [6, group, [change, ...], record, join or null]
+        let answer = message(Content::GroupAnswer {
+            group: ConversationId([0xab; 32]),
+            changes: vec![vec![1], vec![2]],
+            record: vec![3],
+            join: None,
+        });
+        let expected = [
+            &[0x85, 6, 0x58, 32][..],
+            &[0xab; 32],
+            &[0x82, 0x41, 1, 0x41, 2, 0x41, 3, 0xf6],
+        ];
+        let encoded = answer.encode_padded().unwrap();
+        assert!(encoded[CONTENT_AT..].starts_with(&expected.concat()));
+        // [7, lamport]
+        let read = message(Content::GroupRead { lamport: 5 });
+        let encoded = read.encode_padded().unwrap();
+        assert!(encoded[CONTENT_AT..].starts_with(&[0x82, 7, 5]));
+        // The numbers are reserved now: they cannot be sent as `Custom`.
+        for kind in 5..=7 {
+            let reserved = message(Content::Custom { kind, data: vec![] });
+            assert!(reserved.encode_padded().is_err());
+        }
+    }
+
+    #[test]
+    fn an_m8_device_drops_the_new_contents() {
+        for (content, number) in group_contents().into_iter().zip(5..) {
+            let m = message(content);
+            let encoded = m.encode_padded().unwrap();
+            let m8 = ChatMessage::decode_padded_as(&encoded, Known::M8).unwrap();
+            assert!(
+                matches!(m8.content, Content::Custom { kind, .. } if kind == number),
+                "{:?}",
+                m8.content
+            );
+            assert_eq!((m8.msg_id, m8.lamport), (m.msg_id, m.lamport));
+        }
+    }
+
+    #[test]
+    fn malformed_group_contents_are_refused() {
+        // The sender refuses to seal what the receiver would refuse.
+        let invite = |title: &str, names: Vec<String>| {
+            let sealed = message(Content::GroupInvite {
+                invite: vec![1],
+                title: title.into(),
+                names: names.clone(),
+                count: 1,
+            })
+            .encode_padded();
+            let read = ChatMessage::decode_padded(&padded(|e| {
+                e.array(5).unwrap().u64(5).unwrap().bytes(&[1]).unwrap();
+                e.str(title).unwrap().array(names.len() as u64).unwrap();
+                for name in &names {
+                    e.str(name).unwrap();
+                }
+                e.u8(1).unwrap();
+            }));
+            assert_eq!(sealed.is_ok(), read.is_ok(), "{title}");
+            read.is_ok()
+        };
+        assert!(invite(&"t".repeat(128), vec!["n".repeat(64); 50]));
+        assert!(!invite(&"t".repeat(129), vec![]));
+        assert!(!invite("a\nb", vec![]));
+        assert!(!invite("Trip", vec!["n".repeat(65)]));
+        assert!(!invite("Trip", vec![String::new()]));
+        assert!(!invite("Trip", vec!["a\u{2028}b".into()]));
+        assert!(!invite("Trip", vec!["n".into(); 51]));
+        let read = |lamport: u64| {
+            let sealed = message(Content::GroupRead { lamport }).encode_padded();
+            let read = ChatMessage::decode_padded(&padded(|e| {
+                e.array(2).unwrap().u64(7).unwrap().u64(lamport).unwrap();
+            }));
+            assert_eq!(sealed.is_ok(), read.is_ok());
+            read.is_ok()
+        };
+        assert!(read(i64::MAX as u64));
+        assert!(!read(i64::MAX as u64 + 1));
+
+        let refused = |content: &dyn Fn(&mut Encoder<Vec<u8>>)| {
+            assert!(ChatMessage::decode_padded(&padded(content)).is_err());
+        };
+        // A group id of another length, a list that claims more than there is, an indefinite
+        // list, and a count that is not a u32.
+        refused(&|e| {
+            e.array(5).unwrap().u64(6).unwrap().bytes(&[1; 31]).unwrap();
+            e.array(0).unwrap().bytes(&[1]).unwrap().null().unwrap();
+        });
+        refused(&|e| {
+            e.array(5).unwrap().u64(6).unwrap().bytes(&[1; 32]).unwrap();
+            e.array(u64::MAX).unwrap();
+        });
+        refused(&|e| {
+            e.array(5).unwrap().u64(6).unwrap().bytes(&[1; 32]).unwrap();
+            e.begin_array().unwrap().end().unwrap();
+            e.bytes(&[1]).unwrap().null().unwrap();
+        });
+        refused(&|e| {
+            e.array(5).unwrap().u64(5).unwrap().bytes(&[1]).unwrap();
+            e.str("").unwrap().array(0).unwrap().u64(1 << 32).unwrap();
+        });
+        // One field fewer or more.
+        refused(&|e| {
+            e.array(1).unwrap().u64(7).unwrap();
+        });
+        refused(&|e| {
+            e.array(3)
+                .unwrap()
+                .u64(7)
+                .unwrap()
+                .u8(1)
+                .unwrap()
+                .u8(1)
+                .unwrap();
+        });
+    }
+
     #[test]
     fn debug_never_prints_bodies() {
+        for content in group_contents() {
+            let printed = format!("{:?}", message(content));
+            for leak in ["secret", "115", "171"] {
+                assert!(!printed.contains(leak), "{printed}");
+            }
+        }
         let m = message(Content::Text {
             body: "secret words".into(),
         });
