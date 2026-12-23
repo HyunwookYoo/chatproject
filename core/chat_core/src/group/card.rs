@@ -138,7 +138,7 @@ pub(super) fn take_devices(d: &mut Decoder<'_>, max: usize) -> R<Vec<DeviceId>> 
     })
 }
 
-pub(super) fn put_commits(e: &mut Encoder<Vec<u8>>, commits: &[(u64, CommitHash)]) {
+pub(crate) fn put_commits(e: &mut Encoder<Vec<u8>>, commits: &[(u64, CommitHash)]) {
     e.array(commits.len() as u64).unwrap();
     for (epoch, hash) in commits {
         e.array(2).unwrap().u64(*epoch).unwrap();
@@ -147,7 +147,7 @@ pub(super) fn put_commits(e: &mut Encoder<Vec<u8>>, commits: &[(u64, CommitHash)
 }
 /// Reads `Tip.commits` and refuses a list that `choose::compare` must not get: out of order, with
 /// a gap, or cut short.
-pub(super) fn take_commits(d: &mut Decoder<'_>, group: GroupId) -> R<Vec<(u64, CommitHash)>> {
+pub(crate) fn take_commits(d: &mut Decoder<'_>, group: GroupId) -> R<Vec<(u64, CommitHash)>> {
     let commits = list(d, TIP_COMMITS, |d| match array(d, 2)? {
         2 => Ok((int(d)?, CommitHash(fixed(d)?))),
         _ => Err(invalid()),

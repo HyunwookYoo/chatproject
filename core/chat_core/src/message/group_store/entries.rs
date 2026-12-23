@@ -1,0 +1,1337 @@
+//! The group's log: taking an entry, looking again at the ones that wait, and what another device
+//! may have of it.
+//!
+//! An entry goes in waiting, and `settle` applies what it can until nothing moves any more. So a
+//! device that dies in between, or gets entries in any order, ends in the same place.
+use super::super::mls_store::TEXT_LIMIT;
+use super::super::store::{bytes, find, integer, invalid, uint};
+use super::states::{self, Followed, Joined, Leaves, State, hash_or_null};
+use super::*;
+use crate::account::{InstallationId, PeerId};
+use crate::group::card::{DeviceCard, DeviceJoin};
+use crate::group::change::ChangeBody;
+use crate::group::wire::{Entry, one_frame};
+use crate::group::{KEEP_MS, MAX_PAGE, StayId, mls};
+use crate::mls::MAX_PAST_EPOCHS;
+use crate::mls::group::{Opened, open};
+use crate::mls::identity::verify_leaf;
+use crate::mls::payload::{ChatMessage, Content};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+/// `group_entry.kind`, the number that starts the entry (`wire::Entry`).
+const FACT: u8 = 1;
+const APP: u8 = 2;
+const COMMIT: u8 = 3;
+const WELCOME: u8 = 4;
+const REFLECTED: u8 = 5;
+const JOIN: u8 = 6;
+const CARD: u8 = 7;
+/// `group_entry.state`.
+const WAITING: u8 = 0;
+pub(super) const DONE: u8 = 1;
+const NOT_OPENED: u8 = 2;
+const DROPPED: u8 = 3;
+/// `message.kind` of the lines a change makes.
+const JOINED_LINE: u8 = 3;
+const LEFT_LINE: u8 = 4;
+const REMOVED_LINE: u8 = 5;
+const RENAMED_LINE: u8 = 6;
+/// How far ahead of the last known lamport a text may be, as in a 1:1 conversation.
+const LAMPORT_LEAD: u64 = 1_000_000;
+
+fn refused() -> CoreError {
+    CoreError::new(ErrorCode::AccountRestricted, "group_entry_refused")
+}
+
+/// What the log says of an entry besides its bytes.
+struct Head {
+    kind: u8,
+    /// Of an `App` the epoch it was sealed in, of the others the one their Commit leads to.
+    epoch: Option<u64>,
+    commit: Option<CommitHash>,
+    parent: Option<CommitHash>,
+    maker: Option<DeviceId>,
+}
+/// Refuses what no honest device passes on: an `App` or a `Commit` that holds something else, and
+/// an invite that nobody accepted, which would tell the group whom somebody asked.
+fn head(group: GroupId, entry: &Entry) -> R<Head> {
+    let mut head = Head {
+        kind: FACT,
+        epoch: None,
+        commit: None,
+        parent: None,
+        maker: None,
+    };
+    match entry {
+        Entry::Fact(Fact::Change(change)) if matches!(change.body, ChangeBody::Invite { .. }) => {
+            return Err(invalid());
+        }
+        Entry::Fact(_) => {}
+        Entry::App { epoch, ciphertext } => {
+            if mls::sealed_in(group, ciphertext, false) != Some(*epoch) {
+                return Err(invalid());
+            }
+            (head.kind, head.epoch) = (APP, Some(*epoch));
+        }
+        Entry::Commit { parent, commit, .. } => {
+            let epoch = mls::sealed_in(group, commit, true).and_then(|epoch| epoch.checked_add(1));
+            (head.kind, head.epoch) = (COMMIT, Some(epoch.ok_or_else(invalid)?));
+            head.commit = Some(CommitHash(Sha256::digest(commit).into()));
+            head.parent = Some(*parent);
+        }
+        Entry::Welcome { commits, .. } => {
+            let (epoch, commit) = commits.last().ok_or_else(invalid)?;
+            (head.kind, head.epoch, head.commit) = (WELCOME, Some(*epoch), Some(*commit));
+        }
+        Entry::Reflected { commit, .. } => (head.kind, head.commit) = (REFLECTED, Some(*commit)),
+        Entry::Join(join) => (head.kind, head.maker) = (JOIN, Some(join.device)),
+        Entry::Card(card) => (head.kind, head.maker) = (CARD, Some(card.device)),
+    }
+    Ok(head)
+}
+
+fn blob(hash: &Option<CommitHash>) -> Option<&[u8]> {
+    hash.as_ref().map(|hash| hash.0.as_slice())
+}
+fn insert(g: &Group<'_>, head: &Head, body: &[u8], state: u8, wall: u64) -> R<EntryHash> {
+    let hash = Entry::hash(body);
+    write(
+        g.tx,
+        "INSERT INTO group_entry(conversation,hash,kind,epoch,commit_hash,parent,body,maker_peer,maker_install,state,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            g.id.0.as_slice(),
+            hash.0.as_slice(),
+            head.kind,
+            head.epoch.map(integer).transpose()?,
+            blob(&head.commit),
+            blob(&head.parent),
+            body,
+            head.maker.as_ref().map(|maker| maker.peer.0.as_slice()),
+            head.maker
+                .as_ref()
+                .map(|maker| maker.installation.0.as_slice()),
+            state,
+            integer(wall)?
+        ],
+    )?;
+    Ok(hash)
+}
+/// Records an entry that this device made.
+pub(super) fn keep(
+    g: &Group<'_>,
+    body: &[u8],
+    state: u8,
+    maker: Option<DeviceId>,
+    wall: u64,
+) -> R<EntryHash> {
+    let head = Head {
+        maker,
+        ..head(g.id, &Entry::decode(g.id, body)?)?
+    };
+    insert(g, &head, body, state, wall)
+}
+
+pub(super) fn take(
+    g: &mut Group<'_>,
+    from: DeviceId,
+    seq: Option<u64>,
+    body: &[u8],
+    wall: u64,
+) -> R<Taken> {
+    let entry = Entry::decode(g.id, body)?;
+    let head = head(g.id, &entry)?;
+    if !may_give(g, from, head.kind)? {
+        return Err(refused());
+    }
+    if let Some(seq) = seq {
+        write(
+            g.tx,
+            "INSERT INTO group_cursor VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET after_seq=max(after_seq,excluded.after_seq)",
+            params![
+                g.id.0.as_slice(),
+                from.peer.0.as_slice(),
+                from.installation.0.as_slice(),
+                integer(seq)?
+            ],
+        )?;
+    }
+    if known(g, &entry, Entry::hash(body))? {
+        return Ok(Taken::default());
+    }
+    insert(g, &head, body, WAITING, wall)?;
+    let seq = g.tx.last_insert_rowid() as u64;
+    Ok(Taken {
+        fresh: true,
+        ..settle(g, Some(seq), wall)?
+    })
+}
+
+/// A change, a join or a card outlives its log entry, so its own table is asked too. A record that
+/// `prune` would drop counts as known, or two devices would give it back to each other for ever. A
+/// device that is still coming in cannot tell yet which ones it needs.
+fn known(g: &Group<'_>, entry: &Entry, hash: EntryHash) -> R<bool> {
+    let logged = one(
+        g.tx,
+        "SELECT 1 FROM group_entry WHERE conversation=?1 AND hash=?2",
+        params![g.id.0.as_slice(), hash.0.as_slice()],
+        |_| Ok(()),
+    )?;
+    let newest = |table: &str, column: &str, device: DeviceId| {
+        one(
+            g.tx,
+            &format!(
+                "SELECT {column} FROM {table} WHERE conversation=?1 AND peer=?2 AND installation=?3"
+            ),
+            params![
+                g.id.0.as_slice(),
+                device.peer.0.as_slice(),
+                device.installation.0.as_slice()
+            ],
+            |r| uint(r, 0),
+        )
+    };
+    Ok(logged.is_some()
+        || match entry {
+            Entry::Fact(Fact::Record(record)) if g.facts.outdated(record) => {
+                let id = ChangeId(record.hash);
+                g.facts.contains(id) || (states::current(g)?.is_some() && !named(g)?.contains(&id))
+            }
+            Entry::Fact(fact) => g.facts.contains(fact.id()),
+            Entry::Join(join) => {
+                newest("group_join", "join_at", join.device)? >= Some(join.join_at)
+            }
+            Entry::Card(card) => newest("group_card", "serial", card.device)? >= Some(card.serial),
+            _ => false,
+        })
+}
+
+struct Row {
+    seq: u64,
+    kind: u8,
+    epoch: Option<u64>,
+    commit: Option<CommitHash>,
+    parent: Option<CommitHash>,
+    body: Vec<u8>,
+}
+/// The waiting entries, or `only` this one if it waits.
+fn waiting(g: &Group<'_>, only: Option<u64>) -> R<Vec<Row>> {
+    rows(
+        g.tx,
+        "SELECT seq,kind,epoch,commit_hash,parent,body FROM group_entry WHERE conversation=?1 AND state=0 AND (?2 IS NULL OR seq=?2) ORDER BY seq",
+        params![g.id.0.as_slice(), only.map(integer).transpose()?],
+        |r| {
+            Ok(Row {
+                seq: uint(r, 0)?,
+                kind: r.get(1)?,
+                epoch: r.get::<_, Option<i64>>(2)?.map(|epoch| epoch as u64),
+                commit: hash_or_null(r, 3)?,
+                parent: hash_or_null(r, 4)?,
+                body: r.get(5)?,
+            })
+        },
+    )
+}
+
+/// One run of `settle`.
+struct Pass {
+    taken: Taken,
+    wall: u64,
+    facts: bool,
+    states: bool,
+}
+
+/// Applies the waiting entries that can be applied, `only` one of them first if it just came.
+/// Then it goes to the best branch, once.
+pub(super) fn settle(g: &mut Group<'_>, only: Option<u64>, wall: u64) -> R<Taken> {
+    if g.phase == GroupPhase::Left {
+        return Ok(Taken::default());
+    }
+    let mut pass = Pass {
+        taken: Taken::default(),
+        wall,
+        facts: false,
+        states: only.is_none(),
+    };
+    let mut first = only;
+    loop {
+        let mut moved = false;
+        for row in waiting(g, first)? {
+            moved |= step(g, &row, &mut pass)?;
+            // Nothing ever waits for an `App`. Something may wait for any other new entry.
+            moved |= first.is_some() && row.kind != APP;
+        }
+        if !moved {
+            break;
+        }
+        first = None;
+    }
+    if pass.facts {
+        g.shown()?;
+    }
+    if pass.facts || pass.states {
+        states::choose(g, wall, &mut pass.taken)?;
+    }
+    let mut changes = BTreeSet::new();
+    for row in waiting(g, only)? {
+        let missing = missing(g, &row)?;
+        pass.taken.parent = pass.taken.parent.or(missing.parent);
+        changes.extend(missing.changes);
+    }
+    pass.taken.changes = changes.into_iter().collect();
+    Ok(pass.taken)
+}
+
+/// Applies one entry, if what it needs is here. Returns whether it waits no longer.
+fn step(g: &mut Group<'_>, row: &Row, pass: &mut Pass) -> R<bool> {
+    let entry = if row.kind == FACT {
+        Entry::Fact(Entry::stored_fact(&row.body)?)
+    } else {
+        Entry::decode(g.id, &row.body)?
+    };
+    let state = match entry {
+        Entry::Fact(fact) => {
+            add(g, fact, &row.body, pass.wall)?;
+            pass.facts = true;
+            Some(DONE)
+        }
+        Entry::Join(join) => take_join(g, &join, &row.body)?,
+        Entry::Card(card) => take_card(g, &card)?,
+        Entry::Commit { commit, ids, .. } => take_commit(g, row, &commit, &ids, pass)?,
+        Entry::Welcome { commits, welcome } => take_welcome(g, row, &commits, &welcome, pass)?,
+        // It is for the Welcome of the same Commit.
+        Entry::Reflected { .. } => (!wants_in(g)?).then_some(DONE),
+        Entry::App { epoch, ciphertext } => take_app(g, row, epoch, &ciphertext, pass)?,
+    };
+    let Some(state) = state else {
+        return Ok(false);
+    };
+    write(
+        g.tx,
+        "UPDATE group_entry SET state=?2 WHERE seq=?1",
+        params![integer(row.seq)?, state],
+    )?;
+    Ok(true)
+}
+
+struct Missing {
+    parent: Option<CommitHash>,
+    changes: Vec<ChangeId>,
+}
+/// What a waiting `Commit` or `Welcome` waits for that another device can give.
+fn missing(g: &Group<'_>, row: &Row) -> R<Missing> {
+    let mut missing = Missing {
+        parent: None,
+        changes: Vec::new(),
+    };
+    let has_state = states::current(g)?.is_some();
+    let ids = match Entry::decode(g.id, &row.body)? {
+        Entry::Commit { ids, .. } if has_state => {
+            missing.parent = missing_parent(g, row)?;
+            ids
+        }
+        Entry::Welcome { .. } => {
+            let commit = row.commit.ok_or_else(corrupt)?;
+            let ids = reflected(g, commit)?;
+            if ids.is_none() || commit_row(g, commit)?.is_none() {
+                missing.parent = Some(commit);
+            }
+            ids.unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    missing.changes = ids
+        .into_iter()
+        .filter(|id| !g.facts.contains(*id))
+        .collect();
+    Ok(missing)
+}
+/// The first Commit that is not here, going back from this one. An entry can name any parent, so
+/// the way back ends where the epochs do not go down.
+fn missing_parent(g: &Group<'_>, row: &Row) -> R<Option<CommitHash>> {
+    let states = states::held(g)?;
+    let (mut at, mut below) = (row.parent, row.epoch);
+    while let Some(hash) = at {
+        if states.iter().any(|state| state.hash == hash) {
+            return Ok(None);
+        }
+        let Some(commit) = commit_row(g, hash)? else {
+            return Ok(Some(hash));
+        };
+        if Some(commit.epoch) >= below {
+            return Ok(None);
+        }
+        (at, below) = (commit.parent, Some(commit.epoch));
+    }
+    Ok(None)
+}
+
+struct CommitRow {
+    epoch: u64,
+    parent: Option<CommitHash>,
+    state: u8,
+}
+/// The entry of a Commit, not counting ones whose ids were wrong.
+fn commit_row(g: &Group<'_>, hash: CommitHash) -> R<Option<CommitRow>> {
+    one(
+        g.tx,
+        "SELECT epoch,parent,state FROM group_entry WHERE conversation=?1 AND commit_hash=?2 AND kind=3 ORDER BY state LIMIT 1",
+        params![g.id.0.as_slice(), hash.0.as_slice()],
+        |r| {
+            Ok(CommitRow {
+                epoch: uint(r, 0)?,
+                parent: hash_or_null(r, 1)?,
+                state: r.get(2)?,
+            })
+        },
+    )
+}
+
+// Changes
+
+fn person(fact: &Fact) -> PeerId {
+    match fact {
+        Fact::Change(change) => change.signer,
+        Fact::Record(record) => PeerId(record.packet.public_key().to_bytes()),
+    }
+}
+fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<()> {
+    let (id, kind) = (
+        fact.id(),
+        if matches!(fact, Fact::Change(_)) {
+            1
+        } else {
+            2
+        },
+    );
+    write(
+        g.tx,
+        "INSERT INTO group_change VALUES(?1,?2,?3,?4,?5)",
+        params![
+            g.id.0.as_slice(),
+            id.0.as_slice(),
+            kind,
+            person(&fact).0.as_slice(),
+            body
+        ],
+    )?;
+    g.facts.insert(fact.clone())?;
+    let before = std::mem::replace(&mut g.now, g.facts.roster());
+    // What the group was before this device came in is no news.
+    if g.phase == GroupPhase::Member && kind == 1 {
+        lines(g, &before, &fact, wall)?;
+    }
+    Ok(())
+}
+/// A change of a group that this device is just making.
+pub(super) fn add_own(g: &mut Group<'_>, fact: Fact, wall: u64) -> R<()> {
+    let body = Entry::Fact(fact.clone()).encode();
+    keep(g, &body, DONE, Some(g.me), wall)?;
+    add(g, fact, &body, wall)
+}
+
+/// Writes who came or went and what the group is called now into the conversation. The line is the
+/// person's, and its text is that person's name in the group, or the new title.
+fn lines(g: &Group<'_>, before: &Roster, fact: &Fact, wall: u64) -> R<()> {
+    let Fact::Change(change) = fact else {
+        return Ok(());
+    };
+    // An accept may also bring in people whose own accept came before it.
+    for (peer, person) in &g.now.people {
+        let begun = person
+            .stays
+            .iter()
+            .find_map(|stay: &StayId| g.facts.accept(*stay));
+        if let (false, Some(accept)) = (before.people.contains_key(peer), begun) {
+            line(g, JOINED_LINE, *peer, accept, &person.name, wall)?;
+        }
+    }
+    let gone = match change.body {
+        ChangeBody::Leave { .. } => Some(LEFT_LINE),
+        ChangeBody::Remove { .. } => Some(REMOVED_LINE),
+        _ => None,
+    };
+    for (peer, person) in &before.people {
+        if let (Some(kind), false) = (gone, g.now.people.contains_key(peer)) {
+            line(g, kind, *peer, change.id(), &person.name, wall)?;
+        }
+    }
+    if matches!(change.body, ChangeBody::Rename { .. }) && g.now.title != before.title {
+        line(
+            g,
+            RENAMED_LINE,
+            change.signer,
+            change.id(),
+            &g.now.title,
+            wall,
+        )?;
+    }
+    Ok(())
+}
+/// The id of the line comes from the change, so a change makes it once.
+fn line(g: &Group<'_>, kind: u8, peer: PeerId, change: ChangeId, text: &str, wall: u64) -> R<()> {
+    let wall = integer(wall)?;
+    write(
+        g.tx,
+        "INSERT OR IGNORE INTO message SELECT ?1,?2,zeroblob(32),?3,lamport_max+1,zeroblob(32),?4,?5,?5,?6,0,1,NULL,NULL,1,0,NULL,NULL,X'',?7 FROM conversation WHERE id=?1",
+        params![
+            g.id.0.as_slice(),
+            peer.0.as_slice(),
+            &change.0[..16],
+            change.0.as_slice(),
+            wall,
+            text,
+            kind
+        ],
+    )?;
+    write(
+        g.tx,
+        "UPDATE conversation SET lamport_max=(SELECT max(lamport) FROM message WHERE conversation=?1) WHERE id=?1",
+        params![g.id.0.as_slice()],
+    )?;
+    Ok(())
+}
+
+// Joins and cards
+
+fn device_body(g: &Group<'_>, device: DeviceId) -> R<Option<DeviceJoin>> {
+    let body: Option<Vec<u8>> = one(
+        g.tx,
+        "SELECT body FROM group_join WHERE conversation=?1 AND peer=?2 AND installation=?3",
+        params![
+            g.id.0.as_slice(),
+            device.peer.0.as_slice(),
+            device.installation.0.as_slice()
+        ],
+        |r| r.get(0),
+    )?;
+    match body.map(|body| Entry::decode(g.id, &body)).transpose()? {
+        Some(Entry::Join(join)) => Ok(Some(join)),
+        Some(_) => Err(corrupt()),
+        None => Ok(None),
+    }
+}
+pub(super) fn key_package(g: &Group<'_>, device: DeviceId) -> R<Vec<u8>> {
+    Ok(device_body(g, device)?.ok_or_else(corrupt)?.key_package)
+}
+pub(super) fn forget_join(g: &Group<'_>, device: DeviceId) -> R<()> {
+    write(
+        g.tx,
+        "DELETE FROM group_join WHERE conversation=?1 AND peer=?2 AND installation=?3",
+        params![
+            g.id.0.as_slice(),
+            device.peer.0.as_slice(),
+            device.installation.0.as_slice()
+        ],
+    )?;
+    Ok(())
+}
+fn device(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceId> {
+    Ok(DeviceId {
+        peer: PeerId(bytes(row, 0)?),
+        installation: InstallationId(bytes(row, 1)?),
+    })
+}
+pub(super) fn joins(g: &Group<'_>) -> R<BTreeMap<DeviceId, u64>> {
+    let joins = rows(
+        g.tx,
+        "SELECT peer,installation,join_at FROM group_join WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+        |r| Ok((device(r)?, uint(r, 2)?)),
+    )?;
+    Ok(joins.into_iter().collect())
+}
+
+/// Waits until the device's person is a member and the record that names the device is here.
+fn take_join(g: &Group<'_>, join: &DeviceJoin, body: &[u8]) -> R<Option<u8>> {
+    let DeviceId { peer, installation } = join.device;
+    let Some(record) = g.facts.record(peer).filter(|_| g.now.allows(join.device)) else {
+        return Ok(None);
+    };
+    let Ok(leaf) = mls::asked_leaf(&join.key_package) else {
+        return Ok(Some(DROPPED));
+    };
+    let fine = leaf.device == join.device
+        && leaf.join_at == join.join_at
+        && join.verify(&leaf.mls_public).is_ok()
+        && verify_leaf(
+            &leaf.credential().encode(),
+            &leaf.mls_public,
+            peer,
+            &record.record,
+        )
+        .is_ok();
+    if !fine {
+        return Ok(Some(DROPPED));
+    }
+    write(
+        g.tx,
+        "INSERT INTO group_join VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO UPDATE SET join_at=excluded.join_at,body=excluded.body WHERE excluded.join_at>join_at",
+        params![
+            g.id.0.as_slice(),
+            peer.0.as_slice(),
+            installation.0.as_slice(),
+            integer(join.join_at)?,
+            body
+        ],
+    )?;
+    put_card(g, &join.card)?;
+    Ok(Some(DONE))
+}
+/// Waits until the device's key is known, from its leaf or from its join.
+fn take_card(g: &Group<'_>, card: &DeviceCard) -> R<Option<u8>> {
+    let leaf = leaves(g)?
+        .into_iter()
+        .find(|leaf| leaf.device == card.device);
+    let leaf = match leaf {
+        Some(leaf) => Some(leaf),
+        None => {
+            device_body(g, card.device)?.and_then(|join| mls::asked_leaf(&join.key_package).ok())
+        }
+    };
+    let Some(leaf) = leaf else {
+        return Ok(None);
+    };
+    if card.verify(&leaf.mls_public).is_err() {
+        return Ok(Some(DROPPED));
+    }
+    put_card(g, card)?;
+    Ok(Some(DONE))
+}
+fn put_card(g: &Group<'_>, card: &DeviceCard) -> R<()> {
+    write(
+        g.tx,
+        "INSERT INTO group_card VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO UPDATE SET serial=excluded.serial,body=excluded.body WHERE excluded.serial>serial",
+        params![
+            g.id.0.as_slice(),
+            card.device.peer.0.as_slice(),
+            card.device.installation.0.as_slice(),
+            integer(card.serial)?,
+            Entry::Card(card.clone()).encode()
+        ],
+    )?;
+    Ok(())
+}
+
+// Commits and Welcomes
+
+fn leaves(g: &Group<'_>) -> R<Vec<Leaf>> {
+    match states::current(g)? {
+        Some(state) => Ok(mls::seen(&states::open(g, &state)?, g.id)?.leaves),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn take_commit(
+    g: &Group<'_>,
+    row: &Row,
+    commit: &[u8],
+    ids: &[ChangeId],
+    pass: &mut Pass,
+) -> R<Option<u8>> {
+    let states = states::held(g)?;
+    let (hash, parent) = row.commit.zip(row.parent).ok_or_else(corrupt)?;
+    if let Some(state) = states.iter().find(|state| state.hash == hash) {
+        let other_parent = state.parent.is_some_and(|known| known != parent);
+        return if other_parent || is_done(g, hash)? {
+            not_its_entry(g, row)
+        } else {
+            Ok(Some(DONE))
+        };
+    }
+    let Some(current) = states.iter().find(|state| state.current) else {
+        return Ok(None);
+    };
+    let Some(parent) = states.iter().find(|state| state.hash == parent) else {
+        let before = commit_row(g, parent)?.map(|before| before.state);
+        let passed = current.commits.iter().any(|commit| commit.1 == parent);
+        return Ok(match before {
+            Some(DROPPED) => Some(DROPPED),
+            // The state before it was here and is gone, or could not be reached.
+            Some(DONE | NOT_OPENED) => cannot_follow(pass),
+            None if passed => cannot_follow(pass),
+            _ => None,
+        });
+    };
+    if ids.iter().any(|id| !g.facts.contains(*id)) {
+        return Ok(None);
+    }
+    let followed = if row.epoch == Some(parent.epoch + 1) {
+        states::follow(g, parent, hash, commit, ids, pass.wall)?
+    } else {
+        Followed::WrongIds
+    };
+    Ok(match followed {
+        Followed::To { by, leaves } => {
+            followed_by(g, hash, by)?;
+            self::followed(g, hash, &leaves)?;
+            if by != g.me {
+                states::prove(g, parent.hash)?;
+            }
+            reached(g, hash, parent.epoch + 1)?;
+            pass.states = true;
+            Some(DONE)
+        }
+        Followed::Invalid => Some(DROPPED),
+        Followed::WrongIds => not_its_entry(g, row)?,
+        Followed::CannotFollow => cannot_follow(pass),
+    })
+}
+/// Drops an entry whose parent or ids are not the Commit's. It says nothing about the Commit, whose
+/// own entry may be here or still come.
+fn not_its_entry(g: &Group<'_>, row: &Row) -> R<Option<u8>> {
+    write(
+        g.tx,
+        "UPDATE group_entry SET commit_hash=NULL,parent=NULL WHERE seq=?1",
+        params![integer(row.seq)?],
+    )?;
+    Ok(Some(DROPPED))
+}
+fn is_done(g: &Group<'_>, commit: CommitHash) -> R<bool> {
+    let done = one(
+        g.tx,
+        "SELECT 1 FROM group_entry WHERE conversation=?1 AND commit_hash=?2 AND kind=3 AND state=1",
+        params![g.id.0.as_slice(), commit.0.as_slice()],
+        |_| Ok(()),
+    )?;
+    Ok(done.is_some())
+}
+fn cannot_follow(pass: &mut Pass) -> Option<u8> {
+    pass.taken.cannot_follow = true;
+    Some(NOT_OPENED)
+}
+fn followed_by(g: &Group<'_>, commit: CommitHash, by: DeviceId) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_entry SET maker_peer=?3,maker_install=?4 WHERE conversation=?1 AND commit_hash=?2 AND kind=3",
+        params![
+            g.id.0.as_slice(),
+            commit.0.as_slice(),
+            by.peer.0.as_slice(),
+            by.installation.0.as_slice()
+        ],
+    )?;
+    Ok(())
+}
+/// Notes on a Commit's entry whose leaves it added and removed.
+pub(super) fn followed(g: &Group<'_>, commit: CommitHash, (came, went): &Leaves) -> R<()> {
+    let packed = |devices: &[DeviceId]| -> Vec<u8> {
+        devices
+            .iter()
+            .flat_map(|device| [device.installation.0, device.peer.0])
+            .flatten()
+            .collect()
+    };
+    write(
+        g.tx,
+        "UPDATE group_entry SET came=?3,went=?4 WHERE conversation=?1 AND commit_hash=?2 AND kind=3",
+        params![
+            g.id.0.as_slice(),
+            commit.0.as_slice(),
+            packed(came),
+            packed(went)
+        ],
+    )?;
+    Ok(())
+}
+/// Looks again at what no state could take before: texts sealed in the new state and Commits on it.
+fn reached(g: &Group<'_>, hash: CommitHash, epoch: u64) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_entry SET state=0 WHERE conversation=?1 AND state=2 AND ((kind=2 AND epoch=?2) OR (kind=3 AND parent=?3))",
+        params![g.id.0.as_slice(), integer(epoch)?, hash.0.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Whether this device asked for a leaf that it does not have yet.
+fn wants_in(g: &Group<'_>) -> R<bool> {
+    let mine = leaves(g)?.into_iter().find(|leaf| leaf.device == g.me);
+    Ok(mine.is_none_or(|leaf| leaf.join_at < g.join_at))
+}
+
+/// All ids that the state after a Commit reflects, once every part is here.
+fn reflected(g: &Group<'_>, commit: CommitHash) -> R<Option<Vec<ChangeId>>> {
+    let bodies = rows(
+        g.tx,
+        "SELECT body FROM group_entry WHERE conversation=?1 AND commit_hash=?2 AND kind=5",
+        params![g.id.0.as_slice(), commit.0.as_slice()],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    let mut all = BTreeMap::new();
+    let mut count = usize::MAX;
+    for body in bodies {
+        if let Entry::Reflected {
+            part, parts, ids, ..
+        } = Entry::decode(g.id, &body)?
+        {
+            count = parts.into();
+            all.insert(part, ids);
+        }
+    }
+    Ok((all.len() >= count).then(|| all.into_values().flatten().collect()))
+}
+
+fn take_welcome(
+    g: &Group<'_>,
+    row: &Row,
+    commits: &[(u64, CommitHash)],
+    welcome: &[u8],
+    pass: &mut Pass,
+) -> R<Option<u8>> {
+    if !wants_in(g)? {
+        return Ok(Some(DONE));
+    }
+    // Nothing signs the list of a Welcome. Its end must at least be a Commit that is here.
+    let hash = row.commit.ok_or_else(corrupt)?;
+    let (Some(commit), Some(ids)) = (commit_row(g, hash)?, reflected(g, hash)?) else {
+        return Ok(None);
+    };
+    if ids.iter().any(|id| !g.facts.contains(*id)) {
+        return Ok(None);
+    }
+    if row.epoch != Some(commit.epoch) || commit.state == DROPPED {
+        return Ok(Some(DROPPED));
+    }
+    Ok(match states::join(g, commits, welcome, ids, pass.wall)? {
+        Joined::Yes { leaves, reseal } => {
+            followed(g, hash, &leaves)?;
+            reached(g, hash, commit.epoch)?;
+            pass.states = true;
+            pass.taken.moved = true;
+            pass.taken.reseal.extend(reseal);
+            Some(DONE)
+        }
+        Joined::NotMine => Some(NOT_OPENED),
+        Joined::Refused => {
+            pass.taken.cannot_follow = true;
+            Some(DROPPED)
+        }
+        Joined::Worse => Some(DONE),
+    })
+}
+
+// Messages
+
+fn take_app(
+    g: &Group<'_>,
+    row: &Row,
+    epoch: u64,
+    ciphertext: &[u8],
+    pass: &mut Pass,
+) -> R<Option<u8>> {
+    let states = states::held(g)?;
+    let Some(current) = states.iter().find(|state| state.current) else {
+        return Ok(None);
+    };
+    // A state also opens what was sealed a few epochs before it on its branch.
+    let near = |state: &&State| {
+        (epoch..=epoch.saturating_add(MAX_PAST_EPOCHS as u64)).contains(&state.epoch)
+    };
+    let mut near: Vec<_> = states.iter().filter(near).collect();
+    near.sort_by_key(|state| !state.current);
+    for state in near {
+        let provider = states::open(g, state)?;
+        let Ok(opened) = open(&provider, &g.id.0, ciphertext) else {
+            continue;
+        };
+        let (peer, installation, message) = match opened {
+            Opened::Application {
+                account,
+                sender,
+                message,
+            } => (account, sender, Some(message)),
+            Opened::Undecodable { account, sender } => (account, sender, None),
+            Opened::Commit { .. } => return Err(corrupt()),
+        };
+        let maker = DeviceId { installation, peer };
+        let sealed_in = state
+            .commits
+            .iter()
+            .find(|commit| commit.0 == epoch)
+            .map(|commit| commit.1);
+        let sealed_in = states
+            .iter()
+            .find(|state| Some(state.hash) == sealed_in)
+            .unwrap_or(state);
+        let set = g.facts.pick(&sealed_in.ids).map_err(|_| corrupt())?;
+        if !set.roster().allows(maker) {
+            return Ok(Some(DROPPED));
+        }
+        states::save(g, state, &provider)?;
+        write(
+            g.tx,
+            "UPDATE group_entry SET maker_peer=?2,maker_install=?3 WHERE seq=?1",
+            params![
+                integer(row.seq)?,
+                peer.0.as_slice(),
+                installation.0.as_slice()
+            ],
+        )?;
+        if maker != g.me {
+            states::prove(g, sealed_in.hash)?;
+        }
+        if let Some(ChatMessage {
+            content: Content::Text { body },
+            ..
+        }) = &message
+            && let Some(message) = &message
+            && let Some(key) =
+                store_text(g, maker, message, body, Entry::hash(&row.body), pass.wall)?
+        {
+            pass.taken.stored.push(key);
+        }
+        return Ok(Some(DONE));
+    }
+    Ok((epoch <= current.epoch).then_some(NOT_OPENED))
+}
+
+/// Stores a text once under its logical key, however many times it was sealed. `None` when it is
+/// here already or cannot be stored.
+fn store_text(
+    g: &Group<'_>,
+    maker: DeviceId,
+    message: &ChatMessage,
+    body: &str,
+    hash: EntryHash,
+    wall: u64,
+) -> R<Option<MessageKey>> {
+    let key = MessageKey {
+        conversation: g.id,
+        sender: maker.peer,
+        installation: maker.installation,
+        id: message.msg_id,
+    };
+    let last = one(
+        g.tx,
+        "SELECT lamport_max FROM conversation WHERE id=?1",
+        params![g.id.0.as_slice()],
+        |r| uint(r, 0),
+    )?
+    .ok_or_else(corrupt)?;
+    let fine = !body.is_empty()
+        && body.len() <= TEXT_LIMIT
+        && message.lamport <= last.saturating_add(LAMPORT_LEAD)
+        && find(g.tx, key)?.is_none();
+    let (true, Ok(lamport), Ok(sent), wall) = (
+        fine,
+        integer(message.lamport),
+        integer(message.sent_at_ms),
+        integer(wall)?,
+    ) else {
+        return Ok(None);
+    };
+    // Another device of this account: sent already, and nothing to read.
+    let own = maker.peer == g.me.peer;
+    let stored = write(
+        g.tx,
+        "INSERT OR IGNORE INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,iif(?11,NULL,?9),NULL,?11,0,NULL,NULL,X'',1)",
+        params![
+            g.id.0.as_slice(),
+            maker.peer.0.as_slice(),
+            maker.installation.0.as_slice(),
+            message.msg_id.0.as_slice(),
+            lamport,
+            message.prev_hash.as_slice(),
+            hash.0.as_slice(),
+            sent,
+            wall,
+            body,
+            own
+        ],
+    )?;
+    if stored == 0 {
+        return Ok(None);
+    }
+    write(
+        g.tx,
+        "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?3 WHERE id=?1",
+        params![g.id.0.as_slice(), lamport, !own],
+    )?;
+    g.changed()?;
+    Ok(Some(key))
+}
+
+/// `by` has these entries. A queued text is then sent, and an own Commit no longer unproven.
+pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec<MessageKey>> {
+    let mut sent = Vec::new();
+    if by == g.me || !g.now.allows(by) {
+        return Ok(sent);
+    }
+    for hash in hashes {
+        let row = params![g.id.0.as_slice(), hash.0.as_slice()];
+        let commit = one(
+            g.tx,
+            "SELECT commit_hash FROM group_entry WHERE conversation=?1 AND hash=?2 AND kind=3",
+            row,
+            |r| hash_or_null(r, 0),
+        )?;
+        if let Some(Some(commit)) = commit {
+            states::prove(g, commit)?;
+        }
+        let text = one(
+            g.tx,
+            "SELECT msg_id FROM group_text WHERE conversation=?1 AND hash=?2",
+            row,
+            |r| bytes(r, 0).map(MessageId),
+        )?;
+        let Some(id) = text else { continue };
+        let changed = write(
+            g.tx,
+            "UPDATE message SET outcome=1 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND outcome=0",
+            params![
+                g.id.0.as_slice(),
+                g.me.peer.0.as_slice(),
+                g.me.installation.0.as_slice(),
+                id.0.as_slice()
+            ],
+        )?;
+        if changed > 0 {
+            sent.push(MessageKey {
+                conversation: g.id,
+                sender: g.me.peer,
+                installation: g.me.installation,
+                id,
+            });
+        }
+    }
+    if !sent.is_empty() {
+        g.changed()?;
+    }
+    Ok(sent)
+}
+
+// What another device may have
+
+/// How a device stands to the group, as far as this device knows.
+enum Standing {
+    Stranger,
+    /// A member's device that no Commit on this branch gave a leaf yet.
+    Waiting,
+    /// It has a leaf since the state of epoch `from`. A device that is no longer `allowed` has it
+    /// until the next Commit.
+    Leaf {
+        from: u64,
+        allowed: bool,
+    },
+    /// The Commit to `until` took its leaf.
+    Gone {
+        from: u64,
+        until: u64,
+    },
+}
+fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
+    let allowed = g.now.allows(device);
+    let Some(state) = states::current(g)? else {
+        return Ok(if allowed {
+            Standing::Waiting
+        } else {
+            Standing::Stranger
+        });
+    };
+    let has_leaf = leaves(g)?.iter().any(|leaf| leaf.device == device);
+    let id = [device.installation.0, device.peer.0].concat();
+    let log = rows(
+        g.tx,
+        "SELECT commit_hash,parent,epoch,came,went FROM group_entry WHERE conversation=?1 AND kind=3 AND state=1",
+        params![g.id.0.as_slice()],
+        |r| {
+            let has = |n| {
+                let devices: Option<Vec<u8>> = r.get(n)?;
+                Ok::<_, rusqlite::Error>(
+                    devices.is_some_and(|all| all.chunks(64).any(|one| one == id)),
+                )
+            };
+            Ok((
+                hash_or_null(r, 0)?,
+                (hash_or_null(r, 1)?, uint(r, 2)?, has(3)?, has(4)?),
+            ))
+        },
+    )?;
+    let log: BTreeMap<_, _> = log.into_iter().collect();
+    // Without a Commit that gave it the leaf, everything here is from its time.
+    let (mut from, mut until) = (0, None);
+    let (mut at, mut below) = (Some(state.hash), u64::MAX);
+    while let Some(&(parent, epoch, came, went)) = at.and_then(|hash| log.get(&Some(hash)))
+        && epoch < below
+    {
+        if !has_leaf && until.is_none() {
+            until = went.then_some(epoch);
+        } else if came {
+            from = epoch;
+            break;
+        }
+        (at, below) = (parent, epoch);
+    }
+    Ok(match (has_leaf, until) {
+        (true, _) => Standing::Leaf { from, allowed },
+        (false, _) if allowed => Standing::Waiting,
+        (false, Some(until)) => Standing::Gone { from, until },
+        (false, None) => Standing::Stranger,
+    })
+}
+
+fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
+    if g.phase == GroupPhase::Left {
+        return Ok(false);
+    }
+    if states::current(g)?.is_none() {
+        // While it gets in, this device cannot tell who the members are. A change proves itself.
+        return Ok(kind == FACT || from == g.me || g.now.allows(from));
+    }
+    Ok(match standing(g, from)? {
+        Standing::Stranger => false,
+        Standing::Waiting => matches!(kind, FACT | JOIN),
+        Standing::Leaf { .. } => true,
+        Standing::Gone { .. } => kind == FACT,
+    })
+}
+
+/// The changes, then the cards and joins for those who may have them, each part by hash. The
+/// changes come first because a device that is coming in knows from them whose cards it can take.
+/// Only cards and joins of members count, so devices with the same changes agree on them.
+fn fact_entries(g: &Group<'_>, cards: bool) -> R<Vec<(EntryHash, Vec<u8>)>> {
+    let by_hash = |bodies: Vec<Vec<u8>>| {
+        let entries: BTreeMap<_, _> = bodies
+            .into_iter()
+            .map(|body| (Entry::hash(&body), body))
+            .collect();
+        entries.into_iter()
+    };
+    let changes = rows(
+        g.tx,
+        "SELECT body FROM group_change WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+        |r| r.get(0),
+    )?;
+    let mut entries: Vec<_> = by_hash(changes).collect();
+    if cards {
+        let cards = rows(
+            g.tx,
+            "SELECT peer,installation,body FROM group_card WHERE conversation=?1
+                UNION ALL SELECT peer,installation,body FROM group_join WHERE conversation=?1",
+            params![g.id.0.as_slice()],
+            |r| Ok((device(r)?, r.get(2)?)),
+        )?;
+        let cards = cards
+            .into_iter()
+            .filter(|(device, _)| g.now.allows(*device));
+        entries.extend(by_hash(cards.map(|(_, body)| body).collect()));
+    }
+    Ok(entries)
+}
+fn facts_for(g: &Group<'_>, standing: &Standing) -> R<Vec<(EntryHash, Vec<u8>)>> {
+    match standing {
+        _ if g.phase == GroupPhase::Left => Ok(Vec::new()),
+        Standing::Stranger => Ok(Vec::new()),
+        Standing::Leaf { allowed, .. } => fact_entries(g, *allowed),
+        Standing::Gone { .. } => fact_entries(g, false),
+        Standing::Waiting => {
+            let mut facts = fact_entries(g, false)?;
+            // A device that is coming in itself also gives what it asks with.
+            if states::current(g)?.is_none()
+                && let Some(join) = device_body(g, g.me)?
+            {
+                let body = Entry::Join(join).encode();
+                facts.push((Entry::hash(&body), body));
+            }
+            Ok(facts)
+        }
+    }
+}
+/// Whether a device gets an entry of the log. It never gets one that was dropped.
+fn visible(g: &Group<'_>, standing: &Standing, kind: u8, epoch: Option<u64>, state: u8) -> bool {
+    let (from, until) = match standing {
+        _ if g.phase == GroupPhase::Left => return false,
+        Standing::Stranger | Standing::Waiting => return false,
+        Standing::Leaf { from, .. } => (*from, u64::MAX),
+        Standing::Gone { from, until } => (*from, *until),
+    };
+    let Some(epoch) = epoch else {
+        return false;
+    };
+    let ended = if kind == COMMIT {
+        epoch > until
+    } else {
+        epoch >= until
+    };
+    (APP..=REFLECTED).contains(&kind) && state != DROPPED && epoch >= from && !ended
+}
+/// A `Reflected` has the epoch of its Commit.
+const EPOCH: &str = "coalesce(e.epoch,(SELECT c.epoch FROM group_entry c WHERE c.conversation=e.conversation AND c.commit_hash=e.commit_hash AND c.kind=3 LIMIT 1))";
+fn epoch(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Option<u64>> {
+    Ok(row.get::<_, Option<i64>>(n)?.map(|epoch| epoch as u64))
+}
+
+pub(super) fn facts(g: &Group<'_>, to: DeviceId, skip: u32) -> R<GroupDbReply> {
+    let all = facts_for(g, &standing(g, to)?)?;
+    let more = all.len() > skip as usize + MAX_PAGE;
+    let page = all.into_iter().skip(skip as usize).take(MAX_PAGE);
+    Ok(GroupDbReply::Facts {
+        hashes: page.map(|entry| entry.0).collect(),
+        more,
+    })
+}
+pub(super) fn heads(g: &Group<'_>, to: DeviceId, after: u64) -> R<GroupDbReply> {
+    let standing = standing(g, to)?;
+    let log = rows(
+        g.tx,
+        &format!(
+            "SELECT seq,hash,kind,{EPOCH},state FROM group_entry e WHERE conversation=?1 AND seq>?2 ORDER BY seq"
+        ),
+        params![g.id.0.as_slice(), integer(after)?],
+        |r| {
+            Ok((
+                uint(r, 0)?,
+                EntryHash(bytes(r, 1)?),
+                r.get(2)?,
+                epoch(r, 3)?,
+                r.get(4)?,
+            ))
+        },
+    )?;
+    let mut heads: Vec<_> = log
+        .into_iter()
+        .filter(|(.., kind, epoch, state)| visible(g, &standing, *kind, *epoch, *state))
+        .map(|(seq, hash, ..)| (seq, hash))
+        .take(MAX_PAGE + 1)
+        .collect();
+    let more = heads.len() > MAX_PAGE;
+    heads.truncate(MAX_PAGE);
+    let next = heads.last().map_or(after, |head| head.0);
+    Ok(GroupDbReply::Heads { heads, next, more })
+}
+pub(super) fn bodies(g: &Group<'_>, to: DeviceId, hashes: &[EntryHash]) -> R<Vec<Vec<u8>>> {
+    let standing = standing(g, to)?;
+    let mut facts: BTreeMap<_, _> = facts_for(g, &standing)?.into_iter().collect();
+    let mut found = Vec::new();
+    for hash in hashes.iter().take(MAX_PAGE) {
+        if let Some(body) = facts.remove(hash) {
+            found.push(body);
+            continue;
+        }
+        let entry = one(
+            g.tx,
+            &format!(
+                "SELECT kind,{EPOCH},state,body FROM group_entry e WHERE conversation=?1 AND hash=?2"
+            ),
+            params![g.id.0.as_slice(), hash.0.as_slice()],
+            |r| Ok((r.get(0)?, epoch(r, 1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        if let Some((kind, epoch, state, body)) = entry
+            && visible(g, &standing, kind, epoch, state)
+        {
+            found.push(body);
+        }
+    }
+    Ok(one_frame(found))
+}
+
+pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
+    let state = states::current(g)?;
+    let leaves = leaves(g)?;
+    let hashes: BTreeSet<_> = fact_entries(g, true)?
+        .into_iter()
+        .map(|entry| entry.0)
+        .collect();
+    let mut facts = Sha256::new();
+    for hash in hashes {
+        facts.update(hash.0);
+    }
+    Ok(GroupStatus {
+        tip: Tip {
+            commits: state
+                .as_ref()
+                .map(|state| state.commits.clone())
+                .unwrap_or_default(),
+            leaves: leaves.iter().map(|leaf| leaf.device).collect(),
+        },
+        leaves,
+        roster: g.now.clone(),
+        joins: joins(g)?,
+        phase: g.phase,
+        state: state.is_some(),
+        unproven: state.is_some_and(|state| state.unproven),
+        facts: facts.finalize().into(),
+    })
+}
+
+/// Forgets what is older than `KEEP_MS`: entries and left states. Changes, texts and the cards and
+/// joins of members stay. Of the account records only those stay that are the newest or that a
+/// kept state or entry needs.
+pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
+    write(
+        g.tx,
+        "DELETE FROM group_entry WHERE conversation=?1 AND recorded_at_ms<?2",
+        params![g.id.0.as_slice(), integer(wall.saturating_sub(KEEP_MS))?],
+    )?;
+    states::prune(g, wall)?;
+    let leaves: BTreeSet<_> = leaves(g)?.iter().map(|leaf| leaf.device).collect();
+    for table in ["group_card", "group_join"] {
+        let devices = rows(
+            g.tx,
+            &format!("SELECT peer,installation FROM {table} WHERE conversation=?1"),
+            params![g.id.0.as_slice()],
+            device,
+        )?;
+        for device in devices {
+            if !g.now.allows(device) && !leaves.contains(&device) {
+                write(
+                    g.tx,
+                    &format!(
+                        "DELETE FROM {table} WHERE conversation=?1 AND peer=?2 AND installation=?3"
+                    ),
+                    params![
+                        g.id.0.as_slice(),
+                        device.peer.0.as_slice(),
+                        device.installation.0.as_slice()
+                    ],
+                )?;
+            }
+        }
+    }
+    let mut needed = named(g)?;
+    needed.extend(g.facts.reflectable());
+    for (id, body) in rows(
+        g.tx,
+        "SELECT id,body FROM group_change WHERE conversation=?1 AND kind=2",
+        params![g.id.0.as_slice()],
+        |r| Ok((ChangeId(bytes(r, 0)?), r.get::<_, Vec<u8>>(1)?)),
+    )? {
+        if !needed.contains(&id) {
+            write(
+                g.tx,
+                "DELETE FROM group_change WHERE conversation=?1 AND id=?2",
+                params![g.id.0.as_slice(), id.0.as_slice()],
+            )?;
+            // Its log entry would say that it is still here, should a Commit name it later.
+            write(
+                g.tx,
+                "DELETE FROM group_entry WHERE conversation=?1 AND hash=?2",
+                params![g.id.0.as_slice(), Entry::hash(&body).0.as_slice()],
+            )?;
+        }
+    }
+    Ok(())
+}
+/// The changes and records that a kept state or entry names.
+fn named(g: &Group<'_>) -> R<BTreeSet<ChangeId>> {
+    let mut named: BTreeSet<_> = states::held(g)?
+        .into_iter()
+        .flat_map(|state| state.ids)
+        .collect();
+    let bodies = rows(
+        g.tx,
+        "SELECT body FROM group_entry WHERE conversation=?1 AND kind IN (3,5)",
+        params![g.id.0.as_slice()],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    for body in bodies {
+        if let Entry::Commit { ids, .. } | Entry::Reflected { ids, .. } =
+            Entry::decode(g.id, &body)?
+        {
+            named.extend(ids);
+        }
+    }
+    Ok(named)
+}

@@ -204,6 +204,33 @@ pub fn seen(p: &MlsProvider, group: GroupId) -> R<Seen> {
     seen_of(&load_group(p, &group.0)?)
 }
 
+/// Whether this device still has a leaf's keys in the state. It has none after a Commit that took
+/// its leaf out or replaced it.
+pub fn is_in(p: &MlsProvider, group: GroupId) -> R<bool> {
+    Ok(load_group(p, &group.0)?.is_active())
+}
+
+/// The epoch in which a member sealed this Commit or application message, read without opening it.
+/// `None` for anything else.
+pub fn sealed_in(group: GroupId, message: &[u8], commit: bool) -> Option<u64> {
+    let kind = if commit {
+        ContentType::Commit
+    } else {
+        ContentType::Application
+    };
+    let message @ ProtocolMessage::PrivateMessage(_) = protocol_message(message)? else {
+        return None;
+    };
+    (message.content_type() == kind && *message.group_id() == group_id_of(&group.0))
+        .then(|| message.epoch().as_u64())
+}
+
+/// The leaf that a KeyPackage asks for. An expired KeyPackage is an error.
+pub fn asked_leaf(key_package: &[u8]) -> R<Leaf> {
+    let crypto = openmls_rust_crypto::RustCrypto::default();
+    leaf_of(parse_key_package(&crypto, key_package)?.leaf_node())
+}
+
 /// Makes the group's first state, epoch 0 with this device alone.
 pub fn create(
     p: &MlsProvider,
@@ -319,13 +346,10 @@ fn step(
     check: &dyn Fn(&Seen, &Seen) -> Result<(), Refusal>,
 ) -> Applied {
     // Members only ever send a Commit encrypted, so a public one is not from a member.
-    let Some(message @ ProtocolMessage::PrivateMessage(_)) = protocol_message(commit) else {
+    let (Some(_), Some(message)) = (sealed_in(group, commit, true), protocol_message(commit))
+    else {
         return Applied::Invalid;
     };
-    if message.content_type() != ContentType::Commit || *message.group_id() != group_id_of(&group.0)
-    {
-        return Applied::Invalid;
-    }
     let Ok(mut mls) = load_group(p, &group.0) else {
         return Applied::CannotFollow;
     };

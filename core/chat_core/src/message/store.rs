@@ -97,6 +97,8 @@ pub(crate) enum MessageDbOp {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     SealRouting(ConversationId, crate::mls::payload::Content, u64),
     MlsGroupOp(ConversationId, super::mls_group::GroupOp),
+    /// A group conversation (M9).
+    Group(ConversationId, super::group_store::GroupDbOp),
     /// The device log: pages, cursors, retention (M6).
     Mailbox(super::mailbox_store::MailboxDbOp),
     /// This device's push handles and their delivery (M7).
@@ -157,6 +159,7 @@ impl MessageDbOp {
             Self::M4Encode(..) => "M4Encode",
             Self::SealRouting(..) => "SealRouting",
             Self::MlsGroupOp(..) => "MlsGroupOp",
+            Self::Group(..) => "Group",
             Self::Mailbox(..) => "Mailbox",
             Self::Push(..) => "Push",
             Self::Queue(..) => "Queue",
@@ -426,7 +429,7 @@ pub(crate) fn execute(
                 MessageDbOp::MarkRead(id, ..) => Some(*id),
                 MessageDbOp::SealPending(id, _) | MessageDbOp::BlockPending(id, _) => Some(*id),
                 // Group operations that span conversations (deliveries, holds) pass a zero id.
-                MessageDbOp::MlsGroupOp(id, _) => (id.0 != [0; 32]).then_some(*id),
+                MessageDbOp::MlsGroupOp(id, _) | MessageDbOp::Group(id, _) => (id.0 != [0; 32]).then_some(*id),
                 MessageDbOp::OpenApp(_, id, _, _) => Some(*id),
                 MessageDbOp::Mailbox(super::mailbox_store::MailboxDbOp::ApplyNote { entry, .. }) => {
                     Some(entry.conversation)
@@ -727,6 +730,7 @@ pub(crate) fn execute(
         MessageDbOp::Mailbox(op) => super::mailbox_store::mailbox_op(c, identity, op, mls_fault!(fault)),
         MessageDbOp::Push(op) => super::push_store::push_op(c, identity, local, op, mls_fault!(fault)),
         MessageDbOp::Queue(op) => super::queue_store::queue_op(c, identity, local, op, mls_fault!(fault)),
+        MessageDbOp::Group(id, op) => super::group_store::group_op(c, identity, local, id, op, mls_fault!(fault)),
         MessageDbOp::Relays => super::relay_store::load(c).map(MessageDbReply::Relays),
         MessageDbOp::RelaySeen(transport, relay) => {
             super::relay_store::store(c, local, transport, &relay).map(MessageDbReply::RelayStored)
@@ -1340,6 +1344,7 @@ pub(crate) enum MessageDbReply {
     /// current devices (revoked or no longer listed since). Nothing changed; it is not taken.
     NotCurrent,
     Group(super::mls_group::GroupReply),
+    GroupDb(super::group_store::GroupDbReply),
     Mailbox(super::mailbox_store::MailboxDbReply),
     Push(super::push_store::PushDbReply),
     Queue(super::queue_store::QueueDbReply),
@@ -1454,6 +1459,7 @@ impl MessageDbOp {
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::M4Encode(_) | Self::SealRouting(..) => false,
             Self::MlsGroupOp(_, op) => op.writes(),
+            Self::Group(_, op) => op.writes(),
             Self::Mailbox(op) => op.writes(),
             Self::Push(op) => op.writes(),
             Self::Queue(op) => op.writes(),

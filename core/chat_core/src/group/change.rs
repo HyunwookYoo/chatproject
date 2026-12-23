@@ -181,7 +181,7 @@ impl ChangeBody {
         }
     }
 
-    fn read(d: &mut Decoder<'_>, kind: u64) -> R<Self> {
+    fn read(d: &mut Decoder<'_>, kind: u64, invite: fn(&[u8]) -> R<Change>) -> R<Self> {
         Ok(match (kind, array(d)?) {
             (FOUND, 2) => Self::Found {
                 random: fixed(d)?,
@@ -195,7 +195,7 @@ impl ChangeBody {
                 expires_at_ms: uint(d)?,
             },
             (ACCEPT, 2) => Self::Accept {
-                invite: Box::new(Change::parse(d.bytes().map_err(|_| invalid())?, true)?),
+                invite: Box::new(invite(d.bytes().map_err(|_| invalid())?)?),
                 name: text(d)?,
             },
             (REMOVE, 3) => Self::Remove {
@@ -247,25 +247,16 @@ impl Change {
         Self::parse(bytes, false)
     }
 
+    fn stored(bytes: &[u8]) -> R<Self> {
+        Self::read(bytes, false, Self::stored)
+    }
+
     /// `inside` an `Accept` only an `Invite` is read, so nesting ends at one level.
     fn parse(bytes: &[u8], inside: bool) -> R<Self> {
         if bytes.len() > MAX_CHANGE_BYTES {
             return Err(invalid());
         }
-        let mut d = Decoder::new(bytes);
-        if array(&mut d)? != 6 || uint(&mut d)? != VERSION {
-            return Err(invalid());
-        }
-        let kind = uint(&mut d)?;
-        if inside && kind != INVITE {
-            return Err(invalid());
-        }
-        let change = Self {
-            group: ConversationId(fixed(&mut d)?),
-            signer: PeerId(fixed(&mut d)?),
-            body: ChangeBody::read(&mut d, kind)?,
-            signature: fixed(&mut d)?,
-        };
+        let change = Self::read(bytes, inside, |bytes| Self::parse(bytes, true))?;
         if change.encode() != bytes {
             return Err(invalid());
         }
@@ -275,6 +266,23 @@ impl Change {
             .verify_strict(&change.message(), &Signature::from_bytes(&change.signature))
             .map_err(|_| invalid())?;
         Ok(change)
+    }
+
+    fn read(bytes: &[u8], inside: bool, invite: fn(&[u8]) -> R<Self>) -> R<Self> {
+        let mut d = Decoder::new(bytes);
+        if array(&mut d)? != 6 || uint(&mut d)? != VERSION {
+            return Err(invalid());
+        }
+        let kind = uint(&mut d)?;
+        if inside && kind != INVITE {
+            return Err(invalid());
+        }
+        Ok(Self {
+            group: ConversationId(fixed(&mut d)?),
+            signer: PeerId(fixed(&mut d)?),
+            body: ChangeBody::read(&mut d, kind, invite)?,
+            signature: fixed(&mut d)?,
+        })
     }
 
     /// What must hold besides the signature.
@@ -339,6 +347,17 @@ impl Fact {
             Self::Change(change) => change.id(),
             Self::Record(record) => ChangeId(record.hash),
         }
+    }
+
+    /// Reads what `decode` took before and this device stored. The signature of a change is not
+    /// checked again: every entry needs the whole set, and hundreds of signatures take longer than
+    /// the rest of the work.
+    pub fn stored(bytes: &[u8]) -> R<Self> {
+        let mut d = Decoder::new(bytes);
+        if array(&mut d)? != 2 || uint(&mut d)? != FACT_CHANGE {
+            return Self::decode(bytes);
+        }
+        Change::stored(d.bytes().map_err(|_| invalid())?).map(Self::Change)
     }
 
     /// Canonical CBOR `[kind, bytes]`.
@@ -617,6 +636,7 @@ mod tests {
             let back = Fact::decode(&bytes).unwrap();
             assert_eq!(back.id().0, fact.id().0);
             assert!(back.encode() == bytes);
+            assert!(Fact::stored(&bytes).unwrap().encode() == bytes);
             for at in 0..bytes.len() {
                 let mut bad = bytes.clone();
                 bad[at] ^= 1;

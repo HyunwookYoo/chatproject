@@ -1,2 +1,326 @@
-//! The group tables of a group conversation.
+//! The group tables of a group conversation. One entry is one transaction: the group's state, its
+//! messages and its roster change together or not at all.
+//!
+//! `entries` takes and serves entries, `states` follows the group's MLS states. The rules they
+//! apply are in `crate::group`.
+mod entries;
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub(crate) mod fixture;
+mod states;
 pub(super) mod view;
+
+use super::mls_store::{Fault, finish};
+use super::store::{Identity, MessageDbReply, bump, integer, sql_error};
+use super::types::{GroupPhase, MessageId, MessageKey};
+use crate::account::storage::schema::LocalAccount;
+use crate::group::change::Fact;
+use crate::group::choose::Tip;
+use crate::group::mls::Leaf;
+use crate::group::roster::{ChangeSet, Roster};
+use crate::group::wire::Entry;
+use crate::group::{ChangeId, CommitHash, DeviceId, EntryHash, GroupId};
+use crate::mls::MlsProvider;
+use crate::{CoreError, ErrorCode};
+use openmls_traits::OpenMlsProvider as _;
+use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
+use std::collections::BTreeMap;
+
+type R<T> = Result<T, CoreError>;
+
+pub(crate) enum GroupDbOp {
+    /// Founds a group. It has no id yet, so the operation's is zero.
+    Create {
+        title: String,
+        name: String,
+        wall: u64,
+    },
+    /// Takes one entry. `seq` is its place in the giver's log, and the cursor for the giver moves
+    /// in the same transaction. A change this device made itself comes `from` this device.
+    Take {
+        from: DeviceId,
+        seq: Option<u64>,
+        entry: Vec<u8>,
+        wall: u64,
+    },
+    /// Looks at the waiting entries again: at the start, and when what they wait for may be here.
+    Settle {
+        wall: u64,
+    },
+    /// Makes one Commit of the work there is. `removals_only` is for the moment before a text is
+    /// sealed, and does not wait until others have this device's last Commit.
+    Commit {
+        removals_only: bool,
+        wall: u64,
+    },
+    /// Another device has these entries.
+    Handed {
+        hashes: Vec<EntryHash>,
+        by: DeviceId,
+        wall: u64,
+    },
+    Status,
+    Facts {
+        to: DeviceId,
+        skip: u32,
+    },
+    Heads {
+        to: DeviceId,
+        after: u64,
+    },
+    Bodies {
+        to: DeviceId,
+        hashes: Vec<EntryHash>,
+    },
+    Prune {
+        wall: u64,
+    },
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    Test(fixture::GroupTestOp),
+}
+impl GroupDbOp {
+    pub(crate) fn writes(&self) -> bool {
+        match self {
+            Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            Self::Test(_) => false,
+            _ => true,
+        }
+    }
+}
+
+pub(crate) enum GroupDbReply {
+    Created(GroupId),
+    /// `Take` and `Settle`.
+    Taken(Taken),
+    /// `None`: there is no work, or this device may not do it now.
+    Committed(Option<MadeCommit>),
+    /// The texts that went from queued to sent.
+    Handed(Vec<MessageKey>),
+    Status(Box<GroupStatus>),
+    Facts {
+        hashes: Vec<EntryHash>,
+        more: bool,
+    },
+    Heads {
+        heads: Vec<(u64, EntryHash)>,
+        next: u64,
+        more: bool,
+    },
+    Bodies(Vec<Vec<u8>>),
+    Done,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    Test(fixture::GroupTestReply),
+}
+
+/// What one entry changed. `Settle` answers with it too, for all waiting entries together.
+#[derive(Default)]
+pub struct Taken {
+    /// This device did not have the entry. Never after a `Settle`.
+    pub fresh: bool,
+    /// The entry waits for this Commit, or for what belongs to it.
+    pub parent: Option<CommitHash>,
+    /// The entry waits for these changes.
+    pub changes: Vec<ChangeId>,
+    pub moved: bool,
+    /// Own texts that only a branch this device left has. They wait to be sealed again.
+    pub reseal: Vec<MessageId>,
+    pub stored: Vec<MessageKey>,
+    /// There is a branch that this device cannot enter by itself. Its `StateInfo` tells whether it
+    /// wins; a branch that took this device's leaf out and waits for its Welcome does.
+    pub cannot_follow: bool,
+    pub removed_me: bool,
+}
+
+pub struct MadeCommit {
+    pub commit: CommitHash,
+    pub epoch: u64,
+    /// The Commit, then its Welcome and `Reflected` when it adds a device.
+    pub entries: Vec<EntryHash>,
+}
+
+pub struct GroupStatus {
+    /// Of the current state. Without one, no Commits and no leaves.
+    pub tip: Tip,
+    pub leaves: Vec<Leaf>,
+    pub roster: Roster,
+    /// The newest `join_at` that each device asked with.
+    pub joins: BTreeMap<DeviceId, u64>,
+    pub phase: GroupPhase,
+    pub state: bool,
+    /// Nobody else is known to have this device's last Commit.
+    pub unproven: bool,
+    /// What `GroupHello.facts` carries.
+    pub facts: [u8; 32],
+}
+
+/// One group in one transaction.
+struct Group<'a> {
+    tx: &'a Transaction<'a>,
+    id: GroupId,
+    local: &'a LocalAccount,
+    me: DeviceId,
+    phase: GroupPhase,
+    /// The newest `join_at` this device asked with.
+    join_at: u64,
+    facts: ChangeSet,
+    /// Of every fact this device has.
+    now: Roster,
+}
+impl<'a> Group<'a> {
+    fn load(
+        tx: &'a Transaction<'a>,
+        id: GroupId,
+        local: &'a LocalAccount,
+        me: DeviceId,
+    ) -> R<Self> {
+        let phase = view::phase(tx, id)?
+            .ok_or_else(|| CoreError::new(ErrorCode::NotAvailable, "group_not_found"))?;
+        let join_at = tx
+            .query_row(
+                "SELECT join_at FROM group_chat WHERE conversation=?1",
+                params![id.0.as_slice()],
+                |r| super::store::uint(r, 0),
+            )
+            .map_err(sql_error)?;
+        let mut facts = ChangeSet::new(id);
+        for body in rows(
+            tx,
+            "SELECT body FROM group_change WHERE conversation=?1",
+            params![id.0.as_slice()],
+            |r| r.get::<_, Vec<u8>>(0),
+        )? {
+            facts.insert(Entry::stored_fact(&body)?)?;
+        }
+        let now = facts.roster();
+        Ok(Self {
+            tx,
+            id,
+            local,
+            me,
+            phase,
+            join_at,
+            facts,
+            now,
+        })
+    }
+
+    /// Writes the state that `provider` holds into the group's scope.
+    fn flush(&self, provider: &MlsProvider) -> R<()> {
+        count_write()?;
+        provider.storage().flush(self.tx, self.id.0)?;
+        Ok(())
+    }
+
+    /// The conversation list shows the group as it is now.
+    fn shown(&self) -> R<()> {
+        write(
+            self.tx,
+            "UPDATE group_chat SET title=?2,members=?3 WHERE conversation=?1",
+            params![
+                self.id.0.as_slice(),
+                self.now.title,
+                self.now.people.len() as i64
+            ],
+        )?;
+        self.changed()
+    }
+    fn changed(&self) -> R<()> {
+        let revision = integer(bump(self.tx)?)?;
+        write(
+            self.tx,
+            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
+            params![self.id.0.as_slice(), revision],
+        )?;
+        Ok(())
+    }
+}
+
+fn corrupt() -> CoreError {
+    CoreError::new(ErrorCode::StorageCorrupt, "group_storage_invalid")
+}
+
+/// Lets a test make any one write of a transaction fail.
+fn count_write() -> R<()> {
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    fixture::count_write()?;
+    Ok(())
+}
+fn write(tx: &Transaction<'_>, sql: &str, values: impl Params) -> R<usize> {
+    count_write()?;
+    tx.prepare_cached(sql)
+        .and_then(|mut statement| statement.execute(values))
+        .map_err(sql_error)
+}
+fn rows<T>(
+    c: &Connection,
+    sql: &str,
+    values: impl Params,
+    row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> R<Vec<T>> {
+    let mut statement = c.prepare_cached(sql).map_err(sql_error)?;
+    let rows = statement.query_map(values, row).map_err(sql_error)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+}
+fn one<T>(
+    c: &Connection,
+    sql: &str,
+    values: impl Params,
+    row: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> R<Option<T>> {
+    c.prepare_cached(sql)
+        .and_then(|mut statement| statement.query_row(values, row).optional())
+        .map_err(sql_error)
+}
+
+pub(super) fn group_op(
+    c: &mut Connection,
+    identity: Identity,
+    local: &LocalAccount,
+    group: GroupId,
+    op: GroupDbOp,
+    fault: Fault,
+) -> R<MessageDbReply> {
+    let me = DeviceId {
+        installation: identity.installation,
+        peer: identity.peer,
+    };
+    let tx = c.transaction().map_err(sql_error)?;
+    let load = || Group::load(&tx, group, local, me);
+    let reply = match op {
+        GroupDbOp::Create { title, name, wall } => {
+            GroupDbReply::Created(states::create(&tx, local, me, title, name, wall)?)
+        }
+        GroupDbOp::Take {
+            from,
+            seq,
+            entry,
+            wall,
+        } => GroupDbReply::Taken(entries::take(&mut load()?, from, seq, &entry, wall)?),
+        GroupDbOp::Settle { wall } => {
+            GroupDbReply::Taken(entries::settle(&mut load()?, None, wall)?)
+        }
+        GroupDbOp::Commit {
+            removals_only,
+            wall,
+        } => GroupDbReply::Committed(states::commit(&load()?, removals_only, wall)?),
+        GroupDbOp::Handed {
+            hashes,
+            by,
+            wall: _,
+        } => GroupDbReply::Handed(entries::handed(&load()?, &hashes, by)?),
+        GroupDbOp::Status => GroupDbReply::Status(Box::new(entries::status(&load()?)?)),
+        GroupDbOp::Facts { to, skip } => entries::facts(&load()?, to, skip)?,
+        GroupDbOp::Heads { to, after } => entries::heads(&load()?, to, after)?,
+        GroupDbOp::Bodies { to, hashes } => {
+            GroupDbReply::Bodies(entries::bodies(&load()?, to, &hashes)?)
+        }
+        GroupDbOp::Prune { wall } => {
+            entries::prune(&load()?, wall)?;
+            GroupDbReply::Done
+        }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        GroupDbOp::Test(op) => fixture::test_op(&tx, group, local, me, op)?,
+    };
+    finish(tx, fault)?;
+    Ok(MessageDbReply::GroupDb(reply))
+}

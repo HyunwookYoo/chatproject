@@ -192,6 +192,12 @@ impl Entry {
         e.into_writer()
     }
 
+    /// Reads a `Fact` entry that this device stored (see `Fact::stored`).
+    pub fn stored_fact(bytes: &[u8]) -> R<Fact> {
+        let (mut d, _, _) = open(bytes)?;
+        Fact::stored(nested(&mut d)?)
+    }
+
     /// Reads an entry of `group`. One that names another group is refused. An `App`, a `Commit`
     /// and a `Reflected` do not name theirs.
     pub fn decode(group: GroupId, bytes: &[u8]) -> R<Entry> {
@@ -311,7 +317,8 @@ pub enum GroupFrame {
     /// Up to `MAX_HELLOS`.
     Hello(Vec<GroupHello>),
     MyGroups(Vec<MyGroup>),
-    /// Asks for the hashes of the changes, records and current cards and joins, in hash order.
+    /// Asks for the hashes of the changes and records and then of the current cards and joins, each
+    /// part in hash order.
     Facts {
         group: GroupId,
         skip: u32,

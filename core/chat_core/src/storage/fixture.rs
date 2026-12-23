@@ -2,6 +2,10 @@
 pub use crate::account::storage::migration_fixtures::{
     MlsAccount, assert_account_preserved, migration_states, mls_account, with_contacts,
 };
+pub use crate::message::group_store::{
+    GroupStatus, MadeCommit, Taken,
+    fixture::{GroupLook, StateLook, TestChange, TestPerson, carry, entry_hash, with_ids, with_parent},
+};
 pub use crate::message::mailbox_store::{HandoffRow, MailboxPage, MailboxRow, MailboxState};
 use crate::message::mailbox_store::{MailboxDbOp, MailboxDbReply};
 pub use crate::message::mls_store::{MlsOutbox, MlsState};
@@ -1323,6 +1327,9 @@ impl Fixture {
         let (tx, rx) = oneshot::channel();
         self.handle.0.test(TestOp::MessageOpenFault(skip, fault, tx)).await;
         rx.await.unwrap();
+    }
+    pub(crate) async fn message_op(&self, op: MessageDbOp) -> Result<MessageDbReply, CoreError> {
+        self.messages().await?.mls(op).await
     }
     pub async fn messages(&self) -> Result<Messages, CoreError> {
         use crate::account::storage::schema::AccountState;

@@ -1,0 +1,1518 @@
+#![cfg(all(feature = "test-hooks", debug_assertions))]
+//! Member devices that only pass entries to each other (M9 design 6.5, 7.2, 7.4, 9.1). There is no
+//! network: `carry` is one sync between two databases.
+#[path = "support/m4_store.rs"]
+#[allow(dead_code)]
+mod support;
+
+use std::collections::BTreeSet;
+
+use chat_core::account::PeerId;
+use chat_core::group_fixture::{
+    ChangeId, CommitHash, DeviceId, GroupId, StayId, TIP_COMMITS, compare, work,
+};
+use chat_core::storage_fixture::{
+    CommitFault, Fixture, GroupPhase, MadeCommit, Taken, TestChange, TestPerson, carry, entry_hash,
+    with_ids, with_parent,
+};
+use chat_core::{CoreError, ErrorCode};
+
+const DAY: u64 = 86_400_000;
+/// Entry kinds and states, as `group_entry` has them.
+const APP: u8 = 2;
+const COMMIT: u8 = 3;
+const WELCOME: u8 = 4;
+const REFLECTED: u8 = 5;
+const WAITING: u8 = 0;
+const DONE: u8 = 1;
+const NOT_OPENED: u8 = 2;
+const DROPPED: u8 = 3;
+/// `message.kind` of the lines a group writes itself.
+const TEXT: u8 = 1;
+const JOINED: u8 = 3;
+const LEFT: u8 = 4;
+const REMOVED: u8 = 5;
+const RENAMED: u8 = 6;
+
+/// One device's database.
+struct Phone {
+    store: Option<Fixture>,
+    id: DeviceId,
+    _dir: tempfile::TempDir,
+}
+impl Phone {
+    /// Closes the database and opens the file again, as a restart does.
+    async fn restart(&mut self) {
+        self.store.take().unwrap().close().await;
+        let store = Fixture::open(self._dir.path(), support::protector())
+            .await
+            .unwrap();
+        self.store = Some(store);
+    }
+}
+impl std::ops::Deref for Phone {
+    type Target = Fixture;
+    fn deref(&self) -> &Fixture {
+        self.store.as_ref().unwrap()
+    }
+}
+impl Drop for Phone {
+    /// Joins the storage writer before the folder goes, also after a panic.
+    fn drop(&mut self) {
+        let store = self.store.take().unwrap();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(store.close())
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+async fn phone(person: &TestPerson, own: u8, devices: &[u8]) -> Phone {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Fixture::open(dir.path(), support::protector())
+        .await
+        .unwrap();
+    store
+        .handle
+        .commit_account(person.account(own, devices))
+        .await
+        .unwrap();
+    Phone {
+        store: Some(store),
+        id: person.device(own),
+        _dir: dir,
+    }
+}
+
+/// A group of people with one device each: person `n` has device `n + 100`.
+struct Team {
+    group: GroupId,
+    people: Vec<TestPerson>,
+    phones: Vec<Phone>,
+    /// How each person but the founder came in.
+    accepts: Vec<TestChange>,
+}
+impl Team {
+    fn person(&self, n: usize) -> &TestPerson {
+        &self.people[n]
+    }
+    fn peer(&self, n: usize) -> PeerId {
+        self.people[n].peer()
+    }
+    /// Someone the founder invited, who asks for a leaf. The change, the record and the request.
+    async fn guest(&self, seed: u8) -> (TestPerson, Phone, Vec<Vec<u8>>, TestChange) {
+        let person = TestPerson::new(seed);
+        let phone = phone(&person, seed + 100, &[seed + 100]).await;
+        let first = StayId(self.group.0);
+        let accept = person.accept(
+            self.group,
+            &format!("guest {seed}"),
+            &self.people[0],
+            first,
+            &[],
+        );
+        let record = person.record(&[seed + 100], 10);
+        let join = phone.group_ask(self.group, 1_000).await.unwrap();
+        let entries = vec![accept.entry.clone(), record.entry, join];
+        (person, phone, entries, accept)
+    }
+}
+
+/// The founder makes the group and one Commit takes everyone else in.
+async fn team(size: u8) -> Team {
+    let people: Vec<_> = (1..=size).map(TestPerson::new).collect();
+    let mut phones = Vec::new();
+    for (n, person) in (1..=size).zip(&people) {
+        phones.push(phone(person, n + 100, &[n + 100]).await);
+    }
+    let founder = &phones[0];
+    let group = founder
+        .group_create("hiking", "person 1", 1_000)
+        .await
+        .unwrap();
+    let mut accepts = Vec::new();
+    for (n, person) in (1..=size).zip(&people).skip(1) {
+        let name = format!("person {n}");
+        let accept = person.accept(group, &name, &people[0], StayId(group.0), &[]);
+        let record = person.record(&[n + 100], 10);
+        let join = phones[usize::from(n) - 1]
+            .group_ask(group, 1_000)
+            .await
+            .unwrap();
+        for entry in [&accept.entry, &record.entry, &join] {
+            founder
+                .group_take(group, founder.id, entry, 1_000)
+                .await
+                .unwrap();
+        }
+        accepts.push(accept);
+    }
+    if size > 1 {
+        let made = founder
+            .group_commit(group, false, 1_000)
+            .await
+            .unwrap()
+            .unwrap();
+        for phone in &phones[1..] {
+            carry(group, founder, phone, 1_000).await.unwrap();
+        }
+        founder
+            .group_handed(group, &made.entries[..1], phones[1].id)
+            .await
+            .unwrap();
+    }
+    Team {
+        group,
+        people,
+        phones,
+        accepts,
+    }
+}
+
+async fn tip(phone: &Phone, group: GroupId) -> (u64, CommitHash) {
+    *phone
+        .group_status(group)
+        .await
+        .unwrap()
+        .tip
+        .commits
+        .last()
+        .unwrap()
+}
+async fn members(phone: &Phone, group: GroupId) -> BTreeSet<DeviceId> {
+    phone
+        .group_status(group)
+        .await
+        .unwrap()
+        .tip
+        .leaves
+        .into_iter()
+        .collect()
+}
+/// The entry states of one kind, in the order they came.
+async fn states_of(phone: &Phone, group: GroupId, kind: u8) -> Vec<u8> {
+    let entries = phone.group_look(group).await.unwrap().entries;
+    entries
+        .into_iter()
+        .filter(|entry| entry.1 == kind)
+        .map(|entry| entry.2)
+        .collect()
+}
+/// The entry with this hash, as its maker keeps it.
+async fn body(phone: &Phone, group: GroupId, made: &MadeCommit) -> Vec<u8> {
+    let bodies = phone
+        .group_bodies(group, phone.id, &made.entries[..1])
+        .await
+        .unwrap();
+    bodies.into_iter().next().unwrap()
+}
+/// An empty Commit on the maker's current state, as an entry.
+async fn step(phone: &Phone, group: GroupId) -> (CommitHash, Vec<u8>) {
+    let made = phone
+        .group_make(group, None, &[], &[], &[], 2_000)
+        .await
+        .unwrap();
+    (made.commit, body(phone, group, &made).await)
+}
+fn refused<T>(result: Result<T, CoreError>) -> ErrorCode {
+    result.err().expect("refused").code
+}
+
+#[tokio::test]
+async fn two_commits_at_once_end_in_one_state() {
+    let team = team(4).await;
+    let group = team.group;
+    let [a, b, c, d] = &team.phones[..] else {
+        panic!()
+    };
+    let mut made = Vec::new();
+    let mut guests = Vec::new();
+    for (maker, seed) in [(a, 10), (b, 11)] {
+        let (_, guest, entries, _) = team.guest(seed).await;
+        for entry in &entries {
+            maker
+                .group_take(group, maker.id, entry, 2_000)
+                .await
+                .unwrap();
+        }
+        made.push(
+            maker
+                .group_commit(group, false, 2_000)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        guests.push(guest.id);
+    }
+    for (taker, givers) in [(c, [a, b]), (d, [b, a])] {
+        for giver in givers {
+            carry(group, giver, taker, 3_000).await.unwrap();
+        }
+    }
+    carry(group, a, b, 3_000).await.unwrap();
+    carry(group, b, a, 3_000).await.unwrap();
+
+    let winner = made[0].commit.min(made[1].commit);
+    let lost = guests[usize::from(made[0].commit == winner)];
+    for phone in &team.phones {
+        assert_eq!(tip(phone, group).await, (2, winner));
+        let status = phone.group_status(group).await.unwrap();
+        let leaves: Vec<_> = status
+            .leaves
+            .iter()
+            .map(|leaf| (leaf.device, leaf.join_at))
+            .collect();
+        let work = work(&status.roster, phone.id, &leaves, &status.joins);
+        assert_eq!(work.add, [lost], "the loser's guest is work again");
+        assert!(work.remove.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_deep_branch_wins_in_one_transaction() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    for _ in 0..5 {
+        step(b, group).await;
+    }
+    carry(group, b, c, 2_000).await.unwrap();
+    assert_eq!(tip(c, group).await, tip(b, group).await);
+
+    let mut branch = Vec::new();
+    for _ in 0..6 {
+        branch.push(step(a, group).await);
+    }
+    let (first, rest) = branch.split_first().unwrap();
+    for (_, commit) in rest.iter().rev() {
+        let taken = c.group_take(group, a.id, commit, 2_000).await.unwrap();
+        assert!(!taken.moved);
+        assert_eq!(tip(c, group).await.0, 6);
+    }
+    let taken = c.group_take(group, a.id, &first.1, 2_000).await.unwrap();
+    assert!(taken.moved);
+    assert_eq!(tip(c, group).await, (7, rest.last().unwrap().0));
+    assert_eq!(tip(c, group).await, tip(a, group).await);
+    // The state it moved to works.
+    let text = a.group_seal(group, "on the long branch").await.unwrap();
+    let entry = a
+        .group_bodies(group, c.id, &[text])
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        c.group_take(group, a.id, &entry, 2_000)
+            .await
+            .unwrap()
+            .stored
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn coming_back_to_my_own_commit() {
+    let team = team(3).await;
+    let group = team.group;
+    let c = &team.phones[2];
+    let (one, two) = (
+        step(&team.phones[0], group).await,
+        step(&team.phones[1], group).await,
+    );
+    // The Commit with the greater hash loses, and its maker leaves it.
+    let (loser, lost, won) = if one.0 > two.0 {
+        (&team.phones[0], one, two)
+    } else {
+        (&team.phones[1], two, one)
+    };
+    let before = loser.group_seal(group, "before I left").await.unwrap();
+    let taken = loser.group_take(group, c.id, &won.1, 2_000).await.unwrap();
+    assert!(taken.moved);
+    assert_eq!(taken.reseal.len(), 1, "the text on the branch it left");
+    assert_eq!(tip(loser, group).await, (2, won.0));
+
+    c.group_take(group, loser.id, &lost.1, 2_000).await.unwrap();
+    let early = loser
+        .group_bodies(group, c.id, &[before])
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        c.group_take(group, loser.id, &early, 2_000)
+            .await
+            .unwrap()
+            .stored
+            .len(),
+        1
+    );
+    let next = c
+        .group_make(group, Some(lost.0), &[], &[], &[], 2_000)
+        .await
+        .unwrap();
+    let text = c.group_seal(group, "on your branch").await.unwrap();
+    let taken = loser
+        .group_take(group, c.id, &body(c, group, &next).await, 2_000)
+        .await
+        .unwrap();
+    assert!(taken.moved);
+    assert_eq!(tip(loser, group).await, (3, next.commit));
+    let entry = c
+        .group_bodies(group, loser.id, &[text])
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        loser
+            .group_take(group, c.id, &entry, 2_000)
+            .await
+            .unwrap()
+            .stored
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_commit_waits_for_its_changes_and_its_parent() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let (_, _guest, entries, accept) = team.guest(10).await;
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    let first = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let (last, second) = step(a, group).await;
+
+    let taken = b.group_take(group, a.id, &second, 2_000).await.unwrap();
+    assert_eq!(
+        (taken.fresh, taken.parent, taken.moved),
+        (true, Some(first.commit), false)
+    );
+    let commit = body(a, group, &first).await;
+    let taken = b.group_take(group, a.id, &commit, 2_000).await.unwrap();
+    assert_eq!(
+        (taken.parent, taken.changes.len(), taken.moved),
+        (None, 2, false)
+    );
+    assert!(taken.changes.contains(&accept.id));
+    assert_eq!(states_of(b, group, COMMIT).await, [DONE, WAITING, WAITING]);
+    // After a restart the waiting entries still say what they need.
+    let settled = b.group_settle(group, 2_000).await.unwrap();
+    assert_eq!((settled.fresh, settled.moved), (false, false));
+    assert_eq!(settled.changes, taken.changes);
+
+    let moved: Vec<_> = carry(group, a, b, 2_000)
+        .await
+        .unwrap()
+        .iter()
+        .map(|t| t.moved)
+        .collect();
+    assert_eq!(moved.iter().filter(|moved| **moved).count(), 1);
+    assert_eq!(tip(b, group).await, (3, last));
+    assert_eq!(states_of(b, group, COMMIT).await, [DONE, DONE, DONE]);
+}
+
+#[tokio::test]
+async fn a_commit_entry_with_swapped_ids_is_dropped_and_the_real_one_applies() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let (_, _guest, entries, accept) = team.guest(10).await;
+    for entry in &entries {
+        for phone in [a, b] {
+            phone
+                .group_take(group, phone.id, entry, 2_000)
+                .await
+                .unwrap();
+        }
+    }
+    let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let real = body(a, group, &made).await;
+    // Too few, and one that the parent already reflects.
+    let known = team.accepts[0].id;
+    for ids in [vec![], vec![accept.id], vec![known]] {
+        let taken = b
+            .group_take(group, a.id, &with_ids(group, &real, ids), 2_000)
+            .await
+            .unwrap();
+        assert!(!taken.moved && !taken.cannot_follow);
+    }
+    let (last, next) = step(a, group).await;
+    b.group_take(group, a.id, &next, 2_000).await.unwrap();
+    assert_eq!(
+        states_of(b, group, COMMIT).await,
+        [DONE, DROPPED, DROPPED, DROPPED, WAITING],
+        "nothing is held against the Commit itself"
+    );
+    assert!(b.group_take(group, a.id, &real, 2_000).await.unwrap().moved);
+    assert_eq!(tip(b, group).await, (3, last));
+}
+
+/// Nothing signs the parent that an entry names, so a member can send Commits that name each other.
+#[tokio::test]
+async fn commits_that_name_each_other_as_parent_stop_nothing() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let (_, guest, entries, _) = team.guest(10).await;
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let real = body(a, group, &made).await;
+    let (last, next) = step(a, group).await;
+    let fake = with_parent(group, &real, last);
+
+    let taken = b.group_take(group, a.id, &fake, 2_000).await.unwrap();
+    assert_eq!(taken.parent, Some(last));
+    let taken = b.group_take(group, a.id, &next, 2_000).await.unwrap();
+    assert!(taken.fresh && !taken.moved);
+    carry(group, a, b, 2_000).await.unwrap();
+    assert_eq!(tip(b, group).await, (3, last));
+    assert_eq!(
+        states_of(b, group, COMMIT).await,
+        [DONE, DROPPED, DONE, DONE]
+    );
+    let heads = b.group_heads(group, guest.id).await.unwrap();
+    let given = |entry: &[u8]| heads.iter().any(|head| head.1 == entry_hash(entry));
+    assert!(given(&real) && given(&next) && !given(&fake));
+
+    // A device that comes in has only the entry's word for the parent.
+    for fact in a.group_facts(group, guest.id).await.unwrap() {
+        let fact = a
+            .group_bodies(group, guest.id, &[fact])
+            .await
+            .unwrap()
+            .remove(0);
+        guest.group_take(group, a.id, &fact, 2_000).await.unwrap();
+    }
+    guest.group_take(group, a.id, &fake, 2_000).await.unwrap();
+    carry(group, a, &guest, 2_000).await.unwrap();
+    assert_eq!(tip(&guest, group).await, (3, last));
+    assert_eq!(
+        states_of(&guest, group, COMMIT).await,
+        [DROPPED, DONE, DONE]
+    );
+    let text = a.group_seal(group, "hello").await.unwrap();
+    let text = a
+        .group_bodies(group, guest.id, &[text])
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        guest
+            .group_take(group, a.id, &text, 2_000)
+            .await
+            .unwrap()
+            .stored
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn unfounded_adds_and_removals_are_invalid() {
+    let team = team(4).await;
+    let group = team.group;
+    // `rogue` makes the Commits, `judge` is any member, and `victim` is whom they are about.
+    let [_, rogue, judge, victim] = &team.phones[..] else {
+        panic!()
+    };
+    let base = tip(rogue, group).await.1;
+    let (stranger, _phone, entries, _) = team.guest(10).await;
+    let ask = entries[2].clone();
+    let record = stranger.record(&[110], 10);
+    let removal = team.person(1).remove(group, team.peer(3));
+    let second = team.person(3).record(&[104, 105], 20);
+    let revoked = team.person(3).record(&[104], 30);
+    let spare = phone(team.person(3), 105, &[104, 105]).await;
+    let spare_ask = spare.group_ask(group, 1_000).await.unwrap();
+    // The stranger is a member of another group of the same founder.
+    let elsewhere = team.phones[0]
+        .group_create("other", "person 1", 1_000)
+        .await
+        .unwrap();
+    let foreign = stranger.accept(elsewhere, "x", team.person(0), StayId(elsewhere.0), &[]);
+    for phone in [rogue, judge, victim] {
+        let from = phone.id;
+        for change in [&record, &removal, &second, &revoked] {
+            phone
+                .group_take(group, from, &change.entry, 2_000)
+                .await
+                .unwrap();
+        }
+        let take = phone.group_take(group, from, &foreign.entry, 2_000).await;
+        assert_eq!(refused(take), ErrorCode::InvalidMessage);
+        let invite = team.person(0).invite(group, stranger.peer());
+        let take = phone.group_take(group, from, &invite.entry, 2_000).await;
+        assert_eq!(
+            refused(take),
+            ErrorCode::InvalidMessage,
+            "nobody accepted it"
+        );
+    }
+
+    let sorted = |mut ids: Vec<ChangeId>| {
+        ids.sort();
+        ids
+    };
+    type Case<'a> = (&'a str, Vec<Vec<u8>>, Vec<DeviceId>, Vec<ChangeId>);
+    let cases: [Case<'_>; 6] = [
+        (
+            "an add without any change",
+            vec![ask.clone()],
+            vec![],
+            vec![],
+        ),
+        (
+            "a removal without any change",
+            vec![],
+            vec![victim.id],
+            vec![],
+        ),
+        (
+            "a removal the owner did not sign",
+            vec![],
+            vec![victim.id],
+            vec![removal.id],
+        ),
+        (
+            "a device its person revoked",
+            vec![spare_ask],
+            vec![],
+            sorted(vec![second.id, revoked.id]),
+        ),
+        // Nobody can hold the other group's change, so the Commit cannot name it.
+        (
+            "an accept of another group",
+            vec![ask.clone()],
+            vec![],
+            vec![record.id],
+        ),
+        (
+            "an add nobody accepted",
+            vec![ask],
+            vec![],
+            sorted(vec![record.id, removal.id]),
+        ),
+    ];
+    let before = tip(judge, group).await;
+    for (what, add, remove, ids) in cases {
+        let made = rogue
+            .group_make(group, Some(base), &add, &remove, &ids, 2_000)
+            .await
+            .unwrap();
+        let commit = body(rogue, group, &made).await;
+        let (_, next) = step(rogue, group).await;
+        for phone in [judge, victim] {
+            for entry in [&commit, &next] {
+                let taken = phone
+                    .group_take(group, rogue.id, entry, 2_000)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (taken.fresh, taken.moved, taken.removed_me),
+                    (true, false, false),
+                    "{what}"
+                );
+            }
+            let states = states_of(phone, group, COMMIT).await;
+            assert_eq!(states[states.len() - 2..], [DROPPED, DROPPED], "{what}");
+            assert_eq!(tip(phone, group).await, before, "{what}");
+        }
+    }
+    // One that names it waits for a change that never comes, and goes after 30 days.
+    let made = rogue
+        .group_make(group, Some(base), &[], &[], &[foreign.id], 2_000)
+        .await
+        .unwrap();
+    let commit = body(rogue, group, &made).await;
+    let taken = judge
+        .group_take(group, rogue.id, &commit, 2_000)
+        .await
+        .unwrap();
+    assert_eq!((taken.changes, taken.moved), (vec![foreign.id], false));
+}
+
+#[tokio::test]
+async fn a_welcome_from_an_unfounded_state_or_a_removed_member_is_refused() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, rogue, _] = &team.phones[..] else {
+        panic!()
+    };
+    let (person, guest, entries, accept) = team.guest(10).await;
+    let (_, _stranger, unasked, _) = team.guest(11).await;
+    for phone in [a, rogue] {
+        for entry in &entries {
+            phone
+                .group_take(group, phone.id, entry, 2_000)
+                .await
+                .unwrap();
+        }
+    }
+    let base = tip(rogue, group).await.1;
+    let mut ids = [accept.id, person.record(&[110], 10).id];
+    ids.sort();
+
+    // With the guest comes someone who accepted nothing.
+    let (ask, unasked) = (entries[2].clone(), unasked[2].clone());
+    let add = [ask.clone(), unasked];
+    rogue
+        .group_make(group, Some(base), &add, &[], &ids, 2_000)
+        .await
+        .unwrap();
+    let taken = carry(group, rogue, &guest, 2_000).await.unwrap();
+    assert!(
+        taken.iter().any(|taken| taken.cannot_follow) && taken.iter().all(|taken| !taken.moved)
+    );
+    assert_eq!(states_of(&guest, group, WELCOME).await, [DROPPED]);
+
+    // A sound state, but its maker is no member any more.
+    let removal = team.person(0).remove(group, team.peer(1));
+    for phone in [a, &guest] {
+        phone
+            .group_take(group, a.id, &removal.entry, 2_000)
+            .await
+            .unwrap();
+    }
+    let made = rogue
+        .group_make(group, Some(base), &[ask], &[], &ids, 2_000)
+        .await
+        .unwrap();
+    for entry in rogue
+        .group_bodies(group, guest.id, &made.entries)
+        .await
+        .unwrap()
+    {
+        guest.group_take(group, a.id, &entry, 2_000).await.unwrap();
+    }
+    assert_eq!(states_of(&guest, group, WELCOME).await, [DROPPED, DROPPED]);
+    assert!(!guest.group_status(group).await.unwrap().state);
+
+    a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    carry(group, a, &guest, 2_000).await.unwrap();
+    assert_eq!(tip(&guest, group).await, tip(a, group).await);
+}
+
+#[tokio::test]
+async fn a_removed_devices_longer_branch_loses() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, gone] = &team.phones[..] else {
+        panic!()
+    };
+    let mut branch = Vec::new();
+    for _ in 0..14 {
+        branch.push(step(gone, group).await.1);
+    }
+    let removal = team.person(0).remove(group, team.peer(2));
+    a.group_take(group, a.id, &removal.entry, 2_000)
+        .await
+        .unwrap();
+    a.group_commit(group, true, 2_000).await.unwrap().unwrap();
+    carry(group, a, b, 2_000).await.unwrap();
+    let end = tip(a, group).await;
+    for commit in &branch {
+        let taken = b.group_take(group, a.id, commit, 2_000).await.unwrap();
+        assert!(taken.fresh && !taken.moved && !taken.cannot_follow);
+        assert_eq!(tip(b, group).await, end);
+    }
+    let states = b.group_look(group).await.unwrap().states;
+    assert_eq!(states.len(), 12);
+    assert!(
+        states.iter().any(|state| state.epoch == 1),
+        "the way back is not what goes first"
+    );
+}
+
+#[tokio::test]
+async fn an_entry_is_taken_once() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let text = a.group_seal(group, "hello").await.unwrap();
+    let entry = a
+        .group_bodies(group, b.id, &[text])
+        .await
+        .unwrap()
+        .remove(0);
+    let first = b.group_take(group, a.id, &entry, 2_000).await.unwrap();
+    assert!(first.fresh);
+    assert_eq!(
+        (first.stored.len(), first.stored[0].sender),
+        (1, team.peer(0))
+    );
+    let look = b.group_look(group).await.unwrap();
+    let rename = team.person(0).rename(group, 2, "climbing");
+    for (entry, fresh) in [
+        (&entry, false),
+        (&rename.entry, true),
+        (&rename.entry, false),
+    ] {
+        let taken = b.group_take(group, a.id, entry, 2_000).await.unwrap();
+        assert_eq!((taken.fresh, taken.stored.len()), (fresh, 0));
+    }
+    let after = b.group_look(group).await.unwrap();
+    assert_eq!(
+        after.entries.iter().filter(|entry| entry.0 == text).count(),
+        1
+    );
+    assert_eq!(after.entries.len(), look.entries.len() + 1);
+    assert_eq!(after.messages[0], (TEXT, "hello".into(), true));
+    assert_eq!((after.unread, after.direct), (1, 0));
+
+    // The cursor follows the giver's log, also past what came another way.
+    assert!(carry(group, a, b, 2_000).await.unwrap().is_empty());
+    let last = a.group_heads(group, b.id).await.unwrap().last().unwrap().0;
+    assert_eq!(b.group_look(group).await.unwrap().cursors, [last]);
+}
+
+/// One of the two branches is the current state and the other one is only kept.
+#[tokio::test]
+async fn a_text_opens_once_in_the_state_it_was_sealed_in() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    let mut sent = Vec::new();
+    for maker in [a, b] {
+        let (_, commit) = step(maker, group).await;
+        let text = maker.group_seal(group, "hello").await.unwrap();
+        let text = maker
+            .group_bodies(group, c.id, &[text])
+            .await
+            .unwrap()
+            .remove(0);
+        sent.push((maker.id, commit, text));
+    }
+    let [(a, one, first), (b, two, second)] = &sent[..] else {
+        panic!()
+    };
+    // The Commits stay in the log longer than the texts.
+    let late = 20 * DAY;
+    c.group_take(group, *a, one, late).await.unwrap();
+    assert_eq!(
+        c.group_take(group, *a, first, 2_000)
+            .await
+            .unwrap()
+            .stored
+            .len(),
+        1
+    );
+    assert!(
+        c.group_take(group, *b, second, 2_000)
+            .await
+            .unwrap()
+            .stored
+            .is_empty()
+    );
+    assert_eq!(states_of(c, group, APP).await, [DONE, NOT_OPENED]);
+    assert_eq!(
+        c.group_take(group, *b, two, late)
+            .await
+            .unwrap()
+            .stored
+            .len(),
+        1
+    );
+    assert_eq!(states_of(c, group, APP).await, [DONE, DONE]);
+
+    c.group_prune(group, 2_001 + 30 * DAY).await.unwrap();
+    for (from, text) in [(a, first), (b, second)] {
+        assert!(
+            c.group_take(group, *from, text, late)
+                .await
+                .unwrap()
+                .stored
+                .is_empty()
+        );
+    }
+    assert_eq!(
+        states_of(c, group, APP).await,
+        [NOT_OPENED, NOT_OPENED],
+        "the keys are used up"
+    );
+}
+
+#[tokio::test]
+async fn states_are_pruned_to_5_back_12_total_30_days() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    for _ in 0..8 {
+        step(a, group).await;
+    }
+    let epochs = |look: chat_core::storage_fixture::GroupLook| {
+        look.states
+            .iter()
+            .map(|state| state.epoch)
+            .collect::<Vec<_>>()
+    };
+    carry(group, a, b, 2_000).await.unwrap();
+    for phone in [a, b] {
+        assert_eq!(
+            epochs(phone.group_look(group).await.unwrap()),
+            [4, 5, 6, 7, 8, 9]
+        );
+    }
+    // A losing branch from epoch 5 on takes the other places, and its newest states stay.
+    let lost = c;
+    carry(group, a, lost, 2_000).await.unwrap();
+    let base = lost.group_look(group).await.unwrap().states[1].hash;
+    let removed = team.person(0).remove(group, team.peer(2));
+    b.group_take(group, a.id, &removed.entry, 2_000)
+        .await
+        .unwrap();
+    b.group_commit(group, true, 2_000).await.unwrap().unwrap();
+    let mut on = Some(base);
+    for _ in 0..9 {
+        let made = lost
+            .group_make(group, on.take(), &[], &[], &[], 2_000)
+            .await
+            .unwrap();
+        b.group_take(group, a.id, &body(lost, group, &made).await, 2_000)
+            .await
+            .unwrap();
+    }
+    let look = b.group_look(group).await.unwrap();
+    assert_eq!(tip(b, group).await.0, 10);
+    assert_eq!(epochs(look), [5, 6, 7, 8, 9, 9, 10, 10, 11, 12, 13, 14]);
+
+    a.group_prune(group, 2_000 + 30 * DAY).await.unwrap();
+    assert_eq!(epochs(a.group_look(group).await.unwrap()).len(), 6);
+    a.group_prune(group, 2_001 + 30 * DAY).await.unwrap();
+    assert_eq!(epochs(a.group_look(group).await.unwrap()), [9]);
+}
+
+#[tokio::test]
+async fn every_state_keeps_its_last_32_commits() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    assert_eq!(
+        b.group_status(group).await.unwrap().tip.commits.len(),
+        2,
+        "to the first state"
+    );
+    for _ in 0..36 {
+        step(a, group).await;
+    }
+    carry(group, a, b, 2_000).await.unwrap();
+    for phone in [a, b] {
+        for state in phone.group_look(group).await.unwrap().states {
+            let first = state.epoch + 1 - TIP_COMMITS as u64;
+            assert_eq!(state.commits.len(), TIP_COMMITS);
+            assert_eq!(
+                (state.commits[0].0, state.commits[31]),
+                (first, (state.epoch, state.hash))
+            );
+        }
+    }
+    let commits = a.group_status(group).await.unwrap().tip.commits;
+    a.group_prune(group, 60 * DAY).await.unwrap();
+    assert!(a.group_look(group).await.unwrap().entries.is_empty());
+    assert_eq!(a.group_status(group).await.unwrap().tip.commits, commits);
+
+    let (_, guest, entries, _) = team.guest(10).await;
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 60 * DAY).await.unwrap();
+    }
+    // Nobody is known to have the last Commit, until something sealed after it comes.
+    assert!(a.group_status(group).await.unwrap().unproven);
+    assert!(
+        a.group_commit(group, false, 60 * DAY)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let text = b.group_seal(group, "I am here").await.unwrap();
+    let text = b
+        .group_bodies(group, a.id, &[text])
+        .await
+        .unwrap()
+        .remove(0);
+    a.group_take(group, b.id, &text, 60 * DAY).await.unwrap();
+    a.group_commit(group, false, 60 * DAY)
+        .await
+        .unwrap()
+        .unwrap();
+    carry(group, a, &guest, 60 * DAY).await.unwrap();
+    let commits = a.group_status(group).await.unwrap().tip.commits;
+    assert_eq!(commits.len(), TIP_COMMITS);
+    assert_eq!(
+        guest.group_status(group).await.unwrap().tip.commits,
+        commits
+    );
+}
+
+#[tokio::test]
+async fn entries_go_after_30_days_and_changes_stay() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    a.group_seal(group, "hello").await.unwrap();
+    carry(group, a, b, 2_000).await.unwrap();
+    let before = b.group_look(group).await.unwrap();
+    let facts = b.group_status(group).await.unwrap().facts;
+    b.group_prune(group, 1_000 + 30 * DAY).await.unwrap();
+    assert_eq!(b.group_look(group).await.unwrap().entries, before.entries);
+    b.group_prune(group, 2_001 + 30 * DAY).await.unwrap();
+    let after = b.group_look(group).await.unwrap();
+    assert!(after.entries.is_empty());
+    assert_eq!(
+        (after.changes, after.cards, after.joins),
+        (before.changes, before.cards, before.joins)
+    );
+    assert_eq!((before.changes, before.cards, before.joins), (5, 1, 1));
+    assert_eq!(after.messages, before.messages);
+    assert_eq!(b.group_status(group).await.unwrap().facts, facts);
+    // A device that has the changes is not given them as new.
+    let again = carry(group, a, b, 31 * DAY).await.unwrap();
+    assert!(again.iter().all(|taken| taken.changes.is_empty()));
+    assert_eq!(b.group_look(group).await.unwrap().changes, 5);
+}
+
+#[tokio::test]
+async fn an_old_account_record_does_not_come_back() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let start = b.group_look(group).await.unwrap().changes;
+    for seq in [20, 30] {
+        let record = team.person(1).record(&[102], seq);
+        for phone in [a, b] {
+            phone
+                .group_take(group, phone.id, &record.entry, 2_000)
+                .await
+                .unwrap();
+        }
+    }
+    b.group_prune(group, 2_000).await.unwrap();
+    // The first one is named by the state, and the last one is the newest.
+    assert_eq!(b.group_look(group).await.unwrap().changes, start + 1);
+    carry(group, a, b, 2_000).await.unwrap();
+    assert_eq!(b.group_look(group).await.unwrap().changes, start + 1);
+
+    // A Commit that names it brings it back.
+    let old = team.person(1).record(&[102], 20);
+    let made = a
+        .group_make(group, None, &[], &[], &[old.id], 2_000)
+        .await
+        .unwrap();
+    let commit = body(a, group, &made).await;
+    let taken = b.group_take(group, a.id, &commit, 2_000).await.unwrap();
+    assert_eq!((taken.moved, taken.changes), (false, vec![old.id]));
+    assert!(
+        b.group_take(group, a.id, &old.entry, 2_000)
+            .await
+            .unwrap()
+            .moved
+    );
+}
+
+#[tokio::test]
+async fn heads_start_at_the_join_and_stop_at_the_removal() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    a.group_seal(group, "before").await.unwrap();
+    let (person, guest, entries, _) = team.guest(10).await;
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    let added = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let during = a.group_seal(group, "during").await.unwrap();
+    let removal = team.person(0).remove(group, person.peer());
+    a.group_take(group, a.id, &removal.entry, 2_000)
+        .await
+        .unwrap();
+    let removed = a.group_commit(group, true, 2_000).await.unwrap().unwrap();
+    let after = a.group_seal(group, "after").await.unwrap();
+
+    let given = |heads: Vec<(u64, _)>| heads.into_iter().map(|head| head.1).collect::<Vec<_>>();
+    let mut expected = added.entries.clone();
+    expected.push(during);
+    expected.extend(&removed.entries);
+    assert_eq!(
+        given(a.group_heads(group, guest.id).await.unwrap()),
+        expected
+    );
+    assert!(
+        a.group_bodies(group, guest.id, &[after])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let everything = given(a.group_heads(group, b.id).await.unwrap());
+    assert_eq!((everything.len(), everything.last()), (10, Some(&after)));
+
+    // It gets every change, also those from after its time, but nobody's queue or push handle.
+    let rename = team.person(0).rename(group, 2, "climbing");
+    a.group_take(group, a.id, &rename.entry, 2_000)
+        .await
+        .unwrap();
+    let facts = a.group_facts(group, guest.id).await.unwrap();
+    assert_eq!(facts.len(), a.group_look(group).await.unwrap().changes);
+    assert!(facts.contains(&entry_hash(&rename.entry)) && facts.contains(&entry_hash(&entries[0])));
+    assert!(a.group_facts(group, b.id).await.unwrap().len() > facts.len());
+
+    let taken = carry(group, a, &guest, 2_000).await.unwrap();
+    assert!(taken.iter().any(|taken| taken.removed_me));
+    let status = guest.group_status(group).await.unwrap();
+    assert_eq!(status.phase, GroupPhase::Left);
+}
+
+#[tokio::test]
+async fn a_device_without_a_leaf_gets_changes_and_its_welcome_only() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    a.group_seal(group, "before").await.unwrap();
+    let (_, guest, entries, _) = team.guest(10).await;
+    for entry in &entries[..2] {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    let changes = a.group_look(group).await.unwrap().changes;
+    assert_eq!(a.group_facts(group, guest.id).await.unwrap().len(), changes);
+    assert!(a.group_heads(group, guest.id).await.unwrap().is_empty());
+
+    let card = a.group_facts(group, b.id).await.unwrap();
+    let cards = a.group_bodies(group, b.id, &card).await.unwrap();
+    let card = cards.iter().find(|entry| entry[2] == 7).unwrap();
+    let (_, commit) = step(b, group).await;
+    let text = b.group_seal(group, "hello").await.unwrap();
+    let text = b
+        .group_bodies(group, b.id, &[text])
+        .await
+        .unwrap()
+        .remove(0);
+    for entry in [card, &commit, &text] {
+        let take = a.group_take(group, guest.id, entry, 2_000).await;
+        assert_eq!(refused(take), ErrorCode::AccountRestricted);
+    }
+    let rename = team.person(0).rename(group, 2, "climbing");
+    carry(group, a, &guest, 2_000).await.unwrap();
+    for entry in [&rename.entry, &entries[2]] {
+        assert!(
+            guest
+                .group_take(group, guest.id, entry, 2_000)
+                .await
+                .unwrap()
+                .fresh
+        );
+    }
+    // It gives the change and what it asks with itself.
+    let joins = a.group_look(group).await.unwrap().joins;
+    assert_eq!(carry(group, &guest, a, 2_000).await.unwrap().len(), 2);
+    let look = a.group_look(group).await.unwrap();
+    assert_eq!((look.changes, look.joins), (changes + 1, joins + 1));
+    let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let heads = a.group_heads(group, guest.id).await.unwrap();
+    let heads: Vec<_> = heads.into_iter().map(|head| head.1).collect();
+    assert_eq!(heads, made.entries);
+    let look = a.group_look(group).await.unwrap();
+    let kinds: Vec<_> = heads
+        .iter()
+        .map(|hash| {
+            look.entries
+                .iter()
+                .find(|entry| entry.0 == *hash)
+                .unwrap()
+                .1
+        })
+        .collect();
+    assert_eq!(kinds, [COMMIT, WELCOME, REFLECTED]);
+    carry(group, a, &guest, 2_000).await.unwrap();
+    assert_eq!(tip(&guest, group).await, tip(a, group).await);
+    assert_eq!(
+        guest.group_status(group).await.unwrap().phase,
+        GroupPhase::Member
+    );
+}
+
+#[tokio::test]
+async fn a_stranger_gets_nothing() {
+    let team = team(2).await;
+    let group = team.group;
+    let a = &team.phones[0];
+    a.group_seal(group, "hello").await.unwrap();
+    let person = TestPerson::new(10);
+    let stranger = person.device(110);
+    assert!(a.group_facts(group, stranger).await.unwrap().is_empty());
+    assert!(a.group_heads(group, stranger).await.unwrap().is_empty());
+    let all: Vec<_> = a
+        .group_look(group)
+        .await
+        .unwrap()
+        .entries
+        .iter()
+        .map(|entry| entry.0)
+        .collect();
+    assert!(
+        a.group_bodies(group, stranger, &all)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let before = a.group_look(group).await.unwrap();
+    let rename = team.person(0).rename(group, 2, "climbing");
+    let take = a.group_take(group, stranger, &rename.entry, 2_000).await;
+    assert_eq!(refused(take), ErrorCode::AccountRestricted);
+    assert_eq!(a.group_look(group).await.unwrap(), before);
+}
+
+/// Gives `entry` to `phone` again and again, each time with the next write of the transaction
+/// failing, until none is left to fail. Then once more with each fault at the commit itself.
+async fn dying(phone: &Phone, group: GroupId, from: DeviceId, entry: &[u8]) -> u32 {
+    let before = phone.group_look(group).await.unwrap();
+    let mut writes = 0;
+    for fault in [CommitFault::WriteDenied, CommitFault::BeforeCommit] {
+        phone.message_fault(fault).await;
+        let take = phone.group_take(group, from, entry, 2_000).await;
+        assert_eq!(refused(take), ErrorCode::StorageUncertain);
+        assert_eq!(phone.group_look(group).await.unwrap(), before);
+    }
+    loop {
+        phone.group_fail_in(Some(writes)).await.unwrap();
+        // The last time every write is there and the answer is lost after the commit.
+        let take = phone.group_take(group, from, entry, 2_000).await;
+        if phone.group_fail_in(None).await.unwrap().is_some() {
+            assert!(take.unwrap().fresh);
+            return writes;
+        }
+        assert_eq!(refused(take), ErrorCode::StorageUncertain);
+        assert_eq!(
+            phone.group_look(group).await.unwrap(),
+            before,
+            "write {writes}"
+        );
+        writes += 1;
+    }
+}
+
+#[tokio::test]
+async fn a_death_at_any_write_ends_the_same() {
+    let mut team = team(3).await;
+    let group = team.group;
+    let (_, mut guest, entries, _) = team.guest(10).await;
+    let [a, dies, lives] = &mut team.phones[..] else {
+        panic!()
+    };
+    let text = a.group_seal(group, "hello").await.unwrap();
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    a.group_commit(group, false, 2_000).await.unwrap();
+    // A text, a change, a Commit that is followed, and a Welcome that is entered.
+    let look = a.group_look(group).await.unwrap();
+    let hash = |kind| {
+        look.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.1 == kind)
+            .unwrap()
+            .0
+    };
+    let get = async |hash| {
+        a.group_bodies(group, a.id, &[hash])
+            .await
+            .unwrap()
+            .remove(0)
+    };
+    for entry in [
+        &entries[0],
+        &entries[1],
+        &get(text).await,
+        &get(hash(COMMIT)).await,
+    ] {
+        assert!(dying(dies, group, a.id, entry).await > 2);
+        dies.restart().await;
+        lives.group_take(group, a.id, entry, 2_000).await.unwrap();
+        assert_eq!(
+            dies.group_look(group).await.unwrap(),
+            lives.group_look(group).await.unwrap()
+        );
+    }
+    for fact in a.group_facts(group, guest.id).await.unwrap() {
+        guest
+            .group_take(group, a.id, &get(fact).await, 2_000)
+            .await
+            .unwrap();
+    }
+    for kind in [COMMIT, REFLECTED, WELCOME] {
+        assert!(dying(&guest, group, a.id, &get(hash(kind)).await).await > 0);
+        guest.restart().await;
+    }
+    assert_eq!(tip(&guest, group).await, tip(a, group).await);
+    assert_eq!(tip(dies, group).await, tip(a, group).await);
+
+    // The transaction is complete, and only its answer is lost.
+    let (last, commit) = step(a, group).await;
+    dies.message_fault(CommitFault::AfterCommit).await;
+    let take = dies.group_take(group, a.id, &commit, 2_000).await;
+    assert_eq!(refused(take), ErrorCode::StorageUncertain);
+    dies.restart().await;
+    assert_eq!(tip(dies, group).await, (3, last));
+    assert!(
+        !dies
+            .group_take(group, a.id, &commit, 2_000)
+            .await
+            .unwrap()
+            .fresh
+    );
+}
+
+#[tokio::test]
+async fn change_lines_appear_once() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, _] = &team.phones[..] else {
+        panic!()
+    };
+    let (_, _guest, entries, _) = team.guest(10).await;
+    let changes = [
+        entries[0].clone(),
+        team.person(0).rename(group, 2, "climbing").entry,
+        team.person(2).leave(group, team.accepts[1].stay).entry,
+        team.person(0)
+            .remove(group, TestPerson::new(10).peer())
+            .entry,
+        // Not the owner's to sign, so nothing changed.
+        team.person(1).rename(group, 3, "mine").entry,
+        team.person(1).remove(group, team.peer(0)).entry,
+    ];
+    let start = b.group_look(group).await.unwrap().messages.len();
+    assert_eq!(start, 0, "what the group was when it came in is no news");
+    for change in changes.iter().chain(&changes) {
+        for phone in [a, b] {
+            phone.group_take(group, a.id, change, 2_000).await.unwrap();
+        }
+    }
+    let lines = [
+        (JOINED, "guest 10".to_owned(), false),
+        (RENAMED, "climbing".to_owned(), false),
+        (LEFT, "person 3".to_owned(), false),
+        (REMOVED, "guest 10".to_owned(), false),
+    ];
+    let look = b.group_look(group).await.unwrap();
+    assert_eq!((look.messages, look.unread), (lines.to_vec(), 0));
+    let keys: Vec<_> = b
+        .messages()
+        .await
+        .unwrap()
+        .load_messages(group, None, 50)
+        .await
+        .unwrap()
+        .items;
+    assert!(keys.iter().all(|view| !view.outgoing && view.read_by == 0));
+    let summary = b
+        .messages()
+        .await
+        .unwrap()
+        .list_conversations(None, 50)
+        .await
+        .unwrap()
+        .items;
+    let summary = summary[0].group.clone().unwrap();
+    assert_eq!((summary.title.as_str(), summary.members), ("climbing", 2));
+}
+
+#[tokio::test]
+async fn a_device_that_lost_its_state_comes_back_with_a_new_welcome() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    let ask = b.group_ask(group, 5_000).await.unwrap();
+    a.group_take(group, b.id, &ask, 5_000).await.unwrap();
+    let made = a.group_commit(group, false, 5_000).await.unwrap().unwrap();
+    let old = tip(b, group).await;
+    let taken = carry(group, a, b, 5_000).await.unwrap();
+    // The Commit that takes the old leaf out comes first. The old state stays until the Welcome.
+    assert!(
+        taken
+            .iter()
+            .any(|taken: &Taken| taken.cannot_follow && !taken.moved && !taken.removed_me)
+    );
+    assert_eq!(taken.iter().filter(|taken| taken.moved).count(), 1);
+    assert_ne!(tip(b, group).await, old);
+    assert_eq!(tip(b, group).await, (2, made.commit));
+    carry(group, a, c, 5_000).await.unwrap();
+    // A Welcome that this device did not ask for changes nothing.
+    let text = c.group_seal(group, "welcome back").await.unwrap();
+    let entry = c
+        .group_bodies(group, b.id, &[text])
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        b.group_take(group, c.id, &entry, 5_000)
+            .await
+            .unwrap()
+            .stored
+            .len(),
+        1
+    );
+    assert_eq!(members(c, group).await, members(b, group).await);
+}
+
+/// A small generator, so that a failure can be run again.
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as usize) % sides
+    }
+}
+
+/// What a sync does between two devices that may not know each other yet.
+async fn meet(group: GroupId, from: &Phone, to: &Phone, wall: u64) {
+    match carry(group, from, to, wall).await {
+        Ok(_) => {
+            let log = from.group_look(group).await.unwrap().entries;
+            let hashes: Vec<_> = log.into_iter().map(|entry| entry.0).collect();
+            from.group_handed(group, &hashes, to.id).await.unwrap();
+        }
+        Err(error) => assert_eq!(error.code, ErrorCode::AccountRestricted),
+    }
+}
+
+/// Four members and two guests write, commit, meet and come in at random, and one of them is
+/// removed. Then everybody meets everybody. A device whose branch lost asks for a new leaf, which
+/// Task 10 does by itself.
+#[tokio::test]
+async fn databases_that_only_pass_entries_reach_one_state() {
+    for seed in 1..=3 {
+        let mut team = team(4).await;
+        let group = team.group;
+        let mut dice = Dice(seed);
+        let gone = 1 + dice.roll(3);
+        for round in 0..32_u64 {
+            let wall = 2_000 + round;
+            if round == 8 || round == 16 {
+                let (person, phone, entries, _) = team.guest(10 + round as u8).await;
+                // Not the one to be removed, whose word nobody takes later.
+                let host = &team.phones[(gone + 1 + dice.roll(3)) % 4];
+                for entry in &entries {
+                    host.group_take(group, host.id, entry, wall).await.unwrap();
+                    phone
+                        .group_take(group, phone.id, entry, wall)
+                        .await
+                        .unwrap();
+                }
+                team.people.push(person);
+                team.phones.push(phone);
+            }
+            if round == 12 {
+                let removal = team.person(0).remove(group, team.peer(gone));
+                let teller = &team.phones[0];
+                teller
+                    .group_take(group, teller.id, &removal.entry, wall)
+                    .await
+                    .unwrap();
+            }
+            let phone = &team.phones[dice.roll(team.phones.len())];
+            let status = phone.group_status(group).await.unwrap();
+            let works = status.state && status.phase == GroupPhase::Member;
+            match dice.roll(6) {
+                0 if works => drop(step(phone, group).await),
+                1 if works => drop(
+                    phone
+                        .group_seal(group, &format!("text {round}"))
+                        .await
+                        .unwrap(),
+                ),
+                2 if works => drop(phone.group_commit(group, false, wall).await.unwrap()),
+                3 if works => {
+                    let title = format!("title {round}");
+                    let rename = team.person(0).rename(group, round + 2, &title);
+                    phone
+                        .group_take(group, phone.id, &rename.entry, wall)
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    let other = &team.phones[dice.roll(team.phones.len())];
+                    if other.id != phone.id {
+                        meet(group, phone, other, wall).await;
+                    }
+                }
+            }
+        }
+
+        for round in 0.. {
+            assert!(round < 8, "seed {seed}: no end");
+            let wall = 10_000 + round;
+            let members = team
+                .phones
+                .iter()
+                .filter(|phone| phone.id != team.phones[gone].id);
+            let members: Vec<_> = members.collect();
+            for from in &members {
+                for to in &members {
+                    if from.id != to.id {
+                        meet(group, from, to, wall).await;
+                    }
+                }
+            }
+            let mut all = Vec::new();
+            for phone in &members {
+                all.push(phone.group_status(group).await.unwrap());
+            }
+            let better = |a: &usize, b: &usize| compare(&all[*a].tip, &all[*b].tip, &all[0].roster);
+            let best = (0..all.len())
+                .filter(|n| all[*n].state)
+                .min_by(better)
+                .unwrap();
+            let lost: Vec<_> = (0..all.len())
+                .filter(|n| all[*n].tip != all[best].tip)
+                .collect();
+            for n in &lost {
+                if all[*n].state {
+                    let ask = members[*n].group_ask(group, wall).await.unwrap();
+                    members[best]
+                        .group_take(group, members[*n].id, &ask, wall)
+                        .await
+                        .unwrap();
+                }
+            }
+            let made = members[best]
+                .group_commit(group, false, wall)
+                .await
+                .unwrap();
+            if lost.is_empty() && made.is_none() {
+                let leaves: BTreeSet<_> = all[0].tip.leaves.iter().copied().collect();
+                assert_eq!(
+                    leaves,
+                    members.iter().map(|phone| phone.id).collect(),
+                    "seed {seed}"
+                );
+                for status in &all {
+                    assert!(status.facts == all[0].facts && status.roster == all[0].roster);
+                }
+                break;
+            }
+        }
+        meet(group, &team.phones[0], &team.phones[gone], 20_000).await;
+        assert_ne!(
+            tip(&team.phones[gone], group).await,
+            tip(&team.phones[0], group).await
+        );
+    }
+}

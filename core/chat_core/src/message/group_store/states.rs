@@ -1,0 +1,646 @@
+//! The MLS states of a group: the current one, whose keys are in `mls_kv`, and those this device
+//! can come back to, each as it was left. A state is never made twice from the same Commit,
+//! because its message keys would start again and the others would refuse them.
+use super::super::mls_group::signer_of;
+use super::super::store::{bytes, integer, invalid, uint};
+use super::*;
+use crate::group::card::{put_commits, take_commits};
+use crate::group::change::{Change, ChangeBody, found_group};
+use crate::group::choose::{self, compare};
+use crate::group::mls::{self, Applied, Seen};
+use crate::group::wire::Entry;
+use crate::group::{KEEP_BACK, KEEP_MS, KEEP_STATES, TIP_COMMITS, valid, work::work};
+use crate::mls::kv::KvStore;
+use minicbor::{Decoder, Encoder};
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+
+pub(super) struct State {
+    pub hash: CommitHash,
+    pub parent: Option<CommitHash>,
+    pub epoch: u64,
+    /// The changes it reflects, sorted.
+    pub ids: Vec<ChangeId>,
+    /// `Tip.commits`.
+    pub commits: Vec<(u64, CommitHash)>,
+    pub current: bool,
+    /// Made here, and nobody else is known to have it (column `own`).
+    pub unproven: bool,
+}
+
+/// By epoch, then by hash.
+pub(super) fn all(c: &Connection, group: GroupId) -> R<Vec<State>> {
+    let rows = rows(
+        c,
+        "SELECT hash,parent,epoch,ids,commits,snapshot IS NULL,own FROM group_state WHERE conversation=?1 ORDER BY epoch,hash",
+        params![group.0.as_slice()],
+        |r| {
+            let commits: Vec<u8> = r.get(4)?;
+            let ids: Vec<u8> = r.get(3)?;
+            let state = State {
+                hash: CommitHash(bytes(r, 0)?),
+                parent: hash_or_null(r, 1)?,
+                epoch: uint(r, 2)?,
+                ids: ids.as_chunks().0.iter().map(|id| ChangeId(*id)).collect(),
+                commits: Vec::new(),
+                current: r.get(5)?,
+                unproven: r.get(6)?,
+            };
+            Ok((state, commits))
+        },
+    )?;
+    let epochs: BTreeMap<_, _> = rows
+        .iter()
+        .map(|(state, _)| (state.hash, state.epoch))
+        .collect();
+    rows.into_iter()
+        .map(|(mut state, commits)| {
+            state.commits = take_commits(&mut Decoder::new(&commits), group)?;
+            // The parent of a state that a Welcome gave is only said by its giver, who must not be
+            // able to make a circle.
+            let sound = |parent: &CommitHash| epochs.get(parent).is_none_or(|at| *at < state.epoch);
+            state.parent = state.parent.filter(sound);
+            Ok(state)
+        })
+        .collect()
+}
+pub(super) fn hash_or_null(
+    row: &rusqlite::Row<'_>,
+    n: usize,
+) -> rusqlite::Result<Option<CommitHash>> {
+    match row.get_ref(n)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        _ => bytes(row, n).map(|hash| Some(CommitHash(hash))),
+    }
+}
+pub(super) fn held(g: &Group<'_>) -> R<Vec<State>> {
+    all(g.tx, g.id)
+}
+pub(super) fn current(g: &Group<'_>) -> R<Option<State>> {
+    Ok(held(g)?.into_iter().find(|state| state.current))
+}
+
+/// The keys of a state, to be dropped or given to `save`.
+pub(super) fn open(g: &Group<'_>, state: &State) -> R<MlsProvider> {
+    if state.current {
+        return Ok(MlsProvider::new(KvStore::load_scope(g.tx, g.id.0)?));
+    }
+    let store = KvStore::from_rows([])?;
+    store.restore(&snapshot(g, state.hash)?)?;
+    Ok(MlsProvider::new(store))
+}
+fn snapshot(g: &Group<'_>, hash: CommitHash) -> R<Vec<u8>> {
+    one(
+        g.tx,
+        "SELECT snapshot FROM group_state WHERE conversation=?1 AND hash=?2",
+        params![g.id.0.as_slice(), hash.0.as_slice()],
+        |r| r.get(0),
+    )?
+    .ok_or_else(corrupt)
+}
+pub(super) fn save(g: &Group<'_>, state: &State, provider: &MlsProvider) -> R<()> {
+    if state.current {
+        return g.flush(provider);
+    }
+    write(
+        g.tx,
+        "UPDATE group_state SET snapshot=?3 WHERE conversation=?1 AND hash=?2",
+        params![
+            g.id.0.as_slice(),
+            state.hash.0.as_slice(),
+            provider.storage().snapshot()?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Adds a state: the current one, or one that was left as `snapshot` at `wall`.
+fn put(g: &Group<'_>, state: &State, snapshot: Option<&[u8]>, wall: u64) -> R<()> {
+    let mut commits = Encoder::new(Vec::new());
+    put_commits(&mut commits, &state.commits);
+    let ids: Vec<u8> = state.ids.iter().flat_map(|id| id.0).collect();
+    let left = snapshot.map(|_| integer(wall)).transpose()?;
+    // The row that is replaced has no keys: a Commit took this device's leaf out, and now the
+    // Welcome gives it a new one.
+    write(
+        g.tx,
+        "INSERT OR REPLACE INTO group_state VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            g.id.0.as_slice(),
+            state.hash.0.as_slice(),
+            state.parent.as_ref().map(|parent| parent.0.as_slice()),
+            integer(state.epoch)?,
+            ids,
+            commits.into_writer(),
+            snapshot,
+            left,
+            state.unproven
+        ],
+    )?;
+    Ok(())
+}
+fn leave(g: &Group<'_>, state: &State, snapshot: &[u8], wall: u64) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_state SET snapshot=?3,left_at_ms=?4 WHERE conversation=?1 AND hash=?2",
+        params![
+            g.id.0.as_slice(),
+            state.hash.0.as_slice(),
+            snapshot,
+            integer(wall)?
+        ],
+    )?;
+    Ok(())
+}
+fn at(g: &Group<'_>, hash: CommitHash, epoch: u64) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_chat SET tip=?2,epoch=?3 WHERE conversation=?1",
+        params![g.id.0.as_slice(), hash.0.as_slice(), integer(epoch)?],
+    )?;
+    Ok(())
+}
+/// `Tip.commits` of the state that this Commit makes of `parent`.
+fn commits_after(parent: &State, epoch: u64, hash: CommitHash) -> Vec<(u64, CommitHash)> {
+    let mut commits = parent.commits.clone();
+    commits.push((epoch, hash));
+    commits.drain(..commits.len().saturating_sub(TIP_COMMITS));
+    commits
+}
+
+/// Leaves the current state for one that was left before.
+pub(super) fn enter(g: &Group<'_>, to: CommitHash, wall: u64) -> R<()> {
+    let states = held(g)?;
+    let find = |wanted: &dyn Fn(&State) -> bool| states.iter().find(|state| wanted(state));
+    let from = find(&|state| state.current).ok_or_else(corrupt)?;
+    let to = find(&|state| state.hash == to).ok_or_else(corrupt)?;
+    if to.current {
+        return Ok(());
+    }
+    let kept = snapshot(g, to.hash)?;
+    let provider = open(g, from)?;
+    leave(g, from, &provider.storage().snapshot()?, wall)?;
+    write(
+        g.tx,
+        "UPDATE group_state SET snapshot=NULL,left_at_ms=NULL WHERE conversation=?1 AND hash=?2",
+        params![g.id.0.as_slice(), to.hash.0.as_slice()],
+    )?;
+    provider.storage().restore(&kept)?;
+    g.flush(&provider)?;
+    at(g, to.hash, to.epoch)
+}
+
+/// The rows of a group this device founds or wants to join.
+pub(super) fn begin(
+    tx: &Transaction<'_>,
+    group: GroupId,
+    phase: GroupPhase,
+    join_at: u64,
+    wall: u64,
+) -> R<()> {
+    let revision = integer(bump(tx)?)?;
+    write(
+        tx,
+        "INSERT INTO conversation VALUES(?1,NULL,0,zeroblob(32),?2,0,2)",
+        params![group.0.as_slice(), revision],
+    )?;
+    let wall = integer(wall)?;
+    let joined = (phase == GroupPhase::Member).then_some(wall);
+    write(
+        tx,
+        "INSERT INTO group_chat VALUES(?1,?1,0,0,?2,?3,?4,0,0,0,'',0)",
+        params![group.0.as_slice(), wall, joined, integer(join_at)?],
+    )?;
+    Ok(())
+}
+
+pub(super) fn create(
+    tx: &Transaction<'_>,
+    local: &LocalAccount,
+    me: DeviceId,
+    title: String,
+    name: String,
+    wall: u64,
+) -> R<GroupId> {
+    let record = local.records.accepted.clone();
+    let record =
+        record.ok_or_else(|| CoreError::new(ErrorCode::NotAvailable, "group_needs_record"))?;
+    let (group, found) = found_group(&local.keys, name)?;
+    let rename = Change::sign(group, &local.keys, ChangeBody::Rename { number: 1, title })?;
+    begin(tx, group, GroupPhase::Member, wall, wall)?;
+    let mut g = Group::load(tx, group, local, me)?;
+    for fact in [
+        Fact::Change(found),
+        Fact::Change(rename),
+        Fact::Record(record),
+    ] {
+        entries::add_own(&mut g, fact, wall)?;
+    }
+    let (signer, credential) = signer_of(local);
+    let ids = g.facts.reflectable();
+    let provider = MlsProvider::new(KvStore::load_scope(tx, group.0)?);
+    mls::create(&provider, &signer, &credential, group, &ids, wall)?;
+    let first = CommitHash(group.0);
+    let state = State {
+        hash: first,
+        parent: None,
+        epoch: 0,
+        ids,
+        commits: vec![(0, first)],
+        current: true,
+        unproven: false,
+    };
+    put(&g, &state, None, wall)?;
+    g.flush(&provider)?;
+    g.shown()?;
+    Ok(group)
+}
+
+/// Devices that got and that lost their leaf between two states. One whose leaf was replaced is in
+/// neither.
+pub(super) type Leaves = (Vec<DeviceId>, Vec<DeviceId>);
+fn between(before: &Seen, after: &Seen) -> Leaves {
+    let set = |seen: &Seen| {
+        seen.leaves
+            .iter()
+            .map(|leaf| leaf.device)
+            .collect::<BTreeSet<_>>()
+    };
+    let (before, after) = (set(before), set(after));
+    (
+        after.difference(&before).copied().collect(),
+        before.difference(&after).copied().collect(),
+    )
+}
+
+pub(super) enum Followed {
+    To { by: DeviceId, leaves: Leaves },
+    Invalid,
+    WrongIds,
+    CannotFollow,
+}
+/// Makes the state after another device's Commit on `parent` and keeps it. The current state stays
+/// the current one, so a branch is there to be compared before anything moves.
+pub(super) fn follow(
+    g: &Group<'_>,
+    parent: &State,
+    hash: CommitHash,
+    commit: &[u8],
+    new: &[ChangeId],
+    wall: u64,
+) -> R<Followed> {
+    let Some(ids) = valid::reflected(&parent.ids, new) else {
+        return Ok(Followed::WrongIds);
+    };
+    let provider = open(g, parent)?;
+    let leaves = RefCell::default();
+    let check = |before: &Seen, after: &Seen| {
+        valid::commit(&g.facts, &ids, before, after)?;
+        leaves.replace(between(before, after));
+        Ok(())
+    };
+    Ok(match mls::apply(&provider, g.id, commit, &check) {
+        Applied::Moved { epoch, by, .. } => {
+            let state = State {
+                hash,
+                parent: Some(parent.hash),
+                epoch,
+                ids,
+                commits: commits_after(parent, epoch, hash),
+                current: false,
+                unproven: false,
+            };
+            put(g, &state, Some(&provider.storage().snapshot()?), wall)?;
+            Followed::To {
+                by,
+                leaves: leaves.into_inner(),
+            }
+        }
+        Applied::Invalid => Followed::Invalid,
+        Applied::WrongIds => Followed::WrongIds,
+        Applied::CannotFollow => Followed::CannotFollow,
+    })
+}
+
+/// Another device has the state `hash`, and so everything before it.
+pub(super) fn prove(g: &Group<'_>, hash: CommitHash) -> R<()> {
+    let states = held(g)?;
+    let mut at = Some(hash);
+    while let Some(state) = states.iter().find(|state| Some(state.hash) == at) {
+        if state.unproven {
+            write(
+                g.tx,
+                "UPDATE group_state SET own=0 WHERE conversation=?1 AND hash=?2",
+                params![g.id.0.as_slice(), state.hash.0.as_slice()],
+            )?;
+        }
+        at = state.parent;
+    }
+    Ok(())
+}
+
+pub(super) enum Joined {
+    Yes {
+        leaves: Leaves,
+        reseal: Vec<MessageId>,
+    },
+    /// Not for a KeyPackage of this device.
+    NotMine,
+    Refused,
+    /// This device's own state is the better one.
+    Worse,
+}
+/// Takes the state that a Welcome gives (design 8.3) as the current one. `commits` is the list that
+/// came with it, and `ids` all the changes it says it reflects.
+pub(super) fn join(
+    g: &Group<'_>,
+    commits: &[(u64, CommitHash)],
+    welcome: &[u8],
+    ids: Vec<ChangeId>,
+    wall: u64,
+) -> R<Joined> {
+    let &(epoch, hash) = commits.last().ok_or_else(invalid)?;
+    let old = match current(g)? {
+        Some(state) => {
+            let provider = open(g, &state)?;
+            let seen = mls::seen(&provider, g.id)?;
+            Some((state, seen, provider.storage().snapshot()?))
+        }
+        None => None,
+    };
+    // The private keys of the KeyPackage are among the global rows.
+    let provider = MlsProvider::new(KvStore::load(g.tx, g.id.0)?);
+    let mine = Cell::new(false);
+    let check = |seen: &Seen, maker: DeviceId| {
+        mine.set(true);
+        let fine = seen.group == g.id
+            && seen.epoch == epoch
+            && g.now.allows(maker)
+            && valid::state(&g.facts, &ids, seen).is_ok();
+        fine.then_some(()).ok_or_else(invalid)
+    };
+    let Ok(seen) = mls::join(&provider, welcome, &check) else {
+        return Ok(if mine.get() {
+            Joined::Refused
+        } else {
+            Joined::NotMine
+        });
+    };
+    let state = State {
+        hash,
+        parent: commits.iter().rev().nth(1).map(|commit| commit.1),
+        epoch,
+        ids,
+        commits: commits.to_vec(),
+        current: true,
+        unproven: false,
+    };
+    let mut leaves = Leaves::default();
+    let mut reseal = Vec::new();
+    if let Some((old, before, snapshot)) = old {
+        if compare(&tip(&state, &seen), &tip(&old, &before), &g.now).is_gt() {
+            return Ok(Joined::Worse);
+        }
+        leaves = between(&before, &seen);
+        leave(g, &old, &snapshot, wall)?;
+        reseal = lost_texts(g, &old, &state)?;
+    }
+    put(g, &state, None, wall)?;
+    g.flush(&provider)?;
+    at(g, hash, epoch)?;
+    write(
+        g.tx,
+        "UPDATE group_chat SET joined_at_ms=coalesce(joined_at_ms,?2) WHERE conversation=?1",
+        params![g.id.0.as_slice(), integer(wall)?],
+    )?;
+    Ok(Joined::Yes { leaves, reseal })
+}
+
+pub(super) fn tip(state: &State, seen: &Seen) -> Tip {
+    Tip {
+        commits: state.commits.clone(),
+        leaves: seen.leaves.iter().map(|leaf| leaf.device).collect(),
+    }
+}
+
+/// Goes to the end of the best branch (design 7.3 and 7.4).
+pub(super) fn choose(g: &mut Group<'_>, wall: u64, taken: &mut Taken) -> R<()> {
+    let states = held(g)?;
+    let Some(current) = states.iter().find(|state| state.current) else {
+        return Ok(());
+    };
+    let commits: Vec<_> = states
+        .iter()
+        .map(|state| (state.hash, state.parent))
+        .collect();
+    let mut best: Option<(&State, Tip, bool)> = None;
+    let ends = choose::ends(&commits);
+    if ends != [current.hash] {
+        for state in states.iter().filter(|state| ends.contains(&state.hash)) {
+            let provider = open(g, state)?;
+            let tip = tip(state, &mls::seen(&provider, g.id)?);
+            if best
+                .as_ref()
+                .is_none_or(|best| compare(&tip, &best.1, &g.now).is_lt())
+            {
+                best = Some((state, tip, mls::is_in(&provider, g.id)?));
+            }
+        }
+    }
+    match best {
+        Some((state, _, true)) if !state.current => {
+            enter(g, state.hash, wall)?;
+            taken.reseal.extend(lost_texts(g, current, state)?);
+            taken.moved = true;
+        }
+        // The branch that wins took this device's leaf out. If the device is still a member, its
+        // new leaf comes with a Welcome, and until then it works on in the state it has.
+        Some((_, _, false)) if g.now.allows(g.me) => taken.cannot_follow = true,
+        Some((_, _, false)) if g.phase != GroupPhase::Left => {
+            write(
+                g.tx,
+                "UPDATE group_chat SET phase=2,phase_at_ms=?2 WHERE conversation=?1",
+                params![g.id.0.as_slice(), integer(wall)?],
+            )?;
+            g.phase = GroupPhase::Left;
+            g.changed()?;
+            taken.removed_me = true;
+        }
+        _ => {}
+    }
+    trim(g)
+}
+
+/// The own texts that were sealed in a state of the `old` branch that is not on the `new` one. They
+/// are marked as not sealed, so that a restart does not forget them.
+fn lost_texts(g: &Group<'_>, old: &State, new: &State) -> R<Vec<MessageId>> {
+    let lost = old.commits.iter().filter(|(epoch, hash)| {
+        match new.commits.binary_search_by_key(epoch, |commit| commit.0) {
+            Ok(at) => new.commits[at].1 != *hash,
+            Err(_) => *epoch > new.epoch,
+        }
+    });
+    let mut texts = Vec::new();
+    for (_, hash) in lost {
+        let sealed = params![g.id.0.as_slice(), hash.0.as_slice()];
+        let here = rows(
+            g.tx,
+            "SELECT msg_id FROM group_text WHERE conversation=?1 AND commit_hash=?2 AND reseals<3",
+            sealed,
+            |r| bytes(r, 0).map(MessageId),
+        )?;
+        if !here.is_empty() {
+            write(
+                g.tx,
+                "UPDATE group_text SET hash=NULL,commit_hash=NULL WHERE conversation=?1 AND commit_hash=?2 AND reseals<3",
+                sealed,
+            )?;
+            texts.extend(here);
+        }
+    }
+    Ok(texts)
+}
+
+/// Keeps no state further back than `KEEP_BACK` and no more than `KEEP_STATES`. The states before
+/// the current one stay longest, as another branch may start there. A state goes before the ones
+/// that follow it, or it would look like the end of its branch.
+fn trim(g: &Group<'_>) -> R<()> {
+    let states = held(g)?;
+    let Some(current) = states.iter().find(|state| state.current) else {
+        return Ok(());
+    };
+    let own: BTreeSet<_> = current.commits.iter().map(|(_, hash)| *hash).collect();
+    let (old, near): (Vec<_>, Vec<_>) = states
+        .iter()
+        .partition(|state| state.epoch + KEEP_BACK < current.epoch);
+    let excess = near.len().saturating_sub(KEEP_STATES);
+    let others = near.into_iter().filter(|state| !own.contains(&state.hash));
+    for state in old.into_iter().chain(others.take(excess)) {
+        write(
+            g.tx,
+            "DELETE FROM group_state WHERE conversation=?1 AND hash=?2",
+            params![g.id.0.as_slice(), state.hash.0.as_slice()],
+        )?;
+    }
+    Ok(())
+}
+pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
+    write(
+        g.tx,
+        "DELETE FROM group_state WHERE conversation=?1 AND left_at_ms<?2",
+        params![g.id.0.as_slice(), integer(wall.saturating_sub(KEEP_MS))?],
+    )?;
+    Ok(())
+}
+
+/// Makes one Commit of all the work there is (design 7.1).
+pub(super) fn commit(g: &Group<'_>, removals_only: bool, wall: u64) -> R<Option<MadeCommit>> {
+    let Some(state) = current(g)? else {
+        return Ok(None);
+    };
+    let waits = state.unproven && !removals_only;
+    if g.phase != GroupPhase::Member || !g.now.allows(g.me) || waits {
+        return Ok(None);
+    }
+    let seen = mls::seen(&open(g, &state)?, g.id)?;
+    let leaves: Vec<_> = seen
+        .leaves
+        .iter()
+        .map(|leaf| (leaf.device, leaf.join_at))
+        .collect();
+    loop {
+        let mut work = work(&g.now, g.me, &leaves, &entries::joins(g)?);
+        if removals_only {
+            work.add.clear();
+            work.replace.clear();
+        }
+        if work.add.is_empty() && work.remove.is_empty() {
+            return Ok(None);
+        }
+        let mut add = Vec::new();
+        for device in &work.add {
+            add.push((*device, entries::key_package(g, *device)?));
+        }
+        // An expired KeyPackage would spoil the whole Commit. Its device has to ask again.
+        let expired: Vec<_> = add
+            .iter()
+            .filter(|(_, bytes)| mls::asked_leaf(bytes).is_err())
+            .collect();
+        if expired.is_empty() {
+            let remove = [work.remove, work.replace].concat();
+            return make(g, &add, &remove, &g.facts.unreflected(&state.ids), wall).map(Some);
+        }
+        for (device, _) in expired {
+            entries::forget_join(g, *device)?;
+        }
+    }
+}
+
+/// Commits these changes of the leaves and these new `ids` on the current state. The Commit, its
+/// Welcome and what the state reflects are stored together, so any member can pass them on.
+pub(super) fn make(
+    g: &Group<'_>,
+    add: &[(DeviceId, Vec<u8>)],
+    remove: &[DeviceId],
+    new: &[ChangeId],
+    wall: u64,
+) -> R<MadeCommit> {
+    let parent = current(g)?.ok_or_else(corrupt)?;
+    let ids = valid::reflected(&parent.ids, new).ok_or_else(invalid)?;
+    let provider = open(g, &parent)?;
+    let before = provider.storage().snapshot()?;
+    let (signer, _) = signer_of(g.local);
+    let packages: Vec<_> = add.iter().map(|(_, bytes)| bytes.clone()).collect();
+    let made = mls::commit(&provider, &signer, g.id, &packages, remove, &ids)?;
+    let hash = CommitHash(Sha256::digest(&made.commit).into());
+    let state = State {
+        hash,
+        parent: Some(parent.hash),
+        epoch: made.epoch,
+        commits: commits_after(&parent, made.epoch, hash),
+        ids,
+        current: true,
+        unproven: true,
+    };
+    leave(g, &parent, &before, wall)?;
+    put(g, &state, None, wall)?;
+    g.flush(&provider)?;
+    at(g, hash, made.epoch)?;
+    write(
+        g.tx,
+        "UPDATE group_chat SET self_commit_at_ms=?2 WHERE conversation=?1",
+        params![g.id.0.as_slice(), integer(wall)?],
+    )?;
+    let mut entries = vec![Entry::Commit {
+        parent: parent.hash,
+        commit: made.commit,
+        ids: new.to_vec(),
+    }];
+    if let Some(welcome) = made.welcome {
+        entries.push(Entry::Welcome {
+            commits: state.commits,
+            welcome,
+        });
+        entries.extend(Entry::reflected(hash, &state.ids)?);
+    }
+    let entries = entries
+        .iter()
+        .map(|entry| entries::keep(g, &entry.encode(), entries::DONE, Some(g.me), wall))
+        .collect::<R<Vec<_>>>()?;
+    let came = add
+        .iter()
+        .map(|(device, _)| *device)
+        .filter(|device| !remove.contains(device))
+        .collect();
+    let went = remove
+        .iter()
+        .filter(|gone| add.iter().all(|(device, _)| device != *gone));
+    entries::followed(g, hash, &(came, went.copied().collect()))?;
+    trim(g)?;
+    Ok(MadeCommit {
+        commit: hash,
+        epoch: made.epoch,
+        entries,
+    })
+}

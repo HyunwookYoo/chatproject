@@ -58,7 +58,7 @@ pub(super) const GLOBAL: [u8; 32] = [0; 32];
 pub(super) const MAX_FRAME: usize = 61_440;
 /// A message that was re-encrypted this many times is given up on.
 const REENCRYPT_CAP: u64 = 3;
-const TEXT_LIMIT: usize = 16_384;
+pub(super) const TEXT_LIMIT: usize = 16_384;
 /// The outbox holds at most this many wire bytes (M4 rule), sealed frames included.
 const OUTBOX_BYTES: u64 = 128 * 1024 * 1024;
 /// Upper bound of what sealing adds to a padded plaintext bucket (MLS framing, AEAD tag,

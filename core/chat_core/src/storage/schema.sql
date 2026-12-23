@@ -411,6 +411,8 @@ CREATE UNIQUE INDEX group_state_current ON group_state(conversation) WHERE snaps
 -- Entries in the order this device took them. kind is the entry's own number (group/wire.rs).
 -- The maker is NULL until it is known: an App names it only once it is opened.
 -- state: 0 waiting, 1 done, 2 could not be opened, 3 dropped.
+-- came and went: the devices that got or lost their leaf by this Commit, 64 bytes each
+-- (installation, peer). NULL until it is applied. They say which entries a device may have.
 CREATE TABLE group_entry (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
@@ -424,6 +426,8 @@ CREATE TABLE group_entry (
     maker_install BLOB CHECK((maker_install IS NULL) = (maker_peer IS NULL) AND (maker_install IS NULL OR length(maker_install)=32)),
     state INTEGER NOT NULL CHECK(state IN (0,1,2,3)),
     recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0),
+    came BLOB CHECK(came IS NULL OR length(came)%64=0),
+    went BLOB CHECK(went IS NULL OR length(went)%64=0),
     UNIQUE(conversation,hash)
 ) STRICT;
 -- How far this device has taken each other device's entries, by that device's seq.

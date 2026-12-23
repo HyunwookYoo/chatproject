@@ -94,6 +94,52 @@ impl ChangeSet {
         ids
     }
 
+    pub fn contains(&self, id: ChangeId) -> bool {
+        self.facts.contains_key(&id)
+    }
+
+    /// The person's newest record.
+    pub fn record(&self, person: PeerId) -> Option<&SignedRecord> {
+        self.records().remove(&person)
+    }
+
+    /// Whether a newer record of its person is here.
+    pub fn outdated(&self, record: &SignedRecord) -> bool {
+        self.record(signer(record))
+            .is_some_and(|newest| position(newest) > position(record))
+    }
+
+    /// The change that began a stay. The founder's first stay has none.
+    pub fn accept(&self, stay: StayId) -> Option<ChangeId> {
+        let mut accepts = self.changes().filter(|(_, change)| {
+            matches!(&change.body, ChangeBody::Accept { invite, .. } if invite.id().0 == stay.0)
+        });
+        accepts.next().map(|(id, _)| id)
+    }
+
+    /// The sorted ids that a Commit adds to a state that reflects `held`. A record comes with it
+    /// only when it changes a member's devices, because each device signs a new one every day.
+    pub fn unreflected(&self, held: &[ChangeId]) -> Vec<ChangeId> {
+        let known = |id: &ChangeId| held.binary_search(id).is_ok();
+        let mut reflected = Self::new(self.group);
+        let records = self.facts.iter().filter(|(id, _)| known(id));
+        reflected.facts = records.map(|(id, fact)| (*id, fact.clone())).collect();
+        let (reflected, people) = (reflected.records(), self.roster().people);
+        let news = self.records().into_iter().filter(|(person, record)| {
+            let old = reflected.get(person).map(|old| &old.record.devices);
+            people.contains_key(person) && old != Some(&record.record.devices)
+        });
+        let mut ids: Vec<_> = news.map(|(_, record)| ChangeId(record.hash)).collect();
+        ids.extend(
+            self.changes()
+                .filter(|(_, change)| !matches!(change.body, ChangeBody::Rename { .. }))
+                .map(|(id, _)| id),
+        );
+        ids.retain(|id| !known(id));
+        ids.sort();
+        ids
+    }
+
     pub fn roster(&self) -> Roster {
         let first = StayId(self.group.0);
         let mut founder = None;
@@ -216,7 +262,6 @@ impl ChangeSet {
     /// Each person's newest record, by its signed sequence. The generation gives no order: it is
     /// drawn at random on every recovery. Of two with the same sequence the smaller id wins.
     fn records(&self) -> BTreeMap<PeerId, &SignedRecord> {
-        let position = |r: &SignedRecord| (r.seq, Reverse(r.hash));
         let mut newest: BTreeMap<PeerId, &SignedRecord> = BTreeMap::new();
         for fact in self.facts.values() {
             let Fact::Record(record) = fact else { continue };
@@ -227,6 +272,11 @@ impl ChangeSet {
         }
         newest
     }
+}
+
+/// The newest record of a person has the greatest.
+fn position(record: &SignedRecord) -> (u64, Reverse<[u8; 32]>) {
+    (record.seq, Reverse(record.hash))
 }
 
 fn signer(record: &SignedRecord) -> PeerId {
@@ -945,6 +995,35 @@ mod tests {
         assert_eq!(c.set().roster().title, "Hike");
         c.changes.reverse();
         assert_eq!(c.set().roster().title, "Hike");
+    }
+
+    #[test]
+    fn a_record_is_reflected_when_its_devices_change() {
+        let mut c = Cast::base();
+        c.rename('O', 1, "Trip");
+        let mut set = c.set();
+        let first = record(&c, 'A', 1, 100, 10, &[1]);
+        set.insert(first.clone()).unwrap();
+        let mut held = set.unreflected(&[]);
+        assert!(held == set.reflectable() && held.contains(&first.id()));
+
+        let next = |set: &mut ChangeSet, who, seq, devices: &[u8]| {
+            let record = record(&c, who, 1, 100, seq, devices);
+            set.insert(record.clone()).unwrap();
+            record.id()
+        };
+        next(&mut set, 'A', 11, &[1]);
+        next(&mut set, 'X', 11, &[2]);
+        assert_eq!(
+            set.unreflected(&held),
+            [],
+            "the same devices, and no member"
+        );
+        let changed = next(&mut set, 'A', 12, &[1, 3]);
+        assert_eq!(set.unreflected(&held), [changed]);
+        held.push(changed);
+        held.sort();
+        assert_eq!(set.unreflected(&held), []);
     }
 
     #[test]
