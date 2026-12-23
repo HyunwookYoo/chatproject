@@ -347,17 +347,19 @@ pub(super) enum Joined {
     },
     /// Not for a KeyPackage of this device.
     NotMine,
+    /// None of the ids that were tried are those of the state.
+    WrongIds,
     Refused,
     /// This device's own state is the better one.
     Worse,
 }
 /// Takes the state that a Welcome gives (design 8.3) as the current one. `commits` is the list that
-/// came with it, and `ids` all the changes it says it reflects.
+/// came with it, and one of `ways` should be all the changes it reflects.
 pub(super) fn join(
     g: &Group<'_>,
     commits: &[(u64, CommitHash)],
     welcome: &[u8],
-    ids: Vec<ChangeId>,
+    ways: &[Vec<&[ChangeId]>],
     wall: u64,
 ) -> R<Joined> {
     let &(epoch, hash) = commits.last().ok_or_else(invalid)?;
@@ -371,22 +373,27 @@ pub(super) fn join(
     };
     // The private keys of the KeyPackage are among the global rows.
     let provider = MlsProvider::new(KvStore::load(g.tx, g.id.0)?);
-    let mine = Cell::new(false);
+    let refused = Cell::new(Joined::NotMine);
+    let true_ids = RefCell::default();
     let check = |seen: &Seen, maker: DeviceId| {
-        mine.set(true);
+        let mut lists = ways.iter().map(|parts| parts.concat());
+        let ids = lists.find(|ids| mls::ids_hash(ids) == seen.ids_hash);
+        let ids = ids.ok_or_else(|| {
+            refused.set(Joined::WrongIds);
+            invalid()
+        })?;
+        refused.set(Joined::Refused);
         let fine = seen.group == g.id
             && seen.epoch == epoch
             && g.now.allows(maker)
             && valid::state(&g.facts, &ids, seen).is_ok();
+        true_ids.replace(ids);
         fine.then_some(()).ok_or_else(invalid)
     };
     let Ok(seen) = mls::join(&provider, welcome, &check) else {
-        return Ok(if mine.get() {
-            Joined::Refused
-        } else {
-            Joined::NotMine
-        });
+        return Ok(refused.into_inner());
     };
+    let ids = true_ids.into_inner();
     let state = State {
         hash,
         parent: commits.iter().rev().nth(1).map(|commit| commit.1),

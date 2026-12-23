@@ -265,7 +265,18 @@ pub fn key_package(
     me: &MlsCredential,
     join_at: u64,
 ) -> R<Vec<u8>> {
+    key_package_for(p, signer, me, join_at, Lifetime::default())
+}
+
+pub(crate) fn key_package_for(
+    p: &MlsProvider,
+    signer: &SignatureKeyPair,
+    me: &MlsCredential,
+    join_at: u64,
+    lifetime: Lifetime,
+) -> R<Vec<u8>> {
     let bundle = KeyPackage::builder()
+        .key_package_lifetime(lifetime)
         .leaf_node_capabilities(capabilities())
         .leaf_node_extensions(join_at_extension(join_at)?)
         .mark_as_last_resort()

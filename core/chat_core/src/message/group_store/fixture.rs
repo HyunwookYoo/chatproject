@@ -6,14 +6,21 @@ use super::*;
 use crate::ErrorCode;
 use crate::account::storage::StoredPlaintext;
 use crate::account::storage::migration_fixtures::group_account;
-use crate::account::{AccountKeys, InstallationId, PeerId, Secret32, derive_device};
+use crate::account::{
+    AccountKeys, DeviceKeys, DeviceKind, Generation, IdentityRecord, InstallationId, PeerId,
+    RecordDevice, Secret32, SignedRecord, derive_device, record_packet,
+};
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::wire::Entry;
 use crate::group::{StayId, mls};
+use crate::mls::identity::{MlsCredential, binding_message, mls_signer};
 use crate::mls::kv::KvStore;
 use crate::mls::payload::{ChatMessage, Content};
 use crate::storage_fixture::Fixture;
+use ed25519_dalek::{Signer, SigningKey};
+use openmls::prelude::Lifetime;
+use openmls_basic_credential::SignatureKeyPair;
 use std::cell::Cell;
 
 /// Rows of no group.
@@ -386,6 +393,104 @@ impl TestPerson {
     }
 }
 
+/// A member's device that runs other code. Its store is only in memory.
+pub struct Rogue {
+    group: GroupId,
+    transport: DeviceKeys,
+    signer: SignatureKeyPair,
+    credential: MlsCredential,
+    provider: MlsProvider,
+}
+impl TestPerson {
+    /// A device with the transport key of `seed`. The installation id and the MLS key are what it
+    /// says they are: `installation`, and the key of the device made from `mls`.
+    pub fn rogue(&self, group: GroupId, seed: u8, installation: InstallationId, mls: u8) -> Rogue {
+        let device = |seed| derive_device(Secret32::from([seed; 32])).unwrap();
+        let (transport, signer) = (device(seed), mls_signer(&device(mls)));
+        let (peer, mls_public) = (self.peer(), signer.public().try_into().unwrap());
+        let binding = SigningKey::from_bytes(transport.transport().as_bytes())
+            .sign(&binding_message(&peer, &installation, &mls_public));
+        Rogue {
+            group,
+            transport,
+            signer,
+            credential: MlsCredential {
+                peer,
+                installation,
+                mls_public,
+                binding: binding.to_bytes(),
+            },
+            provider: MlsProvider::new(KvStore::from_rows([]).unwrap()),
+        }
+    }
+    /// A record that names the devices made from `devices` and then `rogue`.
+    pub fn record_with(&self, devices: &[u8], rogue: &Rogue, seq: u64) -> TestChange {
+        let named = |installation_id, keys: &DeviceKeys| RecordDevice {
+            installation_id,
+            transport_public_key: keys.transport_public_key(),
+            kind: DeviceKind::Desktop,
+        };
+        let mut devices: Vec<_> = devices
+            .iter()
+            .map(|seed| derive_device(Secret32::from([*seed; 32])).unwrap())
+            .map(|keys| named(keys.installation_id(), &keys))
+            .collect();
+        devices.push(named(rogue.id().installation, &rogue.transport));
+        devices.sort_by_key(|device| device.installation_id);
+        let record = IdentityRecord {
+            generation: Generation([20; 16]),
+            issued_at: 1_000,
+            expires_at: 87_400,
+            devices,
+        };
+        let packet = record_packet(&self.keys, &record, seq).unwrap();
+        let record = SignedRecord::new(packet, self.peer()).unwrap();
+        Self::fact(Fact::Record(record), StayId([0; 32]))
+    }
+}
+impl Rogue {
+    pub fn id(&self) -> DeviceId {
+        DeviceId {
+            installation: self.credential.installation,
+            peer: self.credential.peer,
+        }
+    }
+    /// A `DeviceJoin` entry whose KeyPackage is good for this many seconds.
+    pub fn ask(&self, join_at: u64, seconds: u64) -> Vec<u8> {
+        let now = Lifetime::new(0).not_after();
+        let lifetime = Lifetime::init(now - 60, now + seconds);
+        let (signer, me) = (&self.signer, &self.credential);
+        let key_package =
+            mls::key_package_for(&self.provider, signer, me, join_at, lifetime).unwrap();
+        let card =
+            DeviceCard::sign(self.group, self.id(), join_at, None, None, None, signer).unwrap();
+        Entry::Join(DeviceJoin::sign(key_package, join_at, card, signer).unwrap()).encode()
+    }
+    pub fn enter(&self, welcome: &[u8]) {
+        let Entry::Welcome { welcome, .. } = Entry::decode(self.group, welcome).unwrap() else {
+            panic!("not a welcome")
+        };
+        mls::join(&self.provider, &welcome, &|_, _| Ok(())).unwrap();
+    }
+    /// An `App` entry with a text that says of itself what it likes.
+    pub fn seal(&self, id: MessageId, lamport: u64, body: &str) -> Vec<u8> {
+        let message = ChatMessage {
+            msg_id: id,
+            lamport,
+            prev_hash: [0; 32],
+            sent_at_ms: 1,
+            content: Content::Text { body: body.into() },
+        };
+        let group = self.group;
+        Entry::App {
+            epoch: mls::seen(&self.provider, group).unwrap().epoch,
+            ciphertext: crate::mls::group::seal(&self.provider, &self.signer, &group.0, &message)
+                .unwrap(),
+        }
+        .encode()
+    }
+}
+
 /// A Commit's entry with other ids in place of its own.
 pub fn with_ids(group: GroupId, commit: &[u8], ids: Vec<ChangeId>) -> Vec<u8> {
     match Entry::decode(group, commit).unwrap() {
@@ -409,6 +514,16 @@ pub fn with_parent(group: GroupId, commit: &[u8], parent: CommitHash) -> Vec<u8>
         .encode(),
         _ => panic!("not a commit"),
     }
+}
+/// One part of what the state after `commit` is said to reflect.
+pub fn reflected_entry(commit: CommitHash, part: u8, parts: u8, ids: Vec<ChangeId>) -> Vec<u8> {
+    Entry::Reflected {
+        commit,
+        part,
+        parts,
+        ids,
+    }
+    .encode()
 }
 pub fn entry_hash(entry: &[u8]) -> EntryHash {
     Entry::hash(entry)

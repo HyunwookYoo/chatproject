@@ -94,6 +94,10 @@ impl ChangeSet {
         ids
     }
 
+    pub fn len(&self) -> usize {
+        self.facts.len()
+    }
+
     pub fn contains(&self, id: ChangeId) -> bool {
         self.facts.contains_key(&id)
     }

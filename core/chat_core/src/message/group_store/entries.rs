@@ -11,7 +11,7 @@ use crate::account::{InstallationId, PeerId};
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::ChangeBody;
 use crate::group::wire::Entry;
-use crate::group::{KEEP_MS, StayId, mls};
+use crate::group::{KEEP_MS, MAX_REFLECTED, StayId, mls};
 use crate::mls::MAX_PAST_EPOCHS;
 use crate::mls::group::{Opened, open};
 use crate::mls::identity::verify_leaf;
@@ -37,7 +37,9 @@ const JOINED_LINE: u8 = 3;
 const LEFT_LINE: u8 = 4;
 const REMOVED_LINE: u8 = 5;
 const RENAMED_LINE: u8 = 6;
-/// How far ahead of the last known lamport a text may be, as in a 1:1 conversation.
+/// How many ways to put a list of reflected changes together are tried.
+const MAX_WAYS: usize = 256;
+/// A text that says it is further ahead of the last known lamport than this is only this far ahead.
 const LAMPORT_LEAD: u64 = 1_000_000;
 
 fn refused() -> CoreError {
@@ -332,11 +334,13 @@ fn missing(g: &Group<'_>, row: &Row) -> R<Missing> {
         }
         Entry::Welcome { .. } => {
             let commit = row.commit.ok_or_else(corrupt)?;
-            let ids = reflected(g, commit)?;
-            if ids.is_none() || commit_row(g, commit)?.is_none() {
+            let parts = reflected(g, commit)?;
+            let ids: Vec<_> = parts.into_iter().flat_map(|part| part.ids).collect();
+            // With every change here, it is the Commit or the true `Reflected` that is not.
+            if commit_row(g, commit)?.is_none() || ids.iter().all(|id| g.facts.contains(*id)) {
                 missing.parent = Some(commit);
             }
-            ids.unwrap_or_default()
+            ids
         }
         _ => Vec::new(),
     };
@@ -371,11 +375,12 @@ struct CommitRow {
     parent: Option<CommitHash>,
     state: u8,
 }
-/// The entry of a Commit, not counting ones whose ids were wrong.
+/// What the log knows of a Commit. `DROPPED` is a verdict on the Commit itself and counts before
+/// what any other entry says of it.
 fn commit_row(g: &Group<'_>, hash: CommitHash) -> R<Option<CommitRow>> {
     one(
         g.tx,
-        "SELECT epoch,parent,state FROM group_entry WHERE conversation=?1 AND commit_hash=?2 AND kind=3 ORDER BY state LIMIT 1",
+        "SELECT epoch,parent,state FROM group_entry WHERE conversation=?1 AND commit_hash=?2 AND kind=3 ORDER BY state=3 DESC,state LIMIT 1",
         params![g.id.0.as_slice(), hash.0.as_slice()],
         |r| {
             Ok(CommitRow {
@@ -473,7 +478,7 @@ fn line(g: &Group<'_>, kind: u8, peer: PeerId, change: ChangeId, text: &str, wal
     let wall = integer(wall)?;
     write(
         g.tx,
-        "INSERT OR IGNORE INTO message SELECT ?1,?2,zeroblob(32),?3,lamport_max+1,zeroblob(32),?4,?5,?5,?6,0,1,NULL,NULL,1,0,NULL,NULL,X'',?7 FROM conversation WHERE id=?1",
+        "INSERT OR IGNORE INTO message SELECT ?1,?2,zeroblob(32),?3,min(lamport_max,9223372036854775806)+1,zeroblob(32),?4,?5,?5,?6,0,1,NULL,NULL,1,0,NULL,NULL,X'',?7 FROM conversation WHERE id=?1",
         params![
             g.id.0.as_slice(),
             peer.0.as_slice(),
@@ -642,11 +647,14 @@ fn take_commit(
     let Some(current) = states.iter().find(|state| state.current) else {
         return Ok(None);
     };
+    if commit_row(g, hash)?.is_some_and(|commit| commit.state == DROPPED) {
+        return Ok(Some(DROPPED));
+    }
     let Some(parent) = states.iter().find(|state| state.hash == parent) else {
         let before = commit_row(g, parent)?.map(|before| before.state);
         let passed = current.commits.iter().any(|commit| commit.1 == parent);
         return Ok(match before {
-            Some(DROPPED) => Some(DROPPED),
+            Some(DROPPED) => not_its_entry(g, row)?,
             // The state before it was here and is gone, or could not be reached.
             Some(DONE | NOT_OPENED) => cannot_follow(pass),
             None if passed => cannot_follow(pass),
@@ -677,8 +685,8 @@ fn take_commit(
         Followed::CannotFollow => cannot_follow(pass),
     })
 }
-/// Drops an entry whose parent or ids are not the Commit's. It says nothing about the Commit, whose
-/// own entry may be here or still come.
+/// Drops an entry whose parent or ids are not the Commit's, or whose parent is invalid. Nothing
+/// signs them, so it says nothing about the Commit, whose own entry may be here or still come.
 fn not_its_entry(g: &Group<'_>, row: &Row) -> R<Option<u8>> {
     write(
         g.tx,
@@ -750,26 +758,63 @@ fn wants_in(g: &Group<'_>) -> R<bool> {
     Ok(mine.is_none_or(|leaf| leaf.join_at < g.join_at))
 }
 
-/// All ids that the state after a Commit reflects, once every part is here.
-fn reflected(g: &Group<'_>, commit: CommitHash) -> R<Option<Vec<ChangeId>>> {
+/// One `Reflected`: part `part` of `parts`.
+struct Part {
+    part: u8,
+    parts: u8,
+    ids: Vec<ChangeId>,
+}
+fn reflected(g: &Group<'_>, commit: CommitHash) -> R<Vec<Part>> {
     let bodies = rows(
         g.tx,
         "SELECT body FROM group_entry WHERE conversation=?1 AND commit_hash=?2 AND kind=5",
         params![g.id.0.as_slice(), commit.0.as_slice()],
         |r| r.get::<_, Vec<u8>>(0),
     )?;
-    let mut all = BTreeMap::new();
-    let mut count = usize::MAX;
+    let mut found = Vec::new();
     for body in bodies {
         if let Entry::Reflected {
             part, parts, ids, ..
         } = Entry::decode(g.id, &body)?
         {
-            count = parts.into();
-            all.insert(part, ids);
+            found.push(Part { part, parts, ids });
         }
     }
-    Ok((all.len() >= count).then(|| all.into_values().flatten().collect()))
+    Ok(found)
+}
+/// What the state after a Commit may reflect. Nothing signs a `Reflected`, so these are the ways
+/// to put together the parts that are here, and the Welcome tells which one is true. Of a list in
+/// more than one part no more than `MAX_WAYS` are tried.
+fn ways<'a>(g: &Group<'_>, found: &'a [Part]) -> Vec<Vec<&'a [ChangeId]>> {
+    let known: Vec<_> = found
+        .iter()
+        .filter(|part| part.ids.iter().all(|id| g.facts.contains(*id)))
+        .collect();
+    let most = g.facts.len() / MAX_REFLECTED + 1;
+    let counts: BTreeSet<_> = known.iter().map(|part| part.parts).collect();
+    let mut ways = Vec::new();
+    for parts in counts
+        .into_iter()
+        .filter(|parts| usize::from(*parts) <= most)
+    {
+        let limit = if parts == 1 { usize::MAX } else { MAX_WAYS };
+        let mut begun = vec![Vec::new()];
+        for n in 0..parts {
+            let next = known
+                .iter()
+                .filter(|part| (part.part, part.parts) == (n, parts));
+            begun = begun
+                .iter()
+                .flat_map(|way| {
+                    next.clone()
+                        .map(|part| [way.as_slice(), &[&part.ids[..]]].concat())
+                })
+                .take(limit)
+                .collect();
+        }
+        ways.extend(begun);
+    }
+    ways
 }
 
 fn take_welcome(
@@ -784,16 +829,18 @@ fn take_welcome(
     }
     // Nothing signs the list of a Welcome. Its end must at least be a Commit that is here.
     let hash = row.commit.ok_or_else(corrupt)?;
-    let (Some(commit), Some(ids)) = (commit_row(g, hash)?, reflected(g, hash)?) else {
+    let Some(commit) = commit_row(g, hash)? else {
         return Ok(None);
     };
-    if ids.iter().any(|id| !g.facts.contains(*id)) {
+    let parts = reflected(g, hash)?;
+    let ways = ways(g, &parts);
+    if ways.is_empty() {
         return Ok(None);
     }
     if row.epoch != Some(commit.epoch) || commit.state == DROPPED {
         return Ok(Some(DROPPED));
     }
-    Ok(match states::join(g, commits, welcome, ids, pass.wall)? {
+    Ok(match states::join(g, commits, welcome, &ways, pass.wall)? {
         Joined::Yes { leaves, reseal } => {
             followed(g, hash, &leaves)?;
             reached(g, hash, commit.epoch)?;
@@ -803,6 +850,7 @@ fn take_welcome(
             Some(DONE)
         }
         Joined::NotMine => Some(NOT_OPENED),
+        Joined::WrongIds => None,
         Joined::Refused => {
             pass.taken.cannot_follow = true;
             Some(DROPPED)
@@ -854,10 +902,6 @@ fn take_app(
             .iter()
             .find(|state| Some(state.hash) == sealed_in)
             .unwrap_or(state);
-        let set = g.facts.pick(&sealed_in.ids).map_err(|_| corrupt())?;
-        if !set.roster().allows(maker) {
-            return Ok(Some(DROPPED));
-        }
         states::save(g, state, &provider)?;
         write(
             g.tx,
@@ -886,6 +930,38 @@ fn take_app(
     Ok((epoch <= current.epoch).then_some(NOT_OPENED))
 }
 
+/// Where a text goes in the list. Its sender may say any lamport, and a device that comes in later
+/// starts at 0, so a text is never refused for it. Another person's text with the same installation
+/// id and message id may have the place; then it is the next free one.
+fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
+    let last = one(
+        g.tx,
+        "SELECT lamport_max FROM conversation WHERE id=?1",
+        params![g.id.0.as_slice()],
+        |r| uint(r, 0),
+    )?
+    .ok_or_else(corrupt)?;
+    let most = last.saturating_add(LAMPORT_LEAD).min(i64::MAX as u64);
+    let lamport = integer(said.min(most))?;
+    for free in (lamport..=i64::MAX).chain((0..lamport).rev()) {
+        let taken = one(
+            g.tx,
+            "SELECT 1 FROM message WHERE conversation=?1 AND lamport=?2 AND sender_install=?3 AND msg_id=?4",
+            params![
+                g.id.0.as_slice(),
+                free,
+                key.installation.0.as_slice(),
+                key.id.0.as_slice()
+            ],
+            |_| Ok(()),
+        )?;
+        if taken.is_none() {
+            return Ok(free);
+        }
+    }
+    Err(corrupt())
+}
+
 /// Stores a text once under its logical key, however many times it was sealed. `None` when it is
 /// here already or cannot be stored.
 fn store_text(
@@ -902,30 +978,16 @@ fn store_text(
         installation: maker.installation,
         id: message.msg_id,
     };
-    let last = one(
-        g.tx,
-        "SELECT lamport_max FROM conversation WHERE id=?1",
-        params![g.id.0.as_slice()],
-        |r| uint(r, 0),
-    )?
-    .ok_or_else(corrupt)?;
-    let fine = !body.is_empty()
-        && body.len() <= TEXT_LIMIT
-        && message.lamport <= last.saturating_add(LAMPORT_LEAD)
-        && find(g.tx, key)?.is_none();
-    let (true, Ok(lamport), Ok(sent), wall) = (
-        fine,
-        integer(message.lamport),
-        integer(message.sent_at_ms),
-        integer(wall)?,
-    ) else {
+    let fine = !body.is_empty() && body.len() <= TEXT_LIMIT && find(g.tx, key)?.is_none();
+    let (true, Ok(sent)) = (fine, integer(message.sent_at_ms)) else {
         return Ok(None);
     };
+    let lamport = place(g, key, message.lamport)?;
     // Another device of this account: sent already, and nothing to read.
     let own = maker.peer == g.me.peer;
-    let stored = write(
+    write(
         g.tx,
-        "INSERT OR IGNORE INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,iif(?11,NULL,?9),NULL,?11,0,NULL,NULL,X'',1)",
+        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,iif(?11,NULL,?9),NULL,?11,0,NULL,NULL,X'',1)",
         params![
             g.id.0.as_slice(),
             maker.peer.0.as_slice(),
@@ -935,14 +997,11 @@ fn store_text(
             message.prev_hash.as_slice(),
             hash.0.as_slice(),
             sent,
-            wall,
+            integer(wall)?,
             body,
             own
         ],
     )?;
-    if stored == 0 {
-        return Ok(None);
-    }
     write(
         g.tx,
         "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?3 WHERE id=?1",

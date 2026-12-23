@@ -38,7 +38,11 @@ pub(crate) fn mls_signer(device: &DeviceKeys) -> SignatureKeyPair {
     )
 }
 
-fn binding_message(peer: &PeerId, installation: &InstallationId, mls_public: &[u8; 32]) -> Vec<u8> {
+pub(crate) fn binding_message(
+    peer: &PeerId,
+    installation: &InstallationId,
+    mls_public: &[u8; 32],
+) -> Vec<u8> {
     let mut message = BINDING_DOMAIN.to_vec();
     message.extend_from_slice(&peer.0);
     message.extend_from_slice(&installation.0);
