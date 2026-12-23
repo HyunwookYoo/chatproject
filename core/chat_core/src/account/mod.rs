@@ -26,6 +26,7 @@ pub use record::{
     IdentityRecord, MAX_ACCOUNT_PACKET_BYTES, RECORD_LIFETIME_SECONDS, RECORD_TTL_SECONDS,
     RecordDevice, parse_record, record_hash, record_packet,
 };
+pub(crate) use publication::SignedRecord;
 pub(crate) use record::parse_stored_record;
 
 pub use keys::{

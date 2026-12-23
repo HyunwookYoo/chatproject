@@ -1,0 +1,948 @@
+//! Who is a member (design 6.2). [`ChangeSet::roster`] is the only place that decides it, and it
+//! uses nothing but the facts: devices with the same facts get the same roster in any order.
+//!
+//! A change that does not count is kept, because a later one can make it count.
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::change::{Change, ChangeBody, Fact};
+use super::{ChangeId, DeviceId, GroupId, R, StayId, invalid};
+use crate::account::{InstallationId, PeerId, SignedRecord};
+
+/// The facts of one group, in no order.
+#[derive(Clone)]
+pub struct ChangeSet {
+    group: GroupId,
+    facts: BTreeMap<ChangeId, Fact>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Person {
+    pub name: String,
+    /// The stays that have not ended.
+    pub stays: BTreeSet<StayId>,
+    pub devices: BTreeSet<InstallationId>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Roster {
+    pub people: BTreeMap<PeerId, Person>,
+    /// The founder while its first stay lasts, then nobody.
+    pub owner: Option<PeerId>,
+    /// Empty before the first `Rename`.
+    pub title: String,
+}
+
+/// An invite that its invitee accepted, or the founder's first stay.
+struct Stay<'a> {
+    owner: PeerId,
+    name: &'a str,
+    /// The founder's `Remove`s that do not end this stay.
+    lifts: &'a [ChangeId],
+}
+
+struct Removal<'a> {
+    id: ChangeId,
+    keep: &'a [StayId],
+}
+
+impl ChangeSet {
+    pub fn new(group: GroupId) -> Self {
+        Self {
+            group,
+            facts: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the fact was new. A change of another group is an error.
+    pub fn insert(&mut self, fact: Fact) -> R<bool> {
+        if matches!(&fact, Fact::Change(change) if change.group != self.group) {
+            return Err(invalid());
+        }
+        Ok(self.facts.insert(fact.id(), fact).is_none())
+    }
+
+    /// The set of just these facts, or the ids that are not here.
+    pub fn pick(&self, ids: &[ChangeId]) -> Result<ChangeSet, Vec<ChangeId>> {
+        let mut picked = Self::new(self.group);
+        let mut missing = Vec::new();
+        for id in ids {
+            match self.facts.get(id) {
+                Some(fact) => {
+                    picked.facts.insert(*id, fact.clone());
+                }
+                None => missing.push(*id),
+            }
+        }
+        if missing.is_empty() {
+            Ok(picked)
+        } else {
+            Err(missing)
+        }
+    }
+
+    /// The sorted ids that an MLS state can reflect: no `Rename`, and only each person's newest
+    /// record.
+    pub fn reflectable(&self) -> Vec<ChangeId> {
+        let mut ids: Vec<_> = self
+            .changes()
+            .filter(|(_, change)| !matches!(change.body, ChangeBody::Rename { .. }))
+            .map(|(id, _)| id)
+            .chain(self.records().values().map(|r| ChangeId(r.hash)))
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn roster(&self) -> Roster {
+        let first = StayId(self.group.0);
+        let mut founder = None;
+        let mut stays = BTreeMap::new();
+        let mut invited: BTreeMap<StayId, Vec<(StayId, PeerId)>> = BTreeMap::new();
+        let mut left = BTreeSet::new();
+        for (_, change) in self.changes() {
+            match &change.body {
+                // Facts come in id order, so of two names for one stay the smaller id wins.
+                ChangeBody::Found { name, .. } if founder.is_none() => {
+                    founder = Some(change.signer);
+                    let owner = change.signer;
+                    stays.insert(
+                        first,
+                        Stay {
+                            owner,
+                            name,
+                            lifts: &[],
+                        },
+                    );
+                }
+                ChangeBody::Accept { invite, name } => {
+                    let ChangeBody::Invite { by, to, lifts, .. } = &invite.body else {
+                        continue;
+                    };
+                    let stay = StayId(invite.id().0);
+                    if change.signer != *to || invite.signer == *to || stays.contains_key(&stay) {
+                        continue;
+                    }
+                    // Only the founder's first stay can bring back someone it removed.
+                    let lifts = if *by == first { lifts.as_slice() } else { &[] };
+                    stays.insert(
+                        stay,
+                        Stay {
+                            owner: *to,
+                            name,
+                            lifts,
+                        },
+                    );
+                    invited.entry(*by).or_default().push((stay, invite.signer));
+                }
+                ChangeBody::Leave { stays } => {
+                    left.extend(stays.iter().map(|stay| (change.signer, *stay)));
+                }
+                _ => {}
+            }
+        }
+        let Some(founder) = founder else {
+            return Roster::default();
+        };
+
+        let mut removals: BTreeMap<PeerId, Vec<Removal<'_>>> = BTreeMap::new();
+        let mut title = None;
+        for (id, change) in self.changes().filter(|(_, c)| c.signer == founder) {
+            match &change.body {
+                ChangeBody::Remove { target, keep, .. } if *target != founder => {
+                    removals
+                        .entry(*target)
+                        .or_default()
+                        .push(Removal { id, keep });
+                }
+                ChangeBody::Rename { number, title: new } => {
+                    title = title.max(Some((*number, Reverse(id), new)));
+                }
+                _ => {}
+            }
+        }
+
+        // An invite counts when the stay that made it began, so walk from the founder's first
+        // stay to the stays it invited, and on. Every stay has one inviter and is met once.
+        let mut living = BTreeSet::new();
+        let mut begun = vec![first];
+        while let Some(id) = begun.pop() {
+            let stay = &stays[&id];
+            let ended_by: Vec<_> = removals
+                .get(&stay.owner)
+                .into_iter()
+                .flatten()
+                .filter(|removal| !stay.lifts.contains(&removal.id))
+                .collect();
+            for (guest, signer) in invited.get(&id).into_iter().flatten() {
+                let kept = ended_by.is_empty() || ended_by.iter().any(|r| r.keep.contains(guest));
+                if *signer == stay.owner && kept {
+                    begun.push(*guest);
+                }
+            }
+            if ended_by.is_empty() && !left.contains(&(stay.owner, id)) {
+                living.insert(id);
+            }
+        }
+
+        let records = self.records();
+        let mut people = BTreeMap::new();
+        for id in &living {
+            let stay = &stays[id];
+            let person = people.entry(stay.owner).or_insert_with(|| Person {
+                name: stay.name.to_owned(),
+                stays: BTreeSet::new(),
+                devices: records
+                    .get(&stay.owner)
+                    .map(|r| devices(r))
+                    .unwrap_or_default(),
+            });
+            person.stays.insert(*id);
+        }
+        Roster {
+            people,
+            owner: living.contains(&first).then_some(founder),
+            title: title.map(|(_, _, title)| title.clone()).unwrap_or_default(),
+        }
+    }
+
+    fn changes(&self) -> impl Iterator<Item = (ChangeId, &Change)> {
+        self.facts.iter().filter_map(|(id, fact)| match fact {
+            Fact::Change(change) => Some((*id, change)),
+            Fact::Record(_) => None,
+        })
+    }
+
+    /// Each person's newest record. Of two at the same position the smaller id wins.
+    fn records(&self) -> BTreeMap<PeerId, &SignedRecord> {
+        let position =
+            |r: &SignedRecord| (r.record.generation, r.record.issued_at, Reverse(r.hash));
+        let mut newest: BTreeMap<PeerId, &SignedRecord> = BTreeMap::new();
+        for fact in self.facts.values() {
+            let Fact::Record(record) = fact else { continue };
+            let held = newest.entry(signer(record)).or_insert(record);
+            if position(record) > position(held) {
+                *held = record;
+            }
+        }
+        newest
+    }
+}
+
+fn signer(record: &SignedRecord) -> PeerId {
+    PeerId(record.packet.public_key().to_bytes())
+}
+
+fn devices(record: &SignedRecord) -> BTreeSet<InstallationId> {
+    let devices = record.record.devices.iter();
+    devices.map(|d| d.installation_id).collect()
+}
+
+impl Roster {
+    pub fn allows(&self, device: DeviceId) -> bool {
+        self.people
+            .get(&device.peer)
+            .is_some_and(|person| person.devices.contains(&device.installation))
+    }
+
+    /// Every allowed device, sorted.
+    pub fn devices(&self) -> Vec<DeviceId> {
+        let mut devices: Vec<_> = self
+            .people
+            .iter()
+            .flat_map(|(peer, person)| {
+                person.devices.iter().map(|installation| DeviceId {
+                    installation: *installation,
+                    peer: *peer,
+                })
+            })
+            .collect();
+        devices.sort();
+        devices
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::account::{
+        AccountKeys, DeviceKind, Generation, IdentityRecord, RecordDevice, Secret32,
+        derive_account, record_packet,
+    };
+    use crate::group::change::found_group;
+
+    /// People by letter and stays by label. `O` founds the group and `G` is its first stay.
+    #[derive(Clone)]
+    struct Cast {
+        group: GroupId,
+        keys: Rc<BTreeMap<char, AccountKeys>>,
+        labels: BTreeMap<&'static str, [u8; 32]>,
+        invites: BTreeMap<&'static str, Change>,
+        changes: Vec<Change>,
+    }
+
+    impl Cast {
+        fn new() -> Self {
+            let key = |c: char| {
+                let seed = Secret32::from([c as u8; 32]);
+                (c, derive_account(&seed).unwrap())
+            };
+            let keys: BTreeMap<_, _> = "OAMPXYZ".chars().map(key).collect();
+            let (group, found) = found_group(&keys[&'O'], "O".into()).unwrap();
+            Self {
+                group,
+                keys: Rc::new(keys),
+                labels: BTreeMap::from([("G", group.0)]),
+                invites: BTreeMap::new(),
+                changes: vec![found],
+            }
+        }
+        /// The owner invited A and M, and A invited P.
+        fn base() -> Self {
+            let mut c = Self::new();
+            c.join("a", "G", 'A', 'O', &[]);
+            c.join("m", "G", 'M', 'O', &[]);
+            c.join("p", "a", 'P', 'A', &[]);
+            c
+        }
+        fn peer(&self, who: char) -> PeerId {
+            self.keys[&who].peer_id()
+        }
+        /// An unknown label is an id nobody has.
+        fn id(&self, label: &str) -> [u8; 32] {
+            self.labels.get(label).copied().unwrap_or([0xee; 32])
+        }
+        fn stays(&self, labels: &[&str]) -> Vec<StayId> {
+            labels.iter().map(|l| StayId(self.id(l))).collect()
+        }
+        fn unique(&self) -> [u8; 16] {
+            (self.changes.len() as u128).to_be_bytes()
+        }
+        fn sign(&mut self, who: char, body: ChangeBody) -> ChangeId {
+            let change = Change::sign(self.group, &self.keys[&who], body).unwrap();
+            let id = change.id();
+            self.changes.push(change);
+            id
+        }
+        fn invite(
+            &mut self,
+            label: &'static str,
+            by: &str,
+            to: char,
+            signer: char,
+            lifts: &[&str],
+        ) {
+            let body = ChangeBody::Invite {
+                by: StayId(self.id(by)),
+                to: self.peer(to),
+                random: self.unique(),
+                lifts: lifts.iter().map(|l| ChangeId(self.id(l))).collect(),
+                expires_at_ms: 0,
+            };
+            let id = self.sign(signer, body);
+            self.labels.insert(label, id.0);
+            let change = self.changes.last().unwrap().clone();
+            self.invites.insert(label, change);
+        }
+        fn accept(&mut self, label: &str, who: char, name: &str) -> ChangeId {
+            let body = ChangeBody::Accept {
+                invite: Box::new(self.invites[label].clone()),
+                name: name.into(),
+            };
+            self.sign(who, body)
+        }
+        fn join(&mut self, label: &'static str, by: &str, to: char, signer: char, lifts: &[&str]) {
+            self.invite(label, by, to, signer, lifts);
+            self.accept(label, to, &to.to_string());
+        }
+        fn remove(&mut self, label: &'static str, target: char, keep: &[&str], signer: char) {
+            let body = ChangeBody::Remove {
+                target: self.peer(target),
+                keep: self.stays(keep),
+                random: self.unique(),
+            };
+            let id = self.sign(signer, body);
+            self.labels.insert(label, id.0);
+        }
+        fn leave(&mut self, who: char, stays: &[&str]) {
+            let stays = self.stays(stays);
+            self.sign(who, ChangeBody::Leave { stays });
+        }
+        fn rename(&mut self, who: char, number: u64, title: &str) -> ChangeId {
+            let title = title.into();
+            self.sign(who, ChangeBody::Rename { number, title })
+        }
+        fn set(&self) -> ChangeSet {
+            let mut set = ChangeSet::new(self.group);
+            for change in &self.changes {
+                assert!(set.insert(Fact::Change(change.clone())).unwrap());
+            }
+            set
+        }
+        fn letters(&self, roster: &Roster) -> String {
+            let member = |c: &char| roster.people.contains_key(&self.peer(*c));
+            self.keys.keys().copied().filter(member).collect()
+        }
+    }
+
+    /// splitmix64 (as `tests/mls_resilience.rs`).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[self.below(items.len())]
+        }
+        fn shuffle<T>(&mut self, items: &mut [T]) {
+            for i in (1..items.len()).rev() {
+                items.swap(i, self.below(i + 1));
+            }
+        }
+        /// Up to `most` different items, and at least `least`.
+        fn some<T: Copy>(&mut self, items: &[T], least: usize, most: usize) -> Vec<T> {
+            let mut items = items.to_vec();
+            self.shuffle(&mut items);
+            items.truncate(least + self.below(most - least + 1));
+            items
+        }
+    }
+
+    type Case = (&'static str, fn(&mut Cast), &'static str, bool);
+
+    // The 26 cases of design section 14. Each row adds to `Cast::base` and names who is a member
+    // then, and whether the group has an owner.
+    const CASES: [Case; 26] = [
+        ("plain group", |_| {}, "AMOP", true),
+        ("removed", |c| c.remove("rm", 'M', &[], 'O'), "AOP", true),
+        (
+            "removed M accepts an old unused invite of the owner",
+            |c| {
+                c.join("m0", "G", 'M', 'O', &[]);
+                c.remove("rm", 'M', &[], 'O');
+            },
+            "AOP",
+            true,
+        ),
+        (
+            "removed M invites itself",
+            |c| {
+                c.remove("rm", 'M', &[], 'O');
+                c.join("m2", "m", 'M', 'M', &[]);
+            },
+            "AOP",
+            true,
+        ),
+        (
+            "an accomplice re-invites M",
+            |c| {
+                c.remove("rm", 'M', &[], 'O');
+                c.join("m2", "a", 'M', 'A', &[]);
+            },
+            "AOP",
+            true,
+        ),
+        (
+            "an accomplice names the Remove",
+            |c| {
+                c.remove("rm", 'M', &[], 'O');
+                c.join("m2", "a", 'M', 'A', &["rm"]);
+            },
+            "AOP",
+            true,
+        ),
+        (
+            "M brings a second account",
+            |c| {
+                c.remove("rm", 'M', &[], 'O');
+                c.join("x", "m", 'X', 'M', &[]);
+            },
+            "AOP",
+            true,
+        ),
+        (
+            "M brings one through two accounts, and leaves",
+            |c| {
+                c.remove("rm", 'M', &[], 'O');
+                c.leave('M', &["m"]);
+                c.join("x", "m", 'X', 'M', &[]);
+                c.join("y", "x", 'Y', 'X', &[]);
+            },
+            "AOP",
+            true,
+        ),
+        (
+            "an invitee of M that the owner lists stays",
+            |c| {
+                c.join("y", "m", 'Y', 'M', &[]);
+                c.remove("rm", 'M', &["y"], 'O');
+            },
+            "AOPY",
+            true,
+        ),
+        (
+            "M invited Y, Y invited Z, Y left, M removed: Z stays",
+            |c| {
+                c.join("y", "m", 'Y', 'M', &[]);
+                c.join("z", "y", 'Z', 'Y', &[]);
+                c.leave('Y', &["y"]);
+                c.remove("rm", 'M', &["y"], 'O');
+            },
+            "AOPZ",
+            true,
+        ),
+        (
+            "two owner devices remove M, only one knew Y",
+            |c| {
+                c.join("y", "m", 'Y', 'M', &[]);
+                c.remove("rm", 'M', &[], 'O');
+                c.remove("rm2", 'M', &["y"], 'O');
+            },
+            "AOPY",
+            true,
+        ),
+        (
+            "the owner re-invites M",
+            |c| {
+                c.remove("rm", 'M', &[], 'O');
+                c.join("m2", "G", 'M', 'O', &["rm"]);
+            },
+            "AMOP",
+            true,
+        ),
+        // Both removals name M and keep nothing. Without `random` they would be one change, which
+        // the re-invite lifts, and M would stay.
+        (
+            "the owner re-invites M and removes it again",
+            |c| {
+                c.remove("rm", 'M', &[], 'O');
+                c.join("m2", "G", 'M', 'O', &["rm"]);
+                c.remove("rm2", 'M', &[], 'O');
+            },
+            "AOP",
+            true,
+        ),
+        (
+            "a member re-invites M after that stay ended",
+            |c| {
+                c.remove("rm", 'M', &[], 'O');
+                c.join("m2", "G", 'M', 'O', &["rm"]);
+                c.leave('M', &["m2"]);
+                c.join("m3", "a", 'M', 'A', &[]);
+            },
+            "AOP",
+            true,
+        ),
+        (
+            "A leaves and P, whom it invited, stays",
+            |c| c.leave('A', &["a"]),
+            "MOP",
+            true,
+        ),
+        (
+            "A signs a second Leave and nobody else goes",
+            |c| {
+                c.leave('A', &["a"]);
+                c.leave('A', &["a", "p", "m", "G"]);
+            },
+            "MOP",
+            true,
+        ),
+        (
+            "A comes back by P",
+            |c| {
+                c.leave('A', &["a"]);
+                c.join("a2", "p", 'A', 'P', &[]);
+            },
+            "AMOP",
+            true,
+        ),
+        (
+            "P with two stays leaves both",
+            |c| {
+                c.join("p2", "G", 'P', 'O', &[]);
+                c.leave('P', &["p", "p2"]);
+            },
+            "AMO",
+            true,
+        ),
+        (
+            "the owner leaves: no owner, everyone stays",
+            |c| c.leave('O', &["G"]),
+            "AMP",
+            false,
+        ),
+        (
+            "the owner leaves: its removals still count",
+            |c| {
+                c.remove("rm", 'M', &[], 'O');
+                c.leave('O', &["G"]);
+            },
+            "AP",
+            false,
+        ),
+        (
+            "the owner returns as a plain member",
+            |c| {
+                c.leave('O', &["G"]);
+                c.join("o2", "a", 'O', 'A', &[]);
+            },
+            "AMOP",
+            false,
+        ),
+        (
+            "a plain member signs a Remove",
+            |c| c.remove("rx", 'M', &[], 'A'),
+            "AMOP",
+            true,
+        ),
+        (
+            "someone else signs a Leave for P",
+            |c| c.leave('A', &["p"]),
+            "AMOP",
+            true,
+        ),
+        (
+            "someone else signs the Accept",
+            |c| {
+                c.invite("z", "a", 'Z', 'A', &[]);
+                c.accept("z", 'A', "Z");
+            },
+            "AMOP",
+            true,
+        ),
+        (
+            "no Accept, no member",
+            |c| c.invite("z", "a", 'Z', 'A', &[]),
+            "AMOP",
+            true,
+        ),
+        (
+            "an Invite in the name of another's stay",
+            |c| c.join("x", "a", 'X', 'M', &[]),
+            "AMOP",
+            true,
+        ),
+    ];
+
+    #[test]
+    fn design_cases() {
+        let mut rng = Rng(1);
+        for (name, add, members, owned) in CASES {
+            let mut c = Cast::base();
+            add(&mut c);
+            for _ in 0..20 {
+                let roster = c.set().roster();
+                assert_eq!(c.letters(&roster), members, "{name}");
+                assert_eq!(roster.people.len(), members.len(), "{name}");
+                assert!(roster.owner == owned.then(|| c.peer('O')), "{name}");
+                for (peer, person) in &roster.people {
+                    assert!(*peer == c.peer(person.name.parse().unwrap()), "{name}");
+                }
+                rng.shuffle(&mut c.changes);
+            }
+        }
+    }
+
+    /// Adds what M, whom the owner removed, A, who may have left, and their other accounts X and
+    /// Y care to sign.
+    fn add_hostile(c: &mut Cast, rng: &mut Rng) {
+        const NEW: [&str; 9] = ["h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8"];
+        const PEOPLE: [char; 6] = ['A', 'M', 'X', 'Y', 'P', 'O'];
+        let mut stays = vec!["G", "a", "m", "p", "m0"];
+        for label in &NEW[..1 + rng.below(NEW.len())] {
+            let signer = rng.pick(&PEOPLE[..4]);
+            match rng.below(100) {
+                0..55 => {
+                    let (by, to) = (rng.pick(&stays), rng.pick(&PEOPLE));
+                    let lifts = rng.some(&["rm", "unknown"], 0, 2);
+                    c.invite(label, by, to, signer, &lifts);
+                    if PEOPLE[..4].contains(&to) && rng.below(10) < 8 {
+                        c.accept(label, to, "h");
+                    }
+                    stays.push(label);
+                }
+                55..75 => {
+                    let stays = rng.some(&stays, 1, stays.len());
+                    c.leave(signer, &stays);
+                }
+                75..90 => {
+                    let keep = rng.some(&stays, 0, 3);
+                    c.remove("hostile remove", rng.pick(&PEOPLE), &keep, signer);
+                }
+                _ => {
+                    let label = rng.pick(&stays[1..]);
+                    c.accept(label, signer, "h");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_hostile_sets_hold() {
+        let mut rng = Rng(7);
+        let mut start = Cast::base();
+        start.join("m0", "G", 'M', 'O', &[]);
+        start.remove("rm", 'M', &[], 'O');
+        let mut second_accounts = 0;
+        for round in 0..20_000 {
+            let mut c = start.clone();
+            if round % 2 == 0 {
+                c.leave('A', &["a"]);
+            }
+            let honest = c.changes.len();
+            add_hostile(&mut c, &mut rng);
+            // The same change may be made twice, so the inserts are not asserted to be new.
+            let roster_of = |changes: &[Change]| {
+                let mut set = ChangeSet::new(c.group);
+                for change in changes {
+                    set.insert(Fact::Change(change.clone())).unwrap();
+                }
+                set.roster()
+            };
+            let roster = roster_of(&c.changes);
+            let members = c.letters(&roster);
+            assert!(!members.contains('M'), "round {round}: M is back");
+            for who in ['O', 'P'] {
+                assert!(members.contains(who), "round {round}: {who} is gone");
+            }
+            assert!(roster.owner == Some(c.peer('O')), "round {round}");
+            for peer in roster.people.keys().filter(|p| **p != c.peer('O')) {
+                let accepted = c.changes.iter().any(|change| {
+                    change.signer == *peer && matches!(change.body, ChangeBody::Accept { .. })
+                });
+                assert!(accepted, "round {round}: a member never accepted");
+            }
+            // A was a member and never removed, so only A can bring X or Y in.
+            if members.contains(['X', 'Y']) {
+                second_accounts += 1;
+                let by_a = c.changes[honest..].iter().any(|change| {
+                    change.signer == c.peer('A')
+                        && matches!(change.body, ChangeBody::Invite { to, .. }
+                            if to == c.peer('X') || to == c.peer('Y'))
+                });
+                assert!(by_a, "round {round}: a second account came in without A");
+            }
+            let mut shuffled = c.changes.clone();
+            rng.shuffle(&mut shuffled);
+            assert!(
+                roster_of(&shuffled) == roster,
+                "round {round}: order matters"
+            );
+        }
+        assert!(
+            second_accounts > 100,
+            "the sets are too tame: {second_accounts}"
+        );
+    }
+
+    #[test]
+    fn the_founder_cannot_be_removed() {
+        let mut c = Cast::base();
+        c.remove("ro", 'O', &[], 'O');
+        let roster = c.set().roster();
+        assert_eq!(c.letters(&roster), "AMOP");
+        assert!(roster.owner == Some(c.peer('O')));
+    }
+
+    // Else a member could keep a spare stay that its `Leave` does not name.
+    #[test]
+    fn nobody_invites_themselves() {
+        let mut c = Cast::base();
+        c.join("a2", "a", 'A', 'A', &[]);
+        c.leave('A', &["a"]);
+        assert_eq!(c.letters(&c.set().roster()), "MOP");
+    }
+
+    #[test]
+    fn a_chain_of_5000_invites_ends() {
+        const LABELS: [&str; 2] = ["odd", "even"];
+        let mut c = Cast::new();
+        c.join("even", "G", 'A', 'O', &[]);
+        for i in 1..5000 {
+            let (to, signer) = if i % 2 == 1 { ('M', 'A') } else { ('A', 'M') };
+            c.join(LABELS[(i + 1) % 2], LABELS[i % 2], to, signer, &[]);
+        }
+        let roster = c.set().roster();
+        let stays = |who| roster.people[&c.peer(who)].stays.len();
+        assert_eq!((stays('O'), stays('A'), stays('M')), (1, 2500, 2500));
+    }
+
+    #[test]
+    fn two_accepts_of_one_invite_give_one_stay_and_one_name() {
+        let mut c = Cast::new();
+        c.invite("m", "G", 'M', 'O', &[]);
+        let first = c.accept("m", 'M', "Mina");
+        let second = c.accept("m", 'M', "Minjun");
+        let name = if first < second { "Mina" } else { "Minjun" };
+        for _ in 0..2 {
+            let roster = c.set().roster();
+            let person = &roster.people[&c.peer('M')];
+            assert_eq!(person.name, name);
+            assert!(person.stays == c.stays(&["m"]).into_iter().collect());
+            c.changes.reverse();
+        }
+    }
+
+    // The founder can sign its Found again with another name, and the group id stays the same.
+    #[test]
+    fn two_founds_give_one_founder_and_one_name() {
+        let mut c = Cast::new();
+        let ChangeBody::Found { random, .. } = c.changes[0].body.clone() else {
+            panic!("not a Found");
+        };
+        let first = c.changes[0].id();
+        let name = "Olive".to_string();
+        let second = c.sign('O', ChangeBody::Found { random, name });
+        let name = if first < second { "O" } else { "Olive" };
+        for _ in 0..2 {
+            let roster = c.set().roster();
+            assert_eq!(roster.people[&c.peer('O')].name, name);
+            assert_eq!(roster.people.len(), 1);
+            c.changes.reverse();
+        }
+    }
+
+    #[test]
+    fn a_name_is_the_one_of_the_smallest_living_stay() {
+        let mut c = Cast::new();
+        for (label, name) in [("one", "One"), ("two", "Two")] {
+            c.invite(label, "G", 'M', 'O', &[]);
+            c.accept(label, 'M', name);
+        }
+        let name = |c: &Cast| c.set().roster().people[&c.peer('M')].name.clone();
+        let (small, small_name, other_name) = if c.id("one") < c.id("two") {
+            ("one", "One", "Two")
+        } else {
+            ("two", "Two", "One")
+        };
+        assert_eq!(name(&c), small_name);
+        c.leave('M', &[small]);
+        assert_eq!(name(&c), other_name);
+    }
+
+    #[test]
+    fn without_its_found_a_group_has_nobody() {
+        let mut c = Cast::base();
+        c.changes.remove(0);
+        assert!(c.set().roster() == Roster::default());
+    }
+
+    fn record(c: &Cast, who: char, generation: u8, issued_at: u64, devices: &[u8]) -> Fact {
+        let record = IdentityRecord {
+            generation: Generation([generation; 16]),
+            issued_at,
+            expires_at: issued_at + 100,
+            devices: devices
+                .iter()
+                .map(|d| RecordDevice {
+                    installation_id: InstallationId([*d; 32]),
+                    transport_public_key: [*d; 32],
+                    kind: DeviceKind::Desktop,
+                })
+                .collect(),
+        };
+        let packet = record_packet(&c.keys[&who], &record, issued_at).unwrap();
+        Fact::Record(SignedRecord::new(packet, c.peer(who)).unwrap())
+    }
+
+    fn device(c: &Cast, who: char, installation: u8) -> DeviceId {
+        DeviceId {
+            installation: InstallationId([installation; 32]),
+            peer: c.peer(who),
+        }
+    }
+
+    #[test]
+    fn newest_record_gives_the_devices() {
+        let c = Cast::base();
+        let newest_of = |facts: &[&Fact]| {
+            let mut set = c.set();
+            for fact in facts {
+                assert!(set.insert((*fact).clone()).unwrap());
+                assert!(!set.insert((*fact).clone()).unwrap());
+            }
+            let devices = set.roster().devices();
+            let kept = set.reflectable();
+            let kept: Vec<_> = facts.iter().filter(|f| kept.contains(&f.id())).collect();
+            assert_eq!(kept.len(), 1);
+            devices
+        };
+        let old = record(&c, 'A', 1, 900, &[1]);
+        let later = record(&c, 'A', 1, 901, &[1, 2]);
+        let recovered = record(&c, 'A', 2, 100, &[3]);
+        assert!(newest_of(&[&later, &old]) == [device(&c, 'A', 1), device(&c, 'A', 2)]);
+        assert!(newest_of(&[&old, &later, &recovered]) == [device(&c, 'A', 3)]);
+
+        let (one, two) = (record(&c, 'A', 1, 900, &[4]), record(&c, 'A', 1, 900, &[5]));
+        let winner = if one.id() < two.id() { 4 } else { 5 };
+        assert!(newest_of(&[&one, &two]) == [device(&c, 'A', winner)]);
+        assert!(newest_of(&[&two, &one]) == [device(&c, 'A', winner)]);
+    }
+
+    #[test]
+    fn only_a_members_own_devices_are_allowed() {
+        let mut c = Cast::base();
+        c.remove("rm", 'M', &[], 'O');
+        let mut set = c.set();
+        for (who, devices) in [('A', [1, 4]), ('P', [2, 3]), ('M', [5, 6]), ('Z', [7, 8])] {
+            set.insert(record(&c, who, 1, 900, &devices)).unwrap();
+        }
+        let roster = set.roster();
+        let all = [('A', 1), ('P', 2), ('P', 3), ('A', 4)].map(|(who, d)| device(&c, who, d));
+        assert!(roster.devices() == all);
+        assert!(all.iter().all(|d| roster.allows(*d)));
+        for (who, d) in [('A', 2), ('M', 5), ('Z', 7), ('O', 1)] {
+            assert!(!roster.allows(device(&c, who, d)), "{who}{d}");
+        }
+    }
+
+    #[test]
+    fn title_is_the_highest_rename_and_ties_take_the_smaller_id() {
+        let mut c = Cast::base();
+        assert_eq!(c.set().roster().title, "");
+        let first = c.rename('O', 2, "Trip");
+        let second = c.rename('O', 2, "Picnic");
+        c.rename('A', 9, "Not the founder's");
+        let title = if first < second { "Trip" } else { "Picnic" };
+        assert_eq!(c.set().roster().title, title);
+        c.rename('O', 3, "Hike");
+        assert_eq!(c.set().roster().title, "Hike");
+        c.changes.reverse();
+        assert_eq!(c.set().roster().title, "Hike");
+    }
+
+    #[test]
+    fn a_rename_is_not_reflected() {
+        let mut c = Cast::base();
+        let mut ids: Vec<_> = c.changes.iter().map(Change::id).collect();
+        ids.sort();
+        c.rename('O', 1, "Trip");
+        assert!(c.set().reflectable() == ids);
+    }
+
+    #[test]
+    fn a_missing_id_is_named() {
+        let mut c = Cast::base();
+        let before: Vec<_> = c.changes.iter().map(Change::id).collect();
+        c.remove("rm", 'M', &[], 'O');
+        let set = c.set();
+        let Ok(picked) = set.pick(&before) else {
+            panic!("every id is here");
+        };
+        assert_eq!(c.letters(&picked.roster()), "AMOP");
+        assert_eq!(c.letters(&set.roster()), "AOP");
+        let (gone, lost) = (ChangeId([1; 32]), ChangeId([2; 32]));
+        let missing = set.pick(&[gone, before[0], lost]).err();
+        assert!(missing == Some(vec![gone, lost]));
+    }
+}

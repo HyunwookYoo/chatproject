@@ -1,0 +1,71 @@
+//! Group conversations: who is a member, and the data the member devices keep in step.
+//!
+//! Nothing here knows the network, the database or the clock. Items are consumed by the later
+//! M9 tasks, hence the blanket `dead_code` allowance until they land.
+#![allow(dead_code)]
+
+pub(crate) mod change;
+pub(crate) mod roster;
+
+use std::fmt;
+
+use crate::account::{InstallationId, PeerId};
+use crate::message::ConversationId;
+use crate::{CoreError, ErrorCode};
+
+pub(crate) const MAX_NAME_BYTES: usize = 64;
+pub(crate) const MAX_TITLE_BYTES: usize = 128;
+pub(crate) const MAX_CHANGE_BYTES: usize = 16 * 1024;
+
+/// Also the conversation id, the MLS group id and the `mls_kv` scope.
+pub type GroupId = ConversationId;
+
+macro_rules! hash_id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub [u8; 32]);
+        impl fmt::Debug for $name {
+            /// Never prints the id.
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(stringify!($name))
+            }
+        }
+    };
+}
+hash_id!(
+    /// SHA-256 of a signed change with its signature, or of an account record packet.
+    ChangeId
+);
+hash_id!(
+    /// One time a person is in the group: the id of the `Invite` that began it. The founder's
+    /// first stay is the group id.
+    StayId
+);
+hash_id!(
+    /// SHA-256 of an MLS Commit. The first state has the group id.
+    CommitHash
+);
+hash_id!(
+    /// SHA-256 of an entry's bytes.
+    EntryHash
+);
+
+/// The field order is the order in which devices take turns.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeviceId {
+    pub installation: InstallationId,
+    pub peer: PeerId,
+}
+impl fmt::Debug for DeviceId {
+    /// Never prints the ids.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceId")
+    }
+}
+
+type R<T> = Result<T, CoreError>;
+
+fn invalid() -> CoreError {
+    CoreError::new(ErrorCode::InvalidMessage, "invalid_group_change")
+}
