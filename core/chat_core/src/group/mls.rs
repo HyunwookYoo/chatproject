@@ -10,6 +10,7 @@ use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls::treesync::errors::{ApplyUpdatePathError, LeafNodeValidationError};
 use openmls_basic_credential::SignatureKeyPair;
+use openmls_traits::storage::StorageProvider as _;
 use sha2::{Digest, Sha256};
 
 use super::{CONTEXT_EXTENSION, ChangeId, DeviceId, GroupId, LEAF_EXTENSION, R, invalid};
@@ -305,6 +306,7 @@ pub fn apply(
     };
     let applied = step(p, group, commit, check);
     if !matches!(applied, Applied::Moved { .. }) {
+        // Cannot fail: `snapshot` wrote these bytes, from rows within the table's limits.
         let _ = p.storage().restore(&before);
     }
     applied
@@ -440,6 +442,17 @@ fn enter(p: &MlsProvider, welcome: &[u8], check: &dyn Fn(&Seen, DeviceId) -> R<(
     else {
         return Err(invalid());
     };
+    // OpenMLS deletes a KeyPackage that is not last-resort before it decrypts the Welcome, and
+    // `restore` leaves KeyPackages alone. Anyone who has seen a direct one could use it up.
+    for secrets in welcome.secrets() {
+        let ours: Option<KeyPackageBundle> = p
+            .storage()
+            .key_package(&secrets.new_member())
+            .map_err(|_| invalid())?;
+        if ours.is_some_and(|ours| !ours.key_package().last_resort()) {
+            return Err(invalid());
+        }
+    }
     // OpenMLS writes over a state it already has row by row and would leave some of the old keys.
     p.storage().restore(&KvStore::from_rows([])?.snapshot()?)?;
     let staged = StagedWelcome::build_from_welcome(p, group_config().join_config(), welcome)
@@ -459,7 +472,9 @@ mod tests {
         DeviceKind, Generation, IdentityRecord, PeerId, RecordDevice, Secret32, derive_device,
     };
     use crate::message::types::MessageId;
-    use crate::mls::group::{CLASS_OUT_OF_ORDER, OpenFailure, Opened, new_key_package, open, seal};
+    use crate::mls::group::{
+        CLASS_OUT_OF_ORDER, OpenFailure, Opened, create_group, new_key_package, open, seal,
+    };
     use crate::mls::identity::{mls_signer, verify_leaf};
     use crate::mls::payload::{ChatMessage, Content};
     use crate::mls::{MAX_PAST_EPOCHS, OUT_OF_ORDER};
@@ -558,15 +573,15 @@ mod tests {
         fn apply(&self, made: &Made) -> Applied {
             self.with(|p| apply(p, GROUP, &made.commit, &|_, _| Ok(())))
         }
-        /// The Commit is refused with `answer` and the state stays as it was, down to the byte.
+        /// The Commit is refused with `answer` and every row stays as it was, down to the byte.
         #[track_caller]
         fn refuses(&self, commit: &[u8], answer: Applied) {
-            let before = self.leave();
+            let before = self.rows();
             assert_eq!(
                 self.with(|p| apply(p, GROUP, commit, &|_, _| Ok(()))),
                 answer
             );
-            assert!(self.leave() == before, "a refused commit changed the state");
+            assert!(self.rows() == before, "a refused commit changed a row");
         }
         fn join(&self, made: &Made) -> R<Seen> {
             self.with(|p| join(p, made.welcome.as_ref().unwrap(), &|_, _| Ok(())))
@@ -582,6 +597,15 @@ mod tests {
                 Opened::Application { message, .. } => Ok(message),
                 other => panic!("not a text: {other:?}"),
             }
+        }
+        /// Every stored row, the KeyPackages too, which `leave` does not hold.
+        fn rows(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+            let mut rows = self
+                .conn
+                .prepare("SELECT key,value FROM mls_kv ORDER BY key")
+                .unwrap();
+            let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+            rows.unwrap().collect::<Result<_, _>>().unwrap()
         }
         fn keys(&self) -> Vec<Vec<u8>> {
             let mut rows = self
@@ -1050,7 +1074,7 @@ mod tests {
         group_of(&[&a, &b]);
         let asks = d.key_package(1);
         let made = a.commit(std::slice::from_ref(&asks), &[], &ids(3)).unwrap();
-        let before = b.leave();
+        let before = b.rows();
 
         for (refusal, answer) in [
             (Refusal::Invalid, Applied::Invalid),
@@ -1058,7 +1082,7 @@ mod tests {
         ] {
             let applied = b.with(|p| apply(p, GROUP, &made.commit, &|_, _| Err(refusal)));
             assert_eq!(applied, answer);
-            assert!(b.leave() == before);
+            assert!(b.rows() == before);
         }
         b.refuses(b"not mls", Applied::Invalid);
         b.refuses(
@@ -1078,30 +1102,50 @@ mod tests {
             (vec![asks], vec![b.id()]),
         ] {
             assert!(b.commit(&add, &remove, &ids(3)).is_err());
-            assert!(b.leave() == before);
+            assert!(b.rows() == before);
         }
 
         let welcome = made.welcome.as_ref().unwrap();
         assert!(b.join(&made).is_err());
         let refused = b.with(|p| join(p, b"not mls", &|_, _| Ok(())));
         assert!(refused.is_err());
-        assert!(b.leave() == before);
+        assert!(b.rows() == before);
         assert_eq!(b.apply(&made), moved(2, &a));
 
-        let nothing = d.leave();
+        let nothing = d.rows();
         assert!(
             d.with(|p| join(p, welcome, &|_, _| Err(invalid())))
                 .is_err()
         );
-        assert!(d.leave() == nothing);
+        assert!(d.rows() == nothing);
         d.join(&made).unwrap();
         all_talk(&[&a, &b, &d], 1);
-        let before = d.leave();
+        let before = d.rows();
         assert!(
             d.with(|p| join(p, welcome, &|_, _| Err(invalid())))
                 .is_err()
         );
-        assert!(d.leave() == before);
+        assert!(d.rows() == before);
+    }
+
+    #[test]
+    fn a_refused_welcome_does_not_use_up_a_direct_key_package() {
+        let (a, d) = (Dev::new(1, 11), Dev::new(4, 14));
+        let asks = d.with(|p| new_key_package(p, &d.signer, &d.me).unwrap());
+        let direct = ConversationId([6; 32]);
+        let made = create_group(&a.load(), &a.signer, &a.me, direct, &[asks], &|_, _| Ok(()));
+        let welcome = made.unwrap().welcome;
+        let mut garbage = welcome.clone();
+        *garbage.last_mut().unwrap() ^= 1;
+
+        let before = d.rows();
+        for welcome in [&garbage, &welcome] {
+            let refused = d.with(|p| join(p, welcome, &|_, _| Ok(())));
+            assert!(refused.is_err());
+            assert!(d.rows() == before);
+        }
+        let joined = d.with(|p| crate::mls::group::join(p, &welcome, &|_, _| Ok(())));
+        assert_eq!(joined.unwrap().epoch, 1);
     }
 
     #[test]
@@ -1113,24 +1157,28 @@ mod tests {
             Dev::new(5, 15),
         );
         group_of(&[&a, &b]);
-        let now = Lifetime::new(0).not_after();
-        let lifetime = Lifetime::init(now - 1, now + 2);
-        let asks = d.with(|p| {
-            KeyPackage::builder()
-                .key_package_lifetime(lifetime)
-                .leaf_node_capabilities(capabilities())
-                .leaf_node_extensions(join_at_extension(1).unwrap())
-                .mark_as_last_resort()
-                .build(
-                    CIPHERSUITE,
-                    p,
-                    &d.signer,
-                    credential_with_key(&d.me, &d.signer).unwrap(),
-                )
-                .unwrap()
-        });
-        let asks = asks.key_package().tls_serialize_detached().unwrap();
-        let made = a.commit(&[asks], &[], &ids(3)).unwrap();
+        // Real time has to pass, so a machine too slow for a short lifetime gets a longer one.
+        let (lifetime, made) = [2, 8, 32, 128]
+            .into_iter()
+            .find_map(|seconds| {
+                let now = Lifetime::new(0).not_after();
+                let lifetime = Lifetime::init(now - 1, now + seconds);
+                let asks = KeyPackage::builder()
+                    .key_package_lifetime(lifetime)
+                    .leaf_node_capabilities(capabilities())
+                    .leaf_node_extensions(join_at_extension(1).unwrap())
+                    .mark_as_last_resort()
+                    .build(
+                        CIPHERSUITE,
+                        &d.load(),
+                        &d.signer,
+                        credential_with_key(&d.me, &d.signer).unwrap(),
+                    )
+                    .unwrap();
+                let asks = asks.key_package().tls_serialize_detached().unwrap();
+                Some((lifetime, a.commit(&[asks], &[], &ids(3)).ok()?))
+            })
+            .unwrap();
         while lifetime.validate().is_ok() {
             std::thread::sleep(Duration::from_millis(100));
         }
