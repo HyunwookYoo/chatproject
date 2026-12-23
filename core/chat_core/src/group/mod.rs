@@ -5,8 +5,10 @@
 #![allow(dead_code)]
 
 pub(crate) mod change;
+pub(crate) mod choose;
 pub(crate) mod mls;
 pub(crate) mod roster;
+pub(crate) mod work;
 
 use std::fmt;
 
@@ -17,6 +19,14 @@ use crate::{CoreError, ErrorCode};
 pub(crate) const MAX_NAME_BYTES: usize = 64;
 pub(crate) const MAX_TITLE_BYTES: usize = 128;
 pub(crate) const MAX_CHANGE_BYTES: usize = 16 * 1024;
+pub const MAX_PEOPLE: usize = 50;
+pub(crate) const MAX_DEVICES: usize = 120;
+/// Devices that one Commit adds.
+pub(crate) const MAX_ADDS: usize = 20;
+/// How many of its newest Commits a [`choose::Tip`] names.
+pub const TIP_COMMITS: usize = 32;
+/// How much longer each device waits than the one before it in the order of turns.
+pub(crate) const TURN_MS: u64 = 10_000;
 /// MLS extension numbers from the private range: ours in the GroupContext and in every leaf.
 pub(crate) const CONTEXT_EXTENSION: u16 = 0xF0C9;
 pub(crate) const LEAF_EXTENSION: u16 = 0xF0CA;
