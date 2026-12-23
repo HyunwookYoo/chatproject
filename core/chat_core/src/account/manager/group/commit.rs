@@ -4,17 +4,12 @@
 //! whoever does not do its part, leaves it to be done. The actor looks at the turns at each of its
 //! ticks, which it has anyway.
 use super::*;
-use crate::group::TURN_MS;
-use crate::group::work::{Work, turn_wait_ms, work};
+use crate::group::work::{Goal, Work, keys_last_ms, turn_wait_ms, work};
+use crate::group::{TURN_MS, WAIT_MS, WAIT_SPREAD_MS};
 use crate::message::group_store::CommitWhy;
 
-/// The wait of the first device, and how much longer it is at random.
-const WAIT_MS: u64 = 500;
-const WAIT_SPREAD_MS: u64 = 1_000;
-/// How old the keys of this device's leaf get.
-const KEYS_MS: u64 = 30 * 86_400_000;
-/// New keys wait for no turn. But who came in with one Commit has keys of one age, so each of them
-/// takes a moment of its own.
+/// New keys wait for no turn. But several devices whose keys are old may meet at once, so each takes
+/// a moment of its own.
 const KEYS_SPREAD_MS: u64 = 30_000;
 /// The wait after a try that came to nothing, doubling up to `RETRY_MAX_MS`.
 const RETRY_MS: u64 = 5_000;
@@ -27,13 +22,17 @@ pub(super) struct Plan {
     keys_at: u64,
     /// The other devices with a leaf. Only they can take a turn.
     others: BTreeSet<DeviceId>,
-    /// It starts over with other work. Another state or other sessions alone change nothing, or a
-    /// busy group would put it off for ever.
     turn: Option<Turn>,
 }
 /// Scheduler times.
+#[derive(Default)]
 struct Turn {
-    at: u64,
+    /// The turn stays while some of this is to do, whatever else changes, or any member could put
+    /// it off for ever. It is empty when the turn is for new keys.
+    goal: Goal,
+    /// `None` until it is set, and again when a Commit did part of the goal: its maker may be at the
+    /// next one.
+    at: Option<u64>,
     /// How long it waited after the last try.
     retry: u64,
 }
@@ -53,10 +52,22 @@ impl Plan {
         let leaves = status.leaves.iter().map(|leaf| (leaf.device, leaf.join_at));
         let leaves: Vec<_> = leaves.collect();
         let work = work(&status.roster, me, &leaves, &status.joins);
+        let mut turn = before.and_then(|before| before.turn);
+        if let Some(now) = &mut turn
+            && now.goal.follow(&status.roster, &leaves, &status.joins)
+        {
+            now.at = None;
+        }
+        let idle = work == Work::default();
+        turn = turn.filter(|turn| turn.goal.is_empty() == idle);
+        if turn.is_none() && !idle {
+            turn = Some(Turn {
+                goal: Goal::new(&work, &status.joins),
+                ..Turn::default()
+            });
+        }
         Some(Self {
-            turn: before
-                .filter(|before| before.work == work)
-                .and_then(|before| before.turn),
+            turn,
             work,
             keys_at: status.keys_at_ms,
             others,
@@ -76,7 +87,7 @@ impl Plan {
         let online = self.others.iter().filter(|other| links.contains_key(other));
         let online: BTreeSet<_> = online.copied().collect();
         // A date far ahead comes from a clock that was wrong.
-        let old = wall.abs_diff(self.keys_at) >= KEYS_MS;
+        let old = wall.abs_diff(self.keys_at) >= keys_last_ms(me);
         let why = if self.work != Work::default() {
             CommitWhy::Work
         } else if old && !online.is_empty() {
@@ -85,26 +96,24 @@ impl Plan {
             self.turn = None;
             return None;
         };
-        let turn = self.turn.get_or_insert_with(|| {
+        let turn = self.turn.get_or_insert_default();
+        let at = *turn.at.get_or_insert_with(|| {
             let wait = if why == CommitWhy::Keys {
                 random_to(KEYS_SPREAD_MS)
             } else {
                 let jitter = WAIT_MS + random_to(WAIT_SPREAD_MS);
                 turn_wait_ms(me, &online, &self.work.remove, jitter)
             };
-            Turn {
-                at: now.saturating_add(wait),
-                retry: 0,
-            }
+            now.saturating_add(wait)
         });
         let late = if catching_up { TURN_MS } else { 0 };
-        (turn.at.saturating_add(late) <= now).then_some(why)
+        (at.saturating_add(late) <= now).then_some(why)
     }
     /// Nothing came of this device's turn. If the same work is left, it takes another one.
     fn again(&mut self, now: u64) {
         if let Some(turn) = &mut self.turn {
             turn.retry = (turn.retry * 2).clamp(RETRY_MS, RETRY_MAX_MS);
-            turn.at = now.saturating_add(turn.retry);
+            turn.at = Some(now.saturating_add(turn.retry));
         }
     }
 }

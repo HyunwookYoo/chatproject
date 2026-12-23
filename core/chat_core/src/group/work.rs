@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::roster::Roster;
-use super::{DeviceId, MAX_ADDS, MAX_DEVICES, MAX_PEOPLE, TURN_MS};
+use super::{DeviceId, KEYS_EARLY_MS, KEYS_MS, MAX_ADDS, MAX_DEVICES, MAX_PEOPLE, TURN_MS};
 use crate::account::PeerId;
 
 /// One Commit's worth of work.
@@ -73,6 +73,59 @@ pub fn work(
     work
 }
 
+/// The work a turn was set for. New work is never put in: a member that keeps making some up and
+/// doing it itself holds the turn off once for each item it has in here, and then no more.
+#[derive(Default)]
+pub struct Goal {
+    remove: BTreeSet<DeviceId>,
+    /// With the `join_at` it asked with.
+    add: BTreeMap<DeviceId, u64>,
+}
+impl Goal {
+    pub fn new(work: &Work, joins: &BTreeMap<DeviceId, u64>) -> Self {
+        let add = work.add.iter();
+        Self {
+            remove: work.remove.iter().copied().collect(),
+            add: add
+                .filter_map(|device| Some((*device, *joins.get(device)?)))
+                .collect(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.remove.is_empty() && self.add.is_empty()
+    }
+    /// Keeps what is still to do. Returns whether a Commit did some of the rest, and not only a
+    /// change of the members.
+    pub fn follow(
+        &mut self,
+        now: &Roster,
+        leaves: &[(DeviceId, u64)],
+        joins: &BTreeMap<DeviceId, u64>,
+    ) -> bool {
+        let leaves: BTreeMap<_, _> = leaves.iter().copied().collect();
+        let mut done = false;
+        self.remove.retain(|device| {
+            done |= !leaves.contains_key(device);
+            leaves.contains_key(device) && !now.allows(*device)
+        });
+        self.add.retain(|device, asked| {
+            let came = leaves.get(device).is_some_and(|leaf| leaf >= asked);
+            done |= came;
+            !came && joins.contains_key(device) && now.allows(*device)
+        });
+        done
+    }
+}
+
+/// How old `me`'s leaf keys get. Its id says how much earlier than others it makes new ones.
+pub fn keys_last_ms(me: DeviceId) -> u64 {
+    let id = me.installation.0;
+    let early = id.iter().fold(0, |rest, byte| {
+        (rest * 256 + u64::from(*byte)) % KEYS_EARLY_MS
+    });
+    KEYS_MS - early
+}
+
 /// How long `me` waits before it commits. The devices of `leaving` take no turn, as nobody can
 /// commit its own removal.
 pub fn turn_wait_ms(
@@ -101,6 +154,8 @@ mod tests {
             peer: PeerId([p; 32]),
         }
     }
+
+    const DAY: u64 = 86_400_000;
 
     /// A maker that is in none of the cases.
     const OTHER: DeviceId = DeviceId {
@@ -242,6 +297,71 @@ mod tests {
         assert_eq!(turn_wait_ms(last, &online, &[], 1_500), 21_500);
         // Whether `online` holds the device itself changes nothing.
         assert_eq!(turn_wait_ms(gone, &BTreeSet::from([next]), &[], 500), 500);
+    }
+
+    #[test]
+    fn a_turn_lasts_as_long_as_what_it_was_set_for() {
+        let (gone, own, guest, me) = (device(9, 9), device(5, 5), device(2, 2), device(1, 1));
+        let leaves = at(&[me, own, gone], 7);
+        let joins = BTreeMap::from([(guest, 8)]);
+        let goal = |now: &Roster| Goal::new(&work(now, me, &leaves, &joins), &joins);
+
+        // The member's own device is in the goal. That it is back in the record is no Commit.
+        let mut turn = goal(&roster(&[me, guest]));
+        let back = roster(&[me, guest, own]);
+        assert!(!turn.follow(&back, &leaves, &joins));
+        // The member asks again and again, and takes itself in. Neither was in the goal.
+        for asked in 8..12 {
+            let mut joins = joins.clone();
+            joins.insert(own, asked + 1);
+            let leaves = [(me, 7), (own, asked), (gone, 7)];
+            assert!(!turn.follow(&back, &leaves, &joins));
+        }
+        // A Commit that does part of it starts the turn over, and the rest is still the goal.
+        assert!(turn.follow(&back, &at(&[me, own], 7), &joins));
+        assert!(!turn.is_empty() && !turn.follow(&back, &at(&[me, own], 7), &joins));
+        assert!(turn.follow(&back, &[(me, 7), (own, 7), (guest, 8)], &BTreeMap::new()));
+        assert!(turn.is_empty());
+
+        // A guest that does not want to come in any more was not taken in.
+        let mut turn = goal(&roster(&[me, own, guest]));
+        assert!(!turn.follow(&roster(&[me, own, gone]), &leaves, &BTreeMap::new()));
+        assert!(turn.is_empty());
+
+        // What a member makes up and does itself counts once, although it makes up more.
+        let mut turn = goal(&roster(&[me, guest]));
+        let made_up = [own, device(5, 6), device(5, 7)];
+        let mut restarts = 0;
+        for next in made_up {
+            restarts += usize::from(turn.follow(&back, &at(&[me, gone, next], 7), &joins));
+            restarts += usize::from(turn.follow(&back, &at(&[me, gone], 7), &joins));
+        }
+        assert_eq!(restarts, 0, "`own` is allowed again before it goes");
+        let mut turn = goal(&roster(&[me, guest]));
+        let now = roster(&[me, guest]);
+        for next in made_up {
+            restarts += usize::from(turn.follow(&now, &at(&[me, gone, next], 7), &joins));
+            restarts += usize::from(turn.follow(&now, &at(&[me, gone], 7), &joins));
+        }
+        assert_eq!(restarts, 1);
+        assert!(!turn.is_empty());
+    }
+
+    #[test]
+    fn devices_make_new_keys_on_days_of_their_own() {
+        let last: Vec<_> = (1..=100)
+            .map(|n| {
+                let mut device = device(1, 0);
+                device.installation = InstallationId([n; 32]);
+                keys_last_ms(device)
+            })
+            .collect();
+        assert!(last.iter().all(|ms| (28 * DAY + 1..=30 * DAY).contains(ms)));
+        // In each half day there are some.
+        for half in 56..60 {
+            let part = half * DAY / 2..(half + 1) * DAY / 2;
+            assert!(last.iter().any(|ms| part.contains(ms)), "{half}");
+        }
     }
 
     #[test]

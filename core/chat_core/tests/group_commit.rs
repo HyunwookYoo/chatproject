@@ -136,6 +136,33 @@ async fn the_next_device_takes_over() {
     }
 }
 
+/// Whoever did part of the work may be at the rest, so the next device gives it another turn.
+#[tokio::test]
+async fn a_commit_that_does_part_starts_the_turn_over() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let [first, next] = net.by_turn(2)[..] else {
+        panic!()
+    };
+    let group = net.found(&[first, next, 2]).await;
+    net.never_commit(first, true).await;
+    let removal = net.person(first).remove(group, net.core(2).peer);
+    net.tell(group, first, &[&removal.entry]).await;
+    net.ask_in(group, first, first, 3).await;
+    // The next device hears of both at once.
+    net.link(first, next).await;
+    net.settle().await;
+    net.pass(8_000).await;
+    let part = net.store(first).group_commit(group, true, WALL).await;
+    net.spread(first, group, &part.unwrap().unwrap().entries)
+        .await;
+    net.settle().await;
+    net.pass(10_000).await;
+    assert_eq!(net.commits(next, group).await.len(), 1);
+    net.pass(2_000).await;
+    assert_eq!(net.commits(next, group).await.len(), 2);
+    assert!(net.has(next, group, 3).await);
+}
+
 /// It has a session with everyone and knows that it has to go.
 #[tokio::test]
 async fn a_removal_ends_when_the_removed_device_is_the_smallest() {
@@ -225,6 +252,68 @@ async fn no_second_commit_without_evidence() {
         net.pass(12_000).await;
         assert_eq!(net.commits(0, group).await.len(), 2, "{confirmed}");
         assert!(net.has(0, group, 3).await);
+    }
+}
+
+/// Nobody has the last Commit of `0`, and the only other member has to go, so nobody will ever say
+/// that it has it, or the one that takes the member out. The group goes on: a guest comes in, or a
+/// second device of the person who is left.
+#[tokio::test]
+async fn the_last_device_left_still_lets_others_in() {
+    let own: &[&[usize]] = &[&[0, 2], &[1]];
+    for people in [&[&[0][..], &[1], &[2]][..], own] {
+        let net = GroupNet::new(people).await;
+        let group = net.found(&[0, 1]).await;
+        net.store(0).group_renew(group, WALL).await.unwrap();
+        let removal = net.person(0).remove(group, net.core(1).peer);
+        net.tell(group, 0, &[&removal.entry]).await;
+        net.pass(12_000).await;
+        assert_eq!(net.leaves(0, group).await, [net.id(0)]);
+
+        if people == own {
+            let join = net.store(2).group_ask(group, WALL).await.unwrap();
+            net.tell(group, 0, &[&join]).await;
+        } else {
+            net.ask_in(group, 0, 0, 2).await;
+        }
+        carry(group, &net.store(0), &net.store(2), WALL)
+            .await
+            .unwrap();
+        net.reread(group, &[2]).await;
+        net.link(0, 2).await;
+        net.settle().await;
+        net.pass(12_000).await;
+        assert_eq!(net.commits(0, group).await.len(), 3);
+        assert_eq!(net.tip(2, group).await, net.tip(0, group).await);
+        assert!(!net.store(0).group_status(group).await.unwrap().unproven);
+    }
+}
+
+/// A member swaps the device in its account record twice a second, so there is always other work.
+#[tokio::test]
+async fn a_member_cannot_put_off_what_others_wait_for() {
+    for removal in [true, false] {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let restless = &net.cores[1];
+        let group = if removal {
+            let group = net.found(&[0, 1, 2]).await;
+            let removal = net.person(0).remove(group, net.core(2).peer);
+            net.tell(group, 0, &[&removal.entry]).await;
+            group
+        } else {
+            let group = net.found(&[0, 1]).await;
+            net.ask_in(group, 0, 0, 2).await;
+            group
+        };
+        for step in 1..=6 {
+            let device = if step % 2 == 0 { restless.seed } else { 99 };
+            let newer = record(restless.account, &[device], step);
+            let newer = net.person(1).published(&newer);
+            net.tell(group, 0, &[&newer.entry]).await;
+            net.pass(500).await;
+        }
+        assert!(!net.commits(0, group).await.is_empty(), "{removal}");
+        assert_eq!(net.has(0, group, 2).await, !removal);
     }
 }
 
@@ -360,10 +449,10 @@ async fn a_dated_record_with_the_same_devices_makes_no_commit() {
     }
 }
 
-/// `0` has had its keys for 30 days, or for one day less, and `1` has new ones.
+/// `0` has had its keys for 30 days, or for 28, when no device is due yet, and `1` has new ones.
 #[tokio::test]
 async fn keys_older_than_30_days_are_renewed_when_connected() {
-    for (days, renewed) in [(30, 1), (29, 0)] {
+    for (days, renewed) in [(30, 1), (28, 0)] {
         let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
         let group = net.found(&[0, 1]).await;
         let (store, other) = (net.store(0), net.store(1));

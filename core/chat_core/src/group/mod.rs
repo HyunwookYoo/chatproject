@@ -27,8 +27,8 @@ pub(crate) const MAX_DEVICES: usize = 120;
 /// Devices that one Commit adds.
 pub(crate) const MAX_ADDS: usize = 20;
 /// Longest KeyPackage of a `card::DeviceJoin`. This app's have 463 B. Its leaf is in every Welcome,
-/// and one for 120 devices has room for 43 B more in each of them.
-pub(crate) const MAX_JOIN_PACKAGE: usize = 500;
+/// and the largest one known for 120 devices has room for 39 B more in each of them.
+pub(crate) const MAX_JOIN_PACKAGE: usize = 490;
 /// How many of its newest Commits a [`choose::Tip`] names.
 pub const TIP_COMMITS: usize = 32;
 /// Frame kind of `wire::GroupFrame` and `wire::GroupReply`.
@@ -40,8 +40,14 @@ pub(crate) const MAX_PAGE: usize = 512;
 /// Groups in one `wire::GroupFrame::Hello`, and online devices named for each.
 pub(crate) const MAX_HELLOS: usize = 40;
 pub(crate) const MAX_ONLINE: usize = 16;
+/// How long the first device waits with its Commit, and how much longer that is at random.
+pub(crate) const WAIT_MS: u64 = 500;
+pub(crate) const WAIT_SPREAD_MS: u64 = 1_000;
 /// How much longer each device waits than the one before it in the order of turns.
 pub(crate) const TURN_MS: u64 = 10_000;
+/// How old the keys of a leaf get, and how much earlier than that some devices make new ones.
+pub(crate) const KEYS_MS: u64 = 30 * 86_400_000;
+pub(crate) const KEYS_EARLY_MS: u64 = 2 * 86_400_000;
 /// How long an entry and a state that was left are kept.
 pub(crate) const KEEP_MS: u64 = 30 * 86_400_000;
 /// States are kept this many epochs back from the newest, and this many in all.

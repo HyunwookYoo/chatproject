@@ -1294,15 +1294,61 @@ mod tests {
         );
     }
 
+    /// 20 devices all over the tree of 120 went, everyone else made a Commit, and the 20 come back.
+    const LARGEST_WELCOME: usize = 55_174;
+
     #[test]
     fn a_request_has_room_to_grow_and_120_still_fit_into_a_welcome() {
         let package = Dev::new(1, 11).key_package(u64::MAX).len();
         assert_eq!(package, 463);
-        // `state_size_at_120` measured the Welcome. Its entry names 32 Commits at up to 44 B, and
-        // someone who leaves out the mark for a last resort has 3 B more for the leaf.
-        const WELCOME: usize = 54_786;
-        let entry = WELCOME + 32 * 44 + 16;
+        // Its entry names 32 Commits at up to 44 B, and someone who leaves out the mark for a last
+        // resort has 3 B more for the leaf.
+        let entry = LARGEST_WELCOME + 32 * 44 + 16;
         assert!(entry + MAX_DEVICES * (MAX_JOIN_PACKAGE - package + 3) <= MAX_ENTRY);
+    }
+
+    /// Takes minutes in a debug build: `cargo test --release --locked -p chat_core --lib
+    /// the_largest_welcome -- --ignored`.
+    #[test]
+    #[ignore = "measurement"]
+    fn the_largest_welcome_is_as_large_as_the_cap_was_worked_out_for() {
+        let devs: Vec<_> = (0..MAX_DEVICES)
+            .map(|n| Dev::new(n as u8 % 50, n as u8 + 1))
+            .collect();
+        let at: Vec<_> = devs.iter().map(Dev::load).collect();
+        let asks = |who: &[usize]| -> Vec<_> {
+            let ask = |n: &usize| key_package(&at[*n], &devs[*n].signer, &devs[*n].me, u64::MAX);
+            who.iter().map(|n| ask(n).unwrap()).collect()
+        };
+        let commit = |n: usize, add: &[Vec<u8>], remove: &[DeviceId]| {
+            commit(&at[n], &devs[n].signer, GROUP, add, remove, &ids(2)).unwrap()
+        };
+        let apply = |n: usize, made: &Made| {
+            let applied = apply(&at[n], GROUP, &made.commit, &|_, _| Ok(()));
+            assert!(matches!(applied, Applied::Moved { .. }));
+        };
+        create(&at[0], &devs[0].signer, &devs[0].me, GROUP, &ids(1), 1).unwrap();
+        let everyone: Vec<_> = (1..MAX_DEVICES).collect();
+        for joiners in everyone.chunks(20) {
+            let made = commit(0, &asks(joiners), &[]);
+            (1..joiners[0]).for_each(|n| apply(n, &made));
+            for n in joiners {
+                join(&at[*n], made.welcome.as_ref().unwrap(), &|_, _| Ok(())).unwrap();
+            }
+        }
+        let (gone, stay): (Vec<_>, Vec<_>) = everyone.into_iter().partition(|n| n % 6 == 5);
+        let ids_gone: Vec<_> = gone.iter().map(|n| devs[*n].id()).collect();
+        let made = commit(0, &[], &ids_gone);
+        stay.iter().for_each(|n| apply(*n, &made));
+        for (place, n) in stay.iter().enumerate() {
+            let made = commit(*n, &[], &[]);
+            // Who had its turn needs no later state.
+            for later in stay[place + 1..].iter().chain(&[0]) {
+                apply(*later, &made);
+            }
+        }
+        let welcome = commit(0, &asks(&gone), &[]).welcome.unwrap().len();
+        assert_eq!(welcome, LARGEST_WELCOME);
     }
 
     /// Release-only measurement: `cargo test --release --locked -p chat_core --lib
