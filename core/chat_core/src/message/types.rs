@@ -2,9 +2,9 @@ use crate::account::{InstallationId, PeerId};
 use std::fmt;
 
 macro_rules! id {
-    ($name:ident, $n:expr) => {
+    ($(#[$attribute:meta])* $name:ident, $n:expr) => {
+        $(#[$attribute])*
         #[derive(
-            Debug,
             Clone,
             Copy,
             PartialEq,
@@ -28,7 +28,18 @@ macro_rules! id {
     };
 }
 id!(ConversationId, 32);
-id!(MessageId, 16);
+impl fmt::Debug for ConversationId {
+    /// Never prints the id: it may be a group's.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConversationId")
+    }
+}
+id!(
+    /// Random for each message, so it tells nothing about the conversation or its people.
+    #[derive(Debug)]
+    MessageId,
+    16
+);
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]

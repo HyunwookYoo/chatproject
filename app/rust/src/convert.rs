@@ -554,6 +554,46 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_has_no_conversation_id_or_name() {
+        let conversation = chat_core::ConversationId([0xEE; 32]);
+        let peer = chat_core::account::PeerId([0xEE; 32]);
+        let key = chat_core::MessageKey {
+            conversation,
+            sender: peer,
+            installation: chat_core::account::InstallationId([3; 32]),
+            id: chat_core::MessageId([4; 16]),
+        };
+        let item = chat_core::NotifyItem {
+            conversation,
+            peer: Some(peer),
+            new_messages: 1,
+            unread: 1,
+            title: "hiking".into(),
+            preview: Some("9 am".into()),
+            silenced: false,
+        };
+        let cursor = chat_core::ConversationCursor { change_revision: 1, id: conversation };
+        let event = |event: chat_core::CoreEvent| format!("{:?}", ChatEvent::from(event));
+        for printed in [
+            format!("{:?}", crate::api::chat::MessageKey::from(key)),
+            format!("{:?}", NotifyItem::from(item.clone())),
+            format!("{:?}", crate::api::message::ConversationCursor::from(cursor)),
+            event(chat_core::CoreEvent::MessagesChanged { revision: 1, conversation }),
+            event(chat_core::CoreEvent::MessageStateChanged {
+                revision: 1,
+                key,
+                state: chat_core::DeliveryState::Read,
+                cancel_requested: false,
+            }),
+            event(chat_core::CoreEvent::Notify { items: vec![item] }),
+            event(chat_core::CoreEvent::ContactIntroduced { peer, conversation, alias: "hiking".into() }),
+        ] {
+            let hidden = ["hiking", "9 am", "238"];
+            assert!(!hidden.iter().any(|text| printed.contains(text)), "{printed}");
+        }
+    }
+
+    #[test]
     fn notify_keeps_every_conversation_item() {
         let item = |n: u8, new_messages, unread, title: &str, preview: Option<&str>| chat_core::NotifyItem {
             conversation: chat_core::ConversationId([n; 32]),

@@ -680,8 +680,14 @@ async fn a_group_row_lists_with_its_summary() {
     assert_eq!((listed[1].id, listed[1].peer), (direct.key.conversation, Some(peer(2))));
     assert_eq!((&listed[1].group, listed[1].last.as_ref().unwrap().read_by), (&None, 0));
     assert_eq!(r.load_messages(group.conversation, None, 50).await.unwrap().items.len(), 2);
-    let printed = format!("{:?}", listed[0]);
-    assert!(!printed.contains("hiking") && !printed.contains("238, 238"), "{printed}");
+    // The page ends at the group, so its cursor names the group too.
+    let page = r.list_conversations(None, 1).await.unwrap();
+    assert_eq!(page.next.unwrap().id, group.conversation);
+    let changed = chat_core::CoreEvent::MessagesChanged { revision: 1, conversation: group.conversation };
+    for printed in [format!("{page:?}"), format!("{group:?}"), format!("{changed:?}")] {
+        let hidden = ["hiking", "9 am", "238, 238, 238"];
+        assert!(!hidden.iter().any(|text| printed.contains(text)), "{printed}");
+    }
     f.close().await;
 }
 

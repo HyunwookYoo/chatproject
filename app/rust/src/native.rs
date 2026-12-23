@@ -383,7 +383,7 @@ pub(crate) fn renew_status(result: Result<u32, NativeError>) -> i32 {
 }
 
 /// One conversation's notification as Kotlin shows it (spec 5.5; M6 channel and id rules).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NativeNotifyItem {
     /// The conversation's first 4 bytes as a signed big-endian i32 (Dart `notificationId`).
     pub id: i32,
@@ -400,6 +400,16 @@ pub struct NativeNotifyItem {
     /// Remove the notification (nothing unread); `title` and `body` are empty.
     pub cancel: bool,
     pub conversation: Vec<u8>,
+}
+impl std::fmt::Debug for NativeNotifyItem {
+    /// Never prints the ids, the title or the body.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeNotifyItem")
+            .field("update", &self.update)
+            .field("silent", &self.silent)
+            .field("cancel", &self.cancel)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Shows notifications for Kotlin. Called on a thread of its own, one batch at a time.
@@ -752,6 +762,14 @@ mod tests {
             preview: preview.map(str::to_owned),
             silenced: false,
         }
+    }
+    #[test]
+    fn debug_output_has_no_conversation_id_or_name() {
+        let items = native_items(vec![item([0xEE; 4], 1, 1, "hiking", Some("9 am"))], None);
+        let printed = format!("{items:?}");
+        // The notification id is the start of the conversation id.
+        let id = items[0].id.to_string();
+        assert!(!["hiking", "9 am", "238", &id].iter().any(|text| printed.contains(text)), "{printed}");
     }
     fn recording() -> (Forwarder, mpsc::Receiver<Vec<NativeNotifyItem>>) {
         let forwarder = Forwarder::new();

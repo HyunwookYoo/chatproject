@@ -28,10 +28,18 @@ pub struct MessageCursor {
     pub installation: Vec<u8>,
     pub id: Vec<u8>,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConversationCursor {
     pub change_revision: u64,
     pub id: Vec<u8>,
+}
+impl std::fmt::Debug for ConversationCursor {
+    /// Never prints the id: it may be a group's.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConversationCursor")
+            .field("change_revision", &self.change_revision)
+            .finish_non_exhaustive()
+    }
 }
 // Bodies are display data; intentionally omit Debug to keep them out of diagnostics.
 #[derive(Clone, PartialEq, Eq)]

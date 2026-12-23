@@ -1,6 +1,7 @@
 //! Commands and events the Flutter UI uses (design 12.1). Keep this file thin:
 //! logic lives in chat_core, this module only converts types.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -106,15 +107,21 @@ pub struct CoreError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryState { Queued, SentDirect, Delivered, Read, Blocked, Failed, Cancelled }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MessageKey {
     pub conversation: Vec<u8>,
     pub sender: Vec<u8>,
     pub installation: Vec<u8>,
     pub id: Vec<u8>,
 }
+impl fmt::Debug for MessageKey {
+    /// Never prints the conversation or the sender.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageKey").field("id", &self.id).finish_non_exhaustive()
+    }
+}
 /// One conversation of a `ChatEvent::Notify`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NotifyItem {
     pub conversation: Vec<u8>,
     /// `None` for a group.
@@ -132,7 +139,17 @@ pub struct NotifyItem {
     /// alerted for them, Ruling R13); shown also when no notification of the conversation is.
     pub silenced: bool,
 }
-#[derive(Debug, Clone, PartialEq)]
+impl fmt::Debug for NotifyItem {
+    /// Never prints the ids, the title or the preview.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotifyItem")
+            .field("new_messages", &self.new_messages)
+            .field("unread", &self.unread)
+            .field("silenced", &self.silenced)
+            .finish_non_exhaustive()
+    }
+}
+#[derive(Clone, PartialEq)]
 pub enum ChatEvent {
     MessagesChanged { revision: u64, conversation: Vec<u8> },
     MessageStateChanged { revision: u64, key: MessageKey, state: DeliveryState, cancel_requested: bool },
@@ -174,6 +191,69 @@ pub enum ChatEvent {
         conversation: Vec<u8>,
         alias: String,
     },
+}
+impl fmt::Debug for ChatEvent {
+    /// Never prints a conversation id or a contact's name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MessagesChanged { revision, .. } => f
+                .debug_struct("MessagesChanged")
+                .field("revision", revision)
+                .finish_non_exhaustive(),
+            Self::AccountChanged { revision, .. } => f
+                .debug_struct("AccountChanged")
+                .field("revision", revision)
+                .finish_non_exhaustive(),
+            Self::ContactIntroduced { .. } => f.debug_struct("ContactIntroduced").finish_non_exhaustive(),
+            Self::MessageStateChanged { revision, key, state, cancel_requested } => f
+                .debug_struct("MessageStateChanged")
+                .field("revision", revision)
+                .field("key", key)
+                .field("state", state)
+                .field("cancel_requested", cancel_requested)
+                .finish(),
+            Self::AccountAuthChanged { peer_id, installation_id, ready } => f
+                .debug_struct("AccountAuthChanged")
+                .field("peer_id", peer_id)
+                .field("installation_id", installation_id)
+                .field("ready", ready)
+                .finish(),
+            Self::AccountCacheUsed { peer_id } => f
+                .debug_struct("AccountCacheUsed")
+                .field("peer_id", peer_id)
+                .finish(),
+            Self::ConnectionState { direct_peers, mailbox_ok, using_queue, has_mailbox } => f
+                .debug_struct("ConnectionState")
+                .field("direct_peers", direct_peers)
+                .field("mailbox_ok", mailbox_ok)
+                .field("using_queue", using_queue)
+                .field("has_mailbox", has_mailbox)
+                .finish(),
+            Self::Error { code, detail } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("detail", detail)
+                .finish(),
+            Self::NetworkChanged { info } => f
+                .debug_struct("NetworkChanged")
+                .field("info", info)
+                .finish(),
+            Self::PeerChanged { revision, peer } => f
+                .debug_struct("PeerChanged")
+                .field("revision", revision)
+                .field("peer", peer)
+                .finish(),
+            Self::ProbeTextReceived { peer_id, text } => f
+                .debug_struct("ProbeTextReceived")
+                .field("peer_id", peer_id)
+                .field("text", text)
+                .finish(),
+            Self::Notify { items } => f
+                .debug_struct("Notify")
+                .field("items", items)
+                .finish(),
+        }
+    }
 }
 
 #[flutter_rust_bridge::frb(sync)]
