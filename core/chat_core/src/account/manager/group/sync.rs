@@ -36,8 +36,9 @@ pub(super) struct Link {
     pushes: VecDeque<Push>,
     /// Groups to say `Hello` for.
     say: BTreeSet<GroupId>,
-    /// What it gave and this device cannot read.
-    unreadable: BTreeSet<EntryHash>,
+    /// What it gave and this device cannot read, and what it named and did not give. It is not asked
+    /// for that again.
+    left_out: BTreeSet<EntryHash>,
     /// It did not answer: nothing is asked before `rest_until` (scheduler time).
     rest_until: u64,
     rest: u64,
@@ -49,10 +50,15 @@ impl Link {
             out: None,
             pushes: VecDeque::new(),
             say,
-            unreadable: BTreeSet::new(),
+            left_out: BTreeSet::new(),
             rest_until: 0,
             rest: 0,
         }
+    }
+    /// Whether there is still room for more.
+    fn leave_out(&mut self, hashes: impl IntoIterator<Item = EntryHash>) -> bool {
+        self.left_out.extend(hashes);
+        self.left_out.len() < MAX_PAGE
     }
     pub(super) fn say(&mut self, group: GroupId) {
         self.say.insert(group);
@@ -154,16 +160,21 @@ impl Known {
                 Some(pull) => matches!(&pull.step, Step::Page(page) if page.has_next()),
             }
     }
-    /// An entry came that others may lack. `by` has it.
-    fn heard(&mut self, hash: EntryHash, by: DeviceId) {
+    /// An entry came at `now` that others may lack. `by` has it.
+    fn heard(&mut self, hash: EntryHash, by: DeviceId, now: Instant) {
         let heard = self.news.entry(hash).or_insert_with(|| Heard {
-            tell_at: Instant::now() + NEWS_GATHER,
+            tell_at: now + NEWS_GATHER,
             by: BTreeSet::new(),
         });
         heard.by.insert(by);
     }
+    /// The others are told at most once in `NEWS_GATHER`.
     pub(super) fn news_at(&self) -> Option<Instant> {
-        self.news.values().map(|heard| heard.tell_at).min()
+        let first = self.news.values().map(|heard| heard.tell_at).min()?;
+        Some(
+            self.told
+                .map_or(first, |told| first.max(told + NEWS_GATHER)),
+        )
     }
     /// The pull ends. What it left waiting may be among the changes, if those were not compared.
     fn end_pull(&mut self, refused: bool) {
@@ -442,14 +453,14 @@ impl Manager {
 
     /// Takes entries that are here, one of each group in turn, up to `TURN_ENTRIES`.
     pub(super) async fn take_entries(&mut self, request: Request) -> Result<(), CoreError> {
-        let mut left = TURN_ENTRIES;
+        let (mut left, now) = (TURN_ENTRIES, Instant::now());
         while left > 0 {
             let groups = self.messages.group.groups.iter().flatten();
             let ready = groups.filter(|g| g.1.pull.is_some() && g.1.can_go_on());
             let ready: Vec<_> = ready.map(|g| *g.0).take(left).collect();
             let before = left;
             for group in ready {
-                left -= usize::from(self.pull_one(group, request).await?);
+                left -= usize::from(self.pull_one(group, now, request).await?);
             }
             if left == before {
                 break;
@@ -462,7 +473,12 @@ impl Manager {
         Ok(())
     }
     /// The next entry of a group's page, or the end of that page. Whether an entry was looked at.
-    async fn pull_one(&mut self, group: GroupId, request: Request) -> Result<bool, CoreError> {
+    async fn pull_one(
+        &mut self,
+        group: GroupId,
+        now: Instant,
+        request: Request,
+    ) -> Result<bool, CoreError> {
         let Some(known) = self.known_group(group) else {
             return Ok(false);
         };
@@ -482,13 +498,17 @@ impl Manager {
             return Ok(false);
         };
         let Some(entry) = page.bodies.remove(&hash) else {
-            // It named this one and then did not give it, or gave what cannot be read.
+            // It named this one and then did not give it.
             pull.held |= seq.is_some();
+            self.left_out(group, from, [hash]);
             return Ok(true);
         };
         let logged = seq.is_some();
         let seq = seq.filter(|_| !pull.held);
-        match self.take_entry(group, from, seq, entry, request).await {
+        match self
+            .take_entry(group, (from, now), seq, entry, request)
+            .await
+        {
             Ok(waits) => {
                 if let Some(pull) = self.pulling(group) {
                     pull.waits |= waits;
@@ -500,18 +520,10 @@ impl Manager {
                 }
             }
             Err(Fault::Unreadable) => {
-                let mut full = false;
-                if let Some(link) = self.messages.group.links.get_mut(&from) {
-                    link.unreadable.insert(hash);
-                    full = link.unreadable.len() >= MAX_PAGE;
+                if let Some(pull) = self.pulling(group) {
+                    pull.held |= logged;
                 }
-                if let Some(known) = self.known_group(group) {
-                    if full {
-                        known.end_pull(true);
-                    } else if let Some(pull) = &mut known.pull {
-                        pull.held |= logged;
-                    }
-                }
+                self.left_out(group, from, [hash]);
             }
             Err(Fault::Mine(error)) => {
                 self.rest(from, [group]);
@@ -520,11 +532,26 @@ impl Manager {
         }
         Ok(true)
     }
-    /// Whether the entry is new and waits for something.
-    async fn take_entry(
+    /// Does not ask `from` for these again on this link. One that has too many of them has given
+    /// enough for now.
+    fn left_out(
         &mut self,
         group: GroupId,
         from: DeviceId,
+        hashes: impl IntoIterator<Item = EntryHash>,
+    ) {
+        let link = self.link_of(from);
+        if link.is_some_and(|link| !link.leave_out(hashes))
+            && let Some(known) = self.known_group(group)
+        {
+            known.end_pull(true);
+        }
+    }
+    /// Takes an entry that came from a device at a time. Whether it is new and waits for something.
+    async fn take_entry(
+        &mut self,
+        group: GroupId,
+        (from, now): (DeviceId, Instant),
         seq: Option<u64>,
         entry: Vec<u8>,
         request: Request,
@@ -547,7 +574,7 @@ impl Manager {
         };
         if taken.fresh {
             known.stale = true;
-            known.heard(hash, from);
+            known.heard(hash, from, now);
         } else if let Some(heard) = known.news.get_mut(&hash) {
             heard.by.insert(from);
         }
@@ -560,13 +587,15 @@ impl Manager {
         let groups = self.messages.group.groups.iter_mut().flatten();
         let mut ready = Vec::new();
         for (group, known) in groups {
+            if known.news_at().is_none_or(|at| at > now) {
+                continue;
+            }
+            known.told = Some(now);
             let (news, later) = std::mem::take(&mut known.news)
                 .into_iter()
                 .partition::<BTreeMap<_, _>, _>(|heard| heard.1.tell_at <= now);
             known.news = later;
-            if !news.is_empty() {
-                ready.push((*group, news));
-            }
+            ready.push((*group, news));
         }
         for (group, news) in ready {
             let to = self.listeners(group);
@@ -767,7 +796,7 @@ impl Manager {
                 }
                 Step::Page(page) if !page.has_next() => {
                     page.left.retain(|(seq, hash)| {
-                        let fine = !link.unreadable.contains(hash);
+                        let fine = !link.left_out.contains(hash);
                         pull.held |= !fine && seq.is_some();
                         fine
                     });
@@ -1017,7 +1046,9 @@ impl Manager {
                 if page.bodies.is_empty() {
                     // It has none of them any more.
                     pull.held |= page.left.iter().any(|head| head.0.is_some());
-                    page.left.clear();
+                    let left = std::mem::take(&mut page.left);
+                    let from = pull.from;
+                    self.left_out(group, from, left.into_iter().map(|head| head.1));
                 }
             }
             (_, GroupReply::Refused) => known.end_pull(true),
@@ -1245,9 +1276,12 @@ impl Manager {
             let came = entries.iter().map(|entry| Entry::hash(entry));
             self.messages.group.trace.came.extend(came);
         }
-        let (mut reply, mut lacks) = (GroupReply::Ok, false);
+        let (mut reply, mut lacks, now) = (GroupReply::Ok, false, Instant::now());
         for entry in entries {
-            match self.take_entry(group, from, None, entry, request).await {
+            match self
+                .take_entry(group, (from, now), None, entry, request)
+                .await
+            {
                 Ok(waits) => lacks |= waits,
                 Err(Fault::Refused) => (reply, lacks) = (GroupReply::Refused, true),
                 Err(Fault::Unreadable) => reply = GroupReply::Refused,

@@ -84,6 +84,8 @@ struct Known {
     refused: BTreeSet<DeviceId>,
     /// New entries that the others have not heard of.
     news: BTreeMap<EntryHash, Heard>,
+    /// When the others were told last.
+    told: Option<Instant>,
 }
 impl Known {
     fn new(group: GroupId, status: &GroupStatus, me: DeviceId) -> Self {
@@ -100,6 +102,7 @@ impl Known {
             due: VecDeque::new(),
             refused: BTreeSet::new(),
             news: BTreeMap::new(),
+            told: None,
         };
         known.read(status, me);
         known
@@ -118,7 +121,8 @@ impl Known {
     }
 }
 struct Heard {
-    /// Not earlier, so that its maker can give it to everyone first.
+    /// Not earlier, so that its maker can give it to everyone first. What came together has the
+    /// same.
     tell_at: Instant,
     /// Who has it already.
     by: BTreeSet<DeviceId>,

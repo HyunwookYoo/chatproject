@@ -70,6 +70,30 @@ async fn entries_pushed_live_are_downloaded_once() {
     }
 }
 
+/// `2` is only connected to `1`, which names what came together in one frame.
+#[tokio::test]
+async fn entries_of_one_put_are_named_in_one_frame() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    net.settle().await;
+    let mut texts = Vec::new();
+    for n in 0..16 {
+        texts.push(net.write(0, group, &format!("text {n}")).await);
+    }
+    net.spread(0, group, &texts).await;
+    net.settle().await;
+    let news = net.asked(1, 2).await.into_iter().filter_map(|frame| {
+        let GroupFrame::News { hashes, .. } = frame else {
+            return None;
+        };
+        Some(hashes.len())
+    });
+    assert_eq!(news.collect::<Vec<_>>(), [16]);
+    assert_eq!(net.texts(2, group).await.len(), 16);
+}
+
 /// `c` is only connected to `b`, which names the new entry to it.
 #[tokio::test]
 async fn an_entry_reaches_who_has_no_session_with_its_maker() {
@@ -409,7 +433,7 @@ async fn an_unreadable_entry_is_asked_for_once_a_session() {
 
 /// What is left out stays in front of the cursor, however many pages of the log after it are here: an
 /// entry that cannot be read, and one that the giver names but does not give, because it fits into
-/// no frame. Later sessions repeat the hashes after it and no body.
+/// no frame. It is asked for once a session. Later sessions repeat the hashes after it and no body.
 #[tokio::test]
 async fn an_entry_that_was_left_out_is_not_passed_by_later_pages() {
     for left_out in [b"junk".to_vec(), vec![1; 61_440]] {
@@ -432,9 +456,31 @@ async fn an_entry_that_was_left_out_is_not_passed_by_later_pages() {
         for session in 1..=3 {
             net.link(1, 0).await;
             net.settle().await;
+            let asked = async || {
+                let frames = net.asked(1, 0).await.into_iter();
+                let bodies = frames.filter_map(|frame| match frame {
+                    GroupFrame::Bodies { hashes, .. } => Some(hashes),
+                    _ => None,
+                });
+                bodies.filter(|hashes| hashes.contains(&hash)).count()
+            };
+            let once = asked().await;
+            // Each of these makes it go through the log again.
+            for _ in 0..4 {
+                let hello = GroupFrame::Hello(vec![GroupHello {
+                    group,
+                    tip: CommitHash([8; 32]),
+                    epoch: 3,
+                    facts: [9; 32],
+                    online: Vec::new(),
+                }]);
+                let account = &net.core(0).account;
+                let hello = account.group_test_exchange(me, hello.encode().to_vec());
+                hello.await.unwrap();
+                net.settle().await;
+            }
+            assert_eq!(asked().await, once, "session {session}");
             let came = net.trace(1).await.came;
-            let given = if left_out.len() < 100 { session } else { 0 };
-            assert_eq!(count(&came, hash), given, "session {session}");
             let once = texts.iter().filter(|text| count(&came, **text) == 1);
             assert_eq!(once.count(), texts.len(), "session {session}");
             let cursor = net.store(1).group_cursor(group, giver).await.unwrap();
