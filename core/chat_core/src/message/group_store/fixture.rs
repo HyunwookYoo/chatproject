@@ -57,6 +57,7 @@ pub(crate) enum GroupTestOp {
     Seal {
         body: String,
     },
+    QueueTexts,
     /// Has these changes and records, as if it took them one by one, but in little time. No lines.
     Know(Vec<Vec<u8>>),
     /// Commits on the kept state `on`, or on the current one, without planning or checking it.
@@ -142,6 +143,14 @@ pub(super) fn test_op(
         GroupTestOp::Seal { body } => {
             let g = Group::load(tx, group, local, me)?;
             GroupTestReply::Entry(seal(&g, body)?)
+        }
+        GroupTestOp::QueueTexts => {
+            write(
+                tx,
+                "UPDATE message SET outcome=0 WHERE conversation=?1 AND kind=1 AND outgoing=1",
+                id,
+            )?;
+            GroupTestReply::Known
         }
         GroupTestOp::Know(changes) => {
             let g = Group::load(tx, group, local, me)?;
@@ -724,6 +733,45 @@ impl Fixture {
             hashes: hashes.to_vec(),
         };
         answer!(self.group(group, op).await?, GroupDbReply::Bodies(bodies) => bodies)
+    }
+    pub async fn group_list(&self) -> R<Vec<GroupId>> {
+        answer!(self.group(ConversationId([0; 32]), GroupDbOp::List).await?, GroupDbReply::Groups(groups) => groups)
+    }
+    pub async fn group_cursor(&self, group: GroupId, from: DeviceId) -> R<u64> {
+        answer!(self.group(group, GroupDbOp::Cursor { from }).await?, GroupDbReply::Cursor(after) => after)
+    }
+    pub async fn group_missing(
+        &self,
+        group: GroupId,
+        from: DeviceId,
+        heads: &[(Option<u64>, EntryHash)],
+    ) -> R<Vec<EntryHash>> {
+        let heads = heads.to_vec();
+        answer!(self.group(group, GroupDbOp::Missing { from, heads }).await?, GroupDbReply::Missing(hashes) => hashes)
+    }
+    pub async fn group_fetched(
+        &self,
+        group: GroupId,
+        by: DeviceId,
+        after: u64,
+    ) -> R<Vec<MessageKey>> {
+        answer!(self.group(group, GroupDbOp::Fetched { by, after }).await?, GroupDbReply::Handed(keys) => keys)
+    }
+    pub async fn group_shown(
+        &self,
+        group: GroupId,
+        hashes: &[EntryHash],
+        to: &[DeviceId],
+    ) -> R<Vec<Vec<EntryHash>>> {
+        let op = GroupDbOp::Shown {
+            hashes: hashes.to_vec(),
+            to: to.to_vec(),
+        };
+        answer!(self.group(group, op).await?, GroupDbReply::Shown(shown) => shown)
+    }
+    /// Its own texts wait again until another device has them.
+    pub async fn group_queue_texts(&self, group: GroupId) -> R<()> {
+        answer!(self.group_test(group, GroupTestOp::QueueTexts).await?, GroupTestReply::Known => ())
     }
     /// Seals a text in the current state and stores it as an entry and a sent message.
     pub async fn group_seal(&self, group: GroupId, body: &str) -> R<EntryHash> {

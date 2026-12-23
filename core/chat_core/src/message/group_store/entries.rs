@@ -148,16 +148,7 @@ pub(super) fn take(
         return Err(refused());
     }
     if let Some(seq) = seq {
-        write(
-            g.tx,
-            "INSERT INTO group_cursor VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET after_seq=max(after_seq,excluded.after_seq)",
-            params![
-                g.id.0.as_slice(),
-                from.peer.0.as_slice(),
-                from.installation.0.as_slice(),
-                integer(seq)?
-            ],
-        )?;
+        pass(g, from, seq)?;
     }
     if known(g, &entry, Entry::hash(body))? {
         return Ok(Taken::default());
@@ -168,6 +159,80 @@ pub(super) fn take(
         fresh: true,
         ..settle(g, Some(seq), wall)?
     })
+}
+
+pub(super) fn cursor(c: &Connection, group: GroupId, from: DeviceId) -> R<u64> {
+    let after = one(
+        c,
+        "SELECT after_seq FROM group_cursor WHERE conversation=?1 AND peer=?2 AND installation=?3",
+        params![
+            group.0.as_slice(),
+            from.peer.0.as_slice(),
+            from.installation.0.as_slice()
+        ],
+        |r| uint(r, 0),
+    )?;
+    Ok(after.unwrap_or(0))
+}
+/// The cursor for `from` moves to `seq`, never back.
+fn pass(g: &Group<'_>, from: DeviceId, seq: u64) -> R<()> {
+    write(
+        g.tx,
+        "INSERT INTO group_cursor VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET after_seq=max(after_seq,excluded.after_seq)",
+        params![
+            g.id.0.as_slice(),
+            from.peer.0.as_slice(),
+            from.installation.0.as_slice(),
+            integer(seq)?
+        ],
+    )?;
+    Ok(())
+}
+/// The entries of a page of `from` that are not here, in its order. What is here before the first of
+/// them is done with, so the cursor passes it. An entry that is refused or cannot be read stays in
+/// front of the cursor, and each later sync asks for it again.
+pub(super) fn not_here(
+    g: &Group<'_>,
+    from: DeviceId,
+    heads: &[(Option<u64>, EntryHash)],
+) -> R<Vec<EntryHash>> {
+    let (mut missing, mut done) = (Vec::new(), None);
+    let mut kept: Option<BTreeSet<EntryHash>> = None;
+    for (seq, hash) in heads {
+        let logged = one(
+            g.tx,
+            "SELECT 1 FROM group_entry WHERE conversation=?1 AND hash=?2",
+            params![g.id.0.as_slice(), hash.0.as_slice()],
+            |_| Ok(()),
+        )?;
+        // A change, a join or a card outlives its log entry.
+        let here = logged.is_some() || {
+            if kept.is_none() {
+                kept = Some(tables(g)?);
+            }
+            kept.as_ref().is_some_and(|kept| kept.contains(hash))
+        };
+        if !here {
+            missing.push(*hash);
+        } else if missing.is_empty() {
+            done = done.max(*seq);
+        }
+    }
+    if let Some(done) = done
+        && done > cursor(g.tx, g.id, from)?
+    {
+        pass(g, from, done)?;
+    }
+    Ok(missing)
+}
+fn tables(g: &Group<'_>) -> R<BTreeSet<EntryHash>> {
+    let bodies = rows(
+        g.tx,
+        "SELECT body FROM group_change WHERE conversation=?1 UNION ALL SELECT body FROM group_card WHERE conversation=?1 UNION ALL SELECT body FROM group_join WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    Ok(bodies.iter().map(|body| Entry::hash(body)).collect())
 }
 
 /// A change, a join or a card outlives its log entry, so its own table is asked too. A record that
@@ -289,6 +354,7 @@ pub(super) fn settle(g: &mut Group<'_>, only: Option<u64>, wall: u64) -> R<Taken
     let mut changes = BTreeSet::new();
     for row in waiting(g, only)? {
         let missing = missing(g, &row)?;
+        pass.taken.ahead |= row.kind == APP;
         pass.taken.parent = pass.taken.parent.or(missing.parent);
         changes.extend(missing.changes);
     }

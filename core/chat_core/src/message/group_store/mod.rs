@@ -13,6 +13,7 @@ pub(super) mod view;
 use super::mls_store::{Fault, finish};
 use super::store::{Identity, MessageDbReply, bump, integer, sql_error};
 use super::types::{GroupPhase, MessageId, MessageKey};
+use crate::account::SignedRecord;
 use crate::account::storage::schema::LocalAccount;
 use crate::group::change::Fact;
 use crate::group::choose::Tip;
@@ -75,6 +76,27 @@ pub(crate) enum GroupDbOp {
     Prune {
         wall: u64,
     },
+    /// The groups this device is in or comes into. Of all groups, so the operation's id is zero.
+    List,
+    /// How far this device has taken `from`'s log.
+    Cursor {
+        from: DeviceId,
+    },
+    /// Which of these are not here. The cursor for `from` moves up to the first of them.
+    Missing {
+        from: DeviceId,
+        heads: Vec<(Option<u64>, EntryHash)>,
+    },
+    /// `by` asked for what comes after this place in this device's log, so it has what is before.
+    Fetched {
+        by: DeviceId,
+        after: u64,
+    },
+    /// Which of these each of the devices may have.
+    Shown {
+        hashes: Vec<EntryHash>,
+        to: Vec<DeviceId>,
+    },
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     Test(fixture::GroupTestOp),
 }
@@ -82,6 +104,7 @@ impl GroupDbOp {
     pub(crate) fn writes(&self) -> bool {
         match self {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
+            Self::List | Self::Cursor { .. } | Self::Shown { .. } => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -95,7 +118,7 @@ pub(crate) enum GroupDbReply {
     Taken(Taken),
     /// `None`: there is no work, or this device may not do it now.
     Committed(Option<MadeCommit>),
-    /// The texts that went from queued to sent.
+    /// The texts that went from queued to sent, also after `Fetched`.
     Handed(Vec<MessageKey>),
     Status(Box<GroupStatus>),
     Facts {
@@ -108,6 +131,11 @@ pub(crate) enum GroupDbReply {
         more: bool,
     },
     Bodies(Vec<Vec<u8>>),
+    Groups(Vec<GroupId>),
+    Cursor(u64),
+    Missing(Vec<EntryHash>),
+    /// For each device in the order asked.
+    Shown(Vec<Vec<EntryHash>>),
     Done,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     Test(fixture::GroupTestReply),
@@ -122,6 +150,8 @@ pub struct Taken {
     pub parent: Option<CommitHash>,
     /// The entry waits for these changes.
     pub changes: Vec<ChangeId>,
+    /// A text waits for the state it was sealed in.
+    pub ahead: bool,
     pub moved: bool,
     /// Own texts that only a branch this device left has. They wait to be sealed again.
     pub reseal: Vec<MessageId>,
@@ -152,6 +182,8 @@ pub struct GroupStatus {
     pub unproven: bool,
     /// What `GroupHello.facts` carries.
     pub facts: [u8; 32],
+    /// The newest account record of each member.
+    pub(crate) records: Vec<SignedRecord>,
 }
 
 /// One group in one transaction.
@@ -318,6 +350,17 @@ pub(super) fn group_op(
         GroupDbOp::Prune { wall } => {
             entries::prune(&load()?, wall)?;
             GroupDbReply::Done
+        }
+        GroupDbOp::List => GroupDbReply::Groups(serve::list(&tx)?),
+        GroupDbOp::Cursor { from } => GroupDbReply::Cursor(entries::cursor(&tx, group, from)?),
+        GroupDbOp::Missing { from, heads } => {
+            GroupDbReply::Missing(entries::not_here(&load()?, from, &heads)?)
+        }
+        GroupDbOp::Fetched { by, after } => {
+            GroupDbReply::Handed(serve::fetched(&load()?, by, after)?)
+        }
+        GroupDbOp::Shown { hashes, to } => {
+            GroupDbReply::Shown(serve::shown(&load()?, &hashes, &to)?)
         }
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         GroupDbOp::Test(op) => fixture::test_op(&tx, group, local, me, op)?,

@@ -379,7 +379,7 @@ impl ChangeSet {
 
     /// Each person's newest record, by its signed sequence. The generation gives no order: it is
     /// drawn at random on every recovery. Of two with the same sequence the smaller id wins.
-    fn records(&self) -> BTreeMap<PeerId, &SignedRecord> {
+    pub fn records(&self) -> BTreeMap<PeerId, &SignedRecord> {
         let mut newest: BTreeMap<PeerId, &SignedRecord> = BTreeMap::new();
         for fact in self.facts.values() {
             let Fact::Record(record) = fact else { continue };

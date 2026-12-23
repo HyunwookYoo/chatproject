@@ -1,7 +1,7 @@
 //! What another device may have of the group, and what this one says about itself.
 use super::super::store::{bytes, integer, uint};
 use super::entries::{
-    APP, COMMIT, DROPPED, FACT, JOIN, REFLECTED, asking, device, device_body, leaves,
+    APP, COMMIT, DROPPED, FACT, JOIN, REFLECTED, asking, device, device_body, handed, leaves,
 };
 use super::states::{self, hash_or_null};
 use super::*;
@@ -265,6 +265,68 @@ pub(super) fn bodies(g: &Group<'_>, to: DeviceId, hashes: &[EntryHash]) -> R<Vec
     Ok(one_frame(found))
 }
 
+/// For each device the entries it may have, as `bodies` would give them.
+pub(super) fn shown(
+    g: &Group<'_>,
+    hashes: &[EntryHash],
+    to: &[DeviceId],
+) -> R<Vec<Vec<EntryHash>>> {
+    let mut logged = Vec::new();
+    for hash in hashes {
+        logged.push(one(
+            g.tx,
+            &format!(
+                "SELECT kind,{EPOCH},state FROM group_entry e WHERE conversation=?1 AND hash=?2"
+            ),
+            params![g.id.0.as_slice(), hash.0.as_slice()],
+            |r| Ok((r.get(0)?, epoch(r, 1)?, r.get(2)?)),
+        )?);
+    }
+    let mut shown = Vec::new();
+    for device in to {
+        let standing = standing(g, *device)?;
+        let facts: BTreeSet<_> = facts_for(g, &standing)?
+            .into_iter()
+            .map(|entry| entry.0)
+            .collect();
+        let given = hashes.iter().zip(&logged).filter(|(hash, logged)| {
+            facts.contains(hash)
+                || logged
+                    .is_some_and(|(kind, epoch, state)| visible(g, &standing, kind, epoch, state))
+        });
+        shown.push(given.map(|(hash, _)| *hash).collect());
+    }
+    Ok(shown)
+}
+/// `by` has all it may have up to `after`. Only this device's own texts and its last Commit wait for
+/// somebody to have them.
+pub(super) fn fetched(g: &Group<'_>, by: DeviceId, after: u64) -> R<Vec<MessageKey>> {
+    let unproven = states::current(g)?.filter(|state| state.unproven);
+    let hashes = rows(
+        g.tx,
+        "SELECT t.hash FROM group_text t JOIN message m USING(conversation,msg_id) JOIN group_entry e ON e.conversation=t.conversation AND e.hash=t.hash WHERE t.conversation=?1 AND m.outgoing=1 AND m.outcome=0 AND e.seq<=?2 UNION SELECT hash FROM group_entry WHERE conversation=?1 AND kind=3 AND commit_hash=?3 AND seq<=?2",
+        params![
+            g.id.0.as_slice(),
+            integer(after)?,
+            unproven.as_ref().map(|state| state.hash.0.as_slice())
+        ],
+        |r| bytes(r, 0).map(EntryHash),
+    )?;
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let given = shown(g, &hashes, &[by])?.remove(0);
+    handed(g, &given, by)
+}
+pub(super) fn list(c: &Connection) -> R<Vec<GroupId>> {
+    rows(
+        c,
+        "SELECT conversation FROM group_chat WHERE phase<2 ORDER BY conversation",
+        [],
+        |r| bytes(r, 0).map(super::super::types::ConversationId),
+    )
+}
+
 pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
     let state = states::current(g)?;
     let leaves = leaves(g)?;
@@ -294,5 +356,12 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         state: state.is_some(),
         unproven: state.is_some_and(|state| state.unproven),
         facts: facts.finalize().into(),
+        records: g
+            .facts
+            .records()
+            .into_iter()
+            .filter(|(person, _)| g.now.people.contains_key(person))
+            .map(|(_, record)| record.clone())
+            .collect(),
     })
 }

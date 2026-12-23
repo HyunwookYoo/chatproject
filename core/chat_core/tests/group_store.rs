@@ -2674,3 +2674,179 @@ async fn databases_that_only_pass_entries_reach_one_state() {
         );
     }
 }
+
+// What one sync asks and says (M9 design 9.1).
+
+/// A pull starts again where the first entry is missing, so an entry that was refused or could not
+/// be read is asked for again and never passed over.
+#[tokio::test]
+async fn the_cursor_passes_only_what_is_here() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let mut entries = Vec::new();
+    for n in 0..4 {
+        entries.push(text(a, group, b.id, &format!("text {n}")).await);
+    }
+    let heads = a.group_heads(group, b.id).await.unwrap();
+    let page: Vec<_> = heads
+        .iter()
+        .map(|(seq, hash)| (Some(*seq), *hash))
+        .collect();
+    let texts = &heads[heads.len() - 4..];
+    for n in [0, 2] {
+        b.group_take(group, a.id, &entries[n], 2_000).await.unwrap();
+    }
+
+    let missing = b.group_missing(group, a.id, &page).await.unwrap();
+    assert_eq!(missing, [texts[1].1, texts[3].1]);
+    assert_eq!(b.group_cursor(group, a.id).await.unwrap(), texts[0].0);
+
+    b.group_take(group, a.id, &entries[1], 2_000).await.unwrap();
+    let missing = b.group_missing(group, a.id, &page).await.unwrap();
+    assert_eq!(missing, [texts[3].1]);
+    assert_eq!(b.group_cursor(group, a.id).await.unwrap(), texts[2].0);
+
+    // Without a place in the giver's log a hash says nothing of the cursor.
+    let news = [(None, texts[3].1), (None, texts[0].1)];
+    let missing = b.group_missing(group, a.id, &news).await.unwrap();
+    assert_eq!(missing, [texts[3].1]);
+    assert_eq!(b.group_cursor(group, a.id).await.unwrap(), texts[2].0);
+}
+
+/// The log forgets a change after 30 days, but the device still has it.
+#[tokio::test]
+async fn a_change_that_left_the_log_is_not_asked_for() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    b.group_prune(group, 40 * DAY).await.unwrap();
+    assert!(b.group_look(group).await.unwrap().entries.is_empty());
+    let facts = a.group_facts(group, b.id).await.unwrap();
+    let page: Vec<_> = facts.into_iter().map(|hash| (None, hash)).collect();
+    assert!(page.len() >= 3);
+    let missing = b.group_missing(group, a.id, &page).await.unwrap();
+    assert!(missing.is_empty());
+}
+
+/// Who asks for what comes after an entry has that entry.
+#[tokio::test]
+async fn a_device_that_asks_on_has_what_came_before() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    let made = a
+        .group_make(group, None, &[], &[], &[], 2_000)
+        .await
+        .unwrap();
+    a.group_seal(group, "first").await.unwrap();
+    a.group_seal(group, "second").await.unwrap();
+    a.group_queue_texts(group).await.unwrap();
+    assert!(a.group_status(group).await.unwrap().unproven);
+
+    let heads = a.group_heads(group, b.id).await.unwrap();
+    let [.., commit, first, second] = &heads[..] else {
+        panic!()
+    };
+    assert_eq!(commit.1, made.entries[0]);
+    assert!(
+        a.group_fetched(group, b.id, commit.0 - 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(a.group_status(group).await.unwrap().unproven);
+
+    // Someone who cannot have it says nothing by asking.
+    let (person, stranger, ..) = team.guest(20).await;
+    assert_ne!(person.peer(), team.peer(2));
+    let said = a.group_fetched(group, stranger.id, second.0).await.unwrap();
+    assert!(said.is_empty());
+
+    assert_eq!(
+        a.group_fetched(group, b.id, first.0).await.unwrap().len(),
+        1
+    );
+    assert!(!a.group_status(group).await.unwrap().unproven);
+    assert_eq!(
+        a.group_fetched(group, c.id, second.0).await.unwrap().len(),
+        1
+    );
+    assert!(
+        a.group_fetched(group, b.id, second.0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn news_names_only_what_a_device_may_have() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    let (_, guest, entries, _) = team.guest(10).await;
+    let removal = team.person(0).remove(group, team.peer(2));
+    let before = a.group_seal(group, "before").await.unwrap();
+    for entry in entries.iter().chain([&removal.entry]) {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let after = a.group_seal(group, "after").await.unwrap();
+    let (_, stranger, ..) = team.guest(20).await;
+
+    let change = entry_hash(&removal.entry);
+    let all = [change, before, made.entries[0], after, entry_hash(b"none")];
+    let to = [b.id, c.id, guest.id, stranger.id];
+    let shown = a.group_shown(group, &all, &to).await.unwrap();
+    assert_eq!(shown[0], [change, before, made.entries[0], after]);
+    assert_eq!(shown[1], [change, before, made.entries[0]], "removed");
+    assert_eq!(shown[2], [change, made.entries[0], after], "new");
+    assert!(shown[3].is_empty(), "stranger");
+}
+
+/// A text from a later state is kept, and the taker learns that the Commit is missing.
+#[tokio::test]
+async fn a_text_ahead_of_its_state_says_so() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let now = text(a, group, b.id, "now").await;
+    assert!(!b.group_take(group, a.id, &now, 2_000).await.unwrap().ahead);
+    let (_, commit) = step(a, group).await;
+    let later = text(a, group, b.id, "later").await;
+    assert!(
+        b.group_take(group, a.id, &later, 2_000)
+            .await
+            .unwrap()
+            .ahead
+    );
+    assert!(
+        !b.group_take(group, a.id, &commit, 2_000)
+            .await
+            .unwrap()
+            .ahead
+    );
+    assert_eq!(texts(b, group).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_group_that_ended_is_not_listed() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let other = b.group_create("other", "person 2", 1_000).await.unwrap();
+    let listed = async || BTreeSet::from_iter(b.group_list().await.unwrap());
+    assert_eq!(listed().await, BTreeSet::from([group, other]));
+    let removal = team.person(0).remove(group, team.peer(1));
+    a.group_take(group, a.id, &removal.entry, 2_000)
+        .await
+        .unwrap();
+    a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    carry(group, a, b, 2_000).await.unwrap();
+    assert_eq!(listed().await, BTreeSet::from([other]));
+}
