@@ -2125,9 +2125,121 @@ async fn meet(group: GroupId, from: &Phone, to: &Phone, wall: u64) {
     }
 }
 
-/// Four members and two guests write, commit, meet and come in at random, and one of them is
-/// removed. Then everybody meets everybody. A device whose branch lost asks for a new leaf, which
-/// Task 10 does by itself.
+/// A member whose devices send whatever could split the group, stop it or hide a text.
+struct Hostile {
+    person: TestPerson,
+    /// Makes Commits.
+    phone: Phone,
+    /// Writes texts, with the installation id of the team's first device.
+    rogue: Rogue,
+    /// Ask for leaves that MLS does not give.
+    others: [Rogue; 2],
+}
+impl Hostile {
+    async fn enter(team: &Team) -> Self {
+        let (group, founder) = (team.group, &team.phones[0]);
+        let person = TestPerson::new(30);
+        let own = |seed| person.device(seed).installation;
+        let twin = person.rogue(group, 130, own(130), 130);
+        let rogue = person.rogue(group, 131, founder.id.installation, 131);
+        let others = [(132, 130), (133, 133)];
+        let others = others.map(|(seed, mls)| person.rogue(group, seed, own(seed), mls));
+        let phone = phone(&person, 130, &[130]).await;
+        let first = StayId(group.0);
+        let accept = person.accept(group, "hostile", team.person(0), first, &[]);
+        let record = person.record_of(&[&twin, &rogue, &others[0], &others[1]], 20);
+        let ask = phone.group_ask(group, 1_000).await.unwrap();
+        for entry in [accept.entry, record.entry, ask, rogue.ask(1_000, 3_600)] {
+            founder
+                .group_take(group, founder.id, &entry, 1_000)
+                .await
+                .unwrap();
+        }
+        let made = founder.group_commit(group, false, 1_000).await;
+        let made = made.unwrap().unwrap();
+        let welcome = founder.group_bodies(group, rogue.id(), &made.entries[1..2]);
+        rogue.enter(&welcome.await.unwrap()[0]);
+        for to in team.phones[1..].iter().chain([&phone]) {
+            meet(group, founder, to, 1_000).await;
+        }
+        Self {
+            person,
+            phone,
+            rogue,
+            others,
+        }
+    }
+
+    /// Sends something to one of the team. `real` holds Commits of the others, `text` is one of the
+    /// team's first device that has no copy yet.
+    async fn attack(
+        &self,
+        team: &Team,
+        dice: &mut Dice,
+        real: &[(CommitHash, Vec<u8>)],
+        text: &mut Option<(MessageId, u64)>,
+        wall: u64,
+    ) {
+        let group = team.group;
+        let to = &team.phones[dice.roll(team.phones.len())];
+        let id = MessageId(std::array::from_fn(|_| dice.roll(256) as u8));
+        let mut entries = Vec::new();
+        match dice.roll(5) {
+            0 => {
+                meet(group, to, &self.phone, wall).await;
+                let held = self.phone.group_look(group).await.unwrap().states;
+                let status = to.group_status(group).await.unwrap();
+                let theirs = status.tip.commits.last().map(|commit| commit.1);
+                if let Some(on) = held.iter().find(|state| Some(state.hash) == theirs) {
+                    let first = [team.phones[0].id];
+                    let bad = self
+                        .phone
+                        .group_make(group, Some(on.hash), &[], &first, &[], wall)
+                        .await
+                        .unwrap();
+                    entries.push(body(&self.phone, group, &bad).await);
+                    let fakes = real
+                        .iter()
+                        .map(|one| with_parent(group, &one.1, bad.commit));
+                    entries.extend(fakes);
+                }
+            }
+            1 => {
+                for (hash, commit) in real {
+                    entries.push(with_ids(group, commit, Vec::new()));
+                    let known = vec![team.accepts[0].id];
+                    entries.push(reflected_entry(*hash, 0, 1, known.clone()));
+                    entries.push(reflected_entry(*hash, 1, 2, known));
+                }
+            }
+            2 => entries.push(self.rogue.seal(id, u64::MAX, "far ahead")),
+            3 => {
+                let (id, lamport) = text.take().unwrap_or((id, 1));
+                entries.push(self.rogue.seal(id, lamport, "copy"));
+            }
+            _ => {
+                let useless = |n| StayId([n; 32]);
+                let leaves = (0..10).map(|n| self.person.leave(group, &[useless(n)]).entry);
+                entries.extend(leaves);
+                entries.push(self.others[0].ask(wall, 3_600));
+                entries.push(self.others[1].ask_unable(wall));
+            }
+        }
+        if dice.roll(2) == 0 {
+            entries.reverse();
+        }
+        for entry in entries {
+            // Someone who is still coming in may not know this member.
+            if let Err(error) = to.group_take(group, self.phone.id, &entry, wall).await {
+                assert_eq!(error.code, ErrorCode::AccountRestricted);
+            }
+        }
+    }
+}
+
+/// Four members and two guests write, commit, meet and come in at random, one of them is removed,
+/// and another member is hostile until it is removed too. Then everybody meets everybody. A device
+/// whose branch lost asks for a new leaf, which Task 10 does by itself.
 #[tokio::test]
 async fn databases_that_only_pass_entries_reach_one_state() {
     for seed in 1..=3 {
@@ -2135,7 +2247,9 @@ async fn databases_that_only_pass_entries_reach_one_state() {
         let group = team.group;
         let mut dice = Dice(seed);
         let gone = 1 + dice.roll(3);
-        for round in 0..32_u64 {
+        let hostile = Hostile::enter(&team).await;
+        let (mut real, mut text) = (Vec::new(), None);
+        for round in 0..40_u64 {
             let wall = 2_000 + round;
             if round == 8 || round == 16 {
                 let (person, phone, entries, _) = team.guest(10 + round as u8).await;
@@ -2162,15 +2276,22 @@ async fn databases_that_only_pass_entries_reach_one_state() {
             let phone = &team.phones[dice.roll(team.phones.len())];
             let status = phone.group_status(group).await.unwrap();
             let works = status.state && status.phase == GroupPhase::Member;
-            match dice.roll(6) {
-                0 if works => drop(step(phone, group).await),
-                1 if works => drop(
-                    phone
-                        .group_seal(group, &format!("text {round}"))
-                        .await
-                        .unwrap(),
-                ),
-                2 if works => drop(phone.group_commit(group, false, wall).await.unwrap()),
+            match dice.roll(8) {
+                0 if works => real.push(step(phone, group).await),
+                1 if works => {
+                    let body = format!("text {round}");
+                    phone.group_seal(group, &body).await.unwrap();
+                    if phone.id == team.phones[0].id {
+                        let messages = phone.messages().await.unwrap();
+                        let page = messages.load_messages(group, None, 1).await.unwrap();
+                        text = Some((page.items[0].key.id, page.items[0].lamport));
+                    }
+                }
+                2 if works => {
+                    if let Some(made) = phone.group_commit(group, false, wall).await.unwrap() {
+                        real.push((made.commit, body(phone, group, &made).await));
+                    }
+                }
                 3 if works => {
                     let title = format!("title {round}");
                     let rename = team.person(0).rename(group, round + 2, &title);
@@ -2178,6 +2299,12 @@ async fn databases_that_only_pass_entries_reach_one_state() {
                         .group_take(group, phone.id, &rename.entry, wall)
                         .await
                         .unwrap();
+                }
+                4 | 5 => {
+                    let last = &real[real.len().saturating_sub(3)..];
+                    hostile
+                        .attack(&team, &mut dice, last, &mut text, wall)
+                        .await;
                 }
                 _ => {
                     let other = &team.phones[dice.roll(team.phones.len())];
@@ -2188,6 +2315,11 @@ async fn databases_that_only_pass_entries_reach_one_state() {
             }
         }
 
+        let removal = team.person(0).remove(group, hostile.person.peer());
+        team.phones[0]
+            .group_take(group, team.phones[0].id, &removal.entry, 9_000)
+            .await
+            .unwrap();
         for round in 0.. {
             assert!(round < 8, "seed {seed}: no end");
             let wall = 10_000 + round;
@@ -2217,6 +2349,11 @@ async fn databases_that_only_pass_entries_reach_one_state() {
                 .collect();
             for n in &lost {
                 if all[*n].state {
+                    let last = all[*n].tip.commits.last().unwrap();
+                    assert!(
+                        !all[best].tip.commits.contains(last),
+                        "seed {seed}: whoever is on the same branch follows"
+                    );
                     let ask = members[*n].group_ask(group, wall).await.unwrap();
                     members[best]
                         .group_take(group, members[*n].id, &ask, wall)
@@ -2237,6 +2374,13 @@ async fn databases_that_only_pass_entries_reach_one_state() {
                 );
                 for status in &all {
                     assert!(status.facts == all[0].facts && status.roster == all[0].roster);
+                }
+                for phone in &members {
+                    let look = phone.group_look(group).await.unwrap();
+                    let opened = look.entries.iter().filter(|entry| entry.1 == APP);
+                    let opened = opened.filter(|entry| entry.2 == DONE).count();
+                    let texts = look.messages.iter().filter(|line| line.0 == TEXT).count();
+                    assert_eq!(texts, opened, "seed {seed}: a text that opened is shown");
                 }
                 break;
             }
