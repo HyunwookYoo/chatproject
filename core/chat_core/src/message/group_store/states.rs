@@ -7,7 +7,7 @@ use super::*;
 use crate::group::card::{put_commits, take_commits};
 use crate::group::change::{Change, ChangeBody, found_group};
 use crate::group::choose::{self, compare};
-use crate::group::mls::{self, Applied, Seen};
+use crate::group::mls::{self, Applied, Refusal, Seen};
 use crate::group::wire::{Entry, MAX_ENTRY};
 use crate::group::{KEEP_BACK, KEEP_MS, KEEP_STATES, TIP_COMMITS, valid, work::work};
 use crate::mls::kv::KvStore;
@@ -295,13 +295,14 @@ pub(super) fn follow(
     new: &[ChangeId],
     wall: u64,
 ) -> R<Followed> {
-    let Some(ids) = valid::reflected(&parent.ids, new) else {
-        return Ok(Followed::WrongIds);
-    };
+    let ids = valid::reflected(&parent.ids, new);
     let provider = open(g, parent)?;
     let leaves = RefCell::default();
+    // The ids are judged only here, where MLS has shown that the Commit was made on this state. A
+    // Welcome may have given the state another Commit's name.
     let check = |before: &Seen, after: &Seen| {
-        valid::commit(&g.facts, &ids, before, after)?;
+        let ids = ids.as_ref().ok_or(Refusal::WrongIds)?;
+        valid::commit(&g.facts, ids, before, after)?;
         leaves.replace(between(before, after));
         Ok(())
     };
@@ -311,7 +312,7 @@ pub(super) fn follow(
                 hash,
                 parent: Some(parent.hash),
                 epoch,
-                ids,
+                ids: ids.ok_or_else(corrupt)?,
                 commits: commits_after(parent, epoch, hash),
                 current: false,
                 unproven: false,

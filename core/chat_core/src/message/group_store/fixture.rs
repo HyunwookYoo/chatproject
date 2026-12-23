@@ -573,6 +573,22 @@ pub fn with_parent(group: GroupId, commit: &[u8], parent: CommitHash) -> Vec<u8>
         _ => panic!("not a commit"),
     }
 }
+/// A Welcome's entry with another list.
+pub fn with_commits(group: GroupId, welcome: &[u8], commits: Vec<(u64, CommitHash)>) -> Vec<u8> {
+    match Entry::decode(group, welcome).unwrap() {
+        Entry::Welcome { welcome, .. } => Entry::Welcome { commits, welcome }.encode(),
+        _ => panic!("not a welcome"),
+    }
+}
+/// A `Reflected` that says it is another Commit's.
+pub fn reflected_by(group: GroupId, reflected: &[u8], commit: CommitHash) -> Vec<u8> {
+    match Entry::decode(group, reflected).unwrap() {
+        Entry::Reflected {
+            part, parts, ids, ..
+        } => reflected_entry(commit, part, parts, ids),
+        _ => panic!("not a reflected"),
+    }
+}
 /// One part of what the state after `commit` is said to reflect.
 pub fn reflected_entry(commit: CommitHash, part: u8, parts: u8, ids: Vec<ChangeId>) -> Vec<u8> {
     Entry::Reflected {

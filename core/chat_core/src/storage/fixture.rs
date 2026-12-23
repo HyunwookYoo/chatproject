@@ -5,8 +5,8 @@ pub use crate::account::storage::migration_fixtures::{
 pub use crate::message::group_store::{
     GroupStatus, MadeCommit, Taken,
     fixture::{
-        GroupLook, Rogue, StateLook, TestChange, TestPerson, carry, entry_hash, reflected_entry,
-        with_ids, with_parent,
+        GroupLook, Rogue, StateLook, TestChange, TestPerson, carry, entry_hash, reflected_by,
+        reflected_entry, with_commits, with_ids, with_parent,
     },
 };
 pub use crate::message::mailbox_store::{HandoffRow, MailboxPage, MailboxRow, MailboxState};

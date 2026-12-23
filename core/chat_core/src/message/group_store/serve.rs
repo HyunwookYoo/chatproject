@@ -40,7 +40,7 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
     let id = [device.installation.0, device.peer.0].concat();
     let log = rows(
         g.tx,
-        "SELECT commit_hash,parent,epoch,came,went FROM group_entry WHERE conversation=?1 AND kind=3 AND state=1",
+        "SELECT commit_hash,parent,epoch,came,went,state=1 FROM group_entry WHERE conversation=?1 AND kind=3 AND state IN (1,2) ORDER BY epoch DESC",
         params![g.id.0.as_slice()],
         |r| {
             let has = |n| {
@@ -50,25 +50,28 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
                 )
             };
             Ok((
-                hash_or_null(r, 0)?,
-                (hash_or_null(r, 1)?, uint(r, 2)?, has(3)?, has(4)?),
+                (hash_or_null(r, 0)?, hash_or_null(r, 1)?),
+                (uint(r, 2)?, has(3)?, has(4)?, r.get::<_, bool>(5)?),
             ))
         },
     )?;
-    let log: BTreeMap<_, _> = log.into_iter().collect();
     // Without a Commit that gave it the leaf, everything here is from its time.
     let (mut from, mut until) = (0, None);
-    let (mut at, mut below) = (Some(state.hash), u64::MAX);
-    while let Some(&(parent, epoch, came, went)) = at.and_then(|hash| log.get(&Some(hash)))
-        && epoch < below
-    {
+    // Of several entries of one Commit each may lack what the others know, so all of them count.
+    let mut branch = BTreeSet::from([Some(state.hash)]);
+    for ((commit, parent), (epoch, came, went, done)) in log {
+        if !branch.contains(&commit) {
+            continue;
+        }
+        if done {
+            branch.insert(parent);
+        }
         if !has_leaf && until.is_none() {
             until = went.then_some(epoch);
         } else if came {
             from = epoch;
             break;
         }
-        (at, below) = (parent, epoch);
     }
     Ok(match (has_leaf, until) {
         (true, _) => Standing::Leaf { from, allowed },

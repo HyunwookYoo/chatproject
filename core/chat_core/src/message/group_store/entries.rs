@@ -672,16 +672,18 @@ fn take_commit(
 ) -> R<Option<u8>> {
     let states = states::held(g)?;
     let (hash, parent) = row.commit.zip(row.parent).ok_or_else(corrupt)?;
-    // The parent that this device knows may come from the list of a Welcome, which nothing signs
-    // either. So an entry with another one is only put aside.
-    let agrees = |known: Option<CommitHash>| known.is_none_or(|known| known == parent);
-    let filed = |known| Some(if agrees(known) { DONE } else { NOT_OPENED });
-    if let Some(state) = states.iter().find(|state| state.hash == hash) {
-        return if is_done(g, hash)? {
-            not_its_entry(g, row)
+    // Several entries may carry this Commit, and past it nothing here tells which one is its own:
+    // the state and the parent that this device knows may come from a Welcome, and nothing signs what
+    // that says of them. So no entry is dropped, and others who can check them get them all.
+    let filed = |known| {
+        Some(if known == Some(parent) {
+            DONE
         } else {
-            Ok(filed(state.parent))
-        };
+            NOT_OPENED
+        })
+    };
+    if let Some(state) = states.iter().find(|state| state.hash == hash) {
+        return Ok(filed(state.parent));
     }
     let Some(current) = states.iter().find(|state| state.current) else {
         return Ok(None);
@@ -738,15 +740,6 @@ fn not_its_entry(g: &Group<'_>, row: &Row) -> R<Option<u8>> {
         params![integer(row.seq)?],
     )?;
     Ok(Some(DROPPED))
-}
-fn is_done(g: &Group<'_>, commit: CommitHash) -> R<bool> {
-    let done = one(
-        g.tx,
-        "SELECT 1 FROM group_entry WHERE conversation=?1 AND commit_hash=?2 AND kind=3 AND state=1",
-        params![g.id.0.as_slice(), commit.0.as_slice()],
-        |_| Ok(()),
-    )?;
-    Ok(done.is_some())
 }
 fn cannot_follow(pass: &mut Pass) -> Option<u8> {
     pass.taken.cannot_follow = true;

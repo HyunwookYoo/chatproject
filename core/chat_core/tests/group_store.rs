@@ -13,7 +13,7 @@ use chat_core::group_fixture::{
 };
 use chat_core::storage_fixture::{
     CommitFault, Fixture, GroupPhase, MadeCommit, MessageId, Rogue, Taken, TestChange, TestPerson,
-    carry, entry_hash, reflected_entry, with_ids, with_parent,
+    carry, entry_hash, reflected_by, reflected_entry, with_commits, with_ids, with_parent,
 };
 use chat_core::{CoreError, DeliveryState, ErrorCode, MessageKind};
 
@@ -531,11 +531,11 @@ async fn commits_that_name_each_other_as_parent_stop_nothing() {
     assert_eq!(tip(b, group).await, (3, last));
     assert_eq!(
         states_of(b, group, COMMIT).await,
-        [DONE, DROPPED, DONE, DONE]
+        [DONE, NOT_OPENED, DONE, DONE]
     );
     let heads = b.group_heads(group, guest.id).await.unwrap();
     let given = |entry: &[u8]| heads.iter().any(|head| head.1 == entry_hash(entry));
-    assert!(given(&real) && given(&next) && !given(&fake));
+    assert!(given(&real) && given(&next));
 
     // A device that comes in has only the entry's word for the parent.
     for fact in a.group_facts(group, guest.id).await.unwrap() {
@@ -551,7 +551,7 @@ async fn commits_that_name_each_other_as_parent_stop_nothing() {
     assert_eq!(tip(&guest, group).await, (3, last));
     assert_eq!(
         states_of(&guest, group, COMMIT).await,
-        [DROPPED, DONE, DONE]
+        [NOT_OPENED, DONE, DONE]
     );
     let text = a.group_seal(group, "hello").await.unwrap();
     let text = a
@@ -1743,6 +1743,205 @@ async fn a_device_that_came_back_serves_everyone_their_part() {
     );
 }
 
+/// `b` never has the state before the Commit that brings it back, so it cannot tell which entry of
+/// that Commit is true. `d` has that state and hears of the Commit from `b` alone.
+#[tokio::test]
+async fn a_device_that_came_back_passes_on_the_real_commit() {
+    for case in ["false first", "real last", "false last", "false list"] {
+        let team = team(4).await;
+        let group = team.group;
+        let [a, b, gone, d] = &team.phones[..] else {
+            panic!()
+        };
+        let before = text(a, group, b.id, "before").await;
+        b.group_take(group, a.id, &before, 2_000).await.unwrap();
+        for _ in 0..7 {
+            step(b, group).await;
+        }
+        for _ in 0..8 {
+            let (_, commit) = step(a, group).await;
+            d.group_take(group, a.id, &commit, 2_000).await.unwrap();
+            a.group_handed(group, &[entry_hash(&commit)], d.id)
+                .await
+                .unwrap();
+        }
+        let ask = b.group_ask(group, 5_000).await.unwrap();
+        let (_, guest, entries, _) = team.guest(10).await;
+        let removal = team.person(0).remove(group, team.peer(2));
+        for entry in entries.iter().chain([&ask, &removal.entry]) {
+            a.group_take(group, a.id, entry, 5_000).await.unwrap();
+        }
+        for phone in [b, d] {
+            carry(group, a, phone, 5_000).await.unwrap();
+        }
+        let made = a.group_commit(group, false, 5_000).await.unwrap().unwrap();
+        let mut entries = Vec::new();
+        for hash in &made.entries {
+            let entry = a.group_bodies(group, b.id, &[*hash]).await.unwrap();
+            entries.extend(entry);
+        }
+        let [real, welcome, reflected] = &entries[..] else {
+            panic!()
+        };
+        let mut commits = a.group_status(group).await.unwrap().tip.commits;
+        commits[9].1 = CommitHash([7; 32]);
+        let false_list = with_commits(group, welcome, commits);
+        let fakes = [
+            with_ids(group, real, Vec::new()),
+            with_parent(group, real, tip(b, group).await.1),
+        ];
+        let [no_ids, other_parent] = &fakes;
+        let order = match case {
+            "false first" => vec![no_ids, other_parent, real, welcome, reflected],
+            "real last" => vec![no_ids, other_parent, welcome, reflected, real],
+            "false last" => vec![real, welcome, reflected, no_ids, other_parent],
+            _ => vec![no_ids, real, &false_list, reflected],
+        };
+        for entry in order {
+            b.group_take(group, d.id, entry, 5_000).await.unwrap();
+        }
+        assert_eq!(tip(b, group).await, (10, made.commit), "{case}");
+
+        carry(group, b, d, 5_000).await.unwrap();
+        assert_eq!(tip(d, group).await, (10, made.commit), "{case}");
+        let given = async |to: DeviceId| {
+            let heads = b.group_heads(group, to).await.unwrap();
+            heads.into_iter().map(|head| head.1).collect::<Vec<_>>()
+        };
+        assert!(given(gone.id).await.contains(&made.entries[0]), "{case}");
+        assert!(given(guest.id).await.contains(&made.entries[0]), "{case}");
+        assert!(
+            !given(guest.id).await.contains(&entry_hash(&before)),
+            "{case}"
+        );
+    }
+}
+
+/// A branch that lost took the guest in later than the one that won. An entry that names a Commit of
+/// it as parent must not make `b` believe that the guest came then.
+#[tokio::test]
+async fn a_false_parent_takes_nothing_from_what_a_guest_gets() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let (_, guest, entries, _) = team.guest(10).await;
+    for entry in &entries {
+        for phone in [a, b] {
+            phone
+                .group_take(group, phone.id, entry, 2_000)
+                .await
+                .unwrap();
+        }
+    }
+    for _ in 0..2 {
+        let (_, commit) = step(b, group).await;
+        b.group_handed(group, &[entry_hash(&commit)], a.id)
+            .await
+            .unwrap();
+    }
+    let lost = b.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let mut chain = vec![body(a, group, &made).await];
+    // Then the list of the current state starts at epoch 6, with a Commit whose parent it does not say.
+    for _ in 3..=37 {
+        chain.push(step(a, group).await.1);
+    }
+    for commit in &chain {
+        b.group_take(group, a.id, commit, 2_000).await.unwrap();
+    }
+    assert_eq!(tip(b, group).await, tip(a, group).await);
+    let commits = b.group_status(group).await.unwrap().tip.commits;
+    assert_eq!((commits.len(), commits[0].0), (TIP_COMMITS, 6));
+
+    for (epoch, real) in (2..).zip(&chain) {
+        if [6, 7, 36, 37].contains(&epoch) {
+            let fake = with_parent(group, real, lost.commit);
+            b.group_take(group, a.id, &fake, 2_000).await.unwrap();
+        }
+    }
+    let heads = b.group_heads(group, guest.id).await.unwrap();
+    assert!(heads.iter().any(|head| head.1 == made.entries[0]));
+}
+
+/// `b` still has the state, but no longer the one before it nor any entry of its Commit.
+#[tokio::test]
+async fn a_forgotten_commit_comes_back_with_its_real_entry() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, d] = &team.phones[..] else {
+        panic!()
+    };
+    let (_, real) = step(a, group).await;
+    b.group_take(group, a.id, &real, 2_000).await.unwrap();
+    d.group_take(group, a.id, &real, 20 * DAY).await.unwrap();
+    b.group_prune(group, 40 * DAY).await.unwrap();
+    let look = b.group_look(group).await.unwrap();
+    assert_eq!((look.entries.len(), look.states.len()), (0, 1));
+
+    let fake = with_ids(group, &real, vec![team.accepts[0].id]);
+    b.group_take(group, d.id, &fake, 40 * DAY).await.unwrap();
+    carry(group, d, b, 40 * DAY).await.unwrap();
+    let heads = b.group_heads(group, d.id).await.unwrap();
+    assert!(heads.iter().any(|head| head.1 == entry_hash(&real)));
+}
+
+/// Nothing signs which Commit a Welcome is of. Here it gives `b` the state of another one, on which
+/// the real next Commit cannot work, whatever it names.
+#[tokio::test]
+async fn a_welcome_with_another_commits_name_costs_nobody_the_next_one() {
+    let team = team(4).await;
+    let group = team.group;
+    let [a, b, rogue, d] = &team.phones[..] else {
+        panic!()
+    };
+    let useless = team.person(2).leave(group, &[StayId([9; 32])]);
+    let ask = b.group_ask(group, 5_000).await.unwrap();
+    for phone in [a, b, rogue, d] {
+        phone
+            .group_take(group, phone.id, &useless.entry, 5_000)
+            .await
+            .unwrap();
+    }
+    let made = rogue
+        .group_make(group, None, &[ask], &[b.id], &[useless.id], 5_000)
+        .await
+        .unwrap();
+    let theirs = rogue
+        .group_bodies(group, a.id, &made.entries[1..])
+        .await
+        .unwrap();
+
+    let (named, first) = step(a, group).await;
+    let commits = a.group_status(group).await.unwrap().tip.commits;
+    let next = a
+        .group_make(group, None, &[], &[], &[useless.id], 5_000)
+        .await
+        .unwrap();
+    let next = body(a, group, &next).await;
+    d.group_take(group, a.id, &first, 5_000).await.unwrap();
+    for entry in [
+        &first,
+        &with_commits(group, &theirs[0], commits),
+        &reflected_by(group, &theirs[1], named),
+        &next,
+    ] {
+        b.group_take(group, rogue.id, entry, 5_000).await.unwrap();
+    }
+    assert_eq!(tip(b, group).await, (2, named));
+    assert_eq!(states_of(b, group, COMMIT).await[2], NOT_OPENED);
+
+    let ask = b.group_ask(group, 6_000).await.unwrap();
+    a.group_take(group, b.id, &ask, 6_000).await.unwrap();
+    a.group_handed(group, &[entry_hash(&next)], d.id)
+        .await
+        .unwrap();
+    let made = a.group_commit(group, false, 6_000).await.unwrap().unwrap();
+    for (from, to) in [(a, b), (b, d)] {
+        carry(group, from, to, 6_000).await.unwrap();
+        assert_eq!(tip(to, group).await, (4, made.commit));
+    }
+}
+
 /// The log forgets a Commit after 30 days, and another device may still have it a bit longer.
 #[tokio::test]
 async fn old_commits_of_my_own_branch_are_done() {
@@ -2381,6 +2580,10 @@ async fn databases_that_only_pass_entries_reach_one_state() {
                     let opened = opened.filter(|entry| entry.2 == DONE).count();
                     let texts = look.messages.iter().filter(|line| line.0 == TEXT).count();
                     assert_eq!(texts, opened, "seed {seed}: a text that opened is shown");
+                    let dropped = look.entries.iter().filter(|entry| entry.2 == DROPPED);
+                    let dropped: BTreeSet<_> = dropped.map(|entry| entry.0).collect();
+                    let mut real = real.iter().map(|commit| entry_hash(&commit.1));
+                    assert!(!real.any(|hash| dropped.contains(&hash)), "seed {seed}");
                 }
                 break;
             }
