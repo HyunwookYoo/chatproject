@@ -3455,7 +3455,9 @@ impl Manager {
         durable: bool,
     ) -> Result<(), CoreError> {
         if self.follows_group_record(peer) {
-            return self.keep_member_records(vec![signed], request).await;
+            self.keep_member_records(vec![signed], request).await?;
+            let kept = self.local()?.remote.iter().any(|r| r.peer == peer);
+            return kept.then_some(()).ok_or_else(|| unavailable(ErrorCode::StorageFull));
         }
         let now = self.services.clock.unix_seconds();
         let mut remote = self.local()?.remote.clone();
@@ -3515,7 +3517,8 @@ impl Manager {
             return Err(error);
         }
         let mut remote = self.local()?.remote.clone();
-        let entry = remote.iter_mut().find(|r| r.peer == peer).unwrap();
+        let entry = remote.iter_mut().find(|r| r.peer == peer)
+            .ok_or_else(|| unavailable(ErrorCode::RecordUnavailable))?;
         let now = self.services.clock.unix_seconds();
         if !reviewed || signed.hash != hash || signed.seq < entry.floor
             || !signed.current(now) || signed.record.is_expired(now) {
@@ -4503,8 +4506,11 @@ impl Manager {
         self.message_db(cancel, request).await?;
         // Kept, its Welcome would be resent to the removed account for ever.
         self.drop_unjoined_group(conversation, peer, request).await?;
-        self.load_groups(request).await?;
-        let grouped = self.group_peers(request).await?.contains(&peer) || self.group_shared(peer);
+        // When the groups cannot be read the account may be in one, so its record stays, as for one
+        // that is. `prune_remote` drops it once they can be.
+        let unread = self.load_groups(request).await.is_err();
+        let grouped =
+            unread || self.group_shared(peer) || self.group_peers(request).await?.contains(&peer);
         let record = (!grouped)
             .then(|| self.local().ok()?.remote.iter().find(|r| r.peer == peer).cloned())
             .flatten();

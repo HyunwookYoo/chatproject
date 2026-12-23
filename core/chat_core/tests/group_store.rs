@@ -1380,20 +1380,74 @@ async fn heads_start_at_the_join_and_stop_at_the_removal() {
     let everything = given(a.group_heads(group, b.id).await.unwrap());
     assert_eq!((everything.len(), everything.last()), (10, Some(&after)));
 
-    // It gets every change, also those from after its time, but nobody's queue or push handle.
-    let rename = team.person(0).rename(group, 2, "climbing");
-    a.group_take(group, a.id, &rename.entry, 2_000)
-        .await
-        .unwrap();
+    // It gets every change that the Commit reflects, but nobody's queue or push handle. No Commit
+    // reflects a title, so it does not get the one of the founder.
     let facts = a.group_facts(group, guest.id).await.unwrap();
-    assert_eq!(facts.len(), a.group_look(group).await.unwrap().changes);
-    assert!(facts.contains(&entry_hash(&rename.entry)) && facts.contains(&entry_hash(&entries[0])));
+    assert_eq!(facts.len(), a.group_look(group).await.unwrap().changes - 1);
+    assert!(facts.contains(&entry_hash(&entries[0])));
     assert!(a.group_facts(group, b.id).await.unwrap().len() > facts.len());
 
     let taken = carry(group, a, &guest, 2_000).await.unwrap();
     assert!(taken.iter().any(|taken| taken.removed_me));
     let status = guest.group_status(group).await.unwrap();
     assert_eq!(status.phase, GroupPhase::Left);
+}
+
+/// It gets what the Commits up to its removal reflect, however long ago that was, and nothing that
+/// was changed later. When it is invited again it gets everything.
+#[tokio::test]
+async fn a_removed_device_gets_no_change_from_after_its_time() {
+    for later in [0, 8] {
+        let team = team(3).await;
+        let group = team.group;
+        let [a, b, c] = &team.phones[..] else {
+            panic!()
+        };
+        let take = async |entry: &[u8]| a.group_take(group, a.id, entry, 2_000).await.unwrap();
+        let removal = team.person(0).remove(group, c.id.peer);
+        take(&removal.entry).await;
+        let handed = async |made: MadeCommit| {
+            let hashes = &made.entries[..1];
+            a.group_handed(group, hashes, b.id).await.unwrap();
+        };
+        handed(a.group_commit(group, true, 2_000).await.unwrap().unwrap()).await;
+        let before = a.group_facts(group, c.id).await.unwrap();
+        assert!(before.contains(&entry_hash(&removal.entry)));
+
+        let rename = team.person(0).rename(group, 2, "climbing");
+        let (_, guest, entries, _) = team.guest(10).await;
+        take(&rename.entry).await;
+        for entry in &entries {
+            take(entry).await;
+        }
+        let secret = [&rename.entry, &entries[0], &entries[1]].map(|entry| entry_hash(entry));
+        assert_eq!(a.group_facts(group, c.id).await.unwrap(), before);
+        // Now a Commit reflects them, and the state of the removal is gone after some more.
+        handed(a.group_commit(group, false, 2_000).await.unwrap().unwrap()).await;
+        for _ in 0..later {
+            let made = a.group_make(group, None, &[], &[], &[], 2_000).await;
+            handed(made.unwrap()).await;
+        }
+        let states = a.group_look(group).await.unwrap().states;
+        let held = states.iter().any(|state| state.epoch == 2);
+        assert_eq!(held, later == 0);
+        assert_eq!(a.group_facts(group, c.id).await.unwrap(), before);
+        let bodies = a.group_bodies(group, c.id, &secret).await.unwrap();
+        assert!(bodies.is_empty());
+        let shown = a.group_shown(group, &secret, &[c.id, guest.id, b.id]).await;
+        let shown: Vec<_> = shown.unwrap().iter().map(Vec::len).collect();
+        assert_eq!(shown, [0, 3, 3]);
+
+        let taken = carry(group, a, c, 2_000).await.unwrap();
+        assert!(taken.iter().any(|taken| taken.removed_me));
+
+        let (person, first) = (team.person(2), StayId(group.0));
+        let accept = person.accept(group, "again", team.person(0), first, &[removal.id]);
+        take(&accept.entry).await;
+        let facts = a.group_facts(group, c.id).await.unwrap();
+        assert!(secret.iter().all(|hash| facts.contains(hash)));
+        assert_eq!(facts.len(), a.group_look(group).await.unwrap().changes);
+    }
 }
 
 #[tokio::test]

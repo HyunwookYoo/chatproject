@@ -47,6 +47,9 @@ pub(crate) struct Runtime {
     /// This core behaves like a released M8 app.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     m8: bool,
+    /// How many requests are answered before one that gets `Busy`.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    busy_after: Option<usize>,
 }
 
 /// What a device's app understands.
@@ -79,9 +82,8 @@ struct Known {
     /// Who gave something that is not theirs to give as far as this device knows. A change of the
     /// group may tell otherwise, so they are asked again then and not before.
     refused: BTreeSet<DeviceId>,
-    /// New entries that the others have not heard of, and who has each of them already.
-    news: BTreeMap<EntryHash, BTreeSet<DeviceId>>,
-    news_at: Option<Instant>,
+    /// New entries that the others have not heard of.
+    news: BTreeMap<EntryHash, Heard>,
 }
 impl Known {
     fn new(group: GroupId, status: &GroupStatus, me: DeviceId) -> Self {
@@ -98,7 +100,6 @@ impl Known {
             due: VecDeque::new(),
             refused: BTreeSet::new(),
             news: BTreeMap::new(),
-            news_at: None,
         };
         known.read(status, me);
         known
@@ -115,6 +116,12 @@ impl Known {
         self.seen.extend(self.members.iter().copied());
         self.stale = false;
     }
+}
+struct Heard {
+    /// Not earlier, so that its maker can give it to everyone first.
+    tell_at: Instant,
+    /// Who has it already.
+    by: BTreeSet<DeviceId>,
 }
 /// The members, and whoever still has a leaf.
 fn people(roster: &Roster, status: &GroupStatus) -> BTreeSet<PeerId> {
@@ -198,7 +205,6 @@ impl Manager {
         else {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
-        let ends_at = self.schedule_now().saturating_add(END_MS);
         let runtime = &mut self.messages.group;
         let Some(groups) = &mut runtime.groups else {
             return Ok(());
@@ -248,15 +254,24 @@ impl Manager {
             }
         }
         for person in before {
-            if person != me.peer && !self.group_shared(person) {
-                self.messages.group.ends.entry(person).or_insert(ends_at);
-            }
+            self.end_later(person);
         }
         self.keep_member_records(status.records, request).await
     }
+    /// The sessions with someone who shares no group any more end soon. This account's own devices
+    /// keep theirs, which carry more than groups.
+    fn end_later(&mut self, person: PeerId) {
+        let own = self.group_me().is_ok_and(|me| me.peer == person);
+        if !own && !self.group_shared(person) {
+            let ends_at = self.schedule_now().saturating_add(END_MS);
+            let ends = &mut self.messages.group.ends;
+            ends.entry(person).or_insert(ends_at);
+        }
+    }
 
     /// Keeps the account records of members in the account state, so that this device can reach
-    /// people it does not have as contacts.
+    /// people it does not have as contacts. When that is full, a new one has no place: the group
+    /// goes on, and that member is heard through the others.
     pub(super) async fn keep_member_records(
         &mut self,
         records: Vec<crate::account::publication::SignedRecord>,
@@ -336,7 +351,7 @@ impl Manager {
         runtime.turn_at = if groups().any(Known::can_go_on) {
             Some(Instant::now())
         } else {
-            groups().filter_map(|known| known.news_at).min()
+            groups().filter_map(Known::news_at).min()
         };
     }
     async fn group_turn(&mut self, request: Request) -> Result<(), CoreError> {
@@ -395,6 +410,8 @@ pub struct GroupTrace {
     pub came: Vec<EntryHash>,
     /// Every entry given to the store, in order.
     pub taken: Vec<EntryHash>,
+    /// How many entries of pulls each turn took, without the turns that took none.
+    pub turns: Vec<usize>,
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) enum GroupTest {
@@ -402,6 +419,8 @@ pub(crate) enum GroupTest {
     Spread(GroupId, Vec<EntryHash>),
     Trace,
     M8(bool),
+    BusyAfter(usize),
+    Keep(Vec<pkarr::SignedPacket>),
     /// Sends an account envelope of any kind.
     Exchange(DeviceId, Vec<u8>),
     Idle,
@@ -439,6 +458,19 @@ impl AccountHandle {
     pub async fn group_test_m8_peer(&self, m8: bool) -> Result<(), CoreError> {
         self.group_test(GroupTest::M8(m8)).await.map(|_| ())
     }
+    /// Answers `Busy` once, to the request after this many others.
+    pub async fn group_test_busy_after(&self, requests: usize) -> Result<(), CoreError> {
+        let test = GroupTest::BusyAfter(requests);
+        self.group_test(test).await.map(|_| ())
+    }
+    /// Keeps these records of other accounts, as if this device had looked them up.
+    pub async fn group_test_keep(
+        &self,
+        records: Vec<pkarr::SignedPacket>,
+    ) -> Result<(), CoreError> {
+        let test = GroupTest::Keep(records);
+        self.group_test(test).await.map(|_| ())
+    }
     /// The answer to any account envelope, as it came.
     pub async fn group_test_exchange(
         &self,
@@ -473,6 +505,21 @@ impl Manager {
             GroupTest::Trace => GroupTestReply::Trace(self.messages.group.trace.clone()),
             GroupTest::M8(m8) => {
                 self.messages.group.m8 = m8;
+                GroupTestReply::Done
+            }
+            GroupTest::BusyAfter(requests) => {
+                self.messages.group.busy_after = Some(requests);
+                GroupTestReply::Done
+            }
+            GroupTest::Keep(records) => {
+                let mut remote = self.local()?.remote.clone();
+                for packet in records {
+                    let peer = PeerId(packet.public_key().to_bytes());
+                    let record = crate::account::publication::SignedRecord::new(packet, peer)?;
+                    remote.push(crate::account::connection::RemoteRecord::kept(peer, record));
+                }
+                remote.sort_by_key(|record| record.peer);
+                self.commit_remote(remote, request).await?;
                 GroupTestReply::Done
             }
             GroupTest::Exchange(device, body) => {

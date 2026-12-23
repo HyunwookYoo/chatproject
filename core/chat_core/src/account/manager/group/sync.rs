@@ -15,7 +15,7 @@ use crate::mls::wire::{MlsFrame, MlsReply};
 
 /// Entries that one turn of the actor takes, and that one `Put` carries.
 const TURN_ENTRIES: usize = 16;
-/// How long new hashes gather before they are named to the others.
+/// How long a new hash is held back before it is named to the others, with those that came with it.
 const NEWS_GATHER: Duration = Duration::from_millis(50);
 /// A device that has given for this long lets the next one give.
 const PULL_TURN_MS: u64 = 5_000;
@@ -97,7 +97,7 @@ pub(super) struct Pull {
     facts: bool,
     /// Something it gave waits for something else.
     waits: bool,
-    /// An entry was left out, so the cursor stays before it.
+    /// An entry of the log was left out, so the cursor stays before it.
     held: bool,
     step: Step,
 }
@@ -156,9 +156,14 @@ impl Known {
     }
     /// An entry came that others may lack. `by` has it.
     fn heard(&mut self, hash: EntryHash, by: DeviceId) {
-        self.news.entry(hash).or_default().insert(by);
-        self.news_at
-            .get_or_insert_with(|| Instant::now() + NEWS_GATHER);
+        let heard = self.news.entry(hash).or_insert_with(|| Heard {
+            tell_at: Instant::now() + NEWS_GATHER,
+            by: BTreeSet::new(),
+        });
+        heard.by.insert(by);
+    }
+    pub(super) fn news_at(&self) -> Option<Instant> {
+        self.news.values().map(|heard| heard.tell_at).min()
     }
     /// The pull ends. What it left waiting may be among the changes, if those were not compared.
     fn end_pull(&mut self, refused: bool) {
@@ -390,17 +395,21 @@ impl Manager {
         Ok(())
     }
 
-    /// Goes on with those of the giver's entries that are not here.
+    /// Goes on with those of the giver's entries that are not here. After one was left out, no place
+    /// in its log counts, or the cursor would pass that one with what is here.
     async fn open_page(
         &mut self,
         group: GroupId,
-        heads: Vec<(Option<u64>, EntryHash)>,
+        mut heads: Vec<(Option<u64>, EntryHash)>,
         then: Option<Ask>,
         request: Request,
     ) -> Result<(), CoreError> {
-        let Some(from) = self.pulling(group).map(|pull| pull.from) else {
+        let Some((from, held)) = self.pulling(group).map(|pull| (pull.from, pull.held)) else {
             return Ok(());
         };
+        if held {
+            heads.iter_mut().for_each(|head| head.0 = None);
+        }
         let op = GroupDbOp::Missing {
             from,
             heads: heads.clone(),
@@ -446,6 +455,10 @@ impl Manager {
                 break;
             }
         }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if left < TURN_ENTRIES {
+            self.messages.group.trace.turns.push(TURN_ENTRIES - left);
+        }
         Ok(())
     }
     /// The next entry of a group's page, or the end of that page. Whether an entry was looked at.
@@ -470,9 +483,10 @@ impl Manager {
         };
         let Some(entry) = page.bodies.remove(&hash) else {
             // It named this one and then did not give it, or gave what cannot be read.
-            pull.held = true;
+            pull.held |= seq.is_some();
             return Ok(true);
         };
+        let logged = seq.is_some();
         let seq = seq.filter(|_| !pull.held);
         match self.take_entry(group, from, seq, entry, request).await {
             Ok(waits) => {
@@ -495,7 +509,7 @@ impl Manager {
                     if full {
                         known.end_pull(true);
                     } else if let Some(pull) = &mut known.pull {
-                        pull.held = true;
+                        pull.held |= logged;
                     }
                 }
             }
@@ -534,8 +548,8 @@ impl Manager {
         if taken.fresh {
             known.stale = true;
             known.heard(hash, from);
-        } else if let Some(who) = known.news.get_mut(&hash) {
-            who.insert(from);
+        } else if let Some(heard) = known.news.get_mut(&hash) {
+            heard.by.insert(from);
         }
         Ok(taken.fresh && waits(&taken))
     }
@@ -544,13 +558,16 @@ impl Manager {
     pub(super) async fn spread_news(&mut self, request: Request) -> Result<(), CoreError> {
         let now = Instant::now();
         let groups = self.messages.group.groups.iter_mut().flatten();
-        let ready = groups.filter(|g| g.1.news_at.is_some_and(|at| at <= now));
-        let ready: Vec<_> = ready
-            .map(|(group, known)| {
-                known.news_at = None;
-                (*group, std::mem::take(&mut known.news))
-            })
-            .collect();
+        let mut ready = Vec::new();
+        for (group, known) in groups {
+            let (news, later) = std::mem::take(&mut known.news)
+                .into_iter()
+                .partition::<BTreeMap<_, _>, _>(|heard| heard.1.tell_at <= now);
+            known.news = later;
+            if !news.is_empty() {
+                ready.push((*group, news));
+            }
+        }
         for (group, news) in ready {
             let to = self.listeners(group);
             if to.is_empty() {
@@ -564,7 +581,7 @@ impl Manager {
                 return Err(unavailable(ErrorCode::InvalidMessage));
             };
             for (device, mut hashes) in to.into_iter().zip(shown) {
-                hashes.retain(|hash| !news[hash].contains(&device));
+                hashes.retain(|hash| !news[hash].by.contains(&device));
                 let Some(link) = self.messages.group.links.get_mut(&device) else {
                     continue;
                 };
@@ -619,14 +636,17 @@ impl Manager {
     fn rest(&mut self, device: DeviceId, about: impl IntoIterator<Item = GroupId>) {
         let now = self.schedule_now();
         let runtime = &mut self.messages.group;
-        for known in runtime.groups.iter_mut().flat_map(BTreeMap::values_mut) {
+        let mut stopped = Vec::new();
+        for (group, known) in runtime.groups.iter_mut().flatten() {
             if known.pull.as_ref().is_some_and(|pull| pull.from == device) {
                 known.pull = None;
+                stopped.push(*group);
             }
         }
         let Some(link) = runtime.links.get_mut(&device) else {
             return;
         };
+        link.say.extend(stopped);
         link.rest = (link.rest * 2).clamp(REST_MS, REST_MAX_MS);
         link.rest_until = now.saturating_add(link.rest);
         link.say.extend(about);
@@ -692,6 +712,10 @@ impl Manager {
                     // What did not fit into this frame goes with the next one.
                     let sent = hashes.iter().position(|hash| *hash == last);
                     let rest = hashes.split_off(sent.map_or(hashes.len(), |at| at + 1));
+                    // The device may not have what is not in the frame, so it does not get that.
+                    let sent: BTreeSet<_> =
+                        entries.iter().map(|entry| Entry::hash(entry)).collect();
+                    hashes.retain(|hash| sent.contains(hash));
                     if !rest.is_empty()
                         && let Some(link) = self.link_of(device)
                     {
@@ -742,9 +766,11 @@ impl Manager {
                     break;
                 }
                 Step::Page(page) if !page.has_next() => {
-                    let left = page.left.len();
-                    page.left.retain(|head| !link.unreadable.contains(&head.1));
-                    pull.held |= page.left.len() < left;
+                    page.left.retain(|(seq, hash)| {
+                        let fine = !link.unreadable.contains(hash);
+                        pull.held |= !fine && seq.is_some();
+                        fine
+                    });
                     let hashes: Vec<_> = page.left.iter().map(|head| head.1).collect();
                     let hashes = hashes.into_iter().take(MAX_PAGE).collect::<Vec<_>>();
                     if !hashes.is_empty() {
@@ -990,8 +1016,8 @@ impl Manager {
                 page.bodies = bodies.filter(|body| asked.contains(&body.0)).collect();
                 if page.bodies.is_empty() {
                     // It has none of them any more.
+                    pull.held |= page.left.iter().any(|head| head.0.is_some());
                     page.left.clear();
-                    pull.held = true;
                 }
             }
             (_, GroupReply::Refused) => known.end_pull(true),
@@ -1045,6 +1071,13 @@ impl Manager {
         if self.messages.group.m8 || self.messages.mls.m4_peer {
             return Err(unavailable(ErrorCode::InvalidMessage));
         }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if let Some(left) = self.messages.group.busy_after {
+            self.messages.group.busy_after = left.checked_sub(1);
+            if left == 0 {
+                return Ok(GroupReply::Busy.encode().to_vec());
+            }
+        }
         let from = DeviceId {
             installation: session.grant.installation,
             peer: session.grant.peer,
@@ -1080,7 +1113,7 @@ impl Manager {
                 GroupReply::Hello(mine)
             }
             GroupFrame::Facts { group, skip } => {
-                if !self.serves(group, from, request).await? {
+                if !self.serves(group, from, request).await {
                     return Ok(GroupReply::Refused);
                 }
                 let op = GroupDbOp::Facts { to: from, skip };
@@ -1090,7 +1123,7 @@ impl Manager {
                 }
             }
             GroupFrame::Heads { group, after } => {
-                if !self.serves(group, from, request).await? || i64::try_from(after).is_err() {
+                if !self.serves(group, from, request).await || i64::try_from(after).is_err() {
                     return Ok(GroupReply::Refused);
                 }
                 let op = GroupDbOp::Fetched { by: from, after };
@@ -1104,7 +1137,7 @@ impl Manager {
                 }
             }
             GroupFrame::Bodies { group, hashes } => {
-                if !self.serves(group, from, request).await? {
+                if !self.serves(group, from, request).await {
                     return Ok(GroupReply::Refused);
                 }
                 let op = GroupDbOp::Bodies { to: from, hashes };
@@ -1124,8 +1157,8 @@ impl Manager {
                     return Ok(GroupReply::Refused);
                 }
                 for hash in &hashes {
-                    if let Some(who) = known.news.get_mut(hash) {
-                        who.insert(from);
+                    if let Some(heard) = known.news.get_mut(hash) {
+                        heard.by.insert(from);
                     }
                 }
                 self.want_from(from, group, Want::News(hashes));
@@ -1147,26 +1180,22 @@ impl Manager {
             self.group_soon();
         }
     }
-    /// Whether the group is here and `device` is or was in it.
-    async fn serves(
-        &mut self,
-        group: GroupId,
-        device: DeviceId,
-        request: Request,
-    ) -> Result<bool, CoreError> {
+    /// Whether the group is here and `device` is or was in it. A failure looks like a group that is
+    /// not here, or a stranger could tell the two apart.
+    async fn serves(&mut self, group: GroupId, device: DeviceId, request: Request) -> bool {
         let Some(known) = self.known_group(group) else {
-            return Ok(false);
+            return false;
         };
         if known.seen.contains(&device) {
-            return Ok(true);
+            return true;
         }
         // Someone who left before this app started still gets the way to the Commit that says so.
         let op = GroupDbOp::Facts {
             to: device,
             skip: 0,
         };
-        let reply = self.groups_db(group, op, request).await?;
-        Ok(matches!(reply, GroupDbReply::Facts { hashes, .. } if !hashes.is_empty()))
+        let reply = self.groups_db(group, op, request).await;
+        matches!(reply, Ok(GroupDbReply::Facts { hashes, .. }) if !hashes.is_empty())
     }
     async fn greet(
         &mut self,
@@ -1184,16 +1213,12 @@ impl Manager {
             }
             return Ok(Some(mine));
         }
-        if !self.serves(hello.group, from, request).await? {
+        if !self.serves(hello.group, from, request).await {
             return Ok(None);
         }
         // It is no member any more and may not know. The answer says nothing of the group, and
         // makes it pull what it may still have.
-        if !self.group_shared(from.peer) {
-            let ends_at = self.schedule_now().saturating_add(END_MS);
-            let ends = &mut self.messages.group.ends;
-            ends.entry(from.peer).or_insert(ends_at);
-        }
+        self.end_later(from.peer);
         Ok(Some(GroupHello {
             group: hello.group,
             tip: CommitHash(hello.group.0),
@@ -1212,6 +1237,9 @@ impl Manager {
         if self.known_group(group).is_none() || entries.len() > TURN_ENTRIES {
             return Ok(GroupReply::Refused);
         }
+        // While this device comes in it takes changes from anyone, as they prove themselves. A
+        // stranger is told the same as for a group that is not here.
+        let stranger = !self.serves(group, from, request).await;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             let came = entries.iter().map(|entry| Entry::hash(entry));
@@ -1223,6 +1251,7 @@ impl Manager {
                 Ok(waits) => lacks |= waits,
                 Err(Fault::Refused) => (reply, lacks) = (GroupReply::Refused, true),
                 Err(Fault::Unreadable) => reply = GroupReply::Refused,
+                Err(Fault::Mine(_)) if stranger => break,
                 Err(Fault::Mine(error)) => return Err(error),
             }
         }
@@ -1230,7 +1259,7 @@ impl Manager {
             self.want_from(from, group, Want::All { facts: true });
         }
         self.group_soon();
-        Ok(reply)
+        Ok(if stranger { GroupReply::Refused } else { reply })
     }
 }
 

@@ -3,7 +3,9 @@
 include!("mls_messaging.rs");
 
 use chat_core::account::GroupTrace;
-use chat_core::group_fixture::{DeviceId, EntryHash, GroupFrame, GroupId, GroupReply, StayId};
+use chat_core::group_fixture::{
+    CommitHash, DeviceId, EntryHash, GroupFrame, GroupHello, GroupId, GroupReply, StayId,
+};
 use chat_core::storage_fixture::{TestPerson, carry};
 
 /// One device of a person, whose core can be off.
@@ -187,8 +189,13 @@ impl GroupNet {
     }
     /// Until no core has group work left, without moving a clock.
     async fn settle(&self) {
+        self.settle_after(0).await;
+    }
+    /// The same, with this much of the scheduler's time going by at each look.
+    async fn settle_after(&self, ms: u64) {
         let mut quiet = 0;
         self.until(async || {
+            self.advance(ms);
             let mut idle = true;
             for core in self.on() {
                 idle &= core.account.group_test_idle().await.unwrap();

@@ -58,8 +58,13 @@ pub(crate) enum GroupTestOp {
         body: String,
     },
     QueueTexts,
-    /// Puts bytes into the log that nobody can read, as an `App` of the current epoch.
-    Plant(Vec<u8>),
+    /// Puts bytes into the log as an `App` of the current epoch, also ones that nobody can read.
+    Plant {
+        body: Vec<u8>,
+        waits: bool,
+    },
+    /// No change of the group can be read any more.
+    Spoil,
     /// Has these changes and records, as if it took them one by one, but in little time. No lines.
     Know(Vec<Vec<u8>>),
     /// Commits on the kept state `on`, or on the current one, without planning or checking it.
@@ -154,16 +159,25 @@ pub(super) fn test_op(
             )?;
             GroupTestReply::Known
         }
-        GroupTestOp::Plant(body) => {
+        GroupTestOp::Plant { body, waits } => {
             write(
                 tx,
-                "INSERT INTO group_entry(conversation,hash,kind,epoch,body,state,recorded_at_ms) SELECT ?1,?2,2,epoch,?3,1,?4 FROM group_chat WHERE conversation=?1",
+                "INSERT INTO group_entry(conversation,hash,kind,epoch,body,state,recorded_at_ms) SELECT ?1,?2,2,epoch,?3,?5,?4 FROM group_chat WHERE conversation=?1",
                 params![
                     group.0.as_slice(),
                     Entry::hash(&body).0.as_slice(),
                     body,
-                    integer(newest(tx, group)?)?
+                    integer(newest(tx, group)?)?,
+                    !waits
                 ],
+            )?;
+            GroupTestReply::Known
+        }
+        GroupTestOp::Spoil => {
+            write(
+                tx,
+                "UPDATE group_change SET body=X'00' WHERE conversation=?1",
+                id,
             )?;
             GroupTestReply::Known
         }
@@ -808,9 +822,14 @@ impl Fixture {
     pub async fn group_queue_texts(&self, group: GroupId) -> R<()> {
         answer!(self.group_test(group, GroupTestOp::QueueTexts).await?, GroupTestReply::Known => ())
     }
-    pub async fn group_plant(&self, group: GroupId, body: &[u8]) -> R<EntryHash> {
-        let op = GroupTestOp::Plant(body.to_vec());
-        answer!(self.group_test(group, op).await?, GroupTestReply::Known => entry_hash(body))
+    pub async fn group_plant(&self, group: GroupId, body: &[u8], waits: bool) -> R<EntryHash> {
+        let body = body.to_vec();
+        let hash = entry_hash(&body);
+        let op = GroupTestOp::Plant { body, waits };
+        answer!(self.group_test(group, op).await?, GroupTestReply::Known => hash)
+    }
+    pub async fn group_spoil(&self, group: GroupId) -> R<()> {
+        answer!(self.group_test(group, GroupTestOp::Spoil).await?, GroupTestReply::Known => ())
     }
     /// Seals a text in the current state and stores it as an entry and a sent message.
     pub async fn group_seal(&self, group: GroupId, body: &str) -> R<EntryHash> {

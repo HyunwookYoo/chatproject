@@ -293,12 +293,21 @@ struct Row {
     parent: Option<CommitHash>,
     body: Vec<u8>,
 }
-/// The waiting entries, or `only` this one if it waits.
-fn waiting(g: &Group<'_>, only: Option<u64>) -> R<Vec<Row>> {
+/// The places of the waiting entries, or `only` this one if it waits. Their bodies are read one at a
+/// time, as any member can send many that wait for ever.
+fn waiting(g: &Group<'_>, only: Option<u64>) -> R<Vec<u64>> {
     rows(
         g.tx,
-        "SELECT seq,kind,epoch,commit_hash,parent,body FROM group_entry WHERE conversation=?1 AND state=0 AND (?2 IS NULL OR seq=?2) ORDER BY seq",
+        "SELECT seq FROM group_entry WHERE conversation=?1 AND state=0 AND (?2 IS NULL OR seq=?2) ORDER BY seq",
         params![g.id.0.as_slice(), only.map(integer).transpose()?],
+        |r| uint(r, 0),
+    )
+}
+fn row(g: &Group<'_>, seq: u64) -> R<Row> {
+    one(
+        g.tx,
+        "SELECT seq,kind,epoch,commit_hash,parent,body FROM group_entry WHERE seq=?1",
+        params![integer(seq)?],
         |r| {
             Ok(Row {
                 seq: uint(r, 0)?,
@@ -309,7 +318,8 @@ fn waiting(g: &Group<'_>, only: Option<u64>) -> R<Vec<Row>> {
                 body: r.get(5)?,
             })
         },
-    )
+    )?
+    .ok_or_else(corrupt)
 }
 
 /// One run of `settle`.
@@ -335,7 +345,8 @@ pub(super) fn settle(g: &mut Group<'_>, only: Option<u64>, wall: u64) -> R<Taken
     let mut first = only;
     loop {
         let mut moved = false;
-        for row in waiting(g, first)? {
+        for seq in waiting(g, first)? {
+            let row = row(g, seq)?;
             moved |= step(g, &row, &mut pass)?;
             // Nothing ever waits for an `App`. Something may wait for any other new entry.
             moved |= first.is_some() && row.kind != APP;
@@ -352,7 +363,8 @@ pub(super) fn settle(g: &mut Group<'_>, only: Option<u64>, wall: u64) -> R<Taken
         states::choose(g, wall, &mut pass.taken)?;
     }
     let mut changes = BTreeSet::new();
-    for row in waiting(g, only)? {
+    for seq in waiting(g, only)? {
+        let row = row(g, seq)?;
         let missing = missing(g, &row)?;
         pass.taken.ahead |= row.kind == APP;
         pass.taken.parent = pass.taken.parent.or(missing.parent);

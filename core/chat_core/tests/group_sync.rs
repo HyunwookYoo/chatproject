@@ -7,6 +7,23 @@ include!("support/group_network.rs");
 
 use chat_core::storage_fixture::{MessageFrame, MlsFrame, decode_message};
 
+/// The record of an account that nobody here has met.
+fn record_of_somebody(secret: [u8; 32]) -> SignedPacket {
+    let keys = derive_account(&Secret32::from(secret)).unwrap();
+    let device = derive_device(Secret32::from(secret)).unwrap();
+    let record = IdentityRecord {
+        issued_at: NOW,
+        expires_at: NOW + 600,
+        generation: Generation([1; 16]),
+        devices: vec![RecordDevice {
+            installation_id: device.installation_id(),
+            transport_public_key: device.transport_public_key(),
+            kind: DeviceKind::Desktop,
+        }],
+    };
+    record_packet(&keys, &record, NOW * 1_000_000).unwrap()
+}
+
 /// How often a hash is in a list.
 fn count(list: &[EntryHash], hash: EntryHash) -> usize {
     list.iter().filter(|entry| **entry == hash).count()
@@ -48,7 +65,8 @@ async fn entries_pushed_live_are_downloaded_once() {
     for n in 1..4 {
         assert_eq!(net.texts(n, group).await.len(), 5);
         let came = net.trace(n).await.came;
-        assert!(hashes.iter().all(|hash| count(&came, *hash) == 1));
+        let counts: Vec<_> = hashes.iter().map(|hash| count(&came, *hash)).collect();
+        assert_eq!(counts, [1; 5], "{n}");
     }
 }
 
@@ -354,7 +372,11 @@ async fn an_unreadable_entry_is_asked_for_once_a_session() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
     let group = net.found(&[0, 1, 2]).await;
     net.write(0, group, "before").await;
-    let junk = net.store(0).group_plant(group, b"junk").await.unwrap();
+    let junk = net
+        .store(0)
+        .group_plant(group, b"junk", false)
+        .await
+        .unwrap();
     net.write(0, group, "after").await;
     net.link(1, 0).await;
     net.settle().await;
@@ -383,6 +405,218 @@ async fn an_unreadable_entry_is_asked_for_once_a_session() {
     let came = net.trace(1).await.came;
     assert_eq!(count(&came, junk), 2);
     assert_eq!(net.texts(1, group).await, ["before", "after", "later"]);
+}
+
+/// What is left out stays in front of the cursor, however many pages of the log after it are here: an
+/// entry that cannot be read, and one that the giver names but does not give, because it fits into
+/// no frame. Later sessions repeat the hashes after it and no body.
+#[tokio::test]
+async fn an_entry_that_was_left_out_is_not_passed_by_later_pages() {
+    for left_out in [b"junk".to_vec(), vec![1; 61_440]] {
+        let net = GroupNet::new(&[&[0], &[1]]).await;
+        let group = net.found(&[0, 1]).await;
+        let (store, me, giver) = (net.store(0), net.id(1), net.id(0));
+        // It is the last one of the first page.
+        let mut texts = Vec::new();
+        let start = net.store(1).group_cursor(group, giver).await.unwrap();
+        let heads = store.group_heads(group, me).await.unwrap();
+        for _ in heads.iter().filter(|head| head.0 > start).count()..511 {
+            texts.push(net.write(0, group, "text").await);
+        }
+        let hash = store.group_plant(group, &left_out, false).await.unwrap();
+        for _ in 0..600 {
+            texts.push(net.write(0, group, "text").await);
+        }
+        let heads = store.group_heads(group, me).await.unwrap();
+        let at = heads.iter().find(|head| head.1 == hash).unwrap().0;
+        for session in 1..=3 {
+            net.link(1, 0).await;
+            net.settle().await;
+            let came = net.trace(1).await.came;
+            let given = if left_out.len() < 100 { session } else { 0 };
+            assert_eq!(count(&came, hash), given, "session {session}");
+            let once = texts.iter().filter(|text| count(&came, **text) == 1);
+            assert_eq!(once.count(), texts.len(), "session {session}");
+            let cursor = net.store(1).group_cursor(group, giver).await.unwrap();
+            assert!(start < cursor && cursor < at, "{cursor} {at}");
+            net.cut(0, 1).await;
+        }
+    }
+}
+
+/// The giver is busy once while two groups come from it. Both go on after a while.
+#[tokio::test]
+async fn a_busy_answer_holds_up_no_other_group() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let groups = [net.found(&[0, 1]).await, net.found(&[0, 1]).await];
+    net.link(1, 0).await;
+    net.settle().await;
+    net.cut(0, 1).await;
+    for group in groups {
+        for n in 0..300 {
+            net.write(0, group, &format!("text {n}")).await;
+        }
+    }
+    let account = &net.core(0).account;
+    account.group_test_busy_after(8).await.unwrap();
+    net.link(1, 0).await;
+    net.settle_after(1_000).await;
+    let [first, second] = groups.map(|group| net.texts(1, group));
+    assert_eq!((first.await.len(), second.await.len()), (300, 300));
+}
+
+/// The person is out of a group that both devices were still coming into. That ends no session
+/// between them, which carries more than groups.
+#[tokio::test]
+async fn my_own_devices_keep_their_session_when_i_leave() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let group = net.found(&[0]).await;
+    let (me, founder) = (net.person(1), net.person(0));
+    let accept = me.accept(group, "me", &founder, StayId(group.0), &[]);
+    let record = me.published(&net.records[&net.cores[1].account]);
+    for entry in [&accept.entry, &record.entry] {
+        net.change(0, group, entry).await;
+    }
+    for n in [1, 2] {
+        let store = net.store(n);
+        store.group_ask(group, NOW * 1000).await.unwrap();
+        carry(group, &net.store(0), &store, NOW * 1000)
+            .await
+            .unwrap();
+    }
+    net.reread(group, &[1, 2]).await;
+    net.link(2, 1).await;
+    net.settle().await;
+    let removal = founder.remove(group, net.core(1).peer);
+    net.change(1, group, &removal.entry).await;
+    net.reread(group, &[1]).await;
+    net.cut(1, 2).await;
+    let asked = net.asked(2, 1).await.len();
+    net.link(2, 1).await;
+    net.settle().await;
+    // `1` answers it as one that is out of the group.
+    let hello = &net.asked(2, 1).await[asked];
+    assert!(matches!(hello, GroupFrame::Hello(_)));
+    net.advance(10_001);
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(net.linked(1, 2).await);
+    }
+}
+
+/// `2` is in no group. It cannot tell a group that is here from one that is not, whether the asked
+/// device is a member or still comes in.
+#[tokio::test]
+async fn a_stranger_learns_nothing_of_a_group_by_its_id() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.store(3).group_ask(group, NOW * 1000).await.unwrap();
+    net.reread(group, &[3]).await;
+    let stranger = net.person(2);
+    let hash = EntryHash([7; 32]);
+    let frames = |group: GroupId| {
+        let put = |entries| GroupFrame::Put { group, entries };
+        let news = |hashes| GroupFrame::News { group, hashes };
+        let hello = GroupHello {
+            group,
+            tip: CommitHash([8; 32]),
+            epoch: 3,
+            facts: [9; 32],
+            online: Vec::new(),
+        };
+        vec![
+            GroupFrame::Hello(vec![hello]),
+            GroupFrame::Facts { group, skip: 0 },
+            GroupFrame::Heads { group, after: 0 },
+            GroupFrame::Bodies {
+                group,
+                hashes: vec![hash],
+            },
+            put(vec![]),
+            put(vec![stranger.rename(group, 5, "mine").entry]),
+            put(vec![b"junk".to_vec()]),
+            news(vec![]),
+            news(vec![hash]),
+            GroupFrame::NotOpened { group, hash },
+            GroupFrame::StateInfo { group },
+            GroupFrame::Plain { group, hash },
+        ]
+    };
+    let account = &net.core(2).account;
+    for n in [0, 3] {
+        account.refresh_record(net.core(n).peer).await.unwrap();
+        net.link(2, n).await;
+        let none = ConversationId([5; 32]);
+        for (here, elsewhere) in frames(group).into_iter().zip(frames(none)) {
+            let ask = |frame: &GroupFrame| {
+                account.group_test_exchange(net.id(n), frame.encode().to_vec())
+            };
+            let answers = (ask(&here).await.unwrap(), ask(&elsewhere).await.unwrap());
+            assert_eq!(answers.0, answers.1, "{here:?} to {n}");
+        }
+    }
+}
+
+/// `2` came in after the first text and may not have it. That it gets a list with that text in it
+/// does not make the text sent.
+#[tokio::test]
+async fn a_text_that_was_not_given_does_not_count_as_sent() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1]).await;
+    let before = net.write(0, group, "before").await;
+    net.admit(group, 0, &[2]).await;
+    net.reread(group, &[0, 2]).await;
+    net.link(0, 2).await;
+    net.settle().await;
+    let after = net.write(0, group, "after").await;
+    net.store(0).group_queue_texts(group).await.unwrap();
+    net.spread(0, group, &[before, after]).await;
+    net.settle().await;
+    assert_eq!(net.texts(2, group).await, ["after"]);
+    let messages = net.core(0).account.messages();
+    let page = messages.load_messages(group, None, 50).await.unwrap();
+    let state = |body: &str| page.items.iter().find(|m| m.body == body).unwrap().state;
+    assert_eq!(state("after"), DeliveryState::SentDirect);
+    assert_eq!(state("before"), DeliveryState::Queued);
+}
+
+/// The account state is full, so the record of a member has no place. That is said, and the group
+/// goes on without a way to that member.
+#[tokio::test]
+async fn a_member_record_without_a_place_is_refused() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let account = &net.core(0).account;
+    let records = (0..1_000u32).map(|n| {
+        let mut secret = [200; 32];
+        secret[..4].copy_from_slice(&n.to_be_bytes());
+        record_of_somebody(secret)
+    });
+    account.group_test_keep(records.collect()).await.unwrap();
+    let group = net.found(&[0, 1]).await;
+    let member = net.core(1).peer;
+    let hash = chat_core::account::record_hash(&net.records[&2]);
+    let refused = account.confirm_remote_record(member, hash).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::StorageFull);
+    let refused = account.refresh_record(member).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::StorageFull);
+    net.say(0, group, "still here").await;
+    net.settle().await;
+    assert_eq!(net.store(0).group_list().await.unwrap(), [group]);
+}
+
+/// A group whose changes cannot be read does not keep a contact.
+#[tokio::test]
+async fn a_contact_goes_also_when_a_group_cannot_be_read() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let peer = net.core(1).peer;
+    net.core(0).account.contact_test_add(peer).await.unwrap();
+    let group = net.found(&[0, 1]).await;
+    net.store(0).group_spoil(group).await.unwrap();
+    net.stop(0).await;
+    net.start(0).await;
+    let account = &net.core(0).account;
+    account.delete_contact(peer).await.unwrap();
+    assert!(account.contacts().await.unwrap().is_empty());
 }
 
 /// `0` does not know yet that `2` has a leaf, so it may not take the Commit that says so from `2`.
@@ -574,8 +808,10 @@ async fn a_long_catch_up_does_not_hold_up_a_direct_text() {
         }
         slowest = slowest.max(start.elapsed());
     }
-    let taken = net.trace(1).await.taken.len();
+    let trace = net.trace(1).await;
+    let taken = trace.taken.len();
     assert!(taken < ENTRIES, "it was still catching up");
+    assert_eq!(trace.turns.iter().max(), Some(&16));
     let start = tokio::time::Instant::now();
     net.until(async || net.trace(1).await.taken.len() >= ENTRIES)
         .await;
