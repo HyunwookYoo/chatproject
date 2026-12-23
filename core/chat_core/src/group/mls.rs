@@ -505,6 +505,8 @@ mod tests {
     use crate::account::{
         DeviceKind, Generation, IdentityRecord, PeerId, RecordDevice, Secret32, derive_device,
     };
+    use crate::group::wire::MAX_ENTRY;
+    use crate::group::{MAX_DEVICES, MAX_JOIN_PACKAGE};
     use crate::message::types::MessageId;
     use crate::mls::group::{
         CLASS_OUT_OF_ORDER, OpenFailure, Opened, create_group, new_key_package, open, seal,
@@ -1290,6 +1292,17 @@ mod tests {
             c.with(|p| apply(p, GROUP, &good, &|_, _| Ok(()))),
             moved(2, &a)
         );
+    }
+
+    #[test]
+    fn a_request_has_room_to_grow_and_120_still_fit_into_a_welcome() {
+        let package = Dev::new(1, 11).key_package(u64::MAX).len();
+        assert_eq!(package, 463);
+        // `state_size_at_120` measured the Welcome. Its entry names 32 Commits at up to 44 B, and
+        // someone who leaves out the mark for a last resort has 3 B more for the leaf.
+        const WELCOME: usize = 54_786;
+        let entry = WELCOME + 32 * 44 + 16;
+        assert!(entry + MAX_DEVICES * (MAX_JOIN_PACKAGE - package + 3) <= MAX_ENTRY);
     }
 
     /// Release-only measurement: `cargo test --release --locked -p chat_core --lib

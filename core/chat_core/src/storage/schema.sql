@@ -377,7 +377,6 @@ CREATE TABLE group_chat (
     phase_at_ms INTEGER NOT NULL CHECK(phase_at_ms>=0),
     joined_at_ms INTEGER CHECK(joined_at_ms IS NULL OR joined_at_ms>=0),
     join_at INTEGER NOT NULL CHECK(join_at>=0),
-    self_commit_at_ms INTEGER NOT NULL CHECK(self_commit_at_ms>=0),
     rejoin_count INTEGER NOT NULL CHECK(rejoin_count>=0),
     rejoin_after_ms INTEGER NOT NULL CHECK(rejoin_after_ms>=0),
     title TEXT NOT NULL CHECK(length(CAST(title AS BLOB))<=128),
@@ -395,6 +394,7 @@ CREATE TABLE group_change (
 ) STRICT;
 -- States to come back to. hash is the Commit that made the state, ids the changes it reflects,
 -- commits its Tip.commits. snapshot is NULL for the current state, which has not been left.
+-- keys_at_ms: since when this device's leaf in that state has its keys.
 CREATE TABLE group_state (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     hash BLOB NOT NULL CHECK(length(hash)=32),
@@ -405,6 +405,7 @@ CREATE TABLE group_state (
     snapshot BLOB CHECK(snapshot IS NULL OR length(snapshot)>=1),
     left_at_ms INTEGER CHECK((left_at_ms IS NULL) = (snapshot IS NULL) AND (left_at_ms IS NULL OR left_at_ms>=0)),
     own INTEGER NOT NULL CHECK(own IN (0,1)),
+    keys_at_ms INTEGER NOT NULL CHECK(keys_at_ms>=0),
     PRIMARY KEY(conversation,hash)
 ) STRICT;
 CREATE UNIQUE INDEX group_state_current ON group_state(conversation) WHERE snapshot IS NULL;

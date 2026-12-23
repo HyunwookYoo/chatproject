@@ -11,7 +11,7 @@ use crate::account::{InstallationId, PeerId};
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::ChangeBody;
 use crate::group::wire::Entry;
-use crate::group::{KEEP_MS, MAX_REFLECTED, StayId, mls};
+use crate::group::{KEEP_MS, MAX_JOIN_PACKAGE, MAX_REFLECTED, StayId, mls};
 use crate::mls::MAX_PAST_EPOCHS;
 use crate::mls::group::{Opened, open};
 use crate::mls::identity::verify_leaf;
@@ -658,6 +658,9 @@ pub(super) fn asking(g: &Group<'_>, leaves: &[Leaf]) -> R<BTreeMap<DeviceId, Dev
 
 /// Waits until the device's person is a member and the record that names the device is here.
 fn take_join(g: &Group<'_>, join: &DeviceJoin, body: &[u8]) -> R<Option<u8>> {
+    if join.key_package.len() > MAX_JOIN_PACKAGE {
+        return Ok(Some(DROPPED));
+    }
     let DeviceId { peer, installation } = join.device;
     let Some(record) = g.facts.record(peer).filter(|_| g.now.allows(join.device)) else {
         return Ok(None);

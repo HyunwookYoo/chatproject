@@ -26,6 +26,9 @@ pub const MAX_PEOPLE: usize = 50;
 pub(crate) const MAX_DEVICES: usize = 120;
 /// Devices that one Commit adds.
 pub(crate) const MAX_ADDS: usize = 20;
+/// Longest KeyPackage of a `card::DeviceJoin`. This app's have 463 B. Its leaf is in every Welcome,
+/// and one for 120 devices has room for 43 B more in each of them.
+pub(crate) const MAX_JOIN_PACKAGE: usize = 500;
 /// How many of its newest Commits a [`choose::Tip`] names.
 pub const TIP_COMMITS: usize = 32;
 /// Frame kind of `wire::GroupFrame` and `wire::GroupReply`.

@@ -48,10 +48,9 @@ pub(crate) enum GroupDbOp {
     Settle {
         wall: u64,
     },
-    /// Makes one Commit of the work there is. `removals_only` is for the moment before a text is
-    /// sealed, and does not wait until others have this device's last Commit.
+    /// Makes one Commit.
     Commit {
-        removals_only: bool,
+        why: CommitWhy,
         wall: u64,
     },
     /// Another device has these entries.
@@ -99,6 +98,16 @@ pub(crate) enum GroupDbOp {
     },
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     Test(fixture::GroupTestOp),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitWhy {
+    /// There is work.
+    Work,
+    /// A text is about to be sealed, and nobody who has to go may read it. This does not wait until
+    /// others have this device's last Commit.
+    Removals,
+    /// This device's leaf keys are old, also when there is no work.
+    Keys,
 }
 impl GroupDbOp {
     pub(crate) fn writes(&self) -> bool {
@@ -180,6 +189,8 @@ pub struct GroupStatus {
     pub state: bool,
     /// Nobody else is known to have this device's last Commit.
     pub unproven: bool,
+    /// Since when this device's leaf in this state has its keys.
+    pub keys_at_ms: u64,
     /// What `GroupHello.facts` carries.
     pub facts: [u8; 32],
     /// The newest account record of each member.
@@ -332,10 +343,9 @@ pub(super) fn group_op(
         GroupDbOp::Settle { wall } => {
             GroupDbReply::Taken(entries::settle(&mut load()?, None, wall)?)
         }
-        GroupDbOp::Commit {
-            removals_only,
-            wall,
-        } => GroupDbReply::Committed(states::commit(&load()?, removals_only, wall)?),
+        GroupDbOp::Commit { why, wall } => {
+            GroupDbReply::Committed(states::commit(&load()?, why, wall)?)
+        }
         GroupDbOp::Handed {
             hashes,
             by,

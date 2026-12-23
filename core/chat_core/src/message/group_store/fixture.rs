@@ -19,10 +19,7 @@ use crate::mls::kv::KvStore;
 use crate::mls::payload::{ChatMessage, Content};
 use crate::storage_fixture::Fixture;
 use ed25519_dalek::{Signer, SigningKey};
-use openmls::prelude::{
-    Capabilities, Extension, ExtensionType, Extensions, KeyPackage, KeyPackageBuilder, Lifetime,
-    UnknownExtension,
-};
+use openmls::prelude::{Capabilities, ExtensionType, KeyPackage, KeyPackageBuilder, Lifetime};
 use openmls_basic_credential::SignatureKeyPair;
 use std::cell::Cell;
 
@@ -553,11 +550,17 @@ impl Rogue {
         let lifetime = Lifetime::init(now - 60, now + seconds);
         self.ask_with(join_at, honest().key_package_lifetime(lifetime))
     }
-    /// One with a KeyPackage that is almost as large as one may be.
-    pub fn ask_much(&self, join_at: u64) -> Vec<u8> {
-        let much = Extension::Unknown(CONTEXT_EXTENSION, UnknownExtension(vec![0; 3_300]));
-        let much = Extensions::single(much).unwrap();
-        self.ask_with(join_at, honest().key_package_extensions(much))
+    /// One whose leaf names this many extensions that nobody knows, at 2 B each. They are in every
+    /// Welcome from then on.
+    pub fn ask_wide(&self, join_at: u64, unknown: u16) -> Vec<u8> {
+        let mut known = vec![
+            ExtensionType::Unknown(CONTEXT_EXTENSION),
+            ExtensionType::Unknown(LEAF_EXTENSION),
+            ExtensionType::LastResort,
+        ];
+        known.extend((0..unknown).map(|n| ExtensionType::Unknown(0x1000 + n)));
+        let wide = Capabilities::new(None, None, Some(&known), None, None);
+        self.ask_with(join_at, KeyPackage::builder().leaf_node_capabilities(wide))
     }
     /// One from an app that does not know what a group's state carries.
     pub fn ask_unable(&self, join_at: u64) -> Vec<u8> {
@@ -714,10 +717,24 @@ impl Fixture {
         removals_only: bool,
         wall: u64,
     ) -> R<Option<MadeCommit>> {
-        let op = GroupDbOp::Commit {
-            removals_only,
-            wall,
+        let why = if removals_only {
+            CommitWhy::Removals
+        } else {
+            CommitWhy::Work
         };
+        self.group_commit_for(group, why, wall).await
+    }
+    /// A Commit that gives this device's leaf new keys.
+    pub async fn group_renew(&self, group: GroupId, wall: u64) -> R<Option<MadeCommit>> {
+        self.group_commit_for(group, CommitWhy::Keys, wall).await
+    }
+    async fn group_commit_for(
+        &self,
+        group: GroupId,
+        why: CommitWhy,
+        wall: u64,
+    ) -> R<Option<MadeCommit>> {
+        let op = GroupDbOp::Commit { why, wall };
         answer!(self.group(group, op).await?, GroupDbReply::Committed(made) => made)
     }
     pub async fn group_handed(

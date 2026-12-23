@@ -434,7 +434,8 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         roster: g.now.clone(),
         phase: g.phase,
         state: state.is_some(),
-        unproven: state.is_some_and(|state| state.unproven),
+        unproven: state.as_ref().is_some_and(|state| state.unproven),
+        keys_at_ms: state.map_or(0, |state| state.keys_at),
         facts: facts.finalize().into(),
         records: g
             .facts

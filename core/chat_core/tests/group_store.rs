@@ -24,6 +24,7 @@ const APP: u8 = 2;
 const COMMIT: u8 = 3;
 const WELCOME: u8 = 4;
 const REFLECTED: u8 = 5;
+const JOIN: u8 = 6;
 const WAITING: u8 = 0;
 const DONE: u8 = 1;
 const NOT_OPENED: u8 = 2;
@@ -2314,14 +2315,10 @@ async fn nobody_stays_by_signing_more_than_a_commit_can_name() {
     }
 }
 
-/// No Commit alone can name what ended them all, and one that takes the leaf too early is invalid.
-#[tokio::test]
-async fn whoever_left_too_many_stays_for_one_commit_goes_with_the_next() {
-    let team = team(3).await;
-    let group = team.group;
-    let [a, b, gone] = &team.phones[..] else {
-        panic!()
-    };
+/// The third person began 1,000 more stays, which a Commit has named. `knows` get to know that, and
+/// not yet the `Leave`s that end them all, which are returned.
+async fn too_many_stays(team: &Team, knows: &[&Phone]) -> Vec<Vec<u8>> {
+    let (group, a) = (team.group, knows[0]);
     let (owner, person) = (team.person(0), team.person(2));
     let back = |_| person.accept(group, "x", owner, StayId(group.0), &[]);
     let backs: Vec<_> = (0..1_000).map(back).collect();
@@ -2332,14 +2329,30 @@ async fn whoever_left_too_many_stays_for_one_commit_goes_with_the_next() {
     let leaves = stays.iter().map(|stay| person.leave(group, &[*stay]).entry);
     let leaves: Vec<_> = leaves.collect();
     let backs: Vec<_> = backs.into_iter().map(|back| back.entry).collect();
-    for phone in [a, b] {
+    for phone in knows {
         phone.group_know(group, &backs).await.unwrap();
     }
     let made = a.group_make(group, None, &[], &[], &ids, 2_000).await;
     let made = made.unwrap();
     let commit = body(a, group, &made).await;
-    b.group_take(group, a.id, &commit, 2_000).await.unwrap();
-    a.group_handed(group, &made.entries, b.id).await.unwrap();
+    for phone in &knows[1..] {
+        phone.group_take(group, a.id, &commit, 2_000).await.unwrap();
+    }
+    a.group_handed(group, &made.entries, team.phones[1].id)
+        .await
+        .unwrap();
+    leaves
+}
+
+/// No Commit alone can name what ended them all, and one that takes the leaf too early is invalid.
+#[tokio::test]
+async fn whoever_left_too_many_stays_for_one_commit_goes_with_the_next() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, gone] = &team.phones[..] else {
+        panic!()
+    };
+    let leaves = too_many_stays(&team, &[a, b]).await;
     for phone in [a, b] {
         phone.group_know(group, &leaves).await.unwrap();
     }
@@ -2441,35 +2454,143 @@ async fn a_request_that_mls_refuses_stops_nobody_else() {
     assert!(facts[0] == facts[1], "they agree on who still asks");
 }
 
-/// Each of them could come in alone.
+/// A guest with five devices that run other code. `a` knows who it is, and no device has asked yet.
+async fn crowd(team: &Team, a: &Phone, seed: u8) -> Vec<Rogue> {
+    let (group, person) = (team.group, TestPerson::new(seed));
+    let devices: Vec<_> = (0..5)
+        .map(|n| 5 * (seed - 19) + n)
+        .map(|key| person.rogue(group, key, person.device(key).installation, key))
+        .collect();
+    let first = StayId(group.0);
+    let accept = person.accept(group, "many", team.person(0), first, &[]);
+    let record = person.record_of(&devices.iter().collect::<Vec<_>>(), 10);
+    for entry in [accept.entry, record.entry] {
+        a.group_take(group, a.id, &entry, 2_000).await.unwrap();
+    }
+    devices
+}
+/// Fills the group with leaves so wide that a Welcome for one more device has no more than `room`
+/// bytes left. No request brings such leaves in, but a member could give its own leaf that size.
+/// Returns the devices that have none.
+async fn fill(team: &Team, a: &Phone, b: &Phone, room: usize) -> Vec<Rogue> {
+    const LONGEST: usize = 61_391;
+    let group = team.group;
+    let mut wide = Vec::new();
+    for seed in 30..34 {
+        wide.extend(crowd(team, a, seed).await);
+    }
+    let mut left = LONGEST;
+    for n in 0..wide.len() {
+        // Without the names a leaf and what goes with it take about 600 B.
+        let more = (left.saturating_sub(room + 600) / 2).min(1_750) as u16;
+        let ask = wide[n].ask_wide(1_000, more);
+        let made = a.group_make(group, None, &[ask], &[], &[], 2_000).await;
+        let made = made.unwrap();
+        a.group_handed(group, &made.entries, b.id).await.unwrap();
+        let welcome = a.group_bodies(group, a.id, &made.entries[1..2]).await;
+        left = LONGEST - welcome.unwrap()[0].len();
+        if left <= room {
+            return wide.split_off(n + 1);
+        }
+    }
+    panic!("{left} B are left");
+}
+
+/// Ten ask, and the first Welcome has room for some of them.
 #[tokio::test]
 async fn requests_that_do_not_fit_into_one_commit_take_two() {
     let team = team(2).await;
     let group = team.group;
     let [a, b] = &team.phones[..] else { panic!() };
-    for seed in 20..24 {
-        let person = TestPerson::new(seed);
-        let devices: Vec<_> = (0..5)
-            .map(|n| 50 + 5 * seed + n)
-            .map(|key| person.rogue(group, key, person.device(key).installation, key))
-            .collect();
-        let first = StayId(group.0);
-        let accept = person.accept(group, "many", team.person(0), first, &[]);
-        let record = person.record_of(&devices.iter().collect::<Vec<_>>(), 10);
-        let asks = devices.iter().map(|device| device.ask_much(1_000));
-        for entry in [accept.entry, record.entry].into_iter().chain(asks) {
-            a.group_take(group, a.id, &entry, 2_000).await.unwrap();
+    fill(&team, a, b, 3_000).await;
+    let before = members(a, group).await.len();
+    for seed in 20..22 {
+        for device in crowd(&team, a, seed).await {
+            let ask = device.ask(1_000, 3_600);
+            a.group_take(group, a.id, &ask, 2_000).await.unwrap();
         }
     }
     let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
-    assert!((10..22).contains(&members(a, group).await.len()));
+    let after = members(a, group).await.len();
+    assert!((before + 1..before + 10).contains(&after), "{after}");
     a.group_handed(group, &made.entries[..1], b.id)
         .await
         .unwrap();
     a.group_commit(group, false, 2_000).await.unwrap().unwrap();
-    assert_eq!(members(a, group).await.len(), 22);
-    carry(group, a, b, 2_000).await.unwrap();
-    assert_eq!(tip(b, group).await, tip(a, group).await);
+    assert!(members(a, group).await.len() > after);
+}
+
+/// Somebody asks who does not fit in, and no Commit alone can name what ended the stays of `gone`.
+/// The first one names what it can, or the leaf would stay for as long as somebody asks.
+#[tokio::test]
+async fn a_request_that_does_not_fit_keeps_nobody_in() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, gone] = &team.phones[..] else {
+        panic!()
+    };
+    let leaves = too_many_stays(&team, &[a]).await;
+    let out = fill(&team, a, b, 300).await;
+    a.group_know(group, &leaves).await.unwrap();
+    let ask = out.last().unwrap().ask(1_000, 3_600);
+    a.group_take(group, a.id, &ask, 2_000).await.unwrap();
+    for there in [true, false] {
+        let made = a.group_commit(group, false, 2_000).await.unwrap();
+        let made = made.expect("a Commit that names some of it");
+        a.group_handed(group, &made.entries, b.id).await.unwrap();
+        assert_eq!(members(a, group).await.contains(&gone.id), there);
+    }
+}
+
+/// A leaf stays in every Welcome, so 120 wide ones would let nobody in any more.
+#[tokio::test]
+async fn a_request_with_a_large_key_package_is_dropped() {
+    let team = team(2).await;
+    let group = team.group;
+    let a = &team.phones[0];
+    let devices = crowd(&team, a, 20).await;
+    for (device, unknown, state) in [(&devices[0], 0, DONE), (&devices[1], 200, DROPPED)] {
+        let ask = device.ask_wide(1_000, unknown);
+        a.group_take(group, a.id, &ask, 2_000).await.unwrap();
+        assert_eq!(states_of(a, group, JOIN).await.last(), Some(&state));
+        let asks = a.group_status(group).await.unwrap().joins;
+        assert_eq!(asks.contains_key(&device.id()), state == DONE);
+    }
+}
+
+/// A branch that this device goes to does not have its last Commit, so there its keys are old.
+#[tokio::test]
+async fn keys_are_as_old_as_the_branch_says() {
+    let mut team = team(2).await;
+    let group = team.group;
+    let [a, b] = &mut team.phones[..] else {
+        panic!()
+    };
+    let keys_at = async |phone: &Phone| phone.group_status(group).await.unwrap().keys_at_ms;
+    assert_eq!((keys_at(a).await, keys_at(b).await), (1_000, 1_000));
+
+    let renewed = a.group_renew(group, 40 * DAY).await.unwrap().unwrap();
+    assert_eq!(keys_at(a).await, 40 * DAY);
+    assert!(a.group_renew(group, 40 * DAY).await.unwrap().is_none());
+    a.restart().await;
+    assert_eq!(keys_at(a).await, 40 * DAY);
+
+    // `b` did not hear of it and went on two states.
+    for _ in 0..2 {
+        let made = b.group_renew(group, 41 * DAY).await.unwrap().unwrap();
+        b.group_handed(group, &made.entries, a.id).await.unwrap();
+        let commit = body(b, group, &made).await;
+        a.group_take(group, b.id, &commit, 41 * DAY).await.unwrap();
+    }
+    assert_eq!(tip(a, group).await, tip(b, group).await);
+    assert_eq!(keys_at(a).await, 1_000);
+
+    // Its new Commit there counts, and those of others change nothing.
+    let made = a.group_renew(group, 42 * DAY).await.unwrap().unwrap();
+    assert!(made.commit != renewed.commit);
+    let commit = body(a, group, &made).await;
+    b.group_take(group, a.id, &commit, 43 * DAY).await.unwrap();
+    assert_eq!((keys_at(a).await, keys_at(b).await), (42 * DAY, 41 * DAY));
 }
 
 /// What `GroupHello.facts` says must not differ for good between devices that have synced.

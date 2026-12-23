@@ -32,13 +32,15 @@ pub(super) struct State {
     pub current: bool,
     /// Made here, and nobody else is known to have it (column `own`).
     pub unproven: bool,
+    /// Since when this device's leaf has its keys.
+    pub keys_at: u64,
 }
 
 /// By epoch, then by hash.
 pub(super) fn all(c: &Connection, group: GroupId) -> R<Vec<State>> {
     let rows = rows(
         c,
-        "SELECT hash,parent,epoch,ids,commits,snapshot IS NULL,own FROM group_state WHERE conversation=?1 ORDER BY epoch,hash",
+        "SELECT hash,parent,epoch,ids,commits,snapshot IS NULL,own,keys_at_ms FROM group_state WHERE conversation=?1 ORDER BY epoch,hash",
         params![group.0.as_slice()],
         |r| {
             let commits: Vec<u8> = r.get(4)?;
@@ -51,6 +53,7 @@ pub(super) fn all(c: &Connection, group: GroupId) -> R<Vec<State>> {
                 commits: Vec::new(),
                 current: r.get(5)?,
                 unproven: r.get(6)?,
+                keys_at: uint(r, 7)?,
             };
             Ok((state, commits))
         },
@@ -130,7 +133,7 @@ fn put(g: &Group<'_>, state: &State, snapshot: Option<&[u8]>, wall: u64) -> R<()
     // Welcome gives it a new one.
     write(
         g.tx,
-        "INSERT OR REPLACE INTO group_state VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT OR REPLACE INTO group_state VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         params![
             g.id.0.as_slice(),
             state.hash.0.as_slice(),
@@ -140,7 +143,8 @@ fn put(g: &Group<'_>, state: &State, snapshot: Option<&[u8]>, wall: u64) -> R<()
             commits.into_writer(),
             snapshot,
             left,
-            state.unproven
+            state.unproven,
+            integer(state.keys_at)?
         ],
     )?;
     Ok(())
@@ -214,7 +218,7 @@ pub(super) fn begin(
     let joined = (phase == GroupPhase::Member).then_some(wall);
     write(
         tx,
-        "INSERT INTO group_chat VALUES(?1,?1,0,0,?2,?3,?4,0,0,0,'',0)",
+        "INSERT INTO group_chat VALUES(?1,?1,0,0,?2,?3,?4,0,0,'',0)",
         params![group.0.as_slice(), wall, joined, integer(join_at)?],
     )?;
     Ok(())
@@ -255,6 +259,7 @@ pub(super) fn create(
         commits: vec![(0, first)],
         current: true,
         unproven: false,
+        keys_at: wall,
     };
     put(&g, &state, None, wall)?;
     g.flush(&provider)?;
@@ -316,6 +321,7 @@ pub(super) fn follow(
                 commits: commits_after(parent, epoch, hash),
                 current: false,
                 unproven: false,
+                keys_at: parent.keys_at,
             };
             put(g, &state, Some(&provider.storage().snapshot()?), wall)?;
             Followed::To {
@@ -408,6 +414,12 @@ pub(super) fn join(
         commits: commits.to_vec(),
         current: true,
         unproven: false,
+        // Its keys were made with the request.
+        keys_at: seen
+            .leaves
+            .iter()
+            .find(|leaf| leaf.device == g.me)
+            .map_or(wall, |leaf| leaf.join_at),
     };
     let mut leaves = Leaves::default();
     let mut reseal = Vec::new();
@@ -548,7 +560,8 @@ pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
 }
 
 /// Makes one Commit of all the work there is (design 7.1).
-pub(super) fn commit(g: &Group<'_>, removals_only: bool, wall: u64) -> R<Option<MadeCommit>> {
+pub(super) fn commit(g: &Group<'_>, why: CommitWhy, wall: u64) -> R<Option<MadeCommit>> {
+    let removals_only = why == CommitWhy::Removals;
     let Some(state) = current(g)? else {
         return Ok(None);
     };
@@ -573,7 +586,7 @@ pub(super) fn commit(g: &Group<'_>, removals_only: bool, wall: u64) -> R<Option<
             .map(|(device, join)| (*device, join.join_at))
             .collect();
         let all = work(&g.now, g.me, &leaves, &joins);
-        if all.add.is_empty() && all.remove.is_empty() {
+        if all.add.is_empty() && all.remove.is_empty() && why != CommitWhy::Keys {
             return Ok(None);
         }
 
@@ -602,7 +615,7 @@ pub(super) fn commit(g: &Group<'_>, removals_only: bool, wall: u64) -> R<Option<
                 .copied()
                 .collect::<Vec<_>>()
         };
-        if let Ok(built) = build(g, &state, &add, &remove(&add), &new)? {
+        if let Ok(built) = build(g, &state, &add, &remove(&add), &new, wall)? {
             return store(g, &state, built, wall).map(Some);
         }
 
@@ -612,9 +625,9 @@ pub(super) fn commit(g: &Group<'_>, removals_only: bool, wall: u64) -> R<Option<
         let mut forgot = false;
         for one in add {
             good.push(one);
-            if build(g, &state, &good, &remove(&good), &new)?.is_err() {
+            if build(g, &state, &good, &remove(&good), &new, wall)?.is_err() {
                 let one = &good.split_off(good.len() - 1);
-                if let Err(Unfit::Refused) = build(g, &state, one, &remove(one), &new)? {
+                if let Err(Unfit::Refused) = build(g, &state, one, &remove(one), &new, wall)? {
                     entries::forget_join(g, one[0].0)?;
                     forgot = true;
                 }
@@ -624,9 +637,12 @@ pub(super) fn commit(g: &Group<'_>, removals_only: bool, wall: u64) -> R<Option<
             if forgot {
                 continue;
             }
-            return Ok(None);
+            // One that only names changes brings the removal nearer that needs more of them.
+            if all.remove.is_empty() {
+                return Ok(None);
+            }
         }
-        return match build(g, &state, &good, &remove(&good), &new)? {
+        return match build(g, &state, &good, &remove(&good), &new, wall)? {
             Ok(built) => store(g, &state, built, wall).map(Some),
             Err(_) => Err(invalid()),
         };
@@ -654,6 +670,7 @@ fn build(
     add: &[(DeviceId, Vec<u8>)],
     remove: &[DeviceId],
     new: &[ChangeId],
+    wall: u64,
 ) -> R<Result<Built, Unfit>> {
     let ids = valid::reflected(&parent.ids, new).ok_or_else(invalid)?;
     let provider = open(g, parent)?;
@@ -674,6 +691,7 @@ fn build(
         ids,
         current: true,
         unproven: true,
+        keys_at: wall,
     };
     let mut entries = vec![Entry::Commit {
         parent: parent.hash,
@@ -716,11 +734,6 @@ fn store(g: &Group<'_>, parent: &State, built: Built, wall: u64) -> R<MadeCommit
     put(g, &built.state, None, wall)?;
     g.flush(&built.provider)?;
     at(g, hash, epoch)?;
-    write(
-        g.tx,
-        "UPDATE group_chat SET self_commit_at_ms=?2 WHERE conversation=?1",
-        params![g.id.0.as_slice(), integer(wall)?],
-    )?;
     let entries = built
         .entries
         .iter()
@@ -744,6 +757,6 @@ pub(super) fn make(
     wall: u64,
 ) -> R<MadeCommit> {
     let parent = current(g)?.ok_or_else(corrupt)?;
-    let built = build(g, &parent, add, remove, new)?.map_err(|_| invalid())?;
+    let built = build(g, &parent, add, remove, new, wall)?.map_err(|_| invalid())?;
     store(g, &parent, built, wall)
 }
