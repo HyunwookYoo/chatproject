@@ -5,10 +5,11 @@
 //! and no network here, and membership is a cheap stand-in for the real roster rules: everyone
 //! invited is in until the owner removes them, for good.
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use chat_core::account::{InstallationId, PeerId};
 use chat_core::group_fixture::{
-    CommitHash, DeviceId, MAX_PEOPLE, Person, Roster, TIP_COMMITS, Tip, Work, compare,
+    CommitHash, DeviceId, MAX_PEOPLE, Person, Roster, TIP_COMMITS, Tip, Work, compare, ends,
     turn_wait_ms, work,
 };
 
@@ -109,6 +110,9 @@ impl Commit {
     fn epoch(&self) -> u64 {
         self.tip.commits.last().unwrap().0
     }
+    fn hash(&self) -> CommitHash {
+        self.tip.commits.last().unwrap().1
+    }
 }
 
 enum Event {
@@ -172,7 +176,6 @@ struct Sim {
     /// Moves from a state without the attacker back to one with it, by a device that knows of the
     /// removal.
     let_back: usize,
-    deepest: u64,
     /// When each change was made, until a Commit reflects it.
     pending: BTreeMap<usize, u64>,
     waits: Vec<u64>,
@@ -223,7 +226,6 @@ impl Sim {
             attacks: 0,
             evil: None,
             let_back: 0,
-            deepest: 0,
             pending: BTreeMap::new(),
             waits: Vec::new(),
             rng,
@@ -391,27 +393,22 @@ impl Sim {
         self.settle(to);
     }
 
-    /// The candidates are this device's state, its children and the ends of all branches. A state
-    /// that others have built on is none: one from before a guest came has no outsider once the
-    /// guest is removed, and would beat today's.
     fn best(&self, i: usize) -> usize {
         let device = &self.devices[i];
-        let mut built_on = Set::default();
-        for item in device.usable.iter().filter(|item| *item != ROOT) {
-            built_on.insert(self.commit(item).parent);
-        }
-        let ends = device
+        let known = device.usable.iter().map(|item| {
+            let commit = self.commit(item);
+            let parent = (item != ROOT).then(|| self.commit(commit.parent).hash());
+            (commit.hash(), parent)
+        });
+        let ends = ends(&known.collect::<Vec<_>>());
+        let candidates = device
             .usable
             .iter()
-            .filter(|item| !built_on.has(*item) || self.commit(*item).parent == device.head);
-        ends.fold(device.head, |best, item| {
-            let (a, b) = (&self.commit(item).tip, &self.commit(best).tip);
-            if compare(a, b, &device.roster).is_lt() {
-                item
-            } else {
-                best
-            }
-        })
+            .filter(|item| ends.contains(&self.commit(*item).hash()));
+        let better = |a: &usize, b: &usize| {
+            compare(&self.commit(*a).tip, &self.commit(*b).tip, &device.roster)
+        };
+        candidates.min_by(better).unwrap()
     }
 
     fn common(&self, mut a: usize, mut b: usize) -> usize {
@@ -448,7 +445,6 @@ impl Sim {
         if back > STATES_BACK || self.commit(common).epoch() < entered {
             return false;
         }
-        self.deepest = self.deepest.max(back);
         self.devices[i].head = tip;
         self.let_back += usize::from(let_back);
         true
@@ -475,15 +471,11 @@ impl Sim {
     }
 
     fn choose(&mut self, i: usize) {
-        loop {
-            let best = self.best(i);
-            if best == self.devices[i].head {
-                self.devices[i].lost_since = None;
-                return;
-            }
-            if !self.follow(i, best) {
-                return self.ask_in(i, best);
-            }
+        let best = self.best(i);
+        if best == self.devices[i].head || self.follow(i, best) {
+            self.devices[i].lost_since = None;
+        } else {
+            self.ask_in(i, best);
         }
     }
 
@@ -506,7 +498,7 @@ impl Sim {
         let device = &self.devices[i];
         let leaves = &self.commit(device.head).leaves;
         let leaves: Vec<_> = leaves.iter().map(|(id, at)| (*id, *at)).collect();
-        work(&device.roster, &leaves, &device.joins)
+        work(&device.roster, device.id, &leaves, &device.joins)
     }
 
     fn take_turn(&mut self, i: usize) {
@@ -517,7 +509,7 @@ impl Sim {
         let work = device.plan.clone();
         // Half the time a device that sees a leaf without a right to be there is about to write a
         // text. Then it commits at once, whoever's turn it is.
-        if work.remove.iter().any(|id| !device.roster.allows(*id)) && self.rng.chance(50) {
+        if !work.remove.is_empty() && self.rng.chance(50) {
             self.devices[i].unproven = None;
             let soon = self.rng.between(50, 500);
             self.after(soon, Event::Commit(i));
@@ -535,14 +527,12 @@ impl Sim {
     fn make_commit(&mut self, i: usize) {
         let device = &self.devices[i];
         let work = self.work(i);
-        // MLS has no Commit that removes its own maker.
-        let itself = work.remove.contains(&device.id);
         let waits = !device.on || device.unproven.is_some();
-        if waits || itself || work == Work::default() || (i == ATTACKER && self.attacker_out) {
+        if waits || work == Work::default() || (i == ATTACKER && self.attacker_out) {
             return;
         }
         let mut leaves = self.commit(device.head).leaves.clone();
-        leaves.retain(|id, _| !work.remove.contains(id));
+        leaves.retain(|id, _| !work.remove.contains(id) && !work.replace.contains(id));
         leaves.extend(work.add.iter().map(|id| (*id, device.joins[id])));
         let known: Vec<_> = device.known.iter().filter(|x| self.is_change(*x)).collect();
         for change in &known {
@@ -725,85 +715,85 @@ impl Sim {
     }
 }
 
-struct Runs {
-    seeds: u64,
+struct Scenario {
+    name: &'static str,
     devices: usize,
     reach_percent: u64,
     split_days: u64,
     attacked: bool,
 }
+const SIX: Scenario = Scenario {
+    name: "6 devices",
+    devices: 6,
+    reach_percent: 100,
+    split_days: 0,
+    attacked: false,
+};
+const TWENTY: Scenario = Scenario {
+    name: "20 devices",
+    devices: 20,
+    ..SIX
+};
+const SPLIT: Scenario = Scenario {
+    name: "20 devices split for two days",
+    split_days: 2,
+    ..TWENTY
+};
+const SIXTY: Scenario = Scenario {
+    name: "60 devices reaching 80%",
+    devices: 60,
+    reach_percent: 80,
+    ..SIX
+};
+const REMOVED: Scenario = Scenario {
+    name: "20 devices and a removed one",
+    attacked: true,
+    ..TWENTY
+};
 
-fn converge(name: &str, runs: Runs) {
-    let (mut rejoins, mut deepest, mut made, mut kept) = (0, 0, 0, 0);
-    let (mut changes, mut let_back, mut waits) = (0, 0, Vec::new());
-    for seed in 0..runs.seeds {
-        let mut sim = Sim::new(seed, runs.devices, runs.reach_percent, runs.split_days);
-        if runs.attacked {
+struct Totals {
+    /// The seeds that end in different states, and those that end in one that lacks a change.
+    split: Vec<u64>,
+    lost: Vec<u64>,
+    rejoins: usize,
+    let_back: usize,
+}
+
+fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
+    let mut totals = Totals {
+        split: Vec::new(),
+        lost: Vec::new(),
+        rejoins: 0,
+        let_back: 0,
+    };
+    let runs = seeds.end - seeds.start;
+    let (mut changes, mut made, mut kept, mut waits) = (0, 0, 0, Vec::new());
+    for seed in seeds {
+        let (devices, attacked) = (scenario.devices, scenario.attacked);
+        let mut sim = Sim::new(seed, devices, scenario.reach_percent, scenario.split_days);
+        if attacked {
             sim.after(3 * DAY, Event::RemoveAttacker);
         }
         sim.run();
+        assert_eq!(sim.attacks, if attacked { ATTACKS } else { 0 });
 
         let everything: Vec<_> = (0..sim.items.len()).filter(|x| sim.is_change(*x)).collect();
-        changes += everything.len() - 1;
         let members = sim.roster(&Set::of(&everything)).devices();
-        let honest = &sim.devices[usize::from(runs.attacked)..];
+        assert_eq!(members.contains(&sim.devices[ATTACKER].id), !attacked);
+        let honest = &sim.devices[usize::from(attacked)..];
         let head = honest[0].head;
-        let heads: BTreeSet<_> = honest.iter().map(|device| device.head).collect();
-        if heads.len() > 1 {
-            for (i, d) in sim.devices.iter().enumerate() {
-                let c = sim.commit(d.head);
-                let all = sim.devices.iter().fold(Set::default(), |mut a, d| {
-                    a.add(&d.known);
-                    a
-                });
-                let lens: Vec<_> = c
-                    .leaves
-                    .keys()
-                    .filter(|k| !d.roster.allows(**k))
-                    .count()
-                    .to_string()
-                    .chars()
-                    .collect();
-                println!(
-                    "dev {i} pc {} on {} commits {} head {} epoch {} best {} entered {} unproven {:?} lost {:?} rejoins {:?} unknown items {:?} unusable {} refused {:?} work {:?} times {:?}",
-                    d.pc,
-                    d.on,
-                    d.commits,
-                    d.head,
-                    c.epoch(),
-                    sim.best(i),
-                    d.entered,
-                    d.unproven,
-                    d.lost_since,
-                    d.rejoins,
-                    all.without(&d.known).iter().collect::<Vec<_>>(),
-                    d.known
-                        .without(&d.usable)
-                        .iter()
-                        .filter(|x| !sim.is_change(*x) && matches!(sim.items[*x], Item::Commit(_)))
-                        .count(),
-                    lens,
-                    (sim.work(i).remove.len(), sim.work(i).add.len()),
-                    sim.now
-                );
-            }
+        if honest.iter().any(|device| device.head != head) {
+            totals.split.push(seed);
+        } else if !sim.commit(head).leaves.keys().eq(&members) {
+            totals.lost.push(seed);
         }
-        assert_eq!(
-            heads.len(),
-            1,
-            "{name}, seed {seed}: devices end in different states"
-        );
-        let leaves: Vec<_> = sim.commit(head).leaves.keys().copied().collect();
-        assert!(leaves == members, "{name}, seed {seed}: a change is lost");
-        assert_eq!(leaves.contains(&sim.devices[ATTACKER].id), !runs.attacked);
-        assert_eq!(sim.attacks, if runs.attacked { ATTACKS } else { 0 });
         for device in honest {
             let four_in_a_day = |times: &[u64]| times[3] - times[0] < DAY;
             assert!(!device.rejoins.windows(4).any(four_in_a_day));
-            rejoins += device.rejoins.len();
+            totals.rejoins += device.rejoins.len();
         }
-        deepest = deepest.max(sim.deepest);
-        let_back += sim.let_back;
+        totals.let_back += sim.let_back;
+        changes += everything.len() - 1;
         let commits = sim.items.iter().filter(|x| matches!(x, Item::Commit(_)));
         made += commits.count() - 1;
         kept += sim.commit(head).epoch();
@@ -811,89 +801,83 @@ fn converge(name: &str, runs: Runs) {
     }
     waits.sort();
     println!(
-        "{name}: {} runs, {changes} changes, {rejoins} rejoins, {let_back} let back, deepest {deepest}, commits \
-         made {made} kept {kept}, wait p50 {:.1} s p95 {:.1} s",
-        runs.seeds,
+        "{}: {runs} runs, split {:?}, lost {:?}, {changes} changes, {} rejoins, {} let back, \
+         commits made {made} kept {kept}, wait p50 {:.1} s p95 {:.1} s",
+        scenario.name,
+        totals.split,
+        totals.lost,
+        totals.rejoins,
+        totals.let_back,
         waits[waits.len() / 2] as f64 / 1e3,
         waits[waits.len() * 95 / 100] as f64 / 1e3,
     );
-    // `follow` goes no further back. What would need more shows up as a rejoin.
-    assert!(deepest <= STATES_BACK);
+    totals
+}
+
+/// `most_rejoins` is a little above what these seeds give. A device that kept no older states would
+/// need several times as many.
+fn converge(scenario: &Scenario, seeds: Range<u64>, most_rejoins: usize) {
+    let name = scenario.name;
+    let runs = (seeds.end - seeds.start) as usize;
+    let totals = play(scenario, seeds);
+    let (split, lost) = (totals.split, totals.lost);
+    assert!(
+        split.is_empty(),
+        "{name}: seeds {split:?} end in different states"
+    );
+    assert!(lost.is_empty(), "{name}: seeds {lost:?} lose a change");
+    assert!(
+        totals.rejoins <= most_rejoins,
+        "{name}: {} rejoins",
+        totals.rejoins
+    );
     // Not zero: when a guest is removed, an attacker's branch from before that guest came has fewer
     // outsiders until the next Commit. If only length counted there would be about 80 moves a run.
     assert!(
-        let_back <= runs.seeds as usize,
-        "{name}: {let_back} moves back"
+        totals.let_back <= runs,
+        "{name}: {} moves back",
+        totals.let_back
     );
 }
 
 #[test]
 fn six_devices() {
-    converge(
-        "6",
-        Runs {
-            seeds: 20,
-            devices: 6,
-            reach_percent: 100,
-            split_days: 0,
-            attacked: false,
-        },
-    );
+    converge(&SIX, 0..20, 10);
 }
 
 #[test]
 fn twenty_devices() {
-    converge(
-        "20",
-        Runs {
-            seeds: 20,
-            devices: 20,
-            reach_percent: 100,
-            split_days: 0,
-            attacked: false,
-        },
-    );
+    converge(&TWENTY, 0..20, 10);
 }
 
 #[test]
 fn twenty_devices_split_for_two_days() {
-    converge(
-        "20 split",
-        Runs {
-            seeds: 20,
-            devices: 20,
-            reach_percent: 100,
-            split_days: 2,
-            attacked: false,
-        },
-    );
+    converge(&SPLIT, 0..20, 40);
+}
+
+/// Devices that always counted their own state as a candidate ended in two states here.
+#[test]
+fn split_seed_328() {
+    converge(&SPLIT, 328..329, 5);
 }
 
 #[test]
 fn sixty_devices_reaching_80_percent() {
-    converge(
-        "60",
-        Runs {
-            // 20 seeds pass too, but take 90 s.
-            seeds: 10,
-            devices: 60,
-            reach_percent: 80,
-            split_days: 0,
-            attacked: false,
-        },
-    );
+    // 20 seeds pass too, but take almost a minute alone.
+    converge(&SIXTY, 0..10, 10);
 }
 
 #[test]
 fn a_removed_device_does_not_stay() {
-    converge(
-        "removed",
-        Runs {
-            seeds: 20,
-            devices: 20,
-            reach_percent: 100,
-            split_days: 0,
-            attacked: true,
-        },
-    );
+    converge(&REMOVED, 0..20, 20);
+}
+
+/// 50 s with `--config profile.test.package.chat_core.opt-level=3`, and many minutes without.
+#[test]
+#[ignore = "long run of 1,600 groups"]
+fn four_hundred_seeds() {
+    let totals = [SIX, TWENTY, SPLIT, REMOVED].map(|scenario| play(&scenario, 0..400));
+    for totals in totals {
+        assert_eq!((totals.split, totals.lost), (Vec::new(), Vec::new()));
+    }
 }

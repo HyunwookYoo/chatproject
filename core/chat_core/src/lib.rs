@@ -37,7 +37,7 @@ pub mod storage_fixture;
 /// The rules every member device runs, for the simulation in `tests/group_convergence.rs`.
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub mod group_fixture {
-    pub use crate::group::choose::{Tip, compare};
+    pub use crate::group::choose::{Tip, compare, ends};
     pub use crate::group::roster::{Person, Roster};
     pub use crate::group::work::{Work, turn_wait_ms, work};
     pub use crate::group::{CommitHash, DeviceId, MAX_PEOPLE, TIP_COMMITS};

@@ -1,6 +1,7 @@
 //! Which branch wins (design 7.3). Devices with the same facts and the same tips must choose the
 //! same one, or the group stays split.
 use std::cmp::{Ordering, Reverse};
+use std::collections::BTreeSet;
 
 use super::roster::Roster;
 use super::{CommitHash, DeviceId};
@@ -13,6 +14,15 @@ pub struct Tip {
     /// next in a circle.
     pub commits: Vec<(u64, CommitHash)>,
     pub leaves: Vec<DeviceId>,
+}
+
+/// The candidates: the ends of all branches, given every valid Commit this device knows with its
+/// parent. The device's own state gets no special place. If it did, two devices that know the same
+/// Commits could each stay where they are.
+pub fn ends(commits: &[(CommitHash, Option<CommitHash>)]) -> Vec<CommitHash> {
+    let parents: BTreeSet<_> = commits.iter().filter_map(|(_, parent)| *parent).collect();
+    let hashes = commits.iter().map(|(hash, _)| *hash);
+    hashes.filter(|hash| !parents.contains(hash)).collect()
 }
 
 /// `Less` when `a` wins. `now` is the roster of every fact this device knows, not of what either
@@ -49,7 +59,7 @@ fn where_they_part(a: &[(u64, CommitHash)], b: &[(u64, CommitHash)]) -> Ordering
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use super::*;
     use crate::account::{InstallationId, PeerId};
@@ -142,6 +152,22 @@ mod tests {
         wins(&tip(100, &a, &[]), &tip(100, &b, &[]));
         // Epochs 100 and 101 are in one list only, so 102 decides.
         wins(&tip(102, &[1, 9], &[]), &tip(100, &[0, 0, 2, 1], &[]));
+    }
+
+    #[test]
+    fn only_commits_without_a_child_are_candidates() {
+        let hash = |n: u8| CommitHash([n; 32]);
+        // 0 has the children 1 and 2, and 1 has 3. The order of the list does not matter.
+        let tree = [
+            (hash(3), Some(hash(1))),
+            (hash(0), None),
+            (hash(2), Some(hash(0))),
+            (hash(1), Some(hash(0))),
+        ];
+        assert_eq!(ends(&tree), [hash(3), hash(2)]);
+        assert_eq!(ends(&tree[1..2]), [hash(0)]);
+        // A device that joined at 1 does not know its parent.
+        assert_eq!(ends(&tree[3..]), [hash(1)]);
     }
 
     /// splitmix64 (as `tests/mls_resilience.rs`).

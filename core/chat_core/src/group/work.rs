@@ -9,18 +9,29 @@ use crate::account::PeerId;
 /// One Commit's worth of work.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Work {
-    /// Devices whose leaf goes. One that is also in `add` gets a new leaf in the same Commit.
+    /// Devices that are not allowed.
     pub remove: Vec<DeviceId>,
+    /// The devices of `add` that still have an old leaf. The Commit removes it too.
+    pub replace: Vec<DeviceId>,
     pub add: Vec<DeviceId>,
 }
 
-/// `leaves` and `joins` give each device's `join_at`.
-pub fn work(now: &Roster, leaves: &[(DeviceId, u64)], joins: &BTreeMap<DeviceId, u64>) -> Work {
+/// `leaves` and `joins` give each device's `join_at`. A new leaf for `me` is never in it, because
+/// MLS has no Commit that removes its maker. `me` commits the rest and another device replaces it.
+pub fn work(
+    now: &Roster,
+    me: DeviceId,
+    leaves: &[(DeviceId, u64)],
+    joins: &BTreeMap<DeviceId, u64>,
+) -> Work {
     let (kept, gone): (Vec<_>, Vec<_>) = leaves.iter().partition(|(d, _)| now.allows(*d));
     let kept: BTreeMap<DeviceId, u64> = kept.into_iter().collect();
     let waits = |device: &DeviceId| {
-        let asked = joins.get(device);
-        now.allows(*device) && asked.is_some_and(|at| kept.get(device).is_none_or(|leaf| leaf < at))
+        let Some(asked) = joins.get(device) else {
+            return false;
+        };
+        let old = kept.get(device);
+        now.allows(*device) && old.is_none_or(|leaf| leaf < asked && *device != me)
     };
 
     // Each person's devices in the group come before the ones that wait, so the order below gives
@@ -39,7 +50,7 @@ pub fn work(now: &Roster, leaves: &[(DeviceId, u64)], joins: &BTreeMap<DeviceId,
 
     let mut work = Work {
         remove: gone.into_iter().map(|(device, _)| device).collect(),
-        add: Vec::new(),
+        ..Work::default()
     };
     let mut size = kept.len();
     let mut people: BTreeSet<PeerId> = kept.keys().map(|device| device.peer).collect();
@@ -48,7 +59,7 @@ pub fn work(now: &Roster, leaves: &[(DeviceId, u64)], joins: &BTreeMap<DeviceId,
             break;
         }
         if kept.contains_key(&device) {
-            work.remove.push(device);
+            work.replace.push(device);
         } else {
             let no_seat = people.len() >= MAX_PEOPLE && !people.contains(&device.peer);
             if size >= MAX_DEVICES || no_seat {
@@ -91,6 +102,12 @@ mod tests {
         }
     }
 
+    /// A maker that is in none of the cases.
+    const OTHER: DeviceId = DeviceId {
+        installation: InstallationId([255; 32]),
+        peer: PeerId([255; 32]),
+    };
+
     fn roster(devices: &[DeviceId]) -> Roster {
         let mut roster = Roster::default();
         for device in devices {
@@ -120,13 +137,13 @@ mod tests {
         // 30 devices: ten people with three each, whose ids follow one another.
         let devices = crowd(1, 10, 3);
         let joins = at(&devices, 1).into_iter().collect();
-        let first = work(&roster(&devices), &[], &joins);
+        let first = work(&roster(&devices), OTHER, &[], &joins);
         assert_eq!(first.remove, []);
         assert_eq!(first.add.len(), 20);
         let people: BTreeSet<_> = first.add[..10].iter().map(|d| d.peer).collect();
         assert_eq!(people.len(), 10);
 
-        let then = work(&roster(&devices), &at(&first.add, 1), &joins);
+        let then = work(&roster(&devices), OTHER, &at(&first.add, 1), &joins);
         let added: BTreeSet<_> = first.add.iter().chain(&then.add).copied().collect();
         assert_eq!((then.add.len(), added.len()), (10, 30));
 
@@ -134,7 +151,7 @@ mod tests {
         let mut devices = crowd(1, 1, 22);
         devices.push(device(200, 200));
         let joins = at(&devices, 1).into_iter().collect();
-        let work = work(&roster(&devices), &at(&devices[..1], 1), &joins);
+        let work = work(&roster(&devices), OTHER, &at(&devices[..1], 1), &joins);
         assert_eq!(work.add[0], device(200, 200));
     }
 
@@ -143,11 +160,12 @@ mod tests {
         let a = device(1, 1);
         let with_join = |join_at| {
             let joins = BTreeMap::from([(a, join_at)]);
-            work(&roster(&[a]), &[(a, 7)], &joins)
+            work(&roster(&[a]), OTHER, &[(a, 7)], &joins)
         };
         let replaced = Work {
-            remove: vec![a],
+            replace: vec![a],
             add: vec![a],
+            ..Work::default()
         };
         assert_eq!(with_join(8), replaced);
         assert_eq!(with_join(7), Work::default());
@@ -158,9 +176,10 @@ mod tests {
     fn an_old_leaf_stays_until_its_new_one_fits_the_commit() {
         let devices = crowd(1, 25, 1);
         let joins = at(&devices, 8).into_iter().collect();
-        let work = work(&roster(&devices), &at(&devices, 7), &joins);
+        let work = work(&roster(&devices), OTHER, &at(&devices, 7), &joins);
         assert_eq!(work.add.len(), 20);
-        assert_eq!(work.remove, work.add);
+        assert_eq!(work.replace, work.add);
+        assert_eq!(work.remove, []);
     }
 
     #[test]
@@ -169,7 +188,7 @@ mod tests {
         // The join of a device that is not allowed does nothing.
         let joins = BTreeMap::from([(outsider, 8), (device(9, 10), 8)]);
         let leaves = at(&[member, revoked, outsider], 7);
-        let work = work(&roster(&[member]), &leaves, &joins);
+        let work = work(&roster(&[member]), OTHER, &leaves, &joins);
         assert_eq!(work.remove, [revoked, outsider]);
         assert_eq!(work.add, []);
     }
@@ -181,10 +200,13 @@ mod tests {
         let more = [device(1, 201), device(1, 202)];
         let all = [full.clone(), more.to_vec()].concat();
         let joins: BTreeMap<_, _> = at(&all, 1).into_iter().collect();
-        assert_eq!(work(&roster(&all), &at(&full, 1), &joins), Work::default());
+        assert_eq!(
+            work(&roster(&all), OTHER, &at(&full, 1), &joins),
+            Work::default()
+        );
 
         // One leaves, so one comes in.
-        let one_less = work(&roster(&all[1..]), &at(&full, 1), &joins);
+        let one_less = work(&roster(&all[1..]), OTHER, &at(&full, 1), &joins);
         assert_eq!(
             (one_less.remove, one_less.add),
             (vec![full[0]], vec![more[0]])
@@ -193,17 +215,18 @@ mod tests {
         // A device that comes back takes its own place, also in a full group.
         let mut again = joins.clone();
         again.insert(full[5], 2);
-        let back = work(&roster(&all), &at(&full, 1), &again);
-        assert_eq!((back.remove, back.add), (vec![full[5]], vec![full[5]]));
+        let back = work(&roster(&all), OTHER, &at(&full, 1), &again);
+        assert_eq!((back.replace, back.add), (vec![full[5]], vec![full[5]]));
+        assert_eq!(back.remove, []);
 
         // 50 people. The 51st waits, and a second device of the 50th does not.
         let people = crowd(1, 50, 1);
         let (late, second) = (device(51, 100), device(50, 101));
         let all = [people.clone(), vec![late, second]].concat();
         let joins = at(&all, 1).into_iter().collect();
-        let waits = work(&roster(&all), &at(&people, 1), &joins);
+        let waits = work(&roster(&all), OTHER, &at(&people, 1), &joins);
         assert_eq!((waits.remove, waits.add), (vec![], vec![second]));
-        let left = work(&roster(&all[1..]), &at(&people, 1), &joins);
+        let left = work(&roster(&all[1..]), OTHER, &at(&people, 1), &joins);
         assert_eq!(
             (left.remove, left.add),
             (vec![people[0]], vec![late, second])
@@ -219,5 +242,29 @@ mod tests {
         assert_eq!(turn_wait_ms(last, &online, &[], 1_500), 21_500);
         // Whether `online` holds the device itself changes nothing.
         assert_eq!(turn_wait_ms(gone, &BTreeSet::from([next]), &[], 500), 500);
+    }
+
+    #[test]
+    fn devices_that_asked_to_rejoin_still_remove_others() {
+        // The removed device has the smallest id, and a and b wait for a new leaf.
+        let (gone, a, b, c) = (device(9, 1), device(1, 2), device(2, 3), device(3, 4));
+        let now = roster(&[a, b, c]);
+        let leaves = at(&[gone, a, b, c], 7);
+        let joins = BTreeMap::from([(a, 8), (b, 8)]);
+        let online = BTreeSet::from([gone, a, b, c]);
+        let turn = |me| {
+            let work = work(&now, me, &leaves, &joins);
+            assert_eq!(work.remove, [gone]);
+            assert_eq!(work.replace, work.add);
+            (work.add, turn_wait_ms(me, &online, &work.remove, 700))
+        };
+        assert_eq!(turn(a), (vec![b], 700));
+        assert_eq!(turn(b), (vec![a], 10_700));
+        assert_eq!(turn(c), (vec![a, b], 20_700));
+
+        // Its own new leaf alone is no work.
+        let joins = BTreeMap::from([(a, 8)]);
+        let alone = work(&now, a, &at(&[a, b, c], 7), &joins);
+        assert_eq!(alone, Work::default());
     }
 }
