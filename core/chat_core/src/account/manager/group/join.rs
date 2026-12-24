@@ -112,11 +112,6 @@ impl Manager {
     pub(super) async fn ask_to_get_in(&mut self, request: Request) -> Result<(), CoreError> {
         let at = self.group_times();
         let runtime = &mut self.messages.group;
-        let met = runtime.met.iter().filter(|(device, (_, since))| {
-            let older = matches!(runtime.versions.get(device), Some(Version::Older { .. }));
-            !older && since.saturating_add(ASK_AGAIN_MS) <= at.now
-        });
-        let met: Vec<_> = met.map(|met| met.0.peer).collect();
         let mut due = Vec::new();
         for (group, known) in runtime.groups.iter_mut().flatten() {
             if known.state || known.look_at > at.now {
@@ -135,8 +130,7 @@ impl Manager {
             due.push((*group, linked));
         }
         for (group, linked) in due {
-            let met = met.clone();
-            let op = GroupDbOp::AskAgain { linked, met, at };
+            let op = GroupDbOp::AskAgain { linked, at };
             match self.groups_db(group, op, request).await? {
                 GroupDbReply::Mended(entries) if !entries.is_empty() => {
                     self.group_spread(group, entries, request).await;

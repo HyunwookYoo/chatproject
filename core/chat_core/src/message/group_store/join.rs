@@ -277,18 +277,12 @@ fn is_over(g: &Group<'_>, wall: u64) -> bool {
     !g.now.people.contains_key(&g.me.peer) && deadline(g).is_some_and(|deadline| wall > deadline)
 }
 /// After the deadline this device asks no more, but somebody may have let it in while it was off.
-/// So it is out only when it `met` an inviter, who would have told it, or when no Welcome from before
-/// the deadline is kept any more. An own device that is in gives the group, and then this is not
-/// over; one that says nothing may wait itself. What is left when it is out is the conversation,
+/// That another device says nothing of it proves nothing, as that one may not know. So it is out only
+/// when no Welcome from before the deadline is kept any more. What is left then is the conversation,
 /// from which a later invite works.
-fn stop(g: &Group<'_>, met: &[PeerId], wall: u64) -> R<GroupDbReply> {
+fn stop(g: &Group<'_>, wall: u64) -> R<GroupDbReply> {
     let invites = invite::take_back(g, wall)?;
-    let knows = |peer: &PeerId| {
-        let mut taken = g.facts.taken_up(g.me.peer);
-        taken.any(|invite| invite.signer == *peer)
-    };
-    let kept = deadline(g).is_some_and(|deadline| wall <= deadline.saturating_add(KEEP_MS));
-    if !kept || met.iter().any(knows) {
+    if deadline(g).is_none_or(|deadline| wall > deadline.saturating_add(KEEP_MS)) {
         let last = clear(g.tx, g.id, g.me)?;
         states::begin(g.tx, g.id, GroupPhase::Left, last, wall)?;
     }
@@ -298,19 +292,13 @@ fn stop(g: &Group<'_>, met: &[PeerId], wall: u64) -> R<GroupDbReply> {
 /// Asks once more if this device still has no state and somebody could grant it: a member that it
 /// has had a session with for a while (`linked`), or an inviter, as long as this device does not
 /// know the group yet. Every member may have forgotten the request, or its Welcome was refused.
-/// `met` are the people with a device that it has had a session with for a while.
-pub(super) fn ask_again(
-    g: &mut Group<'_>,
-    linked: bool,
-    met: &[PeerId],
-    at: Times,
-) -> R<GroupDbReply> {
+pub(super) fn ask_again(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbReply> {
     let nothing = || Ok(GroupDbReply::Mended(Vec::new()));
     if g.phase != GroupPhase::Joining || states::current(g)?.is_some() {
         return nothing();
     }
     if is_over(g, at.wall) {
-        return stop(g, met, at.wall);
+        return stop(g, at.wall);
     }
     let useful = if g.now.allows(g.me) {
         // Nobody can grant it while the group is full, and there it is not forgotten.

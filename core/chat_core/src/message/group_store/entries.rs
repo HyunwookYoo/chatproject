@@ -401,7 +401,8 @@ fn step(g: &mut Group<'_>, row: &Row, pass: &mut Pass) -> R<bool> {
     };
     let state = match entry {
         Entry::Fact(fact) => {
-            add(g, fact, &row.body, pass.wall)?;
+            let cards = add(g, fact, &row.body, pass.wall)?;
+            pass.taken.cards.extend(cards);
             pass.facts = true;
             Some(DONE)
         }
@@ -526,7 +527,8 @@ pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
     )?;
     Ok(())
 }
-fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<()> {
+/// Returns the conversations with an invite whose card says now that this person is in.
+fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<Vec<ConversationId>> {
     store_fact(g, &fact, body)?;
     g.facts.insert(fact.clone())?;
     if let Fact::Change(Change {
@@ -540,20 +542,22 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<()> {
     }
     let before = std::mem::replace(&mut g.now, g.facts.roster());
     let in_now = |roster: &Roster| roster.people.contains_key(&g.me.peer);
+    let mut cards = Vec::new();
     if in_now(&g.now) && !in_now(&before) {
-        invite::came_in(g)?;
+        cards = invite::came_in(g)?;
     }
     // What the group was before this device came in is no news.
     if g.phase == GroupPhase::Member && matches!(fact, Fact::Change(_)) {
         lines(g, &before, &fact, wall)?;
     }
-    Ok(())
+    Ok(cards)
 }
 /// A change of a group that this device is just making.
 pub(super) fn add_own(g: &mut Group<'_>, fact: Fact, wall: u64) -> R<()> {
     let body = Entry::Fact(fact.clone()).encode();
     keep(g, &body, DONE, Some(g.me), wall)?;
-    add(g, fact, &body, wall)
+    add(g, fact, &body, wall)?;
+    Ok(())
 }
 
 /// Writes who came or went and what the group is called now into the conversation. The line is the

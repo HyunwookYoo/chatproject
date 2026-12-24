@@ -82,11 +82,9 @@ pub(crate) enum GroupDbOp {
         records: Vec<SignedRecord>,
         wall: u64,
     },
-    /// `linked`: a member's device is there to take a request. `met`: the people with a device that
-    /// there has been a session with for a while.
+    /// `linked`: a member's device is there to take a request.
     AskAgain {
         linked: bool,
-        met: Vec<PeerId>,
         at: Times,
     },
     /// Takes one entry. `seq` is its place in the giver's log, and the cursor for the giver moves
@@ -231,6 +229,7 @@ impl GroupDbReply {
             Self::Invited(invites) => invites.clone(),
             Self::Accepted { group, .. } => vec![*group],
             Self::Stopped(invites) => invites.clone(),
+            Self::Taken(taken) => taken.cards.clone(),
             _ => Vec::new(),
         }
     }
@@ -258,6 +257,8 @@ pub struct Taken {
     /// After a move to another branch: the requests that no Commit of it granted. Perhaps nobody
     /// else in it has them.
     pub asking: Vec<EntryHash>,
+    /// The conversations with an invite whose card says now that this person is in.
+    pub cards: Vec<ConversationId>,
 }
 
 pub struct MadeCommit {
@@ -461,7 +462,7 @@ pub(super) fn group_op(
             }
             GroupDbReply::Mended(entries)
         }
-        GroupDbOp::AskAgain { linked, met, at } => join::ask_again(&mut load()?, linked, &met, at)?,
+        GroupDbOp::AskAgain { linked, at } => join::ask_again(&mut load()?, linked, at)?,
         GroupDbOp::Take {
             from,
             seq,

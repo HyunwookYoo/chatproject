@@ -376,10 +376,7 @@ impl Manager {
             }
             stays
         });
-        runtime.met.retain(|device, met| up(device, met.0));
         for (device, session) in &sessions {
-            let met = (session.conn.stable_id(), now);
-            runtime.met.entry(*device).or_insert(met);
             let shared = groups.iter().filter(|g| g.1.members.contains(device));
             let shared: BTreeSet<_> = shared.map(|g| *g.0).collect();
             // An own device may lack a group, and only this account's devices can tell it.

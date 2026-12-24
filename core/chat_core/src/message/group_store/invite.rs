@@ -1,7 +1,7 @@
 //! Invites and answers. They go from person to person as messages of the 1:1 conversation, so an
 //! invite that nobody accepted never comes near the group's own entries (design 8.1).
 use super::super::store::{
-    ANSWER_KIND, INVITE_KIND, bytes, cancel_row, enqueue, integer, invalid, uint,
+    ANSWER_KIND, INVITE_KIND, bytes, cancel_row, conversation_id, enqueue, integer, invalid, uint,
 };
 use super::super::types::ConversationId;
 use super::entries;
@@ -29,7 +29,7 @@ fn random<const N: usize>() -> R<[u8; N]> {
 /// A new message of this installation to `peer`.
 pub(super) fn new_key(g: &Group<'_>, peer: PeerId) -> R<MessageKey> {
     Ok(MessageKey {
-        conversation: super::super::store::conversation_id(g.me.peer, peer)?,
+        conversation: conversation_id(g.me.peer, peer)?,
         sender: g.me.peer,
         installation: g.me.installation,
         id: MessageId(random()?),
@@ -182,15 +182,20 @@ pub(super) fn accepted(g: &Group<'_>, invite: &Change) -> R<()> {
     set_state(g.tx, invite, JOINED)?;
     Ok(())
 }
-/// The person is in after all, so the cards say so again.
-pub(super) fn came_in(g: &Group<'_>) -> R<()> {
+/// The person is in after all, so the cards say so again. Returns the conversations where that is
+/// new.
+pub(super) fn came_in(g: &Group<'_>) -> R<Vec<ConversationId>> {
+    let mut conversations = Vec::new();
     for invite in g.facts.taken_up(g.me.peer) {
-        accepted(g, invite)?;
+        if set_state(g.tx, invite, JOINED)? {
+            conversations.push(conversation_id(g.me.peer, invite.signer)?);
+        }
     }
-    Ok(())
+    Ok(conversations)
 }
 /// This person's answers count no more: they do not go out any more, and the cards show what they
-/// did before, which is that the invites expired. Returns the conversations where that is new.
+/// did before, which is that the invites expired. Returns the conversations where that is new. They
+/// do not move up in the list, as nobody wrote anything.
 pub(super) fn take_back(g: &Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
     let mut conversations = Vec::new();
     for invite in g.facts.taken_up(g.me.peer) {
@@ -199,6 +204,9 @@ pub(super) fn take_back(g: &Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
         if set_state(g.tx, invite, OPEN)? {
             conversations.push(key.conversation);
         }
+    }
+    if !conversations.is_empty() {
+        bump(g.tx)?;
     }
     Ok(conversations)
 }
