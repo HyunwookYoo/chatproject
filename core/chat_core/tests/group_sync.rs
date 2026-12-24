@@ -670,7 +670,8 @@ async fn a_contact_goes_also_when_a_group_cannot_be_read() {
 }
 
 /// `0` does not know yet that `2` has a leaf, so it may not take the Commit that says so from `2`.
-/// It does not ask for it again and again, and it has not lost what `2` wrote.
+/// All that `2` said is that it is where `0` is, as before it came in. So `0` does not ask for the
+/// Commit again and again, and it has not lost what `2` wrote.
 #[tokio::test]
 async fn a_refused_entry_is_asked_for_again_when_the_group_changes() {
     let net = GroupNet::new(&[&[0], &[1, 2]]).await;
@@ -678,6 +679,9 @@ async fn a_refused_entry_is_asked_for_again_when_the_group_changes() {
     net.admit(group, 1, &[2]).await;
     net.reread(group, &[1, 2]).await;
     let text = net.write(2, group, "from my other device").await;
+    let old = net.store(0).group_status(group).await.unwrap().tip.commits;
+    let old = net.store(2).group_claim(group, old).await.unwrap();
+    net.core(2).account.group_test_claim(old).await.unwrap();
     net.link(2, 0).await;
     net.settle().await;
     let bodies = |frame: &&GroupFrame| matches!(frame, GroupFrame::Bodies { .. });

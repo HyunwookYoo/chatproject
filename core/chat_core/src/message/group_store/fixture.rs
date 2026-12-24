@@ -76,6 +76,10 @@ pub(crate) enum GroupTestOp {
     },
     /// Drops a device's request, as when MLS refuses it.
     Forget(DeviceId),
+    /// This device cannot open what the others' next Commits have for it.
+    LoseKeys,
+    /// What this device would say if its state were at the end of these Commits.
+    Claim(Vec<(u64, CommitHash)>),
     Look,
     Phase(u8),
     /// This device does not ask again before this.
@@ -220,6 +224,23 @@ pub(super) fn test_op(
         }
         GroupTestOp::Forget(device) => {
             entries::forget_join(&Group::load(tx, group, local, me)?, device)?;
+            GroupTestReply::Known
+        }
+        GroupTestOp::Claim(commits) => {
+            let g = Group::load(tx, group, local, me)?;
+            let leaves = entries::leaves(&g)?;
+            let leaves = leaves.iter().map(|leaf| leaf.device).collect();
+            let (signer, credential) = super::super::mls_group::signer_of(local);
+            let info = StateInfo::sign(group, &credential, Tip { commits, leaves }, &signer)?;
+            GroupTestReply::Entry(info.encode())
+        }
+        GroupTestOp::LoseKeys => {
+            let lost = write(
+                tx,
+                "DELETE FROM mls_kv WHERE scope=?1 AND substr(key,2,13)=CAST('EpochKeyPairs' AS BLOB)",
+                id,
+            )?;
+            assert!(lost > 0);
             GroupTestReply::Known
         }
         GroupTestOp::Look => GroupTestReply::Look(Box::new(look(tx, group)?)),
@@ -996,6 +1017,35 @@ impl Fixture {
     pub async fn group_forget(&self, group: GroupId, device: DeviceId) -> R<()> {
         let op = GroupTestOp::Forget(device);
         answer!(self.group_test(group, op).await?, GroupTestReply::Known => ())
+    }
+    /// The bytes of a `StateInfo` that this device signed, true or not.
+    pub async fn group_claim(&self, group: GroupId, commits: Vec<(u64, CommitHash)>) -> R<Vec<u8>> {
+        let op = GroupTestOp::Claim(commits);
+        answer!(self.group_test(group, op).await?, GroupTestReply::Entry(info) => info)
+    }
+    pub async fn group_info(&self, group: GroupId, to: DeviceId) -> R<Option<Vec<u8>>> {
+        answer!(self.group(group, GroupDbOp::Info { to }).await?, GroupDbReply::Info(info) => info.map(|info| info.encode()))
+    }
+    /// `now` is the scheduler's time.
+    pub async fn group_judge(
+        &self,
+        group: GroupId,
+        from: DeviceId,
+        info: &[u8],
+        now: u64,
+    ) -> R<Judged> {
+        let info = Box::new(StateInfo::decode(info)?);
+        let op = GroupDbOp::Judge { from, info, now };
+        answer!(self.group(group, op).await?, GroupDbReply::Judged(judged) => judged)
+    }
+    /// The requests that it made.
+    pub async fn group_ask_in(&self, group: GroupId, now: u64, wall: u64) -> R<Vec<EntryHash>> {
+        let at = super::join::Times { now, wall };
+        let op = GroupDbOp::AskIn { linked: true, at };
+        answer!(self.group(group, op).await?, GroupDbReply::Mended(entries) => entries)
+    }
+    pub async fn group_lose_keys(&self, group: GroupId) -> R<()> {
+        answer!(self.group_test(group, GroupTestOp::LoseKeys).await?, GroupTestReply::Known => ())
     }
     pub async fn group_look(&self, group: GroupId) -> R<GroupLook> {
         answer!(self.group_test(group, GroupTestOp::Look).await?, GroupTestReply::Look(look) => *look)

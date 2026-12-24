@@ -8,10 +8,16 @@
 //! The cursor passes only what is here. An entry that is refused ends the pull, and one that cannot
 //! be read is left out for this session, so neither is lost unseen and neither is asked for again
 //! and again: the next session, or a change of the group, asks once more.
+//!
+//! A device that has everything another one gives, and still has not been where that one stands, asks
+//! for its `StateInfo`. The better of the two states stays, and whoever is in the other one asks to
+//! come in again (7.4, `ask_to_get_in`).
 use super::*;
 use crate::account::auth;
 use crate::account::manager::mls;
+use crate::group::card::StateInfo;
 use crate::group::wire::MyGroup;
+use crate::message::group_store::Judged;
 use crate::mls::wire::{MlsFrame, MlsReply};
 
 /// Entries that one turn of the actor takes, and that one `Put` carries.
@@ -114,6 +120,8 @@ pub(super) struct Pull {
     since: u64,
     /// The changes were compared, or are being compared.
     facts: bool,
+    /// Everything the device has for this one, not only what it named.
+    whole: bool,
     /// Something it gave waits for something else.
     waits: bool,
     /// An entry of the log was left out, so the cursor stays before it.
@@ -133,6 +141,9 @@ enum Ask {
     Heads {
         after: Option<u64>,
     },
+    /// Its state, last of all, when the changes that a state is judged by are the same here and
+    /// there.
+    State,
 }
 /// A list of entries that are not here.
 struct Page {
@@ -189,14 +200,35 @@ impl Known {
                 .map_or(first, |told| first.max(told + NEWS_GATHER)),
         )
     }
-    /// The pull ends. What it left waiting may be among the changes, if those were not compared.
+    /// There are no more entries. What the pull left waiting may be among the changes, if those were
+    /// not compared. Otherwise only the giver's state is left to ask about.
     fn end_pull(&mut self, refused: bool) {
-        let Some(pull) = self.pull.take() else { return };
+        let Some(mut pull) = self.pull.take() else {
+            return;
+        };
         if refused {
             self.refused.insert(pull.from);
         } else if pull.waits && !pull.facts {
             self.want(pull.from, Want::All { facts: true });
+            return;
         }
+        if pull.whole {
+            pull.step = Step::Ask(Ask::State);
+            self.pull = Some(pull);
+        }
+    }
+    /// Whether `device` stands where this one has not been.
+    fn is_apart(&self, device: DeviceId) -> bool {
+        let stand = self.stands.get(&device);
+        let tip = stand.and_then(|stand| stand.tip);
+        self.state && tip.is_some_and(|tip| !self.commits.contains(&tip))
+    }
+    /// Whether everything that `device` has is being asked for, or will be.
+    fn pulls_all(&self, device: DeviceId) -> bool {
+        let pull = self.pull.as_ref();
+        let mut due = self.due.iter();
+        pull.is_some_and(|pull| pull.from == device && pull.whole)
+            || due.any(|due| due.0 == device && matches!(due.1, Want::All { .. }))
     }
     /// The page is done.
     fn turn_page(&mut self, then: Option<Ask>) {
@@ -217,7 +249,8 @@ impl Known {
             Step::Page(page) => page.then,
             Step::Ask(ask) => Some(*ask),
         };
-        let facts = pull.waits || !matches!(ask, Some(Ask::Heads { .. }));
+        let compared = pull.whole && matches!(ask, Some(Ask::Heads { .. } | Ask::State));
+        let facts = pull.waits || !compared;
         let from = pull.from;
         self.pull = None;
         self.want(from, Want::All { facts });
@@ -391,6 +424,8 @@ impl Manager {
                 known.pull = None;
             }
             known.due.retain(|due| runtime.links.contains_key(&due.0));
+            let stands = &mut known.stands;
+            stands.retain(|device, _| runtime.links.contains_key(device));
         }
     }
 
@@ -413,6 +448,7 @@ impl Manager {
             let Some((from, want)) = known.due.pop_front() else {
                 continue;
             };
+            let whole = matches!(want, Want::All { .. });
             let (facts, ask) = match want {
                 Want::All { facts: true } => (true, Ask::Facts { skip: 0 }),
                 Want::All { facts: false } => (false, Ask::Heads { after: None }),
@@ -427,6 +463,7 @@ impl Manager {
                 from,
                 since: now,
                 facts,
+                whole,
                 waits: false,
                 held: false,
                 step: Step::Ask(ask),
@@ -615,7 +652,64 @@ impl Manager {
         for join in &taken.asking {
             known.heard(*join, me, now);
         }
+        // Where that Commit leads may be better than where this device is. A `Hello` asks where its
+        // giver stands now.
+        if taken.cannot_follow
+            && !known.pulls_all(from)
+            && let Some(link) = self.link_of(from)
+        {
+            link.say(group);
+        }
         Ok(taken.fresh && waits(&taken))
+    }
+
+    /// Tells the devices that stand apart where this one stands now. They cannot follow its Commits,
+    /// so they would not see that their branch has lost.
+    pub(super) fn tell_apart(&mut self) {
+        let runtime = &mut self.messages.group;
+        for (group, known) in runtime.groups.iter().flatten() {
+            for (device, stand) in &known.stands {
+                if stand.told != Some(known.tip)
+                    && known.is_apart(*device)
+                    && !known.pulls_all(*device)
+                    && let Some(link) = runtime.links.get_mut(device)
+                {
+                    link.say(*group);
+                }
+            }
+        }
+    }
+    /// `from` said in what state it is. This device has everything that `from` gives.
+    async fn judge_state(
+        &mut self,
+        group: GroupId,
+        from: DeviceId,
+        info: Box<StateInfo>,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let (now, tip) = (self.schedule_now(), info.tip.commits.last());
+        if let Some(known) = self.known_group(group) {
+            known.stands.entry(from).or_default().tip = tip.map(|commit| commit.1);
+        }
+        let op = GroupDbOp::Judge { from, info, now };
+        let judged = self.groups_db(group, op, request).await?;
+        if !matches!(judged, GroupDbReply::Judged(Judged::Theirs)) {
+            return Ok(());
+        }
+        // A Welcome to that branch may be here already.
+        let wall = self.services.clock.wall_ms();
+        let op = GroupDbOp::Settle { wall };
+        let GroupDbReply::Taken(taken) = self.groups_db(group, op, request).await? else {
+            return Err(unavailable(ErrorCode::InvalidMessage));
+        };
+        let me = self.group_me()?;
+        if let Some(known) = self.known_group(group) {
+            known.stale = true;
+            for join in &taken.asking {
+                known.heard(*join, me, Instant::now());
+            }
+        }
+        Ok(())
     }
 
     /// Names the new entries to the members with a session that do not have them yet.
@@ -835,6 +929,7 @@ impl Manager {
         let mut at_cursor = None;
         for (group, known) in runtime.groups.iter_mut().flatten() {
             let group = *group;
+            let apart = known.is_apart(device);
             let Some(pull) = known.pull.as_mut().filter(|pull| pull.from == device) else {
                 continue;
             };
@@ -852,6 +947,8 @@ impl Manager {
                     at_cursor = Some((group, number));
                     break;
                 }
+                Step::Ask(Ask::State) if apart => return out(GroupFrame::StateInfo { group }),
+                Step::Ask(Ask::State) => known.pull = None,
                 Step::Page(page) if !page.has_next() => {
                     page.left.retain(|(seq, hash)| {
                         let fine = !link.left_out.contains(hash);
@@ -900,11 +997,20 @@ impl Manager {
         while hellos.len() < MAX_HELLOS
             && let Some(group) = say.pop_first()
         {
-            hellos.extend(self.hello(group, device));
+            if let Some(hello) = self.hello(group, device) {
+                self.told(group, device);
+                hellos.push(hello);
+            }
         }
         self.link_of(device)?.say = say;
         let groups: Vec<_> = hellos.iter().map(|hello| hello.group).collect();
         (!groups.is_empty()).then_some((groups, hellos))
+    }
+    /// `device` hears where this one stands.
+    fn told(&mut self, group: GroupId, device: DeviceId) {
+        if let Some(known) = self.known_group(group) {
+            known.stands.entry(device).or_default().told = Some(known.tip);
+        }
     }
     /// `None` when they do not share the group: it is not named then.
     fn hello(&self, group: GroupId, to: DeviceId) -> Option<GroupHello> {
@@ -915,10 +1021,16 @@ impl Manager {
         }
         let online = runtime.links.keys().copied();
         let online = online.filter(|device| *device != to && known.members.contains(device));
+        let (epoch, tip) = (known.epoch, known.tip);
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let (epoch, tip) = match &runtime.claim {
+            Some(info) if info.group == group => info.tip.commits[info.tip.commits.len() - 1],
+            _ => (epoch, tip),
+        };
         Some(GroupHello {
             group,
-            tip: known.tip,
-            epoch: known.epoch,
+            tip,
+            epoch,
             facts: known.facts,
             online: online.take(MAX_ONLINE).collect(),
         })
@@ -1105,6 +1217,8 @@ impl Manager {
             return;
         };
         if known.members.contains(&device) {
+            let tip = (hello.epoch > 0).then_some(hello.tip);
+            known.stands.entry(device).or_default().tip = tip;
             let facts = known.facts != hello.facts;
             known.want(device, Want::All { facts });
         }
@@ -1126,6 +1240,14 @@ impl Manager {
         let Some(pull) = &mut known.pull else {
             return Ok(());
         };
+        if let Step::Ask(Ask::State) = pull.step {
+            let from = pull.from;
+            known.pull = None;
+            return match reply {
+                GroupReply::StateInfo(info) => self.judge_state(group, from, info, request).await,
+                _ => Ok(()),
+            };
+        }
         match (&mut pull.step, reply) {
             (Step::Ask(Ask::Facts { skip }), GroupReply::Facts { hashes, more }) => {
                 let next = skip.checked_add(hashes.len() as u32);
@@ -1311,11 +1433,26 @@ impl Manager {
                 self.learn_groups(groups, request).await?;
                 GroupReply::MyGroups(Vec::new())
             }
+            GroupFrame::StateInfo { group } => {
+                if self.known_group(group).is_none() {
+                    return Ok(GroupReply::Refused);
+                }
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                if let Some(info) = &self.messages.group.claim
+                    && info.group == group
+                {
+                    return Ok(GroupReply::StateInfo(Box::new(info.clone())));
+                }
+                let op = GroupDbOp::Info { to: from };
+                match self.groups_db(group, op, request).await? {
+                    GroupDbReply::Info(Some(info)) => GroupReply::StateInfo(info),
+                    _ => GroupReply::Refused,
+                }
+            }
             // The others come with the tasks that ask them.
-            GroupFrame::MyGroups(_)
-            | GroupFrame::NotOpened { .. }
-            | GroupFrame::StateInfo { .. }
-            | GroupFrame::Plain { .. } => GroupReply::Refused,
+            GroupFrame::MyGroups(_) | GroupFrame::NotOpened { .. } | GroupFrame::Plain { .. } => {
+                GroupReply::Refused
+            }
         })
     }
     /// Pulls from a device that asked something itself, if this one asks it too.
@@ -1353,6 +1490,7 @@ impl Manager {
         // The session may have come up since the last turn.
         self.link_sessions();
         if let Some(mine) = self.hello(hello.group, from) {
+            self.told(hello.group, from);
             self.greeted(from, &hello);
             // The answer says what a `Hello` of this device would.
             if let Some(link) = self.link_of(from) {
@@ -1416,13 +1554,12 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::InstallationId;
+    use crate::account::{InstallationId, Secret32, derive_device};
     use crate::group::card::StateInfo;
     use crate::group::choose::Tip;
     use crate::mailbox::wire::PlainRecord;
     use crate::message::MessageId;
-    use openmls::prelude::SignatureScheme;
-    use openmls_basic_credential::SignatureKeyPair;
+    use crate::mls::identity::{MlsCredential, mls_signer};
 
     const ASKED: GroupId = crate::message::ConversationId([1; 32]);
     const OTHER: GroupId = crate::message::ConversationId([2; 32]);
@@ -1454,17 +1591,15 @@ mod tests {
 
     #[test]
     fn a_reply_about_another_group_is_no_answer() {
-        let signer = SignatureKeyPair::new(SignatureScheme::ED25519).unwrap();
+        let device = derive_device(Secret32::from([3; 32])).unwrap();
+        let from = MlsCredential::issue(PeerId([4; 32]), &device);
         let state = |group: GroupId| {
-            let from = DeviceId {
-                installation: InstallationId([3; 32]),
-                peer: PeerId([4; 32]),
-            };
             let tip = Tip {
                 commits: vec![(0, CommitHash(group.0))],
-                leaves: vec![from],
+                leaves: Vec::new(),
             };
-            GroupReply::StateInfo(StateInfo::sign(group, from, tip, &signer).unwrap())
+            let info = StateInfo::sign(group, &from, tip, &mls_signer(&device));
+            GroupReply::StateInfo(Box::new(info.unwrap()))
         };
         let text = |conversation| {
             GroupReply::Plain(Some(PlainRecord {

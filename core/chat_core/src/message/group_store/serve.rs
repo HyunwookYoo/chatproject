@@ -1,7 +1,8 @@
 //! What another device may have of the group, and what this one says about itself.
 use super::super::store::{bytes, integer, uint};
 use super::entries::{
-    APP, COMMIT, DROPPED, FACT, JOIN, REFLECTED, asking, device, device_body, handed, leaves,
+    APP, COMMIT, DROPPED, FACT, JOIN, REFLECTED, asking, device, handed, leaves, own_request,
+    to_grant,
 };
 use super::states::{self, hash_or_null};
 use super::*;
@@ -128,7 +129,8 @@ pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
     }
     Ok(match standing(g, from)? {
         Standing::Stranger => false,
-        Standing::Waiting => matches!(kind, FACT | JOIN),
+        // One that is on a branch that wins has what brings this device there.
+        Standing::Waiting => matches!(kind, FACT | JOIN) || states::lost(g)?.is_some(),
         Standing::Leaf { .. } | Standing::Leaving { .. } => true,
         Standing::Gone { .. } => kind == FACT,
     })
@@ -138,7 +140,8 @@ pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
 /// by hash. The changes come first because a device that is coming in knows from them whose cards
 /// it can take. This names only what devices with the same state and changes agree on: of the
 /// account records the newest of each person and those the state reflects, cards of devices that
-/// are in or ask, and joins that still ask. What else is here goes when each device prunes.
+/// are in or ask, and joins that still ask. What else is here goes when each device prunes. A device
+/// whose branch lost also names its own request, which the others on that branch may have granted.
 fn fact_entries(g: &Group<'_>, leaves: Option<&[Leaf]>) -> R<Vec<(EntryHash, Vec<u8>)>> {
     let by_hash = |bodies: Vec<Vec<u8>>| {
         let entries: BTreeMap<_, _> = bodies
@@ -164,7 +167,10 @@ fn fact_entries(g: &Group<'_>, leaves: Option<&[Leaf]>) -> R<Vec<(EntryHash, Vec
     let mut entries: Vec<_> =
         by_hash(changes.into_iter().map(|change| change.2).collect()).collect();
     if let Some(leaves) = leaves {
-        let asking = asking(g, leaves)?;
+        let mut asking = asking(g, leaves)?;
+        if states::lost(g)?.is_some() {
+            asking.extend(own_request(g)?.map(|join| (g.me, join)));
+        }
         let mut cards = rows(
             g.tx,
             "SELECT peer,installation,body FROM group_card WHERE conversation=?1",
@@ -249,8 +255,8 @@ fn facts_for(g: &Group<'_>, standing: &Standing, to: DeviceId) -> R<Vec<(EntryHa
         Standing::Waiting => {
             let mut facts = fact_entries(g, None)?;
             // A device that is coming in itself also gives what it asks with.
-            if states::current(g)?.is_none()
-                && let Some(join) = device_body(g, g.me)?
+            if (states::current(g)?.is_none() || states::lost(g)?.is_some())
+                && let Some(join) = own_request(g)?
             {
                 let body = Entry::Join(join).encode();
                 facts.push((Entry::hash(&body), body));
@@ -426,13 +432,14 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
                 .unwrap_or_default(),
             leaves: leaves.iter().map(|leaf| leaf.device).collect(),
         },
-        joins: asking(g, &leaves)?
+        joins: to_grant(g, &leaves)?
             .into_iter()
             .map(|(device, join)| (device, join.join_at))
             .collect(),
         roster: g.now.clone(),
         phase: g.phase,
         state: state.is_some(),
+        lost: states::lost(g)?.is_some(),
         unproven: state
             .as_ref()
             .is_some_and(|state| states::unproven(g, state, &leaves)),

@@ -215,14 +215,8 @@ pub(super) fn not_here(
     let (mut missing, mut done) = (Vec::new(), None);
     let mut kept: Option<BTreeSet<EntryHash>> = None;
     for (seq, hash) in heads {
-        let logged = one(
-            g.tx,
-            "SELECT 1 FROM group_entry WHERE conversation=?1 AND hash=?2",
-            params![g.id.0.as_slice(), hash.0.as_slice()],
-            |_| Ok(()),
-        )?;
         // A change, a join or a card outlives its log entry.
-        let here = logged.is_some() || {
+        let here = logged(g, *hash)? || {
             if kept.is_none() {
                 kept = Some(tables(g)?);
             }
@@ -251,17 +245,20 @@ fn tables(g: &Group<'_>) -> R<BTreeSet<EntryHash>> {
     Ok(bodies.iter().map(|body| Entry::hash(body)).collect())
 }
 
-/// A change, a join or a card outlives its log entry, so its own table is asked too. An old account
-/// record is taken like a new one: the Commit that names it may come after it. `prune` drops it if
-/// none does, and `fact_entries` gives it to nobody until then.
-fn known(g: &Group<'_>, entry: &Entry, hash: EntryHash) -> R<bool> {
+fn logged(g: &Group<'_>, hash: EntryHash) -> R<bool> {
     let logged = one(
         g.tx,
         "SELECT 1 FROM group_entry WHERE conversation=?1 AND hash=?2",
         params![g.id.0.as_slice(), hash.0.as_slice()],
         |_| Ok(()),
     )?;
-    Ok(logged.is_some()
+    Ok(logged.is_some())
+}
+/// A change, a join or a card outlives its log entry, so its own table is asked too. An old account
+/// record is taken like a new one: the Commit that names it may come after it. `prune` drops it if
+/// none does, and `fact_entries` gives it to nobody until then.
+fn known(g: &Group<'_>, entry: &Entry, hash: EntryHash) -> R<bool> {
+    Ok(logged(g, hash)?
         || match entry {
             Entry::Fact(fact) => g.facts.contains(fact.id()),
             Entry::Join(join) => !newer(g, JOINS, join.device, join.join_at, hash)?,
@@ -701,6 +698,24 @@ pub(super) fn asking(g: &Group<'_>, leaves: &[Leaf]) -> R<BTreeMap<DeviceId, Dev
     Ok(asking)
 }
 
+/// The requests that this device grants. On a branch that lost nobody gets a new leaf for an old one:
+/// it would bring them nowhere, and the branch would get longer each time.
+pub(super) fn to_grant(g: &Group<'_>, leaves: &[Leaf]) -> R<BTreeMap<DeviceId, DeviceJoin>> {
+    let mut asking = asking(g, leaves)?;
+    if states::lost(g)?.is_some() {
+        asking.retain(|device, _| leaves.iter().all(|leaf| leaf.device != *device));
+    }
+    Ok(asking)
+}
+/// The newest request of this device, while it has the key for a Welcome: `prune` drops both at once.
+pub(super) fn own_request(g: &Group<'_>) -> R<Option<DeviceJoin>> {
+    let Some(join) = device_body(g, g.me)? else {
+        return Ok(None);
+    };
+    let kept = logged(g, Entry::hash(&Entry::Join(join.clone()).encode()))?;
+    Ok(kept.then_some(join))
+}
+
 /// Waits until the device's person is a member and the record that names the device is here.
 fn take_join(g: &Group<'_>, join: &DeviceJoin, body: &[u8]) -> R<Option<u8>> {
     if join.key_package.len() > MAX_JOIN_PACKAGE {
@@ -936,10 +951,11 @@ fn passed(g: &Group<'_>, commits: &[(u64, CommitHash)]) -> R<()> {
     Ok(())
 }
 
-/// Whether this device asked for a leaf that it does not have yet.
+/// Whether this device asked for a leaf that it does not have yet. On a branch that lost any Welcome
+/// for one of its requests brings it further.
 fn wants_in(g: &Group<'_>) -> R<bool> {
     let mine = leaves(g)?.into_iter().find(|leaf| leaf.device == g.me);
-    Ok(mine.is_none_or(|leaf| leaf.join_at < g.join_at))
+    Ok(mine.is_none_or(|leaf| leaf.join_at < g.join_at) || states::lost(g)?.is_some())
 }
 
 /// One `Reflected`: part `part` of `parts`.
@@ -1255,8 +1271,9 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
 /// long as a Welcome may still answer them.
 pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
     let oldest = wall.saturating_sub(KEEP_MS);
+    let lost = states::lost(g)?;
     // What this device came in with. A Welcome of a branch that wins later may need its keys for a
-    // while (design 8.3).
+    // while (design 8.3), and one of a branch that wins now may be on its way.
     let in_since = one(
         g.tx,
         "SELECT joined_at_ms FROM group_chat WHERE conversation=?1 AND joined_at_ms<=?2",
@@ -1266,6 +1283,7 @@ pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
         ],
         |r| uint(r, 0),
     )?;
+    let in_since = in_since.filter(|_| lost.is_none());
     let mine = leaves(g)?.into_iter().find(|leaf| leaf.device == g.me);
     let used = in_since.and(mine).map(|leaf| leaf.join_at);
     let mut asked = join::asked(g.tx, g.id, Some((g.me, g.local)))?;
@@ -1296,6 +1314,9 @@ pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
         ],
     )?;
     states::prune(g, wall)?;
+    if lost.is_none() {
+        states::forget_lost(g)?;
+    }
     let leaves: BTreeSet<_> = leaves(g)?.iter().map(|leaf| leaf.device).collect();
     for table in ["group_card", "group_join"] {
         let devices = rows(

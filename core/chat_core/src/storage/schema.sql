@@ -371,6 +371,8 @@ INSERT INTO service_local VALUES(1,1,1,1,0);
 -- The first state's Commit hash is the group id, so tip always has a value.
 -- phase: 0 in the group (joined_at_ms NULL: still getting in), 1 leaving, 2 left.
 -- title and members are copied from the roster for the conversation list.
+-- lost_to: the last signed StateInfo that beat this device's state while the device had no way there,
+-- and lost_at_ms when that was said (scheduler time). Whether it still does is judged at each use.
 CREATE TABLE group_chat (
     conversation BLOB PRIMARY KEY NOT NULL CHECK(length(conversation)=32),
     tip BLOB NOT NULL CHECK(length(tip)=32),
@@ -383,6 +385,8 @@ CREATE TABLE group_chat (
     rejoin_after_ms INTEGER NOT NULL CHECK(rejoin_after_ms>=0),
     title TEXT NOT NULL CHECK(length(CAST(title AS BLOB))<=128),
     members INTEGER NOT NULL CHECK(members>=0),
+    lost_to BLOB CHECK(lost_to IS NULL OR length(lost_to)>=1),
+    lost_at_ms INTEGER CHECK((lost_at_ms IS NULL) = (lost_to IS NULL) AND (lost_at_ms IS NULL OR lost_at_ms>=0)),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
 ) STRICT;
 -- kind: 1 signed change, 2 account record. person is who signed it.

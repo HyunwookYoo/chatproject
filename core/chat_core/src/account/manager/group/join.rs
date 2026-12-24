@@ -3,9 +3,8 @@
 //! granted, and account records that changed.
 //!
 //! What a device still has to do to get in is in its rows (`group_store::join`). This only looks at
-//! them again, at the actor's ticks.
+//! them again, at the actor's ticks. A device whose branch lost gets into the other one the same way.
 use super::*;
-use crate::group::ASK_AGAIN_MS;
 use crate::group::service::{GroupRequest, GroupResponse};
 use crate::group::wire::MyGroup;
 use crate::message::group_store::join::Times;
@@ -108,17 +107,19 @@ impl Manager {
 
     /// A device that waits for a Welcome looks from time to time whether to ask once more, or to stop.
     /// Every member may have forgotten the request, and none would say so. The first look comes a
-    /// while after the start, when others had time to tell what happened in the group.
+    /// while after the start, or after its branch lost, when others had time to tell what happened in
+    /// the group.
     pub(super) async fn ask_to_get_in(&mut self, request: Request) -> Result<(), CoreError> {
         let at = self.group_times();
         let runtime = &mut self.messages.group;
         let mut due = Vec::new();
         for (group, known) in runtime.groups.iter_mut().flatten() {
-            if known.state || known.look_at > at.now {
+            if (known.state && !known.lost) || known.look_at > at.now {
                 continue;
             }
             let first = known.look_at == 0;
             known.look_at = at.now.saturating_add(ASK_AGAIN_MS);
+            known.stale |= known.lost;
             if first {
                 continue;
             }
@@ -130,7 +131,7 @@ impl Manager {
             due.push((*group, linked));
         }
         for (group, linked) in due {
-            let op = GroupDbOp::AskAgain { linked, at };
+            let op = GroupDbOp::AskIn { linked, at };
             match self.groups_db(group, op, request).await? {
                 GroupDbReply::Mended(entries) if !entries.is_empty() => {
                     self.group_spread(group, entries, request).await;

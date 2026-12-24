@@ -10,7 +10,9 @@ use crate::account::connection::{Input, Session};
 use crate::account::publication::SignedRecord;
 use crate::group::roster::Roster;
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
-use crate::group::{CommitHash, DeviceId, EntryHash, GroupId, MAX_HELLOS, MAX_ONLINE, MAX_PAGE};
+use crate::group::{
+    ASK_AGAIN_MS, CommitHash, DeviceId, EntryHash, GroupId, MAX_HELLOS, MAX_ONLINE, MAX_PAGE,
+};
 use crate::message::group_store::{GroupDbOp, GroupDbReply, GroupStatus, NOT_FOUND, Taken};
 use crate::message::store::{MessageDbOp, MessageDbReply};
 use crate::message::types::GroupPhase;
@@ -60,6 +62,9 @@ pub(crate) struct Runtime {
     /// Nothing comes of this core's Commits.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     never_commit: bool,
+    /// What this core says about its state in that group, true or not.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    claim: Option<crate::group::card::StateInfo>,
 }
 
 /// What a device's app understands.
@@ -76,6 +81,8 @@ enum Version {
 struct Known {
     tip: CommitHash,
     epoch: u64,
+    /// The newest Commits of this device's branch. None while it has no state.
+    commits: BTreeSet<CommitHash>,
     facts: [u8; 32],
     people: BTreeSet<PeerId>,
     /// The other devices of the members, with or without a leaf.
@@ -87,7 +94,12 @@ struct Known {
     upkeep_at: u64,
     /// This device is in. Until then it looks at `look_at` whether to ask again.
     state: bool,
+    /// Another branch wins and only a Welcome brings this device there. It asks for one like a device
+    /// that is not in.
+    lost: bool,
     look_at: u64,
+    /// The devices with a session that said where they stand.
+    stands: BTreeMap<DeviceId, Stand>,
     /// Entries come from one device at a time, or two would give the same ones.
     pull: Option<Pull>,
     /// Who has something for this device, in turn. At most one item for each device.
@@ -106,6 +118,7 @@ impl Known {
         let mut known = Self {
             tip: CommitHash(group.0),
             epoch: 0,
+            commits: BTreeSet::new(),
             facts: [0; 32],
             people: BTreeSet::new(),
             members: BTreeSet::new(),
@@ -113,7 +126,9 @@ impl Known {
             stale: false,
             upkeep_at: 0,
             state: false,
+            lost: false,
             look_at: 0,
+            stands: BTreeMap::new(),
             pull: None,
             due: VecDeque::new(),
             refused: BTreeSet::new(),
@@ -128,8 +143,10 @@ impl Known {
         if let Some((epoch, tip)) = status.tip.commits.last() {
             (self.epoch, self.tip) = (*epoch, *tip);
         }
+        self.commits = status.tip.commits.iter().map(|commit| commit.1).collect();
         self.facts = status.facts;
         self.state = status.state;
+        self.lost = status.lost;
         self.people = people(&status.roster, status);
         self.members = status.roster.devices().into_iter().collect();
         self.members.extend(status.tip.leaves.iter().copied());
@@ -138,6 +155,13 @@ impl Known {
         self.plan = Plan::read(status, me, self.plan.take());
         self.stale = false;
     }
+}
+/// Where another device and this one stand in a group, as each told the other last.
+#[derive(Default)]
+struct Stand {
+    /// `None`: it has only the first state, or none.
+    tip: Option<CommitHash>,
+    told: Option<CommitHash>,
 }
 struct Heard {
     /// Not earlier, so that its maker can give it to everyone first. What came together has the
@@ -228,7 +252,7 @@ impl Manager {
     /// Reads one group again after it changed, and lets that take effect: who is told of it, whose
     /// account record is kept, whose sessions end.
     async fn refresh_group(&mut self, group: GroupId, request: Request) -> Result<(), CoreError> {
-        let me = self.group_me()?;
+        let (me, now) = (self.group_me()?, self.schedule_now());
         let GroupDbReply::Status(status) =
             self.groups_db(group, GroupDbOp::Status, request).await?
         else {
@@ -253,8 +277,21 @@ impl Manager {
                 std::collections::btree_map::Entry::Occupied(known) => {
                     let known = known.into_mut();
                     before = std::mem::take(&mut known.people);
-                    let (members, stood) = (known.members.clone(), (known.tip, known.facts));
+                    let members = known.members.clone();
+                    let (stood, lost) = ((known.tip, known.facts), known.lost);
                     known.read(&status, me);
+                    // A look that is set already stays, or a member could put it off for ever with
+                    // claims that end soon.
+                    if known.lost && !lost && known.look_at <= now {
+                        known.look_at = now.saturating_add(ASK_AGAIN_MS);
+                    }
+                    // Whoever said so may have been wrong, and another branch may still win.
+                    if lost && !known.lost {
+                        known
+                            .stands
+                            .values_mut()
+                            .for_each(|stand| stand.told = None);
+                    }
                     // It named no group to the others in which it did not see its person yet.
                     if !before.contains(&me.peer) && known.people.contains(&me.peer) {
                         let links = runtime.links.iter_mut();
@@ -262,7 +299,7 @@ impl Manager {
                             link.lists = true;
                         }
                     }
-                    if stood != (known.tip, known.facts) {
+                    if (stood, lost) != ((known.tip, known.facts), known.lost) {
                         for device in std::mem::take(&mut known.refused) {
                             known.want(device, Want::All { facts: true });
                         }
@@ -401,6 +438,7 @@ impl Manager {
         self.take_entries(request).await?;
         self.start_pulls(request).await?;
         self.refresh_stale(request).await?;
+        self.tell_apart();
         self.ask_to_get_in(request).await?;
         self.take_turns(request).await?;
         self.spread_news(request).await?;
@@ -464,6 +502,8 @@ pub(crate) enum GroupTest {
     M8(bool),
     BusyAfter(usize),
     NeverCommit(bool),
+    /// The bytes of a `StateInfo`.
+    Claim(Vec<u8>),
     CommitRemovals(GroupId),
     Keep(Vec<pkarr::SignedPacket>),
     /// Sends an account envelope of any kind.
@@ -512,6 +552,10 @@ impl AccountHandle {
     pub async fn group_test_never_commit(&self, never: bool) -> Result<(), CoreError> {
         let test = GroupTest::NeverCommit(never);
         self.group_test(test).await.map(|_| ())
+    }
+    /// From now on this core says that it is in this state.
+    pub async fn group_test_claim(&self, info: Vec<u8>) -> Result<(), CoreError> {
+        self.group_test(GroupTest::Claim(info)).await.map(|_| ())
     }
     /// What comes before a text is sealed.
     pub async fn group_test_commit_removals(&self, group: GroupId) -> Result<(), CoreError> {
@@ -568,6 +612,11 @@ impl Manager {
             }
             GroupTest::NeverCommit(never) => {
                 self.messages.group.never_commit = never;
+                GroupTestReply::Done
+            }
+            GroupTest::Claim(info) => {
+                let info = crate::group::card::StateInfo::decode(&info)?;
+                self.messages.group.claim = Some(info);
                 GroupTestReply::Done
             }
             GroupTest::CommitRemovals(group) => {

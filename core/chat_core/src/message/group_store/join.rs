@@ -2,10 +2,11 @@
 //! could be lost:
 //!
 //! - `phase` 0 without `joined_at_ms`: the person is in or has accepted, and this device asked for a
-//!   leaf. Until a Welcome gives it a state it asks again (`ask_again`), at most as often as
+//!   leaf. Until a Welcome gives it a state it asks again (`ask_in`), at most as often as
 //!   `rejoin_count` and `rejoin_after_ms` allow, and until the `deadline`. A Welcome that is refused
 //!   changes nothing in that, and one that comes after the deadline still counts.
-//! - `phase` 0 with `joined_at_ms`: it is in.
+//! - `phase` 0 with `joined_at_ms`: it is in. If another branch wins that it cannot go to
+//!   (`states::lost`), it asks in the same way, and keeps the state it has until a Welcome comes.
 //! - `phase` 2: it is out, or nobody let it in and there is nothing to wait for (`stop`). A new
 //!   `Accept` starts over with new rows (`clear`); the conversation stays.
 use super::super::mls_group::signer_of;
@@ -16,7 +17,7 @@ use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::service::InviteState;
 use crate::group::wire::MyGroup;
-use crate::group::{KEEP_MS, LATE_ANSWER_MS, MAX_DEVICES, MAX_PEOPLE, mls};
+use crate::group::{KEEP_MS, LATE_ANSWER_MS, LOST_MS, MAX_DEVICES, MAX_PEOPLE, mls};
 use crate::mls::kv::KvStore;
 use crate::mls::membership::{
     REJOIN_MIN_GAP_MS, REJOIN_WINDOW_MS, after_rejoin, may_rejoin, rejoin_count_now,
@@ -252,7 +253,8 @@ fn ask(g: &mut Group<'_>, new: bool, wall: u64) -> R<Option<EntryHash>> {
     )?;
     g.join_at = join_at;
     let entry = entries::take_own(g, &Entry::Join(join.clone()), wall)?;
-    if !is_over(g, wall) {
+    // The inviters are asked only by someone who is not in yet.
+    if states::current(g)?.is_none() && !is_over(g, wall) {
         invite::answer(g, &join, new, wall)?;
     }
     Ok(entry)
@@ -288,13 +290,21 @@ fn stop(g: &Group<'_>, wall: u64) -> R<GroupDbReply> {
     Ok(GroupDbReply::Stopped(invites))
 }
 
-/// Asks once more if this device still has no state and somebody could grant it: a member that it
+/// Asks for a leaf once more if this device needs one and somebody could grant it: a member that it
 /// has had a session with for a while (`linked`), or an inviter, as long as this device does not
-/// know the group yet. Every member may have forgotten the request, or its Welcome was refused.
-pub(super) fn ask_again(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbReply> {
+/// know the group yet. It needs one while it has no state, as every member may have forgotten the
+/// request or its Welcome was refused, and while its own branch has lost.
+pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbReply> {
     let nothing = || Ok(GroupDbReply::Mended(Vec::new()));
-    if g.phase != GroupPhase::Joining || states::current(g)?.is_some() {
-        return nothing();
+    match (g.phase, states::lost(g)?) {
+        (GroupPhase::Joining, _) if states::current(g)?.is_none() => {}
+        // Who said so may have been wrong, or be gone for good. If it is true, it is said again.
+        (GroupPhase::Member, Some(said_at)) if at.now.abs_diff(said_at) >= LOST_MS => {
+            states::forget_lost(g)?;
+            return nothing();
+        }
+        (GroupPhase::Member, Some(_)) if g.now.allows(g.me) => {}
+        _ => return nothing(),
     }
     if is_over(g, at.wall) {
         return stop(g, at.wall);

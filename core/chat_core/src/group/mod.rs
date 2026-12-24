@@ -65,6 +65,10 @@ pub(crate) const JOIN_KEY_MS: u64 = 7 * 86_400_000;
 /// How long a device that asked for a leaf waits, with a member's session, before it looks whether
 /// to ask again.
 pub(crate) const ASK_AGAIN_MS: u64 = 30_000;
+/// How long another device's word that its branch wins counts, unless it says so again.
+pub(crate) const LOST_MS: u64 = 86_400_000;
+/// A state that says it is further ahead than this is not believed.
+pub(crate) const MAX_LEAD: u64 = 10_000;
 /// How long before it is made a KeyPackage is good (seconds): one device's clock may be a day ahead
 /// and another's a day behind.
 pub(crate) const ASK_EARLY_S: u64 = 2 * 86_400;

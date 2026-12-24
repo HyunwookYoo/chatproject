@@ -373,7 +373,7 @@ pub enum GroupReply {
     /// Those of the asked entries that this device has and `one_frame` takes.
     Bodies(Vec<Vec<u8>>),
     /// Not verified yet.
-    StateInfo(StateInfo),
+    StateInfo(Box<StateInfo>),
     Plain(Option<PlainRecord>),
     Busy,
     Refused,
@@ -603,7 +603,7 @@ impl GroupReply {
                 more: flag(d)?,
             },
             (RE_BODIES, 3) => Self::Bodies(bodies(d)?),
-            (RE_STATE_INFO, 3) => Self::StateInfo(StateInfo::decode(nested(d)?)?),
+            (RE_STATE_INFO, 3) => Self::StateInfo(Box::new(StateInfo::decode(nested(d)?)?)),
             (RE_PLAIN, 2) => Self::Plain(None),
             (RE_PLAIN, 11) => Self::Plain(Some(take_record(d)?)),
             (RE_BUSY, 2) => Self::Busy,
@@ -792,7 +792,7 @@ mod tests {
                 more: false,
             },
             GroupReply::Bodies(vec![b"hidden entry".to_vec()]),
-            GroupReply::StateInfo(info(ELSEWHERE)),
+            GroupReply::StateInfo(Box::new(info(ELSEWHERE))),
             GroupReply::Plain(None),
             GroupReply::Plain(Some(record)),
             GroupReply::Busy,
@@ -1093,7 +1093,7 @@ mod tests {
         let hellos = GroupFrame::Hello(vec![hello(ELSEWHERE, 16); 40]);
         fits(&hellos.encode());
         assert!(GroupFrame::decode(&hellos.inner()).unwrap() == hellos);
-        let info = GroupReply::StateInfo(info(ELSEWHERE));
+        let info = GroupReply::StateInfo(Box::new(info(ELSEWHERE)));
         fits(&info.encode());
     }
 

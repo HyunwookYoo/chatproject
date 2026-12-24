@@ -34,6 +34,10 @@ fn recovered(account: u8, devices: &[u8], step: u64) -> SignedPacket {
 impl GroupNet {
     /// `devices` has the core numbers of each person's devices. Nobody is anyone's contact.
     async fn new(devices: &[&[usize]]) -> Self {
+        Self::lasting(devices, 0, 600).await
+    }
+    /// The account records are good from this many seconds before `NOW` to this many after it.
+    async fn lasting(devices: &[&[usize]], before: u64, after: u64) -> Self {
         let mut net = Self {
             cores: Vec::new(),
             backend: Arc::new(Backend::default()),
@@ -42,7 +46,8 @@ impl GroupNet {
         let mut seeds = Vec::new();
         for (account, cores) in (1u8..).zip(devices) {
             let own: Vec<u8> = cores.iter().map(|core| 100 + *core as u8).collect();
-            let signed = record(account, &own, 0);
+            let (from, to) = (NOW - before, NOW + after);
+            let signed = packet(account, &own, account, from, to, from * 1_000_000);
             publish(&net.backend, account, &signed);
             net.records.insert(account, signed);
             seeds.extend(cores.iter().map(|core| (*core, account)));

@@ -3,7 +3,8 @@
 //!
 //! The signature covers `"ChatProject/group/<kind>/v1" ‖ 0x00 ‖` the CBOR array without the
 //! signature, as in a [`super::change::Change`]. `decode` cannot check it, because the key is in
-//! the device's KeyPackage or leaf. The reader finds the key and calls `verify`.
+//! the device's KeyPackage or leaf, and only the person's account record says whose key that is. The
+//! reader finds it and calls `verify`.
 use std::fmt;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -14,10 +15,12 @@ use openmls_traits::signatures::Signer as _;
 use super::change::signed_bytes;
 use super::choose::Tip;
 use super::{CommitHash, DeviceId, GroupId, MAX_DEVICES, R, TIP_COMMITS, invalid};
+use crate::account::IdentityRecord;
 use crate::account::invite::relay_hint;
 use crate::mailbox::wire::{array, blob, conversation, fixed, install, int, peer};
 use crate::message::push_store::MAX_HANDLE;
 use crate::mls::group::MAX_KEY_PACKAGE_BYTES;
+use crate::mls::identity::{MlsCredential, verify_leaf};
 use crate::mls::payload::{QueueRefBody, put_queue, take_queue};
 
 const VERSION: u64 = 1;
@@ -55,13 +58,17 @@ pub struct DeviceJoin {
     signature: [u8; 64],
 }
 
-/// What a device says about its state to one that cannot follow it there.
+/// What a device says about its state to one that cannot follow it there. That one may never have
+/// seen a leaf of the device, so the key of the leaf and what binds it to the device come along.
 ///
-/// `[1, group, installation, peer, [[epoch, commit], ...], [[installation, peer], ...], signature]`
+/// `[1, group, installation, peer, mls_public, binding, [[epoch, commit], ...],
+/// [[installation, peer], ...], signature]`
 #[derive(Clone, PartialEq, Eq)]
 pub struct StateInfo {
     pub group: GroupId,
     pub from: DeviceId,
+    mls_public: [u8; 32],
+    binding: [u8; 64],
     pub tip: Tip,
     signature: [u8; 64],
 }
@@ -306,10 +313,20 @@ impl DeviceJoin {
 }
 
 impl StateInfo {
-    pub fn sign(group: GroupId, from: DeviceId, tip: Tip, signer: &SignatureKeyPair) -> R<Self> {
+    pub(crate) fn sign(
+        group: GroupId,
+        from: &MlsCredential,
+        tip: Tip,
+        signer: &SignatureKeyPair,
+    ) -> R<Self> {
         let mut info = Self {
             group,
-            from,
+            from: DeviceId {
+                installation: from.installation,
+                peer: from.peer,
+            },
+            mls_public: from.mls_public,
+            binding: from.binding,
             tip,
             signature: [0; 64],
         };
@@ -317,8 +334,17 @@ impl StateInfo {
         Self::decode(&info.encode())
     }
 
-    pub fn verify(&self, mls_public: &[u8]) -> R<()> {
-        verify(STATE, &self.array(None), &self.signature, mls_public)
+    /// Whether the device said this. `record` is its person's.
+    pub(crate) fn verify(&self, record: &IdentityRecord) -> R<()> {
+        let (peer, key) = (self.from.peer, &self.mls_public);
+        let leaf = MlsCredential {
+            peer,
+            installation: self.from.installation,
+            mls_public: *key,
+            binding: self.binding,
+        };
+        verify_leaf(&leaf.encode(), key, peer, record)?;
+        verify(STATE, &self.array(None), &self.signature, key)
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -326,11 +352,13 @@ impl StateInfo {
     }
 
     pub fn decode(bytes: &[u8]) -> R<Self> {
-        let mut d = open(bytes, 7)?;
+        let mut d = open(bytes, 9)?;
         let group = conversation(&mut d)?;
         let info = Self {
             group,
             from: take_device(&mut d)?,
+            mls_public: fixed(&mut d)?,
+            binding: fixed(&mut d)?,
             tip: Tip {
                 commits: take_commits(&mut d, group)?,
                 leaves: take_devices(&mut d, MAX_DEVICES)?,
@@ -344,9 +372,11 @@ impl StateInfo {
     }
 
     fn array(&self, signature: Option<&[u8; 64]>) -> Vec<u8> {
-        let mut e = start(6, signature);
+        let mut e = start(8, signature);
         e.bytes(&self.group.0).unwrap();
         put_device(&mut e, &self.from);
+        e.bytes(&self.mls_public).unwrap();
+        e.bytes(&self.binding).unwrap();
         put_commits(&mut e, &self.tip.commits);
         put_devices(&mut e, &self.tip.leaves);
         finish(e, signature)
@@ -386,7 +416,9 @@ impl fmt::Debug for StateInfo {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::account::{InstallationId, PeerId, Secret32, derive_device};
+    use crate::account::{
+        DeviceKind, Generation, InstallationId, PeerId, RecordDevice, Secret32, derive_device,
+    };
     use crate::message::ConversationId;
     use crate::mls::identity::mls_signer;
 
@@ -442,7 +474,30 @@ pub(super) mod tests {
             commits: commits(group, 40, 32),
             leaves: (0..120).map(device).collect(),
         };
-        StateInfo::sign(group, device(0xab), tip, &signer(1)).unwrap()
+        StateInfo::sign(group, &credential(1), tip, &signer(1)).unwrap()
+    }
+    /// The leaf credential of the device of `seed`, whose key is `signer(seed)`.
+    pub(crate) fn credential(seed: u8) -> MlsCredential {
+        let keys = derive_device(Secret32::from([seed; 32])).unwrap();
+        MlsCredential::issue(PeerId([0xcd; 32]), &keys)
+    }
+    /// The account record of a person with these devices.
+    fn record(seeds: &[u8]) -> IdentityRecord {
+        let keys = seeds
+            .iter()
+            .map(|seed| derive_device(Secret32::from([*seed; 32])).unwrap());
+        IdentityRecord {
+            generation: Generation([1; 16]),
+            issued_at: 10,
+            expires_at: 20,
+            devices: keys
+                .map(|keys| RecordDevice {
+                    installation_id: keys.installation_id(),
+                    transport_public_key: keys.transport_public_key(),
+                    kind: DeviceKind::Mobile,
+                })
+                .collect(),
+        }
     }
 
     const GROUP: GroupId = ConversationId([0xba; 32]);
@@ -490,9 +545,17 @@ pub(super) mod tests {
             commits: commits(GROUP, 0, 1),
             leaves: vec![device(1)],
         };
-        let info = StateInfo::sign(GROUP, device(1), tip, &signer(1)).unwrap();
+        let me = credential(1);
+        let info = StateInfo::sign(GROUP, &me, tip, &signer(1)).unwrap();
         let rest = [
-            &ours[..],
+            &id(0xba)[..],
+            &[0x58, 32],
+            &me.installation.0,
+            &id(0xcd),
+            &[0x58, 32],
+            &me.mls_public,
+            &[0x58, 64],
+            &me.binding,
             &[0x81, 0x82, 0],
             &id(0xba),
             &[0x81, 0x82],
@@ -500,7 +563,7 @@ pub(super) mod tests {
             &id(0xcd),
         ];
         let domain = b"ChatProject/group/state/v1\0";
-        check(info.encode(), domain, 6, &rest.concat());
+        check(info.encode(), domain, 8, &rest.concat());
     }
 
     #[test]
@@ -509,12 +572,22 @@ pub(super) mod tests {
         let (card, join, info) = (full_card(GROUP), join(GROUP), info(GROUP));
         card.verify(&public).unwrap();
         join.verify(&public).unwrap();
-        info.verify(&public).unwrap();
         for key in [&other[..], &public[..31], &[]] {
             assert!(card.verify(key).is_err());
             assert!(join.verify(key).is_err());
-            assert!(info.verify(key).is_err());
         }
+        // An info brings its key along, and the account record says whose that is.
+        info.verify(&record(&[1, 2])).unwrap();
+        assert!(info.verify(&record(&[2])).is_err());
+        let mut taken = record(&[1]);
+        taken.devices[0].transport_public_key = record(&[2]).devices[0].transport_public_key;
+        assert!(info.verify(&taken).is_err());
+        let posing = MlsCredential {
+            mls_public: credential(2).mls_public,
+            ..credential(1)
+        };
+        let posing = StateInfo::sign(GROUP, &posing, info.tip.clone(), &signer(2)).unwrap();
+        assert!(posing.verify(&record(&[1, 2])).is_err());
 
         let elsewhere = ConversationId([0xbb; 32]);
         let changes: [fn(&mut DeviceCard); 6] = [
@@ -561,7 +634,7 @@ pub(super) mod tests {
         for change in changes {
             let mut bad = info.clone();
             change(&mut bad);
-            assert!(bad.verify(&public).is_err());
+            assert!(bad.verify(&record(&[1])).is_err());
         }
     }
 
@@ -571,13 +644,13 @@ pub(super) mod tests {
         let genuine = |kind: usize, bytes: &[u8]| match kind {
             0 => DeviceCard::decode(bytes).and_then(|card| card.verify(&public)),
             1 => DeviceJoin::decode(bytes).and_then(|join| join.verify(&public)),
-            _ => StateInfo::decode(bytes).and_then(|info| info.verify(&public)),
+            _ => StateInfo::decode(bytes).and_then(|info| info.verify(&record(&[1]))),
         };
         let tip = Tip {
             commits: commits(GROUP, 1, 2),
             leaves: vec![device(1)],
         };
-        let small = StateInfo::sign(GROUP, device(1), tip, &signer(1)).unwrap();
+        let small = StateInfo::sign(GROUP, &credential(1), tip, &signer(1)).unwrap();
         let all = [
             full_card(GROUP).encode(),
             join(GROUP).encode(),
@@ -640,7 +713,7 @@ pub(super) mod tests {
     fn a_tip_with_a_gap_or_cut_short_is_refused() {
         let fine = |commits: Vec<(u64, CommitHash)>, leaves: usize| {
             let leaves = vec![device(1); leaves];
-            StateInfo::sign(GROUP, device(1), Tip { commits, leaves }, &signer(1)).is_ok()
+            StateInfo::sign(GROUP, &credential(1), Tip { commits, leaves }, &signer(1)).is_ok()
         };
         for (last, count) in [(0, 1), (30, 31), (31, 32), (32, 32), (5_000, 32)] {
             assert!(fine(commits(GROUP, last, count), 1), "{count} to {last}");

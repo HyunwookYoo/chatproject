@@ -4,12 +4,12 @@
 use super::super::mls_group::signer_of;
 use super::super::store::{bytes, integer, invalid, uint};
 use super::*;
-use crate::group::card::{put_commits, take_commits};
+use crate::group::card::{StateInfo, put_commits, take_commits};
 use crate::group::change::{Change, ChangeBody, found_group};
 use crate::group::choose::{self, compare};
 use crate::group::mls::{self, Applied, Refusal, Seen};
 use crate::group::wire::{Entry, MAX_ENTRY};
-use crate::group::{KEEP_BACK, KEEP_MS, KEEP_STATES, TIP_COMMITS, valid, work::work};
+use crate::group::{KEEP_BACK, KEEP_MS, KEEP_STATES, MAX_LEAD, TIP_COMMITS, valid, work::work};
 use crate::mls::kv::KvStore;
 use crate::mls::membership::TOO_LARGE;
 use minicbor::{Decoder, Encoder};
@@ -222,7 +222,7 @@ pub(super) fn begin(
     let joined = (phase == GroupPhase::Member).then_some(wall);
     write(
         tx,
-        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0)",
+        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL)",
         params![
             group.0.as_slice(),
             wall,
@@ -378,7 +378,7 @@ pub(super) enum Joined {
     /// None of the ids that were tried are those of the state.
     WrongIds,
     Refused,
-    /// This device's own state is the better one.
+    /// This device's own state is the better one, or the same.
     Worse,
 }
 /// Takes the state that a Welcome gives (design 8.3) as the current one. `commits` is the list that
@@ -440,7 +440,8 @@ pub(super) fn join(
     let mut leaves = Leaves::default();
     let mut reseal = Vec::new();
     if let Some((old, before, snapshot)) = old {
-        if compare(&tip(&state, &seen), &tip(&old, &before), &g.now).is_gt() {
+        // The same state must not be made again either: its message keys would start anew.
+        if compare(&tip(&state, &seen), &tip(&old, &before), &g.now).is_ge() {
             return Ok(Joined::Worse);
         }
         leaves = between(&before, &seen);
@@ -463,6 +464,104 @@ pub(super) fn tip(state: &State, seen: &Seen) -> Tip {
         commits: state.commits.clone(),
         leaves: seen.leaves.iter().map(|leaf| leaf.device).collect(),
     }
+}
+
+fn own_tip(g: &Group<'_>) -> R<Option<Tip>> {
+    let Some(state) = current(g)? else {
+        return Ok(None);
+    };
+    let seen = mls::seen(&open(g, &state)?, g.id)?;
+    Ok(Some(tip(&state, &seen)))
+}
+
+pub(super) fn info(g: &Group<'_>, to: DeviceId) -> R<Option<StateInfo>> {
+    let Some(tip) = own_tip(g)?.filter(|_| g.now.allows(to)) else {
+        return Ok(None);
+    };
+    let (signer, credential) = signer_of(g.local);
+    StateInfo::sign(g.id, &credential, tip, &signer).map(Some)
+}
+
+/// What another device's word about its state means for this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judged {
+    /// This device is there already, or its own state wins. The other one finds that out itself.
+    Mine,
+    /// The other one wins, and only a Welcome brings this device there.
+    Theirs,
+    /// Nothing follows from it.
+    Ignore,
+}
+/// Compares by the rule for all branches (design 7.3), with the members of now.
+///
+/// A state from before this device's list of Commits may be one that its own branch went through. If
+/// that wins, it is only until the next Commits take out whoever has to go.
+fn against(g: &Group<'_>, info: &StateInfo, mine: &Tip) -> Judged {
+    let ends = (mine.commits.first(), mine.commits.last());
+    let ((Some(first), Some(last)), Some(theirs)) = (ends, info.tip.commits.last()) else {
+        return Judged::Ignore;
+    };
+    let near = first.0..=last.0.saturating_add(MAX_LEAD);
+    if !g.now.allows(info.from) || !near.contains(&theirs.0) {
+        Judged::Ignore
+    } else if mine.commits.contains(theirs) || compare(&info.tip, mine, &g.now).is_ge() {
+        Judged::Mine
+    } else {
+        Judged::Theirs
+    }
+}
+/// Keeps what `from` said if its state wins (`lost`). Welcomes to its branch that this device did not
+/// want before are looked at again: one may be for a request that it still has the key of.
+pub(super) fn judge(g: &Group<'_>, from: DeviceId, info: &StateInfo, now: u64) -> R<Judged> {
+    let record = g.facts.record(from.peer);
+    let said = info.group == g.id
+        && info.from == from
+        && record.is_some_and(|record| info.verify(&record.record).is_ok());
+    let Some(mine) = own_tip(g)?.filter(|_| said && g.phase == GroupPhase::Member) else {
+        return Ok(Judged::Ignore);
+    };
+    let judged = against(g, info, &mine);
+    if judged == Judged::Theirs {
+        write(
+            g.tx,
+            "UPDATE group_chat SET lost_to=?2,lost_at_ms=?3 WHERE conversation=?1",
+            params![g.id.0.as_slice(), info.encode(), integer(now)?],
+        )?;
+        let news = info.tip.commits.iter();
+        for (_, commit) in news.filter(|commit| !mine.commits.contains(commit)) {
+            write(
+                g.tx,
+                "UPDATE group_entry SET state=0 WHERE conversation=?1 AND commit_hash=?2 AND kind=4 AND state=1",
+                params![g.id.0.as_slice(), commit.0.as_slice()],
+            )?;
+        }
+    }
+    Ok(judged)
+}
+/// Whether another branch wins that this device cannot go to by itself: when a device that is there
+/// said so last. This is worked out anew each time, so it ends when this device gets there or its
+/// own branch wins, and when the other one may be in the group no more.
+pub(super) fn lost(g: &Group<'_>) -> R<Option<u64>> {
+    let kept = one(
+        g.tx,
+        "SELECT lost_to,lost_at_ms FROM group_chat WHERE conversation=?1 AND lost_to IS NOT NULL",
+        params![g.id.0.as_slice()],
+        |r| Ok((r.get::<_, Vec<u8>>(0)?, uint(r, 1)?)),
+    )?;
+    let Some((info, said_at)) = kept else {
+        return Ok(None);
+    };
+    let info = StateInfo::decode(&info)?;
+    let theirs = |mine: &Tip| against(g, &info, mine) == Judged::Theirs;
+    Ok(own_tip(g)?.filter(theirs).map(|_| said_at))
+}
+pub(super) fn forget_lost(g: &Group<'_>) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_chat SET lost_to=NULL,lost_at_ms=NULL WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+    )?;
+    Ok(())
 }
 
 /// Goes to the end of the best branch (design 7.3 and 7.4).
@@ -597,7 +696,7 @@ pub(super) fn commit(g: &Group<'_>, why: CommitWhy, wall: u64) -> R<Option<MadeC
     loop {
         let mut asked = BTreeMap::new();
         if !removals_only {
-            asked = entries::asking(g, &seen.leaves)?;
+            asked = entries::to_grant(g, &seen.leaves)?;
         }
         let mut joins: BTreeMap<_, _> = asked
             .iter()

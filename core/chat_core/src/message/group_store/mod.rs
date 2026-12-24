@@ -19,6 +19,7 @@ use super::store::{Identity, MessageDbReply, bump, integer, sql_error};
 use super::types::{ConversationId, GroupPhase, MessageId, MessageKey};
 use crate::account::storage::schema::LocalAccount;
 use crate::account::{PeerId, SignedRecord};
+use crate::group::card::StateInfo;
 use crate::group::change::Fact;
 use crate::group::choose::Tip;
 use crate::group::mls::Leaf;
@@ -31,6 +32,7 @@ use crate::{CoreError, ErrorCode};
 use join::Times;
 use openmls_traits::OpenMlsProvider as _;
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
+pub use states::Judged;
 use std::collections::BTreeMap;
 
 type R<T> = Result<T, CoreError>;
@@ -82,10 +84,21 @@ pub(crate) enum GroupDbOp {
         records: Vec<SignedRecord>,
         wall: u64,
     },
+    /// Asks for a leaf again: this device has no state, or has lost to a branch it cannot go to.
     /// `linked`: a member's device is there to take a request.
-    AskAgain {
+    AskIn {
         linked: bool,
         at: Times,
+    },
+    /// What this device says about its state to one that cannot follow it there.
+    Info {
+        to: DeviceId,
+    },
+    /// What `from` said about its own. This device has everything it gives. `now` is the scheduler's.
+    Judge {
+        from: DeviceId,
+        info: Box<StateInfo>,
+        now: u64,
     },
     /// Takes one entry. `seq` is its place in the giver's log, and the cursor for the giver moves
     /// in the same transaction. A change this device made itself comes `from` this device.
@@ -164,7 +177,7 @@ impl GroupDbOp {
     pub(crate) fn writes(&self) -> bool {
         match self {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
-            Self::List | Self::Cursor { .. } | Self::Shown { .. } => false,
+            Self::List | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
             Self::Card { .. } | Self::View { .. } | Self::Mine { .. } => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
@@ -188,10 +201,9 @@ pub(crate) enum GroupDbReply {
     },
     View(Box<GroupView>),
     Mine(Vec<MyGroup>),
-    /// What the group's other devices do not have yet, after `Learn`, `Records` and
-    /// `AskAgain`.
+    /// What the group's other devices do not have yet, after `Learn`, `Records` and `AskIn`.
     Mended(Vec<EntryHash>),
-    /// After `AskAgain`: nobody let this person in, and no answer counts any more. The conversations
+    /// After `AskIn`: nobody let this person in, and no answer counts any more. The conversations
     /// whose cards show that now.
     Stopped(Vec<ConversationId>),
     /// `Take` and `Settle`.
@@ -216,6 +228,9 @@ pub(crate) enum GroupDbReply {
     Missing(Vec<EntryHash>),
     /// For each device in the order asked.
     Shown(Vec<Vec<EntryHash>>),
+    /// `None`: this device has no state, or the other one is no member's.
+    Info(Option<Box<StateInfo>>),
+    Judged(Judged),
     Done,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     Test(fixture::GroupTestReply),
@@ -273,10 +288,12 @@ pub struct GroupStatus {
     pub tip: Tip,
     pub leaves: Vec<Leaf>,
     pub roster: Roster,
-    /// The `join_at` of each device whose request a Commit can still grant.
+    /// The `join_at` of each device whose request this device can grant.
     pub joins: BTreeMap<DeviceId, u64>,
     pub phase: GroupPhase,
     pub state: bool,
+    /// Another branch wins, and this device cannot go there by itself.
+    pub lost: bool,
     /// Another member could have this device's last Commit, and none is known to.
     pub unproven: bool,
     /// Since when this device's leaf in this state has its keys.
@@ -462,7 +479,11 @@ pub(super) fn group_op(
             }
             GroupDbReply::Mended(entries)
         }
-        GroupDbOp::AskAgain { linked, at } => join::ask_again(&mut load()?, linked, at)?,
+        GroupDbOp::AskIn { linked, at } => join::ask_in(&mut load()?, linked, at)?,
+        GroupDbOp::Info { to } => GroupDbReply::Info(states::info(&load()?, to)?.map(Box::new)),
+        GroupDbOp::Judge { from, info, now } => {
+            GroupDbReply::Judged(states::judge(&load()?, from, &info, now)?)
+        }
         GroupDbOp::Take {
             from,
             seq,

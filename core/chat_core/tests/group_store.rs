@@ -2192,8 +2192,8 @@ async fn a_forgotten_commit_comes_back_with_its_real_entry() {
     assert!(heads.iter().any(|head| head.1 == entry_hash(&real)));
 }
 
-/// Nothing signs which Commit a Welcome is of. Here it gives `b` the state of another one, on which
-/// the real next Commit cannot work, whatever it names.
+/// Nothing signs which Commit a Welcome is of. Here it gives `b`, which cannot follow the Commit
+/// itself, the state of another one, on which the real next Commit cannot work, whatever it names.
 #[tokio::test]
 async fn a_welcome_with_another_commits_name_costs_nobody_the_next_one() {
     let team = team(4).await;
@@ -2226,6 +2226,7 @@ async fn a_welcome_with_another_commits_name_costs_nobody_the_next_one() {
         .unwrap();
     let next = body(a, group, &next).await;
     d.group_take(group, a.id, &first, 5_000).await.unwrap();
+    b.group_lose_keys(group).await.unwrap();
     for entry in [
         &first,
         &with_commits(group, &theirs[0], commits),
