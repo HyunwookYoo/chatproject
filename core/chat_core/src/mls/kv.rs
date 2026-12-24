@@ -14,6 +14,7 @@
 //! only mark keys dirty; `flush` upserts/deletes exactly those keys in the caller's
 //! transaction. If that transaction is rolled back, drop the store and `load` again.
 use crate::{CoreError, ErrorCode};
+use openmls::prelude::{KeyPackage, KeyPackageBundle};
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider, traits};
 use rusqlite::{Connection, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -285,6 +286,23 @@ impl KvStore {
             crate::push::ios_state::changed(scope);
         }
         Ok(written)
+    }
+
+    /// The KeyPackages here that are marked last-resort, by their row's key. Only requests for a
+    /// leaf of a group conversation are. A row that cannot be read is not among them.
+    pub(crate) fn last_resorts(&self) -> R<Vec<(Vec<u8>, KeyPackage)>> {
+        let state = self.state.read().map_err(|_| corrupt())?;
+        let packages = state.rows.iter().filter_map(|(key, value)| {
+            let label = key.get(1..=KEY_PACKAGE.name.len())?;
+            let bundle = (label == KEY_PACKAGE.name).then(|| decode::<KeyPackageBundle>(value))?;
+            Some((key.clone(), bundle.ok()?.key_package().clone()))
+        });
+        Ok(packages.filter(|(_, package)| package.last_resort()).collect())
+    }
+    /// Deletes a row by its key.
+    pub(crate) fn drop_row(&self, key: &[u8]) -> R<()> {
+        self.state.write().map_err(|_| corrupt())?.remove(key);
+        Ok(())
     }
 
     /// Binary snapshot of this store's conversation rows (every row except the global labels),

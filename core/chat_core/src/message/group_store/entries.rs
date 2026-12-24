@@ -1251,7 +1251,8 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
 /// Forgets what is older than `KEEP_MS`: entries and left states. Changes, texts and the cards of
 /// members stay, and their joins until the KeyPackage expires. Of the account records only those
 /// stay that are the newest or that a kept state or entry needs. While nobody is known to have this
-/// device's last Commit, everything stays that it takes to follow its own ones.
+/// device's last Commit, everything stays that it takes to follow its own ones. Its requests stay as
+/// long as a Welcome may still answer them.
 pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
     let oldest = wall.saturating_sub(KEEP_MS);
     // What this device came in with. A Welcome of a branch that wins later may need its keys for a
@@ -1267,13 +1268,25 @@ pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
     )?;
     let mine = leaves(g)?.into_iter().find(|leaf| leaf.device == g.me);
     let used = in_since.and(mine).map(|leaf| leaf.join_at);
-    join::forget_keys(g.tx, g.id, Some(g.me), |join_at, made_at| {
-        made_at < oldest || Some(join_at) <= used
-    })?;
+    let mut asked = join::asked(g.tx, g.id, Some((g.me, g.local)))?;
+    // The newest request can be answered until this device has the leaf it asks for. One before it may
+    // have been granted by who had not heard of the next one yet, and that Welcome goes like any other
+    // entry.
+    let newer: Vec<_> = asked.iter().skip(1).map(|next| next.made_at).collect();
+    let mut newer = newer.into_iter();
+    let over = asked.extract_if(.., |asked| {
+        let passed = newer.next().is_some_and(|made_at| made_at < oldest);
+        passed || Some(asked.join_at) <= used
+    });
+    join::forget_keys(g.tx, &over.collect::<Vec<_>>())?;
+    let kept: Vec<_> = asked.iter().map(|asked| asked.seq.to_string()).collect();
     let alone = states::current(g)?.is_some_and(|state| state.unproven);
     write(
         g.tx,
-        "DELETE FROM group_entry WHERE conversation=?1 AND recorded_at_ms<?2 AND NOT (?3 AND kind IN (3,4,5) AND maker_peer IS ?4 AND maker_install IS ?5)",
+        &format!(
+            "DELETE FROM group_entry WHERE conversation=?1 AND recorded_at_ms<?2 AND NOT (?3 AND kind IN (3,4,5) AND maker_peer IS ?4 AND maker_install IS ?5) AND seq NOT IN ({})",
+            kept.join(",")
+        ),
         params![
             g.id.0.as_slice(),
             integer(oldest)?,

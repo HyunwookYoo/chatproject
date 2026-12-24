@@ -17,7 +17,6 @@ use crate::group::change::{Change, ChangeBody};
 use crate::group::service::InviteState;
 use crate::group::wire::MyGroup;
 use crate::group::{KEEP_MS, LATE_ANSWER_MS, MAX_DEVICES, MAX_PEOPLE, mls};
-use crate::mls::group::forget_key_package;
 use crate::mls::kv::KvStore;
 use crate::mls::membership::{
     REJOIN_MIN_GAP_MS, REJOIN_WINDOW_MS, after_rejoin, may_rejoin, rejoin_count_now,
@@ -165,7 +164,7 @@ fn come_in(
     let phase = view::phase(tx, group)?;
     let begins = matches!(phase, None | Some(GroupPhase::Left));
     if begins {
-        let last = clear(tx, group, me)?;
+        let last = clear(tx, group, me, local)?;
         states::begin(tx, group, GroupPhase::Joining, last, at.wall)?;
     }
     let mut g = Group::load(tx, group, local, me)?;
@@ -195,7 +194,7 @@ fn come_in(
 
 /// Forgets the group of an earlier time in it. Returns the last `join_at`, which the next one has
 /// to be above.
-fn clear(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<u64> {
+fn clear(tx: &Transaction<'_>, group: GroupId, me: DeviceId, local: &LocalAccount) -> R<u64> {
     let id = params![group.0.as_slice()];
     let last = one(
         tx,
@@ -203,7 +202,7 @@ fn clear(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<u64> {
         id,
         |r| uint(r, 0),
     )?;
-    drop_rows(tx, group, Some(me))?;
+    drop_rows(tx, group, Some((me, local)))?;
     write(tx, "DELETE FROM mls_kv WHERE scope=?1", id)?;
     Ok(last.unwrap_or(0))
 }
@@ -213,8 +212,8 @@ fn clear(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<u64> {
 pub(in crate::message) fn drop_false(tx: &Transaction<'_>, id: ConversationId) -> R<()> {
     drop_rows(tx, id, None)
 }
-fn drop_rows(tx: &Transaction<'_>, group: GroupId, me: Option<DeviceId>) -> R<()> {
-    forget_keys(tx, group, me, |_, _| true)?;
+fn drop_rows(tx: &Transaction<'_>, group: GroupId, me: Option<(DeviceId, &LocalAccount)>) -> R<()> {
+    forget_keys(tx, &asked(tx, group, me)?)?;
     for table in [
         "group_change",
         "group_state",
@@ -283,7 +282,7 @@ fn is_over(g: &Group<'_>, wall: u64) -> bool {
 fn stop(g: &Group<'_>, wall: u64) -> R<GroupDbReply> {
     let invites = invite::take_back(g, wall)?;
     if deadline(g).is_none_or(|deadline| wall > deadline.saturating_add(KEEP_MS)) {
-        let last = clear(g.tx, g.id, g.me)?;
+        let last = clear(g.tx, g.id, g.me, g.local)?;
         states::begin(g.tx, g.id, GroupPhase::Left, last, wall)?;
     }
     Ok(GroupDbReply::Stopped(invites))
@@ -335,32 +334,60 @@ pub(super) fn ask_again(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDb
     Ok(GroupDbReply::Mended(asked.into_iter().collect()))
 }
 
-/// Deletes the private keys of this device's requests that `which` picks by their `join_at` and when
-/// they were made. Without `me` all requests in the group are this device's.
-pub(super) fn forget_keys(
+/// A request of this device, as the log has it.
+pub(super) struct Asked {
+    pub seq: u64,
+    pub join_at: u64,
+    pub made_at: u64,
+    key_package: Vec<u8>,
+}
+/// The requests of this device by `join_at`. Without `me` all requests in the group are its own.
+/// Otherwise the log may have some that only say so, which their signature tells.
+pub(super) fn asked(
     tx: &Transaction<'_>,
     group: GroupId,
-    me: Option<DeviceId>,
-    which: impl Fn(u64, u64) -> bool,
-) -> R<()> {
-    let asked = rows(
+    me: Option<(DeviceId, &LocalAccount)>,
+) -> R<Vec<Asked>> {
+    let found = rows(
         tx,
-        "SELECT body,recorded_at_ms FROM group_entry WHERE conversation=?1 AND kind=6 AND (?2 IS NULL OR (maker_peer=?2 AND maker_install=?3))",
-        params![
-            group.0.as_slice(),
-            me.as_ref().map(|me| me.peer.0.as_slice()),
-            me.as_ref().map(|me| me.installation.0.as_slice())
-        ],
-        |r| Ok((r.get::<_, Vec<u8>>(0)?, uint(r, 1)?)),
+        "SELECT body,seq,recorded_at_ms FROM group_entry WHERE conversation=?1 AND kind=6",
+        params![group.0.as_slice()],
+        |r| Ok((r.get::<_, Vec<u8>>(0)?, uint(r, 1)?, uint(r, 2)?)),
     )?;
-    let provider = MlsProvider::new(KvStore::load(tx, GLOBAL)?);
-    for (body, made_at) in asked {
+    let own = |join: &DeviceJoin| {
+        me.is_none_or(|(me, local)| {
+            join.device == me && join.verify(signer_of(local).0.public()).is_ok()
+        })
+    };
+    let mut asked = Vec::new();
+    for (body, seq, made_at) in found {
         if let Entry::Join(join) = Entry::decode(group, &body)?
-            && which(join.join_at, made_at)
+            && own(&join)
         {
-            // One that expired cannot be read any more, and nothing can be made with its keys.
-            let _ = forget_key_package(&provider, &join.key_package);
+            asked.push(Asked {
+                seq,
+                join_at: join.join_at,
+                made_at,
+                key_package: join.key_package,
+            });
         }
+    }
+    asked.sort_by_key(|asked| asked.join_at);
+    Ok(asked)
+}
+/// Deletes the private keys of these requests, and the log entries that the keys are found by.
+pub(super) fn forget_keys(tx: &Transaction<'_>, asked: &[Asked]) -> R<()> {
+    if asked.is_empty() {
+        return Ok(());
+    }
+    let provider = MlsProvider::new(KvStore::load(tx, GLOBAL)?);
+    for asked in asked {
+        mls::forget_key_package(&provider, &asked.key_package)?;
+        write(
+            tx,
+            "DELETE FROM group_entry WHERE seq=?1",
+            params![integer(asked.seq)?],
+        )?;
     }
     count_write()?;
     provider.storage().flush(tx, GLOBAL)?;

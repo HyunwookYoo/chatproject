@@ -716,6 +716,15 @@ pub fn with_parent(group: GroupId, commit: &[u8], parent: CommitHash) -> Vec<u8>
         _ => panic!("not a commit"),
     }
 }
+/// A request that gives another time for itself, which its device did not sign.
+pub fn with_join_at(group: GroupId, join: &[u8], join_at: u64) -> Vec<u8> {
+    let Entry::Join(join) = Entry::decode(group, join).unwrap() else {
+        panic!("not a join")
+    };
+    let signer = mls_signer(&derive_device(Secret32::from([1; 32])).unwrap());
+    let join = DeviceJoin::sign(join.key_package, join_at, join.card, &signer);
+    Entry::Join(join.unwrap()).encode()
+}
 /// A Welcome's entry with another list.
 pub fn with_commits(group: GroupId, welcome: &[u8], commits: Vec<(u64, CommitHash)>) -> Vec<u8> {
     match Entry::decode(group, welcome).unwrap() {

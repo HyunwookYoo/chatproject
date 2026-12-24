@@ -452,7 +452,7 @@ pub(super) fn join(
     at(g, hash, epoch)?;
     write(
         g.tx,
-        "UPDATE group_chat SET joined_at_ms=coalesce(joined_at_ms,?2) WHERE conversation=?1",
+        "UPDATE group_chat SET joined_at_ms=?2 WHERE conversation=?1",
         params![g.id.0.as_slice(), integer(wall)?],
     )?;
     Ok(Joined::Yes { leaves, reseal })

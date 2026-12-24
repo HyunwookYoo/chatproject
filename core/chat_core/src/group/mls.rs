@@ -13,7 +13,9 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::storage::StorageProvider as _;
 use sha2::{Digest, Sha256};
 
-use super::{CONTEXT_EXTENSION, ChangeId, DeviceId, GroupId, LEAF_EXTENSION, R, invalid};
+use super::{
+    ASK_EARLY_S, CONTEXT_EXTENSION, ChangeId, DeviceId, GroupId, LEAF_EXTENSION, R, invalid,
+};
 use crate::message::ConversationId;
 use crate::mls::MlsProvider;
 use crate::mls::group::{
@@ -258,14 +260,20 @@ pub fn create(
 }
 
 /// A KeyPackage that asks for a leaf. It is marked last-resort, so its private keys stay after a
-/// Welcome and open the Welcome of another branch too; the caller deletes them later.
+/// Welcome and open the Welcome of another branch too; the caller deletes them later. MLS has each
+/// device judge its lifetime by the device's own clock, so it begins early.
 pub fn key_package(
     p: &MlsProvider,
     signer: &SignatureKeyPair,
     me: &MlsCredential,
     join_at: u64,
 ) -> R<Vec<u8>> {
-    let builder = KeyPackage::builder().leaf_node_capabilities(capabilities());
+    let usual = Lifetime::default();
+    let early = |time: u64| time.saturating_sub(ASK_EARLY_S);
+    let lifetime = Lifetime::init(early(usual.not_before()), early(usual.not_after()));
+    let builder = KeyPackage::builder()
+        .leaf_node_capabilities(capabilities())
+        .key_package_lifetime(lifetime);
     key_package_from(builder, p, signer, me, join_at)
 }
 
@@ -287,6 +295,17 @@ pub(crate) fn key_package_from(
         .ok()
         .filter(|bytes| bytes.len() <= MAX_KEY_PACKAGE_BYTES)
         .ok_or_else(invalid)
+}
+
+/// Deletes the private keys of a KeyPackage of this device, also of one that expired.
+pub fn forget_key_package(p: &MlsProvider, bytes: &[u8]) -> R<()> {
+    for (row, key_package) in p.storage().last_resorts()? {
+        let own = key_package.tls_serialize_detached();
+        if own.is_ok_and(|own| own == bytes) {
+            p.storage().drop_row(&row)?;
+        }
+    }
+    Ok(())
 }
 
 /// Makes one Commit that adds, removes and sets the reflected ids together, and moves to the
@@ -1162,6 +1181,17 @@ mod tests {
                 .is_err()
         );
         assert!(d.rows() == before);
+    }
+
+    /// The others judge a request by their own clocks.
+    #[test]
+    fn a_request_is_good_where_the_clock_is_a_day_off() {
+        let (a, now) = (Dev::new(1, 11), std::time::SystemTime::now());
+        let asks = parse_key_package(a.load().crypto(), &a.key_package(1)).unwrap();
+        let day = Duration::from_secs(86_400);
+        for there in [now - day, now, now + day] {
+            assert!(asks.life_time().validate_with_time(there).is_ok());
+        }
     }
 
     #[test]

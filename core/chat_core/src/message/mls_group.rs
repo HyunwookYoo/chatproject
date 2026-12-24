@@ -32,7 +32,7 @@ pub(crate) const DELIVER_COMMIT: u8 = 1;
 pub(crate) const DELIVER_WELCOME: u8 = 2;
 /// This installation keeps at most this many unused KeyPackages (the private keys of the ones
 /// it handed out); beyond that the oldest are deleted.
-pub(crate) const KEY_PACKAGES_TOTAL: i64 = 64;
+pub(crate) const KEY_PACKAGES_TOTAL: usize = 64;
 /// Held Commits/Welcomes are capped per conversation and in total; the oldest go first.
 const HOLDS_PER_CONVERSATION: i64 = 32;
 const HOLDS_TOTAL: i64 = 1024;
@@ -641,12 +641,18 @@ pub(super) fn group_op(
             }
             let key_package = group::new_key_package(&provider, &signer, &credential)?;
             provider.storage().flush(&tx, GLOBAL)?;
-            // A KeyPackage row's key is `[10]"KeyPackage"...`; rowids grow with each insert.
-            tx.execute(
-                "DELETE FROM mls_kv WHERE scope=zeroblob(32) AND substr(key,1,11)=X'0A4B65795061636B616765' AND rowid NOT IN (SELECT rowid FROM mls_kv WHERE scope=zeroblob(32) AND substr(key,1,11)=X'0A4B65795061636B616765' ORDER BY rowid DESC LIMIT ?1)",
-                params![KEY_PACKAGES_TOTAL],
-            )
-            .map_err(sql)?;
+            // A KeyPackage row's key is `[10]"KeyPackage"...`; rowids grow with each insert. Those of
+            // requests for a group conversation do not count: each goes when its request can no
+            // longer be answered (`group_store::entries::prune`).
+            let keys: Vec<Vec<u8>> = tx
+                .prepare("SELECT key FROM mls_kv WHERE scope=zeroblob(32) AND substr(key,1,11)=X'0A4B65795061636B616765' ORDER BY rowid DESC")
+                .and_then(|mut rows| rows.query_map([], |r| r.get(0))?.collect())
+                .map_err(sql)?;
+            let asked = provider.storage().last_resorts()?;
+            let direct = keys.iter().filter(|key| asked.iter().all(|row| row.0 != **key));
+            for old in direct.skip(KEY_PACKAGES_TOTAL) {
+                tx.execute("DELETE FROM mls_kv WHERE key=?1", params![old]).map_err(sql)?;
+            }
             finish(tx, fault)?;
             GroupReply::KeyPackage(key_package)
         }
