@@ -5,7 +5,7 @@
 #[allow(dead_code)]
 mod support;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chat_core::account::PeerId;
 use chat_core::group_fixture::{
@@ -1165,6 +1165,42 @@ async fn a_text_opens_once_in_the_state_it_was_sealed_in() {
         states_of(c, group, APP).await,
         [NOT_OPENED, NOT_OPENED],
         "the keys are used up"
+    );
+}
+
+/// Wherever they are in the log: a long run of others in front of them does not count.
+#[tokio::test]
+async fn any_unopened_entry_is_as_likely_as_the_others() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let give = async |hash| {
+        let body = a
+            .group_bodies(group, b.id, &[hash])
+            .await
+            .unwrap()
+            .remove(0);
+        b.group_take(group, a.id, &body, 2_000).await.unwrap();
+        hash
+    };
+    for lamport in 0..40 {
+        give(a.group_seal_read(group, lamport).await.unwrap()).await;
+    }
+    step(a, group).await;
+    step(b, group).await;
+    let mut found = BTreeMap::new();
+    for n in 0..5 {
+        let text = a.group_seal(group, &format!("text {n}")).await.unwrap();
+        found.insert(give(text).await, 0);
+    }
+    for _ in 0..200 {
+        let any = b.group_any_unopened(group).await.unwrap().unwrap();
+        *found.get_mut(&any).unwrap() += 1;
+    }
+    assert!(
+        found.values().all(|times| *times >= 10),
+        "{:?}",
+        found.values()
     );
 }
 

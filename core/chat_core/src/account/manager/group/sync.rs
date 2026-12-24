@@ -59,11 +59,13 @@ pub(super) struct Link {
     /// device missed. Only a device of this account is.
     pub(super) missed: BTreeMap<GroupId, u64>,
     pub(super) asking: Asking,
+    /// When it began (scheduler time).
+    pub(super) since: u64,
     /// Groups whose changes it was given without asking, as it does not know the group yet.
     given: BTreeSet<GroupId>,
 }
 impl Link {
-    fn new(conn: usize, say: BTreeSet<GroupId>, lists: bool) -> Self {
+    fn new(conn: usize, say: BTreeSet<GroupId>, lists: bool, since: u64) -> Self {
         Self {
             conn,
             out: None,
@@ -75,6 +77,7 @@ impl Link {
             lists,
             missed: BTreeMap::new(),
             asking: Asking::default(),
+            since,
             given: BTreeSet::new(),
         }
     }
@@ -404,6 +407,7 @@ impl Manager {
     pub(super) fn link_sessions(&mut self) {
         let sessions = self.group_sessions();
         let Ok(me) = self.group_me() else { return };
+        let now = self.schedule_now();
         let runtime = &mut self.messages.group;
         let Some(groups) = &mut runtime.groups else {
             return;
@@ -426,7 +430,7 @@ impl Manager {
             let has_one = !groups.is_empty() || !runtime.over.is_empty();
             let own = device.peer == me.peer && has_one;
             if (own || !shared.is_empty()) && !runtime.links.contains_key(device) {
-                let link = Link::new(session.conn.stable_id(), shared, own);
+                let link = Link::new(session.conn.stable_id(), shared, own, now);
                 runtime.links.insert(*device, link);
             }
         }
@@ -886,6 +890,11 @@ impl Manager {
                     link.pushes.push_front(Push::Mine(mine));
                 }
             }
+        }
+        if self.asks_late(device)
+            && let Some(next) = self.next_unopened(device, request).await?
+        {
+            return Ok(Some(next));
         }
         while let Some(push) = self
             .link_of(device)
@@ -1455,6 +1464,19 @@ impl Manager {
                 self.groups_db(group, op, request).await?;
                 self.group_has_witness(group);
                 let op = GroupDbOp::Heads { to: from, after };
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                if self.messages.group.endless {
+                    let op = GroupDbOp::Heads { to: from, after: 0 };
+                    if let GroupDbReply::Heads { mut heads, .. } =
+                        self.groups_db(group, op, request).await?
+                    {
+                        let next = after + 1;
+                        heads.truncate(1);
+                        heads.iter_mut().for_each(|head| head.0 = next);
+                        let more = true;
+                        return Ok(GroupReply::Heads { heads, next, more });
+                    }
+                }
                 match self.groups_db(group, op, request).await? {
                     GroupDbReply::Heads { heads, next, more } => {
                         GroupReply::Heads { heads, next, more }

@@ -1154,6 +1154,15 @@ impl Fixture {
     pub async fn group_lose_keys(&self, group: GroupId) -> R<()> {
         answer!(self.group_test(group, GroupTestOp::LoseKeys).await?, GroupTestReply::Known => ())
     }
+    /// Any of the entries that this device cannot open.
+    pub async fn group_any_unopened(&self, group: GroupId) -> R<Option<EntryHash>> {
+        let op = GroupDbOp::Unopened {
+            after: 0,
+            to: i64::MAX as u64,
+            any: true,
+        };
+        answer!(self.group(group, op).await?, GroupDbReply::Missed(entry) => entry.map(|entry| entry.1))
+    }
     /// What this device gives `to` as the text of an entry.
     pub async fn group_plain(
         &self,

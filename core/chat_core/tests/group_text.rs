@@ -138,15 +138,24 @@ impl GroupNet {
             .count()
     }
     async fn say_not_opened(&self, by: usize, to: usize, group: GroupId, hash: EntryHash) -> bool {
-        let frame = GroupFrame::NotOpened { group, hash }.encode();
-        let account = &self.core(by).account;
-        let reply = account.group_test_exchange(self.id(to), frame.to_vec());
-        let (_, inner) = opened(&reply.await.unwrap());
-        match GroupReply::decode(&inner).unwrap() {
+        match self.answer_to_not_opened(by, to, group, hash).await {
             reply if reply == GroupReply::Ok => true,
             reply if reply == GroupReply::Refused => false,
             _ => panic!("no answer"),
         }
+    }
+    async fn answer_to_not_opened(
+        &self,
+        by: usize,
+        to: usize,
+        group: GroupId,
+        hash: EntryHash,
+    ) -> GroupReply {
+        let frame = GroupFrame::NotOpened { group, hash }.encode();
+        let account = &self.core(by).account;
+        let reply = account.group_test_exchange(self.id(to), frame.to_vec());
+        let (_, inner) = opened(&reply.await.unwrap());
+        GroupReply::decode(&inner).unwrap()
     }
     /// The entry that carries the newest own text of `n`.
     async fn newest_text(&self, n: usize, group: GroupId) -> EntryHash {
@@ -658,10 +667,11 @@ impl GroupNet {
         let bodies = giver.group_bodies(group, self.id(member), &[hash]).await;
         self.take(group, (member, to), &bodies.unwrap()[0]).await;
     }
-    async fn take(&self, group: GroupId, (member, to): (usize, usize), body: &[u8]) {
+    async fn take(&self, group: GroupId, (member, to): (usize, usize), body: &[u8]) -> EntryHash {
         let store = self.store(to);
         let taken = store.group_take(group, self.id(member), body, WALL).await;
         assert!(taken.unwrap().fresh);
+        chat_core::storage_fixture::entry_hash(body)
     }
     /// The same of copies that nobody can open, one for each number from 1 on.
     async fn broken(
@@ -670,19 +680,113 @@ impl GroupNet {
         (from, member, to): (usize, usize, usize),
         hash: EntryHash,
         copies: std::ops::Range<u16>,
-    ) {
+    ) -> Vec<EntryHash> {
         let giver = self.store(from);
         let bodies = giver.group_bodies(group, self.id(member), &[hash]).await;
         let body = bodies.unwrap().remove(0);
+        let mut made = Vec::new();
         for copy in copies {
             let mut broken = body.clone();
             let end = broken.len() - 2;
             for (byte, change) in broken[end..].iter_mut().zip(copy.to_be_bytes()) {
                 *byte ^= change;
             }
-            self.take(group, (member, to), &broken).await;
+            made.push(self.take(group, (member, to), &broken).await);
+        }
+        made
+    }
+    async fn endless(&self, n: usize) {
+        let account = &self.core(n).account;
+        account.group_test_endless(true).await.unwrap();
+    }
+    /// The time goes on although a pull without end never lets anything settle.
+    async fn run(&self, seconds: usize) {
+        for _ in 0..seconds {
+            self.advance(1_000);
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
+    /// 2 has a text of 0 that it cannot open. Only 1 was linked to the two so far.
+    async fn far_text(&self, group: GroupId) -> (EntryHash, MessageKey) {
+        let key = self.text(0, group, 1, "from afar").await;
+        self.pass(12_000, 1_000).await;
+        let hash = self.newest_text(0, group).await;
+        self.commits(group, 1, &[2], 14).await;
+        self.give(group, (0, 1, 2), hash).await;
+        self.reread(group, &[2]).await;
+        (hash, key)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Giver {
+    Stays,
+    ComesBack,
+    AddsJunk,
+}
+/// 1 always has more to give, to the one who asks or to the one who is asked.
+#[tokio::test]
+async fn a_giver_without_end_stops_no_question() {
+    for held in [2, 0] {
+        for giver in [Giver::Stays, Giver::ComesBack, Giver::AddsJunk] {
+            let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+            let group = net.found(&[0, 1, 2]).await;
+            let (hash, _) = net.far_text(group).await;
+            net.endless(1).await;
+            net.link(1, held).await;
+            net.run(3).await;
+            net.link(0, 2).await;
+            for time in 0..60 {
+                if giver == Giver::ComesBack && time % 3 == 2 {
+                    net.cut(1, held).await;
+                    net.link(1, held).await;
+                }
+                if giver == Giver::AddsJunk {
+                    let copies = 1 + time * 20..21 + time * 20;
+                    let junk = net.broken(group, (0, 2, 1), hash, copies).await;
+                    net.spread(1, group, &junk).await;
+                }
+                net.run(1).await;
+                if !net.texts(2, group).await.is_empty() {
+                    break;
+                }
+            }
+            let texts = net.texts(2, group).await;
+            assert_eq!(texts, ["from afar"], "{held} {giver:?}");
+            assert_eq!(net.gaps(2, group).await, 0);
+        }
+    }
+}
+/// It is the only one who can seal it again, and is asked for its log all the time.
+#[tokio::test]
+async fn a_maker_that_gives_without_end_is_asked_too() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.far_text(group).await;
+    net.endless(0).await;
+    net.link(0, 2).await;
+    net.run(60).await;
+    net.all_show(group, &[2], &["from afar"]).await;
+}
+
+/// 0 seals its text in spite of 1. It may get to another state later, so it does not refuse 2 before.
+#[tokio::test]
+async fn whoever_is_held_up_can_be_asked_again() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.never_commit(0, true).await;
+    net.endless(1).await;
+    net.link(0, 1).await;
+    net.text(0, group, 1, "hi").await;
+    net.run(12).await;
+    let hash = net.newest_text(0, group).await;
+    net.link(0, 2).await;
+    net.run(12).await;
+    let answer = net.answer_to_not_opened(2, 0, group, hash).await;
+    assert!(answer == GroupReply::Busy);
+    net.commits(group, 0, &[2], 1).await;
+    net.run(1).await;
+    assert!(net.say_not_opened(2, 0, group, hash).await);
 }
 
 /// 1 uses up all that it can ask for, each time after a Commit of its own. Then their branch loses.

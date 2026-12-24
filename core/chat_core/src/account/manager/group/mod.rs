@@ -74,6 +74,9 @@ pub(crate) struct Runtime {
     /// Nothing comes of this core's Commits.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     never_commit: bool,
+    /// This core always says that there is more in its log.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    endless: bool,
     /// What this core says about its state in that group, true or not.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     claim: Option<crate::group::card::StateInfo>,
@@ -610,6 +613,7 @@ pub(crate) enum GroupTest {
     M8(bool),
     BusyAfter(usize),
     NeverCommit(bool),
+    Endless(bool),
     /// The bytes of a `StateInfo`.
     Claim(Vec<u8>),
     CommitRemovals(GroupId),
@@ -659,6 +663,12 @@ impl AccountHandle {
     /// From now on nothing comes of this core's turns to commit, or it does again.
     pub async fn group_test_never_commit(&self, never: bool) -> Result<(), CoreError> {
         let test = GroupTest::NeverCommit(never);
+        self.group_test(test).await.map(|_| ())
+    }
+    /// From now on this core names the first entry of its log again to whoever asks for more, and never
+    /// comes to an end.
+    pub async fn group_test_endless(&self, endless: bool) -> Result<(), CoreError> {
+        let test = GroupTest::Endless(endless);
         self.group_test(test).await.map(|_| ())
     }
     /// From now on this core says that it is in this state.
@@ -720,6 +730,10 @@ impl Manager {
             }
             GroupTest::NeverCommit(never) => {
                 self.messages.group.never_commit = never;
+                GroupTestReply::Done
+            }
+            GroupTest::Endless(endless) => {
+                self.messages.group.endless = endless;
                 GroupTestReply::Done
             }
             GroupTest::Claim(info) => {

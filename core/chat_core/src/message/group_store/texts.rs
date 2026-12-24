@@ -270,12 +270,18 @@ pub(super) fn waiting(g: &Group<'_>, lost: bool) -> R<Waiting> {
 /// Entries whose text its maker is asked for. One that says it is a read position is not among them:
 /// whoever changed what an entry says made another entry, which its maker does not know.
 const UNOPENED: &str = "conversation=?1 AND state=2 AND kind=2 AND tag IS NOT X''";
-/// The first of them after this place and up to that one.
-pub(super) fn next_unopened(g: &Group<'_>, after: u64, to: u64) -> R<Option<(u64, EntryHash)>> {
+/// The first of them after this place and up to that one, or `any`, each as likely as the others.
+pub(super) fn next_unopened(
+    g: &Group<'_>,
+    after: u64,
+    to: u64,
+    any: bool,
+) -> R<Option<(u64, EntryHash)>> {
+    let order = if any { "random()" } else { "seq" };
     one(
         g.tx,
         &format!(
-            "SELECT seq,hash FROM group_entry WHERE {UNOPENED} AND seq>?2 AND seq<=?3 ORDER BY seq LIMIT 1"
+            "SELECT seq,hash FROM group_entry WHERE {UNOPENED} AND seq>?2 AND seq<=?3 ORDER BY {order} LIMIT 1"
         ),
         params![g.id.0.as_slice(), integer(after)?, integer(to)?],
         |r| Ok((uint(r, 0)?, EntryHash(bytes(r, 1)?))),
