@@ -676,6 +676,28 @@ async fn a_removed_device_of_a_member_goes() {
     assert_eq!(net.members(1, group).await, members);
 }
 
+/// The disk is full for a moment when the group is to get the record of a member's new device.
+#[tokio::test]
+async fn a_record_that_found_no_place_is_kept_later() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    net.meet(0, 1).await;
+    let group = net.found(&[0, 1]).await;
+    net.settle_after(500).await;
+    net.stop(1).await;
+    let person = net.id(1).peer;
+    publish(&net.backend, 2, &record(2, &[101, 102], 1));
+    let store = net.store(0);
+    store.group_full_once().await.unwrap();
+    assert!(net.core(0).account.refresh_record(person).await.is_err());
+    let new = TestPerson::of_account(2).device(102);
+    net.pass_until(async || {
+        let status = store.group_status(group).await.unwrap();
+        status.roster.devices().contains(&new)
+    })
+    .await;
+    assert_eq!(store.group_fail_in(None).await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn a_recovered_account_is_out_until_invited_again() {
     let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;

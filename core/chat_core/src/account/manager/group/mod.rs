@@ -390,8 +390,17 @@ impl Manager {
         for person in before {
             self.end_later(person);
         }
-        self.mend_records(group, &status.records, request).await?;
-        self.keep_member_records(status.records, request).await
+        let mut kept = self.mend_records(group, &status.records, request).await;
+        if kept.is_ok() {
+            kept = self.keep_member_records(status.records, request).await;
+        }
+        // Tried again at the next tick.
+        if kept.is_err()
+            && let Some(known) = self.known_group(group)
+        {
+            known.stale = true;
+        }
+        kept
     }
     /// The sessions with someone who shares no group any more end soon. This account's own devices
     /// keep theirs, which carry more than groups.

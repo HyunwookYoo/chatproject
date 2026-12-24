@@ -30,20 +30,17 @@ use std::cell::Cell;
 const GLOBAL: [u8; 32] = [0; 32];
 
 thread_local! {
-    /// Writes left before one fails, on the storage writer's thread.
-    static FAIL_IN: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Writes left before one fails, and how, on the storage writer's thread.
+    static FAIL_IN: Cell<Option<(u32, ErrorCode)>> = const { Cell::new(None) };
 }
 pub(super) fn count_write() -> R<()> {
     match FAIL_IN.get() {
-        Some(0) => {
+        Some((0, code)) => {
             FAIL_IN.set(None);
-            Err(CoreError::new(
-                ErrorCode::StorageUncertain,
-                "fixture_write_failed",
-            ))
+            Err(CoreError::new(code, "fixture_write_failed"))
         }
         left => {
-            FAIL_IN.set(left.map(|left| left - 1));
+            FAIL_IN.set(left.map(|(left, code)| (left - 1, code)));
             Ok(())
         }
     }
@@ -92,8 +89,8 @@ pub(crate) enum GroupTestOp {
     AgeLoss(u64),
     /// Stands for all MLS rows of this scope, the group's or with a zero id the device's own keys.
     Keys,
-    /// The write after this many others fails, once.
-    FailIn(Option<u32>),
+    /// The write after this many others fails like this, once.
+    FailIn(Option<(u32, ErrorCode)>),
 }
 pub(crate) enum GroupTestReply {
     Entry(Vec<u8>),
@@ -291,7 +288,9 @@ pub(super) fn test_op(
             }
             GroupTestReply::Keys(keys.finalize().into())
         }
-        GroupTestOp::FailIn(writes) => GroupTestReply::Left(FAIL_IN.replace(writes)),
+        GroupTestOp::FailIn(writes) => {
+            GroupTestReply::Left(FAIL_IN.replace(writes).map(|(left, _)| left))
+        }
     }))
 }
 
@@ -1220,6 +1219,15 @@ impl Fixture {
     /// The group write after this many others fails, once. Returns what was left of the last such
     /// order, `None` when its failure happened.
     pub async fn group_fail_in(&self, writes: Option<u32>) -> R<Option<u32>> {
+        let writes = writes.map(|writes| (writes, ErrorCode::StorageUncertain));
+        self.fail_in(writes).await
+    }
+    /// The next group write finds the disk full, once.
+    pub async fn group_full_once(&self) -> R<()> {
+        self.fail_in(Some((0, ErrorCode::StorageFull))).await?;
+        Ok(())
+    }
+    async fn fail_in(&self, writes: Option<(u32, ErrorCode)>) -> R<Option<u32>> {
         let op = GroupTestOp::FailIn(writes);
         answer!(self.group_test(ConversationId([0; 32]), op).await?, GroupTestReply::Left(left) => left)
     }
