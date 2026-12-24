@@ -5,8 +5,9 @@
 //! how long a sent text waits for its first attempt, and the path a user waits on. Run on an
 //! optimised build with `--ignored --nocapture`. `PERF_CONTACTS` (default 1) is how many
 //! contacts, each with a current record, both accounts hold; `PERF_SENDS` (default 200) is the
-//! number of sends in each measurement.
-include!("support/mls_messaging.rs");
+//! number of sends in each measurement. `PERF_CHANGES` (default 0) is how many more changes than
+//! its members the group of the last measurement has.
+include!("support/group_people.rs");
 
 use chat_core::account::MessagePoint;
 use std::time::Instant;
@@ -205,4 +206,85 @@ async fn measure_send_path() {
     );
     println!("C counters per send {}", per_send("A", &a1, &a_before, sends));
     println!("C counters per send {}", per_send("B", &b1, &b_before, sends));
+}
+
+/// A 1:1 text and a text in a group of five devices (one person has two), by turns, between the same
+/// five cores, all linked. From the call to the notification on another person's device, and to the
+/// last one of the three other people's.
+#[tokio::test]
+#[ignore = "measurement"]
+async fn measure_group_text() {
+    let (sends, changes) = (setting("PERF_SENDS", 200), setting("PERF_CHANGES", 0));
+    let net = GroupNet::new(&[&[0, 1], &[2], &[3], &[4]]).await;
+    let group = net.found(&[0, 1, 2, 3, 4]).await;
+    net.link_all().await;
+    net.meet(0, 2).await;
+    let direct = net.direct(0, 2).await;
+    let groups = net.core(0).account.groups();
+    for change in 0..changes {
+        groups.rename(group, format!("hiking {change}")).await.unwrap();
+    }
+    net.settle().await;
+    let events: Vec<_> = (0..5)
+        .map(|n| {
+            let events = Arc::new(Timed::default());
+            net.core(n).bus.subscribe(events.clone());
+            events
+        })
+        .collect();
+    let messages = net.core(0).account.messages();
+    let to = net.id(2).peer;
+    let mut phase = 0x2545_f491_4f6c_dd1d_u64;
+    let mut times: [[Vec<Duration>; 3]; 2] = Default::default();
+    let mut last = [None; 2];
+    let mut counters = Vec::new();
+    // The first ten of each are not counted.
+    for sent in 1..=sends + 10 {
+        if sent == 11 {
+            times = Default::default();
+            counters = (0..5).map(|n| timing(net.core(n))).collect();
+        }
+        for (of, conversation) in [direct, group].into_iter().enumerate() {
+            think(&mut phase).await;
+            let mut id = [of as u8; 16];
+            id[..4].copy_from_slice(&sent.to_be_bytes());
+            let (id, body) = (MessageId(id), format!("text {sent}"));
+            let called = Instant::now();
+            let view = if of == 0 {
+                messages.send_text(to, id, body).await.unwrap()
+            } else {
+                groups.send_text(group, id, body).await.unwrap()
+            };
+            let replied = called.elapsed();
+            let count = u64::from(sent);
+            let came = async |n: usize| {
+                let came = |e: &CoreEvent| stored(e, conversation, count);
+                events[n].first(called, came).await - called
+            };
+            let first = came(2).await;
+            let mut all = first;
+            if of == 1 {
+                all = all.max(came(3).await).max(came(4).await);
+            }
+            for (times, time) in times[of].iter_mut().zip([replied, first, all]) {
+                times.push(time);
+            }
+            last[of] = Some(view.key);
+        }
+    }
+    for (name, [replied, first, all]) in ["1:1", "group"].into_iter().zip(&mut times) {
+        println!(
+            "D {name} sends={sends} changes={changes} reply_us {} | notified_us {} | all_notified_us {}",
+            spread(replied),
+            spread(first),
+            spread(all)
+        );
+    }
+    for (n, before) in counters.iter().enumerate() {
+        let name = format!("core {n}");
+        println!("D per pair {}", per_send(&name, net.core(n), before, sends));
+    }
+    net.settle().await;
+    assert_eq!(net.texts(4, group).await.len(), sends as usize + 10);
+    assert_eq!(delivery(net.core(0), last[1].unwrap()).await, DeliveryState::SentDirect);
 }
