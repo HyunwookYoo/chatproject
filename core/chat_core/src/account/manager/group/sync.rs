@@ -222,9 +222,10 @@ impl Known {
     }
     /// Whether `device` stands where this one has not been.
     pub(super) fn is_apart(&self, device: DeviceId) -> bool {
-        let stand = self.stands.get(&device);
-        let tip = stand.and_then(|stand| stand.tip);
-        self.state && tip.is_some_and(|tip| !self.commits.contains(&tip))
+        let apart = |stand: &Stand| {
+            stand.strayed || stand.tip.is_some_and(|tip| !self.commits.contains(&tip))
+        };
+        self.state && self.stands.get(&device).is_some_and(apart)
     }
     /// Whether everything that `device` has is being asked for, or will be.
     fn pulls_all(&self, device: DeviceId) -> bool {
@@ -661,12 +662,13 @@ impl Manager {
             known.heard(*join, me, now);
         }
         // Where that Commit leads may be better than where this device is. A `Hello` asks where its
-        // giver stands now.
-        if taken.cannot_follow
-            && !known.pulls_all(from)
-            && let Some(link) = self.link_of(from)
-        {
-            link.say(group);
+        // giver stands now, and so does the end of a pull.
+        if taken.cannot_follow {
+            if known.pulls_all(from) {
+                known.stands.entry(from).or_default().strayed = true;
+            } else if let Some(link) = self.link_of(from) {
+                link.say(group);
+            }
         }
         Ok(taken.fresh && waits(&taken))
     }
@@ -697,7 +699,8 @@ impl Manager {
     ) -> Result<(), CoreError> {
         let (now, tip) = (self.schedule_now(), info.tip.commits.last());
         if let Some(known) = self.known_group(group) {
-            known.stands.entry(from).or_default().tip = tip.map(|commit| commit.1);
+            let stand = known.stands.entry(from).or_default();
+            (stand.tip, stand.strayed) = (tip.map(|commit| commit.1), false);
         }
         let op = GroupDbOp::Judge { from, info, now };
         let judged = self.groups_db(group, op, request).await?;
@@ -1251,7 +1254,8 @@ impl Manager {
         };
         if known.members.contains(&device) {
             let tip = (hello.epoch > 0).then_some(hello.tip);
-            known.stands.entry(device).or_default().tip = tip;
+            let stand = known.stands.entry(device).or_default();
+            (stand.tip, stand.strayed) = (tip, false);
             let facts = known.facts != hello.facts;
             known.want(device, Want::All { facts });
         }

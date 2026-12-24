@@ -197,6 +197,8 @@ struct Stand {
     /// `None`: it has only the first state, or none.
     tip: Option<CommitHash>,
     told: Option<CommitHash>,
+    /// It gave a Commit since then that this device cannot follow, so `tip` may be an old one.
+    strayed: bool,
     /// See `took_all`.
     ahead: bool,
 }

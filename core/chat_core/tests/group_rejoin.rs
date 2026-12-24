@@ -697,6 +697,28 @@ async fn a_state_info_from_a_removed_device_is_ignored() {
     }
 }
 
+/// 0 came to another branch while 1 was taking what it has. So the `Hello` it said before names a
+/// state that 1 knows, and only the Commits say that 0 is elsewhere.
+#[tokio::test]
+async fn a_giver_that_moved_since_its_hello_is_asked_where_it_is() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    let old = net.store(0).group_status(group).await.unwrap().tip.commits;
+    net.go_on(group, 0, &[], 12).await;
+    net.go_on(group, 1, &[], 7).await;
+    net.reread(group, &[0, 1]).await;
+    for n in [0, 1] {
+        net.never_commit(n, true).await;
+    }
+    let old = net.store(0).group_claim(group, old).await.unwrap();
+    net.core(0).account.group_test_claim(old).await.unwrap();
+    net.link(0, 1).await;
+    net.settle().await;
+    let asks = |frame: &GroupFrame| matches!(frame, GroupFrame::StateInfo { .. });
+    let asked = net.asked(1, 0).await;
+    assert_eq!(asked.iter().filter(|frame| asks(frame)).count(), 1);
+}
+
 #[tokio::test]
 async fn an_epoch_more_than_10000_ahead_is_ignored() {
     for (ahead, asked) in [(10_000, 1), (10_001, 0)] {
