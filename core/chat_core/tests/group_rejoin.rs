@@ -421,6 +421,28 @@ async fn a_winner_that_comes_a_little_later_is_asked_at_once() {
     assert!(net.lost(1, group).await);
 }
 
+/// By then the word that it lost is too old to count, and the winner repeats it only after the first
+/// look. It is still the same loss.
+#[tokio::test]
+async fn a_phone_that_is_opened_less_than_once_a_day_comes_back() {
+    for seconds in [0, 6] {
+        let mut net = GroupNet::new(&[&[0], &[1]]).await;
+        let group = net.split(&[1]).await;
+        for asked in [0, 1, 0] {
+            net.stop(1).await;
+            net.open(1).await;
+            net.pass(seconds * 1_000, 1_000).await;
+            net.link(0, 1).await;
+            net.settle().await;
+            net.pass(10_000, 1_000).await;
+            assert_eq!(net.rejoins(&[1]).await, [asked], "linked after {seconds} s");
+            let day = net.store(1).group_age_loss(group, 25 * HOUR).await;
+            day.unwrap();
+        }
+        assert_eq!(net.tip(1, group).await, net.tip(0, group).await);
+    }
+}
+
 /// They count from when this loss was heard of, however long ago the device had lost before.
 #[tokio::test]
 async fn a_new_loss_waits_anew() {
@@ -748,6 +770,53 @@ async fn a_lost_branch_is_not_lost_for_ever() {
     }
 }
 
+/// Then the next word is about the same loss, and the device has waited already. It is another loss
+/// if its own branch won meanwhile, or if it got in.
+#[tokio::test]
+async fn a_word_that_is_too_old_to_count_ends_no_wait() {
+    let ends = [
+        ("", false),
+        ("prune", false),
+        ("won", true),
+        ("got in", true),
+    ];
+    for (meanwhile, waits) in ends {
+        let net = GroupNet::new(&[&[0], &[1]]).await;
+        let group = net.split(&[1]).await;
+        assert_eq!(net.judge(1, group, 0, WALL).await, Judged::Theirs);
+        let request = net.asks_again(1, group, WALL).await;
+        let store = net.store(1);
+        let asked = async |now| store.group_ask_in(group, now, WALL).await.unwrap().len();
+        // Who said it may be gone for good.
+        for day in [1, 2] {
+            assert_eq!(asked(WALL + day * DAY).await, 0);
+            assert!(!net.lost(1, group).await);
+        }
+        match meanwhile {
+            "prune" => store.group_prune(group, WALL + 2 * DAY).await.unwrap(),
+            "won" => net.go_on(group, 1, &[], 6).await,
+            "got in" => {
+                let (add, old) = ([request], [net.id(1)]);
+                let made = net.store(0);
+                let made = made.group_make(group, None, &add, &old, &[], WALL).await;
+                made.unwrap();
+                net.bring(group, 0, &[1]).await;
+                assert_eq!(net.tip(1, group).await, net.tip(0, group).await);
+                net.go_on(group, 1, &[], 7).await;
+            }
+            _ => {}
+        }
+        net.go_on(group, 0, &[], 12).await;
+        let now = WALL + 3 * DAY;
+        assert_eq!(net.judge(1, group, 0, now).await, Judged::Theirs);
+        assert_eq!(asked(now).await, usize::from(!waits), "{meanwhile}");
+        if waits {
+            assert_eq!(asked(now + 29_999).await, 0, "{meanwhile}");
+            assert_eq!(asked(now + 30_000).await, 1, "{meanwhile}");
+        }
+    }
+}
+
 // Welcomes
 
 /// A member puts a device that has a state into its own branch, with the KeyPackage of long ago.
@@ -980,17 +1049,19 @@ async fn an_entry_without_a_text_leaves_no_line() {
     assert_eq!(net.plain(1, 2).await, 3);
 }
 
-/// My other device opened it, but its version cannot tell what is in it. It may be a text.
+/// My other device opened it, but its version cannot tell what is in it, or cannot keep the text.
 #[tokio::test]
 async fn what_my_other_device_cannot_read_leaves_a_line() {
-    for a_message in [true, false] {
+    for what in ["another kind", "no message", "empty", "too long"] {
         let net = GroupNet::new(&[&[0], &[1, 2]]).await;
         let group = net.found(&[0, 1, 2]).await;
         let missed = ["are you there", "one of us is"];
         let store = net.store(0);
-        let sealed = match a_message {
-            true => store.group_seal_unknown(group).await,
-            false => store.group_seal_bytes(group).await,
+        let sealed = match what {
+            "another kind" => store.group_seal_unknown(group).await,
+            "no message" => store.group_seal_bytes(group).await,
+            "empty" => store.group_seal_only(group, "").await,
+            _ => store.group_seal_only(group, &"a".repeat(16_385)).await,
         };
         sealed.unwrap();
         net.go_on_without_1(group, missed).await;
@@ -1000,8 +1071,8 @@ async fn what_my_other_device_cannot_read_leaves_a_line() {
         net.in_one_state(group, 0, &[1, 2]).await;
         assert_eq!(net.texts(1, group).await, missed);
         assert_eq!(net.plain(1, 2).await, 3);
-        assert_eq!(net.missed(1, group).await.len(), 1, "{a_message}");
-        assert_eq!(net.gaps(1, group).await, 1, "{a_message}");
+        assert_eq!(net.missed(1, group).await.len(), 1, "{what}");
+        assert_eq!(net.gaps(1, group).await, 1, "{what}");
         assert_eq!([net.gaps(0, group).await, net.gaps(2, group).await], [0; 2]);
     }
 }

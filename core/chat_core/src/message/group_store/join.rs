@@ -300,7 +300,7 @@ pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbRep
         (GroupPhase::Joining, _) if states::current(g)?.is_none() => {}
         // Who said so may have been wrong, or be gone for good. If it is true, it is said again.
         (GroupPhase::Member, Some(said_at)) if at.now.abs_diff(said_at) >= LOST_MS => {
-            states::forget_lost(g)?;
+            states::outdate_lost(g)?;
             return nothing();
         }
         (GroupPhase::Member, Some(_)) if g.now.allows(g.me) => {}

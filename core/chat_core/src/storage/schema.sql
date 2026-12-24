@@ -372,7 +372,8 @@ INSERT INTO service_local VALUES(1,1,1,1,0);
 -- phase: 0 in the group (joined_at_ms NULL: still getting in), 1 leaving, 2 left.
 -- title and members are copied from the roster for the conversation list.
 -- lost_to: the last signed StateInfo that beat this device's state while the device had no way there,
--- and lost_at_ms when that was said (scheduler time). Whether it still does is judged at each use.
+-- and lost_at_ms when that was said (scheduler time), NULL once that is too long ago to count. Whether
+-- it still does is judged at each use.
 -- waits_since_ms: since when this device waits for a Welcome (scheduler time). Each loss sets it anew.
 -- out_from to out_until: the epochs that went by while this device was on a branch that lost, until a
 -- Welcome brought it back. back_in is that Welcome's Commit until a line says that texts are missing.
@@ -390,7 +391,7 @@ CREATE TABLE group_chat (
     title TEXT NOT NULL CHECK(length(CAST(title AS BLOB))<=128),
     members INTEGER NOT NULL CHECK(members>=0),
     lost_to BLOB CHECK(lost_to IS NULL OR length(lost_to)>=1),
-    lost_at_ms INTEGER CHECK((lost_at_ms IS NULL) = (lost_to IS NULL) AND (lost_at_ms IS NULL OR lost_at_ms>=0)),
+    lost_at_ms INTEGER CHECK(lost_at_ms IS NULL OR (lost_at_ms>=0 AND lost_to IS NOT NULL)),
     waits_since_ms INTEGER CHECK(waits_since_ms IS NULL OR waits_since_ms>=0),
     out_from INTEGER CHECK(out_from IS NULL OR out_from>=0),
     out_until INTEGER CHECK((out_until IS NULL) = (out_from IS NULL) AND (out_until IS NULL OR out_until>out_from)),
@@ -428,7 +429,7 @@ CREATE UNIQUE INDEX group_state_current ON group_state(conversation) WHERE snaps
 -- The maker is NULL until it is known: an App names it only once it is opened. msg_id is the text of
 -- that maker that an App carries, so NULL in one that is done means that there is no text in it.
 -- state: 0 waiting, 1 done, 2 could not be opened, 3 dropped, 4 a text sealed while this device was
--- out: another device of this account may have it, 5 opened, but only a later version can read it.
+-- out: another device of this account may have it, 5 opened, but not to be read by this version.
 -- came and went: the devices that got or lost their leaf by this Commit, 64 bytes each
 -- (installation, peer). NULL until it is applied. They say which entries a device may have. went is
 -- only on the entry this device made the state from, so never when a Welcome gave the state.

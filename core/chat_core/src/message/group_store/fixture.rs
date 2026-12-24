@@ -88,6 +88,8 @@ pub(crate) enum GroupTestOp {
     Phase(u8),
     /// This device does not ask again before this.
     WaitUntil(u64),
+    /// This device heard of its loss this much earlier.
+    AgeLoss(u64),
     /// Stands for all MLS rows of this scope, the group's or with a zero id the device's own keys.
     Keys,
     /// The write after this many others fails, once.
@@ -265,6 +267,14 @@ pub(super) fn test_op(
                 tx,
                 "UPDATE group_chat SET rejoin_after_ms=?2 WHERE conversation=?1",
                 params![group.0.as_slice(), integer(at)?],
+            )?;
+            GroupTestReply::Known
+        }
+        GroupTestOp::AgeLoss(ms) => {
+            write(
+                tx,
+                "UPDATE group_chat SET lost_at_ms=lost_at_ms-?2,waits_since_ms=waits_since_ms-?2 WHERE conversation=?1",
+                params![group.0.as_slice(), integer(ms)?],
             )?;
             GroupTestReply::Known
         }
@@ -1035,6 +1045,18 @@ impl Fixture {
         let op = GroupTestOp::SealBytes(vec![0; 100]);
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry_hash(&entry))
     }
+    /// Seals a text that not even its sender keeps.
+    pub async fn group_seal_only(&self, group: GroupId, body: &str) -> R<EntryHash> {
+        let message = ChatMessage {
+            msg_id: MessageId([9; 16]),
+            lamport: 1,
+            prev_hash: [0; 32],
+            sent_at_ms: 1,
+            content: Content::Text { body: body.into() },
+        };
+        let op = GroupTestOp::SealBytes(message.encode_padded().unwrap().to_vec());
+        answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry_hash(&entry))
+    }
     async fn group_seal_content(&self, group: GroupId, content: Content) -> R<EntryHash> {
         let op = GroupTestOp::Seal { content };
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry_hash(&entry))
@@ -1137,6 +1159,10 @@ impl Fixture {
     }
     pub async fn group_wait_until(&self, group: GroupId, at: u64) -> R<()> {
         let op = GroupTestOp::WaitUntil(at);
+        answer!(self.group_test(group, op).await?, GroupTestReply::Known => ())
+    }
+    pub async fn group_age_loss(&self, group: GroupId, ms: u64) -> R<()> {
+        let op = GroupTestOp::AgeLoss(ms);
         answer!(self.group_test(group, op).await?, GroupTestReply::Known => ())
     }
     /// Stands for all MLS rows of this conversation, or with a zero id of the device's own keys.

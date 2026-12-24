@@ -514,9 +514,9 @@ fn against(g: &Group<'_>, info: &StateInfo, mine: &Tip) -> Judged {
         Judged::Theirs
     }
 }
-/// Keeps what `from` said if its state wins (`lost`), and since when, unless this device had lost
-/// already. Welcomes to its branch that this device did not want before are looked at again: one may
-/// be for a request that it still has the key of.
+/// Keeps what `from` said if its state wins (`lost`), and since when, unless it is about a loss that
+/// this device knew of, however long ago that was. Welcomes to its branch that this device did not
+/// want before are looked at again: one may be for a request that it still has the key of.
 pub(super) fn judge(g: &Group<'_>, from: DeviceId, info: &StateInfo, now: u64) -> R<Judged> {
     let record = g.facts.record(from.peer);
     let said = info.group == g.id
@@ -534,7 +534,7 @@ pub(super) fn judge(g: &Group<'_>, from: DeviceId, info: &StateInfo, now: u64) -
                 g.id.0.as_slice(),
                 info.encode(),
                 integer(now)?,
-                lost(g)?.is_some()
+                beaten(g)?.is_some()
             ],
         )?;
         let news = info.tip.commits.iter();
@@ -549,14 +549,22 @@ pub(super) fn judge(g: &Group<'_>, from: DeviceId, info: &StateInfo, now: u64) -
     Ok(judged)
 }
 /// Whether another branch wins that this device cannot go to by itself: when a device that is there
-/// said so last. This is worked out anew each time, so it ends when this device gets there or its
-/// own branch wins, and when the other one may be in the group no more.
+/// said so last.
 pub(super) fn lost(g: &Group<'_>) -> R<Option<u64>> {
+    Ok(beaten(g)?.flatten())
+}
+/// The same, and `Some(None)` if that is too long ago to count (`outdate_lost`). This is worked out
+/// anew each time, so it ends when this device gets there or its own branch wins, and when the other
+/// one may be in the group no more.
+pub(super) fn beaten(g: &Group<'_>) -> R<Option<Option<u64>>> {
     let kept = one(
         g.tx,
         "SELECT lost_to,lost_at_ms FROM group_chat WHERE conversation=?1 AND lost_to IS NOT NULL",
         params![g.id.0.as_slice()],
-        |r| Ok((r.get::<_, Vec<u8>>(0)?, uint(r, 1)?)),
+        |r| {
+            let said_at: Option<i64> = r.get(1)?;
+            Ok((r.get::<_, Vec<u8>>(0)?, said_at.map(i64::unsigned_abs)))
+        },
     )?;
     let Some((info, said_at)) = kept else {
         return Ok(None);
@@ -564,6 +572,16 @@ pub(super) fn lost(g: &Group<'_>) -> R<Option<u64>> {
     let info = StateInfo::decode(&info)?;
     let theirs = |mine: &Tip| against(g, &info, mine) == Judged::Theirs;
     Ok(own_tip(g)?.filter(theirs).map(|_| said_at))
+}
+/// Nobody said for long that the other branch wins. If somebody does so again, it is still the same
+/// loss, and this device has waited already.
+pub(super) fn outdate_lost(g: &Group<'_>) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_chat SET lost_at_ms=NULL WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+    )?;
+    Ok(())
 }
 pub(super) fn forget_lost(g: &Group<'_>) -> R<()> {
     write(

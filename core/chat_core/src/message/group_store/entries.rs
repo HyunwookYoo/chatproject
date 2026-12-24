@@ -35,7 +35,7 @@ const NOT_OPENED: u8 = 2;
 pub(super) const DROPPED: u8 = 3;
 /// A text sealed while this device was on a branch that lost (`missed`).
 pub(super) const MISSED: u8 = 4;
-/// It opened, but this version cannot tell what is in it. It may be a text.
+/// It opened, but this version cannot tell what is in it, or cannot keep the text.
 const UNREADABLE: u8 = 5;
 /// `message.kind` of the lines a change makes.
 const JOINED_LINE: u8 = 3;
@@ -1121,18 +1121,19 @@ fn take_app(
         if maker != g.me {
             states::prove(g, sealed_in.hash)?;
         }
-        if let Some(ChatMessage {
-            content: Content::Text { body },
-            ..
-        }) = &message
-            && let Some(message) = &message
-            && let Some(key) =
-                store_text(g, maker, message, body, Entry::hash(&row.body), pass.wall)?
-        {
-            pass.taken.stored.push(key);
-        }
-        let unreadable = message.is_none_or(|m| matches!(m.content, Content::Custom { .. }));
-        return Ok(Some(if unreadable { UNREADABLE } else { DONE }));
+        let read = match &message {
+            Some(message) => match &message.content {
+                Content::Text { body } => {
+                    let hash = Entry::hash(&row.body);
+                    let stored = store_text(g, maker, message, body, hash, pass.wall)?;
+                    pass.taken.stored.extend(stored);
+                    can_keep(message, body)
+                }
+                content => !matches!(content, Content::Custom { .. }),
+            },
+            None => false,
+        };
+        return Ok(Some(if read { DONE } else { UNREADABLE }));
     }
     let missed = missed::was_out(g, epoch)?;
     let state = if missed { MISSED } else { NOT_OPENED };
@@ -1171,8 +1172,12 @@ fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
     Err(corrupt())
 }
 
+fn can_keep(message: &ChatMessage, body: &str) -> bool {
+    !body.is_empty() && body.len() <= TEXT_LIMIT && integer(message.sent_at_ms).is_ok()
+}
+
 /// Stores the text of an entry once under its logical key, however many times it was sealed. `None`
-/// when it is here already or cannot be stored.
+/// when it is here already or cannot be stored (`can_keep`).
 pub(super) fn store_text(
     g: &Group<'_>,
     maker: DeviceId,
@@ -1191,10 +1196,9 @@ pub(super) fn store_text(
         carries(g, hash, key.id)?;
         return Ok(None);
     }
-    let fine = !body.is_empty() && body.len() <= TEXT_LIMIT;
-    let (true, Ok(sent)) = (fine, integer(message.sent_at_ms)) else {
+    if !can_keep(message, body) {
         return Ok(None);
-    };
+    }
     let lamport = place(g, key, message.lamport)?;
     // Another device of this account: sent already, and nothing to read.
     let own = maker.peer == g.me.peer;
@@ -1209,7 +1213,7 @@ pub(super) fn store_text(
             lamport,
             message.prev_hash.as_slice(),
             hash.0.as_slice(),
-            sent,
+            integer(message.sent_at_ms)?,
             integer(wall)?,
             body,
             own
@@ -1333,7 +1337,7 @@ pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
         ],
     )?;
     states::prune(g, wall)?;
-    if lost.is_none() {
+    if states::beaten(g)?.is_none() {
         states::forget_lost(g)?;
     }
     let leaves: BTreeSet<_> = leaves(g)?.iter().map(|leaf| leaf.device).collect();
