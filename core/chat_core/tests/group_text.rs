@@ -919,6 +919,55 @@ async fn read_counts_people_not_devices() {
     }
 }
 
+/// The person of 1 and 2 reads a text on 1, and 2 hears of that before it gets the text. A text that
+/// 3 wrote long before is new to both.
+#[tokio::test]
+async fn what_was_read_on_another_device_comes_in_read() {
+    let net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.share_read(1, true).await;
+    net.text(3, group, 9, "late").await;
+    net.pass(12_000, 1_000).await;
+    net.link(0, 1).await;
+    net.link(0, 2).await;
+    net.settle().await;
+    for id in 1..=3 {
+        net.text(0, group, id, "seen by both").await;
+        net.settle().await;
+    }
+    net.read(2, group, net.newest_lamport(2, group).await).await;
+    net.cut(0, 2).await;
+    let key = net.text(0, group, 4, "read there").await;
+    net.settle().await;
+    let text = net.newest_text(0, group).await;
+    net.read(1, group, net.lamport(1, key).await).await;
+    net.settle().await;
+    let read = net.newest_read(1, group).await;
+    let before = net.alerts(2, group);
+    net.give(group, (1, 1, 2), read).await;
+    net.give(group, (0, 0, 2), text).await;
+    net.reread(group, &[2]).await;
+    net.settle().await;
+    let look = net.store(2).group_look(group).await.unwrap();
+    assert_eq!((look.unread, net.alerts(2, group)), (0, before));
+    assert_eq!(net.texts(2, group).await.last().unwrap(), "read there");
+
+    net.link(2, 3).await;
+    net.settle().await;
+    let look = net.store(2).group_look(group).await.unwrap();
+    assert_eq!((look.unread, net.alerts(2, group)), (1, before + 1));
+}
+impl GroupNet {
+    async fn newest_lamport(&self, n: usize, group: GroupId) -> u64 {
+        let shown = page(self.core(n), group).await.into_iter();
+        shown.map(|message| message.lamport).max().unwrap()
+    }
+    async fn newest_read(&self, n: usize, group: GroupId) -> EntryHash {
+        let look = self.store(n).group_look(group).await.unwrap();
+        look.newest_read.unwrap()
+    }
+}
+
 /// 1 shares it and 2 does not.
 #[tokio::test]
 async fn reads_go_at_most_every_5_s_and_only_when_shared() {

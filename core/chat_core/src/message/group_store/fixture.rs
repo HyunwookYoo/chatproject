@@ -129,6 +129,8 @@ pub struct GroupLook {
     pub own_reads: usize,
     /// The one that carries this device's newest text.
     pub newest_text: Option<EntryHash>,
+    /// The one with its newest read position.
+    pub newest_read: Option<EntryHash>,
 }
 
 pub(super) fn test_op(
@@ -438,6 +440,16 @@ fn look(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<GroupLook> {
         direct: count("outbox")? + count("receipt_job")?,
         own_texts: own(16)?,
         own_reads: own(0)?,
+        newest_read: one(
+            tx,
+            "SELECT hash FROM group_entry WHERE conversation=?1 AND maker_peer=?2 AND maker_install=?3 AND tag=X'' ORDER BY seq DESC LIMIT 1",
+            params![
+                group.0.as_slice(),
+                me.peer.0.as_slice(),
+                me.installation.0.as_slice()
+            ],
+            |r| super::super::store::bytes(r, 0).map(EntryHash),
+        )?,
         newest_text: one(
             tx,
             "SELECT t.hash FROM group_text t JOIN message m USING(conversation,msg_id) WHERE conversation=?1 AND t.hash IS NOT NULL AND m.outgoing=1 ORDER BY m.lamport DESC LIMIT 1",

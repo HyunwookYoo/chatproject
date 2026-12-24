@@ -380,6 +380,8 @@ INSERT INTO service_local VALUES(1,1,1,1,0);
 -- back_at_ms: since when, after that, some are missing and the line waits for them (scheduler time).
 -- read_to: how far the others were told that this person has read, 0 if they were not. read_in is the
 -- state this device sealed that in (NULL: another own device did), read_at_ms when (scheduler time).
+-- ahead_from to ahead_to: the person read these on another device before they came here. Texts after
+-- the first lamport and up to the second one come in read.
 CREATE TABLE group_chat (
     conversation BLOB PRIMARY KEY NOT NULL CHECK(length(conversation)=32),
     tip BLOB NOT NULL CHECK(length(tip)=32),
@@ -402,6 +404,8 @@ CREATE TABLE group_chat (
     read_to INTEGER NOT NULL CHECK(read_to>=0),
     read_in BLOB CHECK(read_in IS NULL OR length(read_in)=32),
     read_at_ms INTEGER NOT NULL CHECK(read_at_ms>=0),
+    ahead_from INTEGER NOT NULL CHECK(ahead_from>=0),
+    ahead_to INTEGER NOT NULL CHECK(ahead_to>=ahead_from),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
 ) STRICT;
 -- kind: 1 signed change, 2 account record. person is who signed it.
@@ -502,12 +506,14 @@ CREATE TABLE group_text (
     PRIMARY KEY(conversation,msg_id)
 ) STRICT;
 CREATE INDEX group_text_hash ON group_text(conversation,hash);
--- The highest lamport each person has seen on any of their devices.
+-- The highest lamport each person has seen on any of their devices. A person who left and is back has
+-- one more row, for what came after the lamport `since`. An older row ends where they left.
 CREATE TABLE group_read (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     person BLOB NOT NULL CHECK(length(person)=32),
-    lamport INTEGER NOT NULL CHECK(lamport>=0),
-    PRIMARY KEY(conversation,person)
+    since INTEGER NOT NULL CHECK(since>=0),
+    lamport INTEGER NOT NULL CHECK(lamport>=since),
+    PRIMARY KEY(conversation,person,since)
 ) STRICT;
 -- Entries put into a device's queue. Each goes in once, also after the server dropped it.
 CREATE TABLE group_queued (

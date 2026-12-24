@@ -250,7 +250,7 @@ pub(crate) fn conversation_id(local: PeerId, peer: PeerId) -> R<ConversationId> 
     Ok(ConversationId(hash.finalize().into()))
 }
 const COLUMNS: &str = "conversation,sender_peer,sender_install,msg_id,lamport,sent_at_ms,body,outgoing,outcome,delivered_at_ms,read_at_ms,cancel_requested,block_reason,kind,
-    (SELECT count(*) FROM group_read r WHERE r.conversation=message.conversation AND r.lamport>=message.lamport AND r.person<>message.sender_peer)";
+    (SELECT count(*) FROM group_read r WHERE r.conversation=message.conversation AND r.since<message.lamport AND r.lamport>=message.lamport AND r.person<>message.sender_peer)";
 pub(super) fn uint(row: &Row<'_>, n: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(n)?;
     value.try_into().map_err(|_| rusqlite::Error::InvalidQuery)

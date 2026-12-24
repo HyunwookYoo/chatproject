@@ -49,6 +49,11 @@ impl GroupNet {
         .await;
         self.settle_after(500).await;
     }
+    async fn text(&self, n: usize, group: GroupId, id: u8, body: &str) -> MessageKey {
+        let groups = self.core(n).account.groups();
+        let view = groups.send_text(group, MessageId([id; 16]), body.into());
+        view.await.unwrap().key
+    }
     async fn leave(&self, n: usize, group: GroupId) {
         self.core(n).account.groups().leave(group).await.unwrap();
     }
@@ -289,6 +294,61 @@ async fn a_leave_of_60_days_ago_waits_for_no_minute() {
         let look = net.look(1, group).await;
         assert_eq!(look.states.is_empty(), phase == GroupPhase::Left);
     }
+}
+
+/// 2 says that it has read all that will ever come, and goes. Nothing from after that counts it, also
+/// not when it is back.
+#[tokio::test]
+async fn nobody_reads_while_out() {
+    let (net, group) = GroupNet::team(&[&[0], &[1], &[2]]).await;
+    let counts = async |keys: &[MessageKey]| {
+        let mut counts = Vec::new();
+        for n in [0, 1] {
+            for key in keys {
+                counts.push(message(net.core(n), *key).await.unwrap().read_by);
+            }
+        }
+        counts
+    };
+    let account = &net.core(2).account;
+    let mut settings = account.queue_state().await.unwrap().services;
+    settings.share_read = true;
+    account.set_service_settings(settings).await.unwrap();
+    let before = net.text(0, group, 1, "before").await;
+    net.settle_after(500).await;
+    let read = net.store(2).group_seal_read(group, i64::MAX as u64).await;
+    let account = &net.core(2).account;
+    account
+        .group_test_spread(group, vec![read.unwrap()])
+        .await
+        .unwrap();
+    net.settle_after(500).await;
+    assert_eq!(counts(&[before]).await, [1, 1]);
+
+    net.remove(0, group, 2).await;
+    net.all_at(group, GroupPhase::Left, &[2]).await;
+    net.settle_after(500).await;
+    let meanwhile = net.text(0, group, 2, "meanwhile").await;
+    net.settle_after(500).await;
+    assert_eq!(counts(&[before, meanwhile]).await, [1, 0, 1, 0]);
+
+    let key = net.invited_again(0, group, 2).await;
+    net.accept(2, key).await;
+    net.all_in(group, &[2]).await;
+    net.settle_after(500).await;
+    let after = net.text(0, group, 3, "after").await;
+    net.settle_after(500).await;
+    let all = [before, meanwhile, after];
+    assert_eq!(counts(&all).await, [1, 0, 0, 1, 0, 0]);
+    let lamport = message(net.core(2), after).await.unwrap().lamport;
+    net.core(2)
+        .account
+        .groups()
+        .mark_read(group, lamport)
+        .await
+        .unwrap();
+    net.settle_after(1_000).await;
+    assert_eq!(counts(&all).await, [1, 0, 1, 1, 0, 1]);
 }
 
 /// The clock is far ahead for one look, and right again after that.

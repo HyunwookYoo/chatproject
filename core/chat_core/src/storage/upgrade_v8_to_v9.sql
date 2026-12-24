@@ -57,6 +57,8 @@ CREATE TABLE group_chat (
     read_to INTEGER NOT NULL CHECK(read_to>=0),
     read_in BLOB CHECK(read_in IS NULL OR length(read_in)=32),
     read_at_ms INTEGER NOT NULL CHECK(read_at_ms>=0),
+    ahead_from INTEGER NOT NULL CHECK(ahead_from>=0),
+    ahead_to INTEGER NOT NULL CHECK(ahead_to>=ahead_from),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
 ) STRICT;
 -- kind: 1 signed change, 2 account record. person is who signed it.
@@ -160,8 +162,9 @@ CREATE INDEX group_text_hash ON group_text(conversation,hash);
 CREATE TABLE group_read (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     person BLOB NOT NULL CHECK(length(person)=32),
-    lamport INTEGER NOT NULL CHECK(lamport>=0),
-    PRIMARY KEY(conversation,person)
+    since INTEGER NOT NULL CHECK(since>=0),
+    lamport INTEGER NOT NULL CHECK(lamport>=since),
+    PRIMARY KEY(conversation,person,since)
 ) STRICT;
 -- Entries put into a device's queue. Each goes in once, also after the server dropped it.
 CREATE TABLE group_queued (

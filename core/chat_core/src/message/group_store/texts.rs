@@ -13,7 +13,7 @@
 //! | will not go any more (`cancel`) | `cancel_requested` 1 | no row |
 //!
 //! On the person's other devices it is one sent text, without a `group_text` row. How many have read
-//! it is counted from `group_read`, which has one position for each person.
+//! it is counted from `group_read`, which has one position for each time a person was in.
 use super::super::mls_group::signer_of;
 use super::super::mls_store::TEXT_LIMIT;
 use super::super::store::{bytes, find, integer, invalid, notify_items, uint};
@@ -212,7 +212,7 @@ fn next_text(g: &Group<'_>) -> R<Option<ChatMessage>> {
 fn untold_read(g: &Group<'_>) -> R<Option<(u64, u64)>> {
     one(
         g.tx,
-        "SELECT r.lamport,c.read_at_ms FROM group_chat c JOIN group_read r ON r.conversation=c.conversation AND r.person=?2 WHERE c.conversation=?1 AND r.lamport>c.read_to AND (SELECT share_read FROM service_local WHERE id=1)",
+        "SELECT r.lamport,c.read_at_ms FROM group_chat c JOIN group_read r ON r.conversation=c.conversation AND r.person=?2 WHERE c.conversation=?1 AND r.lamport>c.read_to AND (SELECT share_read FROM service_local WHERE id=1) ORDER BY r.lamport DESC LIMIT 1",
         params![g.id.0.as_slice(), g.me.peer.0.as_slice()],
         |r| Ok((uint(r, 0)?, uint(r, 1)?)),
     )
@@ -346,10 +346,34 @@ fn see(g: &Group<'_>, lamport: u64) -> R<bool> {
 fn raise(g: &Group<'_>, person: PeerId, lamport: u64) -> R<bool> {
     let raised = write(
         g.tx,
-        "INSERT INTO group_read VALUES(?1,?2,?3) ON CONFLICT DO UPDATE SET lamport=excluded.lamport WHERE excluded.lamport>lamport",
+        "INSERT INTO group_read SELECT ?1,?2,coalesce(max(since),0),max(?3,coalesce(max(since),0)) FROM group_read WHERE conversation=?1 AND person=?2 ON CONFLICT DO UPDATE SET lamport=excluded.lamport WHERE excluded.lamport>lamport",
         params![g.id.0.as_slice(), person.0.as_slice(), integer(lamport)?],
     )?;
     Ok(raised > 0)
+}
+/// After a change: whoever went has read nothing that is newer than the newest message here, and
+/// whoever is back reads what comes from now on.
+pub(super) fn follow_people(g: &Group<'_>, before: &Roster) -> R<()> {
+    let went = |person: &&PeerId| !g.now.people.contains_key(person);
+    for person in before.people.keys().filter(went) {
+        write(
+            g.tx,
+            "UPDATE group_read SET lamport=min(lamport,max(since,(SELECT lamport_max FROM conversation WHERE id=?1))) WHERE conversation=?1 AND person=?2",
+            params![g.id.0.as_slice(), person.0.as_slice()],
+        )?;
+    }
+    let came = |person: &&PeerId| !before.people.contains_key(person);
+    for person in g.now.people.keys().filter(came) {
+        if g.facts.stays_of(*person).over.is_empty() {
+            continue;
+        }
+        write(
+            g.tx,
+            "INSERT INTO group_read SELECT id,?2,lamport_max,lamport_max FROM conversation WHERE id=?1 ON CONFLICT DO NOTHING",
+            params![g.id.0.as_slice(), person.0.as_slice()],
+        )?;
+    }
+    Ok(())
 }
 /// `maker` says how far its person has read. Whether that was another device of this account and the
 /// notification has to follow: what is read there is read here, and the others were told.
@@ -357,14 +381,9 @@ pub(super) fn take_read(g: &Group<'_>, maker: DeviceId, lamport: u64) -> R<bool>
     if g.phase != GroupPhase::Member || !g.now.allows(maker) {
         return Ok(false);
     }
-    let most = one(
-        g.tx,
-        "SELECT lamport_max FROM conversation WHERE id=?1",
-        params![g.id.0.as_slice()],
-        |r| uint(r, 0),
-    )?;
-    let most = most.ok_or_else(corrupt)?.saturating_add(LAMPORT_LEAD);
-    let lamport = lamport.min(most).min(i64::MAX as u64);
+    let here = entries::newest_lamport(g)?;
+    let most = here.saturating_add(LAMPORT_LEAD).min(i64::MAX as u64);
+    let lamport = lamport.min(most);
     if raise(g, maker.peer, lamport)? {
         g.changed()?;
     }
@@ -376,7 +395,25 @@ pub(super) fn take_read(g: &Group<'_>, maker: DeviceId, lamport: u64) -> R<bool>
         "UPDATE group_chat SET read_in=NULL,read_to=?2 WHERE conversation=?1 AND read_to<=?2",
         params![g.id.0.as_slice(), integer(lamport)?],
     )?;
+    if lamport > here {
+        write(
+            g.tx,
+            "UPDATE group_chat SET ahead_from=iif(ahead_to>=?2,ahead_from,?2),ahead_to=max(ahead_to,?3) WHERE conversation=?1",
+            params![g.id.0.as_slice(), integer(here)?, integer(lamport)?],
+        )?;
+    }
     see(g, lamport)
+}
+/// Whether the person read a text on another device before it came here. A text that is older than what
+/// was here then is new to that device too, if it was not there yet: somebody wrote it offline.
+pub(super) fn read_elsewhere(g: &Group<'_>, lamport: i64) -> R<bool> {
+    let read = one(
+        g.tx,
+        "SELECT ?2>ahead_from AND ?2<=ahead_to FROM group_chat WHERE conversation=?1",
+        params![g.id.0.as_slice(), lamport],
+        |r| r.get(0),
+    )?;
+    Ok(read.unwrap_or(false))
 }
 /// The state that this device told its position in is on a branch it left: it tells the last one again.
 pub(super) fn lost_read(g: &Group<'_>, state: CommitHash) -> R<()> {

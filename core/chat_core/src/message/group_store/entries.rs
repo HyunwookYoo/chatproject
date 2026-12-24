@@ -608,6 +608,7 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
     if in_now(&g.now) && !in_now(&before) {
         taken.cards.extend(invite::came_in(g)?);
     }
+    texts::follow_people(g, &before)?;
     // What the group was before this device came in is no news.
     if g.phase == GroupPhase::Member && matches!(fact, Fact::Change(_)) {
         lines(g, &before, &fact, wall)?;
@@ -1235,14 +1236,9 @@ fn had_before(g: &Group<'_>, seq: u64, tag: [u8; 16]) -> R<bool> {
 /// starts at 0, so a text is never refused for it. Another person's text with the same installation
 /// id and message id may have the place; then it is the next free one.
 fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
-    let last = one(
-        g.tx,
-        "SELECT lamport_max FROM conversation WHERE id=?1",
-        params![g.id.0.as_slice()],
-        |r| uint(r, 0),
-    )?
-    .ok_or_else(corrupt)?;
-    let most = last.saturating_add(LAMPORT_LEAD).min(i64::MAX as u64);
+    let most = newest_lamport(g)?
+        .saturating_add(LAMPORT_LEAD)
+        .min(i64::MAX as u64);
     let lamport = integer(said.min(most))?;
     for free in (lamport..=i64::MAX).chain((0..lamport).rev()) {
         let taken = one(
@@ -1261,6 +1257,16 @@ fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
         }
     }
     Err(corrupt())
+}
+
+pub(super) fn newest_lamport(g: &Group<'_>) -> R<u64> {
+    let newest = one(
+        g.tx,
+        "SELECT lamport_max FROM conversation WHERE id=?1",
+        params![g.id.0.as_slice()],
+        |r| uint(r, 0),
+    )?;
+    newest.ok_or_else(corrupt)
 }
 
 fn can_keep(message: &ChatMessage, body: &str) -> bool {
@@ -1293,9 +1299,10 @@ pub(super) fn store_text(
     let lamport = place(g, key, message.lamport)?;
     // Another device of this account: sent already, and nothing to read.
     let own = maker.peer == g.me.peer;
+    let seen = own || texts::read_elsewhere(g, lamport)?;
     write(
         g.tx,
-        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,iif(?11,NULL,?9),NULL,?11,0,NULL,NULL,X'',1)",
+        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,iif(?11,NULL,?9),NULL,?12,0,NULL,NULL,X'',1)",
         params![
             g.id.0.as_slice(),
             maker.peer.0.as_slice(),
@@ -1307,15 +1314,16 @@ pub(super) fn store_text(
             integer(message.sent_at_ms)?,
             integer(wall)?,
             body,
-            own
+            own,
+            seen
         ],
     )?;
     write(
         g.tx,
         "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?3 WHERE id=?1",
-        params![g.id.0.as_slice(), lamport, !own],
+        params![g.id.0.as_slice(), lamport, !seen],
     )?;
-    if !own {
+    if !seen {
         mark_notify(g.tx, key, NOTIFIER)?;
     }
     carries(g, hash, maker, key.id)?;
