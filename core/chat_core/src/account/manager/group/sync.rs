@@ -17,7 +17,7 @@ use crate::account::auth;
 use crate::account::manager::mls;
 use crate::group::card::StateInfo;
 use crate::group::wire::MyGroup;
-use crate::message::group_store::Judged;
+use crate::message::group_store::{Carried, Judged};
 use crate::mls::wire::{MlsFrame, MlsReply};
 
 /// Entries that one turn of the actor takes, and that one `Put` carries.
@@ -41,7 +41,7 @@ const MAX_FRAME: usize = 61_440;
 pub(super) struct Link {
     conn: usize,
     /// What is asked now. One question at a time, or a slow device would fill its streams.
-    out: Option<Out>,
+    pub(super) out: Option<Out>,
     /// New entries for it, oldest first.
     pushes: VecDeque<Push>,
     /// Groups to say `Hello` for.
@@ -50,12 +50,15 @@ pub(super) struct Link {
     /// for that again.
     left_out: BTreeSet<EntryHash>,
     /// It did not answer: nothing is asked before `rest_until` (scheduler time).
-    rest_until: u64,
+    pub(super) rest_until: u64,
     rest: u64,
     /// Since when it is up (scheduler time).
     pub(super) since: u64,
     /// It is a device of this account that is still to be told this account's groups.
     pub(super) lists: bool,
+    /// How far it was asked, as a place in this device's log, for the texts of a group that this
+    /// device missed. Only a device of this account is.
+    pub(super) missed: BTreeMap<GroupId, u64>,
     /// Groups whose changes it was given without asking, as it does not know the group yet.
     given: BTreeSet<GroupId>,
 }
@@ -71,6 +74,7 @@ impl Link {
             rest: 0,
             since,
             lists,
+            missed: BTreeMap::new(),
             given: BTreeSet::new(),
         }
     }
@@ -88,15 +92,17 @@ impl Link {
         self.say(group);
     }
 }
-enum Out {
+pub(super) enum Out {
     /// Whether it knows frame kind 19.
     Version,
     Hello(Vec<GroupId>),
     Push(Push),
     /// The next step of the group's pull with this number.
     Pull(GroupId, u64),
+    /// The text of an entry that this device missed, and the entry's place in this device's log.
+    Plain(GroupId, u64, EntryHash),
 }
-enum Push {
+pub(super) enum Push {
     Put(GroupId, Vec<EntryHash>),
     News(GroupId, Vec<EntryHash>),
     /// To a device of this account only.
@@ -310,7 +316,7 @@ enum Answer {
     Version(Result<MlsReply, ErrorCode>),
     Group(Result<GroupReply, ErrorCode>),
 }
-enum Question {
+pub(super) enum Question {
     Version,
     Group(GroupFrame),
 }
@@ -357,6 +363,7 @@ fn answers(frame: &GroupFrame, reply: &GroupReply) -> bool {
         (GroupFrame::Plain { group, .. }, GroupReply::Plain(plain)) => plain
             .as_ref()
             .is_none_or(|plain| plain.conversation == *group),
+        (GroupFrame::Plain { .. }, GroupReply::Ok) => true,
         _ => false,
     }
 }
@@ -792,7 +799,7 @@ impl Manager {
 
     /// The device did not answer, or this one could not go on: it is left alone for a while, and
     /// then everything that was not done starts again with a `Hello`.
-    fn rest(&mut self, device: DeviceId, about: impl IntoIterator<Item = GroupId>) {
+    pub(super) fn rest(&mut self, device: DeviceId, about: impl IntoIterator<Item = GroupId>) {
         let now = self.schedule_now();
         let runtime = &mut self.messages.group;
         let mut stopped = Vec::new();
@@ -912,9 +919,12 @@ impl Manager {
             let frame = GroupFrame::Hello(hellos);
             return Ok(Some((Out::Hello(groups), Question::Group(frame))));
         }
-        self.next_pull(device, request).await
+        if let Some(next) = self.next_pull(device, request).await? {
+            return Ok(Some(next));
+        }
+        self.next_missed(device, request).await
     }
-    fn link_of(&mut self, device: DeviceId) -> Option<&mut Link> {
+    pub(super) fn link_of(&mut self, device: DeviceId) -> Option<&mut Link> {
         self.messages.group.links.get_mut(&device)
     }
     async fn next_pull(
@@ -1096,6 +1106,7 @@ impl Manager {
                         Vec::new()
                     }
                     Out::Pull(group, _) => vec![group],
+                    Out::Plain(group, seq, _) => return self.missed_again(device, group, seq),
                     Out::Version => Vec::new(),
                 };
                 self.rest(device, about);
@@ -1166,6 +1177,20 @@ impl Manager {
             (Out::Push(Push::Put(group, _)), GroupReply::Refused) => {
                 if let Some(link) = self.link_of(device) {
                     link.say(group);
+                }
+            }
+            (Out::Plain(group, seq, hash), reply) => {
+                let record = match reply {
+                    GroupReply::Plain(Some(record)) => Some(record),
+                    GroupReply::Ok => None,
+                    // It does not know the text either.
+                    _ => return Ok(()),
+                };
+                let wall = self.services.clock.wall_ms();
+                let op = GroupDbOp::TakePlain { hash, record, wall };
+                if let Err(error) = self.groups_db(group, op, request).await {
+                    self.missed_again(device, group, seq);
+                    return Err(error);
                 }
             }
             (Out::Pull(group, number), reply) => {
@@ -1294,6 +1319,7 @@ impl Manager {
         let quiet = |(device, link): (&DeviceId, &Link)| {
             let older = matches!(runtime.versions.get(device), Some(Version::Older { .. }));
             let quiet = link.pushes.is_empty() && link.say.is_empty() && !link.lists;
+            let quiet = quiet && !self.asks_for_missed(*device);
             link.out.is_none() && (older || quiet)
         };
         let settled = |known: &Known| {
@@ -1449,7 +1475,20 @@ impl Manager {
                     _ => GroupReply::Refused,
                 }
             }
-            // The others come with the tasks that ask them.
+            // As for `PlainReq` in 1:1, a text in plain is for a current device of this account only.
+            GroupFrame::Plain { group, hash } if from.peer == self.group_me()?.peer => {
+                if self.known_group(group).is_none() {
+                    return Ok(GroupReply::Refused);
+                }
+                let op = GroupDbOp::Plain { to: from, hash };
+                match self.groups_db(group, op, request).await? {
+                    GroupDbReply::Plain(Carried::Text(text)) => GroupReply::Plain(Some(text)),
+                    GroupDbReply::Plain(Carried::NoText) => GroupReply::Ok,
+                    GroupDbReply::Plain(Carried::Unknown) => GroupReply::Plain(None),
+                    _ => GroupReply::Busy,
+                }
+            }
+            // `NotOpened` comes with the task that asks it.
             GroupFrame::MyGroups(_) | GroupFrame::NotOpened { .. } | GroupFrame::Plain { .. } => {
                 GroupReply::Refused
             }
@@ -1623,7 +1662,7 @@ mod tests {
         assert!(!answers(&plain, &text(OTHER)));
         assert!(answers(&plain, &GroupReply::Plain(None)));
         // Nor is a reply to another question, but anything may be refused.
-        assert!(!answers(&plain, &GroupReply::Ok));
+        assert!(!answers(&info, &GroupReply::Ok));
         assert!(!answers(&info, &text(ASKED)));
         assert!(answers(&info, &GroupReply::Refused));
     }

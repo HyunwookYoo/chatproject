@@ -348,7 +348,8 @@ pub enum GroupFrame {
     StateInfo {
         group: GroupId,
     },
-    /// Asks another device of the account for the text of an `App`.
+    /// Asks another device of the account for the text of an `App`. It answers `Plain(None)` if it
+    /// does not know it, and `Ok` if it opened the entry and there is no text in it.
     Plain {
         group: GroupId,
         hash: EntryHash,

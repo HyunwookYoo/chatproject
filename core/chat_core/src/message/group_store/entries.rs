@@ -33,6 +33,8 @@ const WAITING: u8 = 0;
 pub(super) const DONE: u8 = 1;
 const NOT_OPENED: u8 = 2;
 pub(super) const DROPPED: u8 = 3;
+/// A text sealed while this device was on a branch that lost (`missed`).
+pub(super) const MISSED: u8 = 4;
 /// `message.kind` of the lines a change makes.
 const JOINED_LINE: u8 = 3;
 const LEFT_LINE: u8 = 4;
@@ -606,7 +608,14 @@ fn start(g: &Group<'_>, wall: u64) -> R<()> {
     line(g, START_LINE, g.me.peer, ChangeId(stay.0), &me.name, wall)
 }
 /// The id of the line comes from the change, so a change makes it once.
-fn line(g: &Group<'_>, kind: u8, peer: PeerId, change: ChangeId, text: &str, wall: u64) -> R<()> {
+pub(super) fn line(
+    g: &Group<'_>,
+    kind: u8,
+    peer: PeerId,
+    change: ChangeId,
+    text: &str,
+    wall: u64,
+) -> R<()> {
     let wall = integer(wall)?;
     write(
         g.tx,
@@ -933,7 +942,7 @@ pub(super) fn followed(
 fn reached(g: &Group<'_>, hash: CommitHash, epoch: u64) -> R<()> {
     write(
         g.tx,
-        "UPDATE group_entry SET state=0 WHERE conversation=?1 AND state=2 AND ((kind=2 AND epoch=?2) OR (kind=3 AND parent=?3))",
+        "UPDATE group_entry SET state=0 WHERE conversation=?1 AND ((kind=2 AND state IN (2,4) AND epoch=?2) OR (kind=3 AND state=2 AND parent=?3))",
         params![g.id.0.as_slice(), integer(epoch)?, hash.0.as_slice()],
     )?;
     Ok(())
@@ -1131,7 +1140,9 @@ fn take_app(
         }
         return Ok(Some(DONE));
     }
-    Ok((epoch <= current.epoch).then_some(NOT_OPENED))
+    let missed = missed::was_out(g, epoch)?;
+    let state = if missed { MISSED } else { NOT_OPENED };
+    Ok((epoch <= current.epoch).then_some(state))
 }
 
 /// Where a text goes in the list. Its sender may say any lamport, and a device that comes in later
@@ -1166,9 +1177,9 @@ fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
     Err(corrupt())
 }
 
-/// Stores a text once under its logical key, however many times it was sealed. `None` when it is
-/// here already or cannot be stored.
-fn store_text(
+/// Stores the text of an entry once under its logical key, however many times it was sealed. `None`
+/// when it is here already or cannot be stored.
+pub(super) fn store_text(
     g: &Group<'_>,
     maker: DeviceId,
     message: &ChatMessage,
@@ -1182,7 +1193,11 @@ fn store_text(
         installation: maker.installation,
         id: message.msg_id,
     };
-    let fine = !body.is_empty() && body.len() <= TEXT_LIMIT && find(g.tx, key)?.is_none();
+    if find(g.tx, key)?.is_some() {
+        carries(g, hash, key.id)?;
+        return Ok(None);
+    }
+    let fine = !body.is_empty() && body.len() <= TEXT_LIMIT;
     let (true, Ok(sent)) = (fine, integer(message.sent_at_ms)) else {
         return Ok(None);
     };
@@ -1211,8 +1226,18 @@ fn store_text(
         "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?3 WHERE id=?1",
         params![g.id.0.as_slice(), lamport, !own],
     )?;
+    carries(g, hash, key.id)?;
     g.changed()?;
     Ok(Some(key))
+}
+/// Keeps which of its maker's texts an entry carries. It may not be the one that the text came with.
+pub(super) fn carries(g: &Group<'_>, hash: EntryHash, text: MessageId) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_entry SET msg_id=?3 WHERE conversation=?1 AND hash=?2",
+        params![g.id.0.as_slice(), hash.0.as_slice(), text.0.as_slice()],
+    )?;
+    Ok(())
 }
 
 /// `by` has these entries. A queued text is then sent, and an own Commit no longer unproven.

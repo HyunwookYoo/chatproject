@@ -222,7 +222,7 @@ pub(super) fn begin(
     let joined = (phase == GroupPhase::Member).then_some(wall);
     write(
         tx,
-        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL)",
+        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL,NULL,NULL,NULL)",
         params![
             group.0.as_slice(),
             wall,
@@ -447,6 +447,7 @@ pub(super) fn join(
         leaves = between(&before, &seen);
         leave(g, &old, &snapshot, wall)?;
         reseal = lost_texts(g, &old, &state)?;
+        missed::came_back(g, &old, &state)?;
     }
     put(g, &state, None, wall)?;
     g.flush(&provider)?;

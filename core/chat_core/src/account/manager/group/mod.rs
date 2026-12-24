@@ -21,8 +21,10 @@ use tokio::time::Instant;
 
 mod commit;
 mod join;
+mod missed;
 pub(super) mod sync;
 use commit::Plan;
+use missed::Missed;
 pub(crate) use sync::GroupEvent;
 use sync::{Link, Pull, Want};
 
@@ -98,6 +100,7 @@ struct Known {
     /// that is not in.
     lost: bool,
     look_at: u64,
+    missed: Missed,
     /// The devices with a session that said where they stand.
     stands: BTreeMap<DeviceId, Stand>,
     /// Entries come from one device at a time, or two would give the same ones.
@@ -128,6 +131,7 @@ impl Known {
             state: false,
             lost: false,
             look_at: 0,
+            missed: Missed::default(),
             stands: BTreeMap::new(),
             pull: None,
             due: VecDeque::new(),
@@ -323,6 +327,7 @@ impl Manager {
                     known
                 }
             };
+            known.missed.read(&status, now);
             for person in &known.people {
                 runtime.ends.remove(person);
             }
@@ -440,6 +445,7 @@ impl Manager {
         self.refresh_stale(request).await?;
         self.tell_apart();
         self.ask_to_get_in(request).await?;
+        self.tell_missed(request).await?;
         self.take_turns(request).await?;
         self.spread_news(request).await?;
         self.ask(request).await

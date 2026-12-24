@@ -28,6 +28,8 @@ ALTER TABLE outbox ADD COLUMN payload BLOB CHECK(payload IS NULL OR length(paylo
 -- title and members are copied from the roster for the conversation list.
 -- lost_to: the last signed StateInfo that beat this device's state while the device had no way there,
 -- and lost_at_ms when that was said (scheduler time). Whether it still does is judged at each use.
+-- out_from to out_until: the epochs that went by while this device was on a branch that lost, until a
+-- Welcome brought it back. back_in is that Welcome's Commit until a line says that texts are missing.
 CREATE TABLE group_chat (
     conversation BLOB PRIMARY KEY NOT NULL CHECK(length(conversation)=32),
     tip BLOB NOT NULL CHECK(length(tip)=32),
@@ -42,6 +44,9 @@ CREATE TABLE group_chat (
     members INTEGER NOT NULL CHECK(members>=0),
     lost_to BLOB CHECK(lost_to IS NULL OR length(lost_to)>=1),
     lost_at_ms INTEGER CHECK((lost_at_ms IS NULL) = (lost_to IS NULL) AND (lost_at_ms IS NULL OR lost_at_ms>=0)),
+    out_from INTEGER CHECK(out_from IS NULL OR out_from>=0),
+    out_until INTEGER CHECK((out_until IS NULL) = (out_from IS NULL) AND (out_until IS NULL OR out_until>out_from)),
+    back_in BLOB CHECK(back_in IS NULL OR (length(back_in)=32 AND out_from IS NOT NULL)),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
 ) STRICT;
 -- kind: 1 signed change, 2 account record. person is who signed it.
@@ -71,8 +76,10 @@ CREATE TABLE group_state (
 ) STRICT;
 CREATE UNIQUE INDEX group_state_current ON group_state(conversation) WHERE snapshot IS NULL;
 -- Entries in the order this device took them. kind is the entry's own number (group/wire.rs).
--- The maker is NULL until it is known: an App names it only once it is opened.
--- state: 0 waiting, 1 done, 2 could not be opened, 3 dropped.
+-- The maker is NULL until it is known: an App names it only once it is opened. msg_id is the text of
+-- that maker that an App carries, so NULL in one that is done means that there is no text in it.
+-- state: 0 waiting, 1 done, 2 could not be opened, 3 dropped, 4 a text sealed while this device was
+-- out: another device of this account may have it.
 -- came and went: the devices that got or lost their leaf by this Commit, 64 bytes each
 -- (installation, peer). NULL until it is applied. They say which entries a device may have. went is
 -- only on the entry this device made the state from, so never when a Welcome gave the state.
@@ -87,7 +94,8 @@ CREATE TABLE group_entry (
     body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
     maker_peer BLOB CHECK(maker_peer IS NULL OR length(maker_peer)=32),
     maker_install BLOB CHECK((maker_install IS NULL) = (maker_peer IS NULL) AND (maker_install IS NULL OR length(maker_install)=32)),
-    state INTEGER NOT NULL CHECK(state IN (0,1,2,3)),
+    msg_id BLOB CHECK(msg_id IS NULL OR length(msg_id)=16),
+    state INTEGER NOT NULL CHECK(state IN (0,1,2,3,4)),
     recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0),
     came BLOB CHECK(came IS NULL OR length(came)%64=0),
     went BLOB CHECK(went IS NULL OR length(went)%64=0),
@@ -96,6 +104,7 @@ CREATE TABLE group_entry (
 -- Each entry that is taken asks for these, and nearly all rows are texts that are done.
 CREATE INDEX group_entry_commit ON group_entry(conversation,commit_hash) WHERE kind=3;
 CREATE INDEX group_entry_waiting ON group_entry(conversation) WHERE state=0;
+CREATE INDEX group_entry_missed ON group_entry(conversation) WHERE state=4;
 -- How far this device has taken each other device's entries, by that device's seq.
 CREATE TABLE group_cursor (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),

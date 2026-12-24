@@ -2250,6 +2250,40 @@ async fn a_welcome_with_another_commits_name_costs_nobody_the_next_one() {
     }
 }
 
+/// The state in the Welcome wins, as the device that was removed has no leaf in it. By its name it is
+/// one that `b` went through before, so `b` goes on to its own newest state from there.
+#[tokio::test]
+async fn a_welcome_with_the_name_of_an_earlier_state_breaks_nothing() {
+    let team = team(4).await;
+    let group = team.group;
+    let [_, b, rogue, d] = &team.phones[..] else {
+        panic!()
+    };
+    let removal = team.person(0).remove(group, d.id.peer);
+    for phone in [b, rogue] {
+        let taken = phone.group_take(group, phone.id, &removal.entry, 5_000);
+        taken.await.unwrap();
+    }
+    step(b, group).await;
+    step(b, group).await;
+    let commits = b.group_status(group).await.unwrap().tip.commits;
+    let (named, newest) = (commits[2], commits[3]);
+    let ask = b.group_ask(group, 5_000).await.unwrap();
+    let (add, old, ids) = ([ask], [b.id, d.id], [removal.id]);
+    let made = rogue.group_make(group, None, &add, &old, &ids, 5_000);
+    let made = made.await.unwrap();
+    let theirs = rogue.group_bodies(group, b.id, &made.entries[1..]).await;
+    let theirs = theirs.unwrap();
+    for entry in [
+        &with_commits(group, &theirs[0], commits[..3].to_vec()),
+        &reflected_by(group, &theirs[1], named.1),
+    ] {
+        b.group_take(group, rogue.id, entry, 5_000).await.unwrap();
+    }
+    assert_eq!(tip(b, group).await, newest);
+    step(b, group).await;
+}
+
 /// The log forgets a Commit after 30 days, and another device may still have it a bit longer.
 #[tokio::test]
 async fn old_commits_of_my_own_branch_are_done() {
@@ -2737,6 +2771,24 @@ async fn devices_that_have_synced_say_the_same_of_their_facts() {
     a.group_prune(group, 2_000).await.unwrap();
     assert_eq!(a.group_look(group).await.unwrap().joins, 2);
     assert!(facts(&guest).await == facts(a).await);
+}
+
+/// Another device of the account may have missed any of the two entries.
+#[tokio::test]
+async fn a_text_sealed_twice_is_given_for_both_entries() {
+    let team = team(2).await;
+    let (group, a) = (team.group, &team.phones[0]);
+    let person = TestPerson::new(9);
+    let rogue = person.rogue(group, 109, person.device(109).installation, 109);
+    admit(&team, &person, &rogue).await;
+    for _ in 0..2 {
+        let entry = rogue.seal(MessageId([7; 16]), 1, "once more");
+        let taken = a.group_take(group, rogue.id(), &entry, 2_000).await;
+        assert!(taken.unwrap().fresh);
+        let given = a.group_plain(group, a.id, entry_hash(&entry)).await;
+        assert_eq!(given.unwrap().map(|text| text.body).unwrap(), "once more");
+    }
+    assert_eq!(texts(a, group).await.len(), 1);
 }
 
 /// A device may sign two cards or two requests with one number.

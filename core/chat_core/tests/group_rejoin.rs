@@ -5,13 +5,14 @@
 //! and loses as little as possible (M9 design 7.4, 8.3, 8.4).
 include!("support/group_network.rs");
 
-use chat_core::storage_fixture::{Judged, entry_hash, with_join_at};
+use chat_core::storage_fixture::{Judged, PlainRecord, entry_hash, with_join_at};
 
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 86_400_000;
 const WALL: u64 = NOW * 1000;
 /// Entry kinds, as `group_entry` and an entry's third byte have them.
+const APP: u8 = 2;
 const WELCOME: u8 = 4;
 const JOIN: u8 = 6;
 
@@ -664,4 +665,418 @@ async fn a_lie_that_used_up_the_day_keeps_nobody_out() {
         assert_eq!(net.tip(1, group).await, net.tip(0, group).await);
         assert_eq!(net.rejoins(&[1]).await, [3]);
     }
+}
+
+// Texts that it missed
+
+/// `message.kind` of the line that says that some are missing.
+const GAP: u8 = 7;
+/// `group_entry.state` of a text that was missed.
+const MISSED: u8 = 4;
+
+impl GroupNet {
+    /// `0` and `2` go on without `1`, and each writes a text, the first one in the last state that
+    /// `1` had too. The branch of `1` loses, and is so long that `1` has no key of that state left.
+    async fn go_on_without_1(&self, group: GroupId, texts: [&str; 2]) {
+        self.write(0, group, texts[0]).await;
+        self.go_on(group, 0, &[2], 7).await;
+        self.write(2, group, texts[1]).await;
+        self.bring(group, 2, &[0]).await;
+        self.go_on(group, 0, &[2], 10).await;
+        self.go_on(group, 1, &[], 12).await;
+        self.reread(group, &[0, 1, 2]).await;
+    }
+    /// Lets time go by until `1` has the Welcome of `0`.
+    async fn comes_back(&self, group: GroupId) {
+        self.link(0, 1).await;
+        self.settle().await;
+        for _ in 0..20 {
+            if self.tip(1, group).await == self.tip(0, group).await {
+                return;
+            }
+            self.pass(5_000, 5_000).await;
+        }
+        panic!("it is still out");
+    }
+    async fn missed(&self, n: usize, group: GroupId) -> Vec<EntryHash> {
+        let entries = self.store(n).group_look(group).await.unwrap().entries;
+        let missed = entries.into_iter().filter(|entry| entry.2 == MISSED);
+        missed.map(|entry| entry.0).collect()
+    }
+    async fn gaps(&self, n: usize, group: GroupId) -> usize {
+        let messages = self.store(n).group_look(group).await.unwrap().messages;
+        messages.iter().filter(|message| message.0 == GAP).count()
+    }
+    /// How many texts `from` asked `to` for in plain.
+    async fn plain(&self, from: usize, to: usize) -> usize {
+        let asked = self.asked(from, to).await.into_iter();
+        asked
+            .filter(|frame| matches!(frame, GroupFrame::Plain { .. }))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn texts_missed_while_out_come_from_my_other_device_or_leave_one_gap_line() {
+    let people: [&[&[usize]]; 2] = [&[&[0], &[1, 2]], &[&[0], &[1], &[2]]];
+    for (own, people) in [true, false].into_iter().zip(people) {
+        let net = GroupNet::new(people).await;
+        let group = net.found(&[0, 1, 2]).await;
+        let missed = ["are you there", "one of us is"];
+        net.go_on_without_1(group, missed).await;
+        net.link_all().await;
+        net.settle().await;
+        net.pass(90_000, 5_000).await;
+        net.in_one_state(group, 0, &[1, 2]).await;
+        assert_eq!(net.rejoins(&[1]).await, [1]);
+        let texts = if own { missed.to_vec() } else { Vec::new() };
+        assert_eq!(net.texts(1, group).await, texts);
+        assert_eq!(net.gaps(1, group).await, usize::from(!own));
+        // The other one's text is unread, and the one from the own device is not.
+        let unread = net.store(1).group_look(group).await.unwrap().unread;
+        assert_eq!(unread, u64::from(own));
+        // Nobody else is asked for a plain text.
+        let asked = [net.plain(1, 0).await, net.plain(1, 2).await];
+        assert_eq!(asked, [0, if own { 2 } else { 0 }]);
+
+        net.say(0, group, "welcome back").await;
+        net.settle().await;
+        assert_eq!(net.texts(1, group).await.last().unwrap(), "welcome back");
+        net.pass(60_000, 10_000).await;
+        assert_eq!(net.gaps(1, group).await, usize::from(!own));
+        assert_eq!([net.gaps(0, group).await, net.gaps(2, group).await], [0; 2]);
+    }
+}
+
+/// Not every entry of that time is a text. My other device can tell.
+#[tokio::test]
+async fn an_entry_without_a_text_leaves_no_line() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let missed = ["are you there", "one of us is"];
+    net.store(0).group_seal_read(group, 1).await.unwrap();
+    net.go_on_without_1(group, missed).await;
+    net.link_all().await;
+    net.settle().await;
+    net.pass(90_000, 5_000).await;
+    net.in_one_state(group, 0, &[1, 2]).await;
+    assert_eq!(net.texts(1, group).await, missed);
+    assert_eq!(net.gaps(1, group).await, 0);
+    assert!(net.missed(1, group).await.is_empty());
+    assert_eq!(net.plain(1, 2).await, 3);
+}
+
+/// It got the entry, but does not know more of it than this one.
+#[tokio::test]
+async fn my_other_device_may_have_been_out_too() {
+    let net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.write(0, group, "are you there").await;
+    net.go_on(group, 0, &[3], 17).await;
+    net.go_on(group, 1, &[2], 12).await;
+    net.reread(group, &[0, 1, 2, 3]).await;
+    net.link_all().await;
+    net.settle().await;
+    net.pass(120_000, 5_000).await;
+    net.in_one_state(group, 0, &[1, 2, 3]).await;
+    assert_eq!([net.plain(1, 2).await, net.plain(2, 1).await], [1; 2]);
+    for n in [1, 2] {
+        assert_eq!(net.missed(n, group).await.len(), 1);
+        assert_eq!(net.gaps(n, group).await, 1);
+    }
+}
+
+/// The other device may be off for long. The line is there by then, and the texts still come.
+#[tokio::test]
+async fn my_other_device_has_30_s_before_the_line_and_gives_the_texts_later_too() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let missed = ["are you there", "one of us is"];
+    net.go_on_without_1(group, missed).await;
+    net.comes_back(group).await;
+    net.pass(20_000, 5_000).await;
+    assert_eq!(net.gaps(1, group).await, 0);
+    net.pass(20_000, 5_000).await;
+    assert_eq!(net.gaps(1, group).await, 1);
+    assert_eq!(net.texts(1, group).await, [""; 0]);
+    net.link(1, 2).await;
+    net.settle().await;
+    assert_eq!(net.texts(1, group).await, missed);
+    net.pass(60_000, 10_000).await;
+    assert_eq!(net.gaps(1, group).await, 1);
+    assert_eq!(net.plain(1, 2).await, 2);
+}
+
+/// It is asked for all of them first, however late it came.
+#[tokio::test]
+async fn my_other_device_that_just_came_is_asked_before_the_line() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let missed = ["are you there", "one of us is"];
+    net.go_on_without_1(group, missed).await;
+    net.comes_back(group).await;
+    net.pass(25_000, 5_000).await;
+    net.link(1, 2).await;
+    net.advance(10_000);
+    net.settle().await;
+    assert_eq!(net.texts(1, group).await, missed);
+    net.pass(60_000, 10_000).await;
+    assert_eq!(net.gaps(1, group).await, 0);
+}
+
+/// Whichever request it does not answer.
+#[tokio::test]
+async fn my_other_device_may_be_busy_once() {
+    for others in 0..8 {
+        let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+        let group = net.found(&[0, 1, 2]).await;
+        let missed = ["are you there", "one of us is"];
+        net.go_on_without_1(group, missed).await;
+        let join = net.asks_again(1, group, WALL).await;
+        assert!(net.granted(0, 1, group, &join, WALL).await);
+        net.reread(group, &[1]).await;
+        net.pass(10_000, 5_000).await;
+        let account = &net.core(2).account;
+        account.group_test_busy_after(others).await.unwrap();
+        net.link(1, 2).await;
+        net.settle_after(500).await;
+        assert_eq!(net.texts(1, group).await, missed, "{others}");
+    }
+}
+
+/// Somebody who was off had one more text. The other device gets it through this one, and only then
+/// can it give the text back in plain.
+#[tokio::test]
+async fn a_text_that_comes_late_is_asked_for_when_my_other_device_can_have_it() {
+    let net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.go_on_without_1(group, ["are you there", "one of us is"])
+        .await;
+    net.bring(group, 0, &[3]).await;
+    net.write(3, group, "sent on the way").await;
+    net.link(0, 2).await;
+    net.link(1, 2).await;
+    net.comes_back(group).await;
+    net.pass(60_000, 10_000).await;
+    assert_eq!(net.texts(1, group).await.len(), 2);
+    net.link(1, 3).await;
+    net.settle().await;
+    net.pass(20_000, 5_000).await;
+    for n in [1, 2] {
+        assert_eq!(net.texts(n, group).await.len(), 3, "{n}");
+        assert_eq!(net.gaps(n, group).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_restart_after_the_welcome_loses_no_text() {
+    let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let missed = ["are you there", "one of us is"];
+    net.go_on_without_1(group, missed).await;
+    net.comes_back(group).await;
+    net.stop(1).await;
+    net.pass(60_000, 10_000).await;
+    net.start(1).await;
+    net.link(1, 2).await;
+    net.settle().await;
+    net.pass(60_000, 10_000).await;
+    assert_eq!(net.texts(1, group).await, missed);
+    assert_eq!(net.gaps(1, group).await, 0);
+}
+
+/// A device that is out twice has two gaps, and one that missed nothing has none.
+#[tokio::test]
+async fn each_return_leaves_its_own_line() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.link(0, 2).await;
+    let mut gaps = Vec::new();
+    for texts in [Some(["one", "two"]), None, Some(["three", "four"])] {
+        match texts {
+            Some(texts) => net.go_on_without_1(group, texts).await,
+            None => {
+                net.go_on(group, 0, &[2], 12).await;
+                net.go_on(group, 1, &[], 7).await;
+                net.reread(group, &[0, 1, 2]).await;
+            }
+        }
+        net.comes_back(group).await;
+        net.pass(40_000, 10_000).await;
+        gaps.push(net.gaps(1, group).await);
+        net.cut(0, 1).await;
+    }
+    assert_eq!(gaps, [1, 1, 2]);
+}
+
+/// It goes out again before anybody told it that texts are missing.
+#[tokio::test]
+async fn a_line_that_is_due_stays_due() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.go_on_without_1(group, ["one", "two"]).await;
+    for (n, wall) in [WALL, WALL + MINUTE].into_iter().enumerate() {
+        let join = net.asks_again(1, group, wall).await;
+        assert!(net.granted(0, 1, group, &join, wall).await);
+        let status = net.store(1).group_status(group).await.unwrap();
+        assert!(status.untold, "{n}");
+        net.go_on(group, 0, &[2], 12).await;
+        net.go_on(group, 1, &[], 7).await;
+    }
+}
+
+/// Any member can send what nobody can read and say that it is from the time when the device was out.
+#[tokio::test]
+async fn unreadable_texts_make_no_more_than_one_line() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.go_on_without_1(group, ["one", "two"]).await;
+    let (giver, me) = (net.store(2), net.id(1));
+    let log = giver.group_heads(group, me).await.unwrap();
+    let log: Vec<_> = log.into_iter().map(|head| head.1).collect();
+    let bodies = giver.group_bodies(group, me, &log).await.unwrap();
+    let text = bodies.into_iter().find(|body| body[2] == APP).unwrap();
+    let plant = async |some: std::ops::Range<u8>| {
+        for n in some {
+            let mut text = text.clone();
+            *text.last_mut().unwrap() ^= n;
+            let taken = net.store(1).group_take(group, net.id(2), &text, WALL).await;
+            assert!(taken.unwrap().fresh);
+        }
+        net.reread(group, &[1]).await;
+    };
+    plant(1..4).await;
+    net.comes_back(group).await;
+    net.pass(40_000, 10_000).await;
+    assert_eq!(net.missed(1, group).await.len(), 5);
+    assert_eq!(net.gaps(1, group).await, 1);
+    plant(4..7).await;
+    net.pass(60_000, 10_000).await;
+    assert_eq!(net.missed(1, group).await.len(), 8);
+    assert_eq!(net.gaps(1, group).await, 1);
+    // One of its own time is only one that it cannot read.
+    let now = net.store(1).group_seal(group, "I am back").await.unwrap();
+    let mut now = net.store(1).group_bodies(group, net.id(0), &[now]).await;
+    let mut now = now.as_mut().unwrap().remove(0);
+    *now.last_mut().unwrap() ^= 1;
+    let taken = net.store(1).group_take(group, net.id(2), &now, WALL).await;
+    assert!(taken.unwrap().fresh);
+    assert_eq!(net.missed(1, group).await.len(), 8);
+}
+
+#[tokio::test]
+async fn a_text_in_plain_is_for_my_own_devices_only() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let other = net.found(&[0]).await;
+    net.link_all().await;
+    let hash = net.say(0, group, "to all of you").await;
+    net.settle().await;
+    assert_eq!(net.texts(1, group).await, ["to all of you"]);
+    let ask = async |n: usize, group, hash| {
+        let frame = GroupFrame::Plain { group, hash }.encode().to_vec();
+        let reply = net.core(n).account.group_test_exchange(net.id(1), frame);
+        GroupReply::decode(&opened(&reply.await.unwrap()).1).unwrap()
+    };
+    let given = ask(2, group, hash).await;
+    let fine =
+        |text: &PlainRecord| text.body == "to all of you" && text.sender_peer == net.id(0).peer;
+    assert!(matches!(given, GroupReply::Plain(Some(text)) if fine(&text)));
+    let unknown = ask(2, group, EntryHash([1; 32])).await;
+    assert!(matches!(unknown, GroupReply::Plain(None)));
+    // Also the one who wrote it gets nothing, and nobody hears which groups there are.
+    for (n, group) in [(0, group), (0, other), (2, other)] {
+        assert!(matches!(ask(n, group, hash).await, GroupReply::Refused));
+    }
+    let given = net.store(1).group_plain(group, net.id(0), hash).await;
+    assert!(given.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn only_what_fits_a_missed_entry_is_taken_as_its_text() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.go_on_without_1(group, ["are you there", "one of us is"])
+        .await;
+    let join = net.asks_again(1, group, WALL).await;
+    assert!(net.granted(0, 1, group, &join, WALL).await);
+    let store = net.store(1);
+    let missed = net.missed(1, group).await;
+    assert_eq!(missed.len(), 2);
+    let record = net.store(2).group_plain(group, net.id(1), missed[0]).await;
+    let record = record.unwrap().unwrap();
+    assert_eq!(record.body, "are you there");
+    let before = store.group_look(group).await.unwrap();
+
+    let me = net.id(1);
+    let wrong: [&dyn Fn(&mut PlainRecord); 6] = [
+        &|text| text.conversation = ConversationId([9; 32]),
+        &|text| text.kind = 2,
+        &|text| (text.sender_peer, text.sender_install) = (me.peer, me.installation),
+        &|text| text.body.clear(),
+        &|text| text.body = "a".repeat(16_385),
+        &|text| text.sent_at_ms = u64::MAX,
+    ];
+    for (n, change) in wrong.into_iter().enumerate() {
+        let mut wrong = record.clone();
+        change(&mut wrong);
+        let taken = store.group_take_plain(group, missed[0], wrong, WALL).await;
+        taken.unwrap();
+        assert!(store.group_look(group).await.unwrap() == before, "{n}");
+    }
+    let done = before.entries.iter().find(|entry| entry.2 == 1).unwrap().0;
+    for hash in [done, EntryHash([1; 32])] {
+        let taken = store.group_take_plain(group, hash, record.clone(), WALL);
+        taken.await.unwrap();
+        assert!(store.group_look(group).await.unwrap() == before);
+    }
+
+    // Any lamport is fine, and the other entry may hold the same text, sealed once more.
+    let mut late = record.clone();
+    late.lamport = u64::MAX;
+    for hash in [missed[0], missed[1], missed[0]] {
+        let taken = store.group_take_plain(group, hash, late.clone(), WALL);
+        taken.await.unwrap();
+        assert_eq!(net.texts(1, group).await, ["are you there"]);
+    }
+    assert!(net.missed(1, group).await.is_empty());
+}
+
+/// Somebody on the old branch wrote in a state of it that comes only now. This device still has the
+/// one before that.
+#[tokio::test]
+async fn a_missed_text_is_opened_when_its_state_comes_after_all() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let (giver, store) = (net.store(0), net.store(1));
+    net.go_on(group, 1, &[2], 1).await;
+    net.go_on(group, 2, &[], 1).await;
+    let text = net.write(2, group, "a little behind").await;
+    net.go_on(group, 0, &[], 3).await;
+    let join = net.asks_again(1, group, WALL).await;
+    let taken = giver.group_take(group, net.id(1), &join, WALL).await;
+    assert!(taken.unwrap().fresh);
+    let old = [net.id(1)];
+    let made = giver
+        .group_make(group, None, &[join], &old, &[], WALL)
+        .await;
+    let made = made.unwrap();
+    // It never gets the Commits between.
+    let bodies = giver.group_bodies(group, net.id(1), &made.entries).await;
+    for body in bodies.unwrap() {
+        let taken = store.group_take(group, net.id(0), &body, WALL).await;
+        taken.unwrap();
+    }
+    assert_eq!(net.tip(1, group).await, (made.epoch, made.commit));
+
+    let log = net.store(2).group_heads(group, net.id(1)).await.unwrap();
+    let commit = log[log.len() - 2].1;
+    for (hash, missed) in [(text, 1), (commit, 0)] {
+        let body = net.store(2).group_bodies(group, net.id(1), &[hash]).await;
+        let body = body.unwrap().remove(0);
+        let taken = store.group_take(group, net.id(2), &body, WALL).await;
+        assert!(taken.unwrap().fresh);
+        assert_eq!(net.missed(1, group).await.len(), missed);
+    }
+    assert_eq!(net.texts(1, group).await, ["a little behind"]);
 }

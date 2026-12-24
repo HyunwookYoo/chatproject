@@ -53,7 +53,7 @@ pub(crate) enum GroupTestOp {
         wall: u64,
     },
     Seal {
-        body: String,
+        content: Content,
     },
     QueueTexts,
     /// Puts bytes into the log as an `App` of the current epoch, also ones that nobody can read.
@@ -157,9 +157,9 @@ pub(super) fn test_op(
             let join = DeviceJoin::sign(key_package, join_at, card, &signer)?;
             GroupTestReply::Entry(Entry::Join(join).encode())
         }
-        GroupTestOp::Seal { body } => {
+        GroupTestOp::Seal { content } => {
             let g = Group::load(tx, group, local, me)?;
-            GroupTestReply::Entry(seal(&g, body)?)
+            GroupTestReply::Entry(seal(&g, content)?)
         }
         GroupTestOp::QueueTexts => {
             write(
@@ -287,8 +287,8 @@ fn newest(tx: &Transaction<'_>, group: GroupId) -> R<u64> {
     )?;
     Ok(newest.flatten().unwrap_or(1) as u64)
 }
-/// Seals a text in the current state, as an entry and a sent message.
-fn seal(g: &Group<'_>, body: String) -> R<Vec<u8>> {
+/// Seals this in the current state as an entry. A text is a sent message too.
+fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
     let state = states::held(g)?
         .into_iter()
         .find(|state| state.current)
@@ -309,7 +309,7 @@ fn seal(g: &Group<'_>, body: String) -> R<Vec<u8>> {
         lamport,
         prev_hash: [0; 32],
         sent_at_ms: 1,
-        content: Content::Text { body: body.clone() },
+        content,
     };
     let provider = states::open(g, &state)?;
     let ciphertext = crate::mls::group::seal(&provider, &signer, &g.id.0, &message)?;
@@ -320,6 +320,10 @@ fn seal(g: &Group<'_>, body: String) -> R<Vec<u8>> {
     }
     .encode();
     let hash = entries::keep(g, &entry, 1, Some(g.me), newest(g.tx, g.id)?)?;
+    let Content::Text { body } = message.content else {
+        return Ok(entry);
+    };
+    entries::carries(g, hash, msg_id)?;
     write(
         g.tx,
         "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?6,1,1,?7,1,0,NULL,NULL,1,0,NULL,NULL,X'',1)",
@@ -984,7 +988,16 @@ impl Fixture {
     }
     /// Seals a text in the current state and stores it as an entry and a sent message.
     pub async fn group_seal(&self, group: GroupId, body: &str) -> R<EntryHash> {
-        let op = GroupTestOp::Seal { body: body.into() };
+        let content = Content::Text { body: body.into() };
+        self.group_seal_content(group, content).await
+    }
+    /// Seals that everything up to `lamport` was read here.
+    pub async fn group_seal_read(&self, group: GroupId, lamport: u64) -> R<EntryHash> {
+        let content = Content::GroupRead { lamport };
+        self.group_seal_content(group, content).await
+    }
+    async fn group_seal_content(&self, group: GroupId, content: Content) -> R<EntryHash> {
+        let op = GroupTestOp::Seal { content };
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry_hash(&entry))
     }
     pub async fn group_know(&self, group: GroupId, changes: &[Vec<u8>]) -> R<()> {
@@ -1046,6 +1059,30 @@ impl Fixture {
     }
     pub async fn group_lose_keys(&self, group: GroupId) -> R<()> {
         answer!(self.group_test(group, GroupTestOp::LoseKeys).await?, GroupTestReply::Known => ())
+    }
+    /// What this device gives `to` as the text of an entry.
+    pub async fn group_plain(
+        &self,
+        group: GroupId,
+        to: DeviceId,
+        hash: EntryHash,
+    ) -> R<Option<PlainRecord>> {
+        let op = GroupDbOp::Plain { to, hash };
+        answer!(self.group(group, op).await?, GroupDbReply::Plain(carried) => match carried {
+            Carried::Text(record) => Some(record),
+            Carried::NoText | Carried::Unknown => None,
+        })
+    }
+    pub async fn group_take_plain(
+        &self,
+        group: GroupId,
+        hash: EntryHash,
+        record: PlainRecord,
+        wall: u64,
+    ) -> R<()> {
+        let record = Some(record);
+        let op = GroupDbOp::TakePlain { hash, record, wall };
+        self.group(group, op).await.map(|_| ())
     }
     pub async fn group_look(&self, group: GroupId) -> R<GroupLook> {
         answer!(self.group_test(group, GroupTestOp::Look).await?, GroupTestReply::Look(look) => *look)

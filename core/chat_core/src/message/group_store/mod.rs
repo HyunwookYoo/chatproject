@@ -2,6 +2,7 @@
 //! messages and its roster change together or not at all.
 //!
 //! `entries` takes entries, `serve` gives them to others, `states` follows the group's MLS states.
+//! `missed` keeps track of the texts that went by while this device was out of the group's branch.
 //! `invite` has the invites and answers, which go from person to person, and `join` brings this
 //! device into a group.
 //! The rules they apply are in `crate::group`.
@@ -10,6 +11,7 @@ mod entries;
 pub(crate) mod fixture;
 pub(super) mod invite;
 pub(crate) mod join;
+mod missed;
 mod serve;
 mod states;
 pub(super) mod view;
@@ -27,9 +29,11 @@ use crate::group::roster::{ChangeSet, Roster};
 use crate::group::service::{GroupView, InviteCard};
 use crate::group::wire::{Entry, MyGroup};
 use crate::group::{ChangeId, CommitHash, DeviceId, EntryHash, GroupId};
+use crate::mailbox::wire::PlainRecord;
 use crate::mls::MlsProvider;
 use crate::{CoreError, ErrorCode};
 use join::Times;
+pub(crate) use missed::Carried;
 use openmls_traits::OpenMlsProvider as _;
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
 pub use states::Judged;
@@ -160,6 +164,26 @@ pub(crate) enum GroupDbOp {
         hashes: Vec<EntryHash>,
         to: Vec<DeviceId>,
     },
+    /// The first text after this place in the log that this device missed.
+    Missed {
+        after: u64,
+    },
+    /// The text that an entry carries, for another device of this account.
+    Plain {
+        to: DeviceId,
+        hash: EntryHash,
+    },
+    /// What another device of this account gave as the text of an entry that this one missed, or
+    /// `None` if it says that there is none.
+    TakePlain {
+        hash: EntryHash,
+        record: Option<PlainRecord>,
+        wall: u64,
+    },
+    /// Nobody has the missed texts, so a line says that they are missing.
+    TellMissed {
+        wall: u64,
+    },
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     Test(fixture::GroupTestOp),
 }
@@ -179,6 +203,7 @@ impl GroupDbOp {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
             Self::Card { .. } | Self::View { .. } | Self::Mine { .. } => false,
+            Self::Missed { .. } | Self::Plain { .. } => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -231,6 +256,9 @@ pub(crate) enum GroupDbReply {
     /// `None`: this device has no state, or the other one is no member's.
     Info(Option<Box<StateInfo>>),
     Judged(Judged),
+    /// Its place in the log.
+    Missed(Option<(u64, EntryHash)>),
+    Plain(Carried),
     Done,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     Test(fixture::GroupTestReply),
@@ -294,6 +322,10 @@ pub struct GroupStatus {
     pub state: bool,
     /// Another branch wins, and this device cannot go there by itself.
     pub lost: bool,
+    /// The place in the log of the newest text that this device missed, 0 if there is none.
+    pub missed: u64,
+    /// Texts are missing since this device came back, and no line in the conversation says so.
+    pub untold: bool,
     /// Another member could have this device's last Commit, and none is known to.
     pub unproven: bool,
     /// Since when this device's leaf in this state has its keys.
@@ -521,6 +553,16 @@ pub(super) fn group_op(
         }
         GroupDbOp::Shown { hashes, to } => {
             GroupDbReply::Shown(serve::shown(&load()?, &hashes, &to)?)
+        }
+        GroupDbOp::Missed { after } => GroupDbReply::Missed(missed::next(&load()?, after)?),
+        GroupDbOp::Plain { to, hash } => GroupDbReply::Plain(missed::plain(&load()?, to, hash)?),
+        GroupDbOp::TakePlain { hash, record, wall } => {
+            missed::take(&load()?, hash, record, wall)?;
+            GroupDbReply::Done
+        }
+        GroupDbOp::TellMissed { wall } => {
+            missed::tell(&load()?, wall)?;
+            GroupDbReply::Done
         }
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         GroupDbOp::Test(op) => fixture::test_op(&tx, group, local, me, op)?,

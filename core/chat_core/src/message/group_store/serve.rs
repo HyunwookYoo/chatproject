@@ -440,6 +440,8 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         phase: g.phase,
         state: state.is_some(),
         lost: states::lost(g)?.is_some(),
+        missed: missed::newest(g)?,
+        untold: missed::untold(g)?.is_some(),
         unproven: state
             .as_ref()
             .is_some_and(|state| states::unproven(g, state, &leaves)),
