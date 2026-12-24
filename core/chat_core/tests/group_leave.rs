@@ -211,7 +211,10 @@ async fn left_devices_delete_states_cards_and_entries() {
         // It still knows which of its stays are over, and nothing of anybody else.
         assert_eq!(look.changes, 1);
         assert_eq!(net.texts(n, group).await, ["kept"]);
-        assert!(net.store(n).group_keys(group).await.unwrap() != before);
+        // Nothing of them, as in a group that never was.
+        let none = net.store(n).group_keys(ConversationId([9; 32])).await;
+        assert_eq!(net.store(n).group_keys(group).await, none);
+        assert_ne!(none, Ok(before));
         assert!(net.store(n).group_list().await.unwrap().is_empty());
     }
     // The others go on.

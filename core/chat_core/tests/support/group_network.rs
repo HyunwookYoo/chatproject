@@ -251,9 +251,82 @@ impl GroupNet {
     async fn until(&self, mut done: impl AsyncFnMut() -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while !done().await {
-            assert!(tokio::time::Instant::now() < deadline, "did not settle");
+            if tokio::time::Instant::now() > deadline {
+                let (at, cores) = (waits(), self.dump().await);
+                panic!("did not settle\n{at}\n{cores}");
+            }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
+    }
+    /// Where each core stands, without any id, name or content: a core is its number, and a state or
+    /// a group is a letter.
+    async fn dump(&self) -> String {
+        let mut groups = BTreeSet::new();
+        for core in self.on() {
+            let store = core.account.storage_test_fixture();
+            groups.extend(store.group_list().await.unwrap_or_default());
+            // Those that are over.
+            if let Ok(page) = core.account.messages().list_conversations(None, 50).await {
+                let shown = page.items.into_iter().filter(|c| c.group.is_some());
+                groups.extend(shown.map(|c| c.id));
+            }
+        }
+        let mut tips = Vec::new();
+        let mut lines = Vec::new();
+        for (n, core) in self.cores.iter().enumerate() {
+            let Some(on) = &core.on else {
+                lines.push(format!("core {n}: off"));
+                continue;
+            };
+            let idle = on.account.group_test_idle().await.ok();
+            let mut linked = Vec::new();
+            for (other, to) in self.cores.iter().enumerate() {
+                if let Ok((_, sessions)) = on.account.mls_test_sessions().await
+                    && sessions.iter().any(|s| s.0 == to.id.installation)
+                {
+                    linked.push(other);
+                }
+            }
+            let store = on.account.storage_test_fixture();
+            let direct = match store.messages().await {
+                Ok(messages) => messages.due_keys(u64::MAX / 4).await.ok().map(|k| k.len()),
+                Err(_) => None,
+            };
+            lines.push(format!(
+                "core {n}: linked {linked:?}, idle {idle:?}, 1:1 messages to send {direct:?}"
+            ));
+            for (letter, group) in ('A'..).zip(&groups) {
+                let (status, look) = (store.group_status(*group).await, store.group_look(*group));
+                let (Ok(status), Ok(look)) = (status, look.await) else {
+                    lines.push(format!("  group {letter}: none"));
+                    continue;
+                };
+                let tip = status.tip.commits.last().copied();
+                let known = tips.iter().position(|known| *known == tip);
+                let at = known.unwrap_or_else(|| {
+                    tips.push(tip);
+                    tips.len() - 1
+                });
+                // By kind (`group_entry.kind`).
+                let mut waiting = BTreeMap::new();
+                for entry in look.entries.iter().filter(|entry| entry.2 == 0) {
+                    *waiting.entry(entry.1).or_insert(0) += 1;
+                }
+                lines.push(format!(
+                    "  group {letter}: {:?}, state {}, tip {}, epoch {:?}, members {}, leaves {}, asking {}, lost {}, unproven {}, waiting entries {waiting:?}",
+                    status.phase,
+                    status.state,
+                    ('a'..).nth(at).unwrap(),
+                    tip.map(|tip| tip.0),
+                    status.roster.people.len(),
+                    status.tip.leaves.len(),
+                    status.joins.len(),
+                    status.lost,
+                    status.unproven,
+                ));
+            }
+        }
+        lines.join("\n")
     }
 
     /// A text that only this device has so far.
@@ -300,6 +373,20 @@ impl GroupNet {
     }
 }
 use std::collections::BTreeSet;
+
+/// The waits that this is called in, innermost first.
+fn waits() -> String {
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let lines = trace.lines().filter_map(|line| {
+        let line = line.trim().strip_prefix("at ")?;
+        // Without the folders before it, which may name the user.
+        let from = line.find("tests\\").or_else(|| line.find("tests/"))?;
+        Some(line[from..].to_owned())
+    });
+    let mut lines: Vec<_> = lines.collect();
+    lines.dedup();
+    lines.join("\n")
+}
 
 /// The account envelope of any frame.
 fn envelope(kind: u8, inner: &[u8]) -> Vec<u8> {

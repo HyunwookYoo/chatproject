@@ -649,6 +649,8 @@ async fn a_removed_device_of_a_member_goes() {
     let net = GroupNet::new(&[&[0], &[1, 2]]).await;
     net.meet(0, 1).await;
     net.link(1, 2).await;
+    // So that the invite comes to both devices: it is sent to one, and the other may never get it.
+    net.direct(0, 1).await;
     let group = net.create(0, &[1]).await;
     let key = net.invite_at(1, 0).await;
     net.accept(1, key).await;

@@ -3109,10 +3109,7 @@ async fn databases_that_only_pass_entries_reach_one_state() {
         }
         meet(group, &team.phones[0], &team.phones[gone], 20_000).await;
         let last = team.phones[gone].group_status(group).await.unwrap();
-        assert_ne!(
-            last.tip.commits.last(),
-            Some(&tip(&team.phones[0], group).await)
-        );
+        assert_eq!(last.phase, GroupPhase::Left, "seed {seed}");
     }
 }
 
