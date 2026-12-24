@@ -8,7 +8,8 @@
 //! | is written, and waits to be sealed | `outcome` 0 | `hash` NULL |
 //! | is sealed, and only here | `outcome` 0 | `hash` and the state it was sealed in |
 //! | is sent: another device has it (`entries::handed`) | `outcome` 1 | the same |
-//! | has to be sealed again (`states::lost_texts`, `not_opened`) | as it was | `hash` NULL, one more in `reseals` |
+//! | its branch lost (`states::lost_texts`) | as it was | `hash` NULL |
+//! | others cannot open it (`not_opened`), three times at most | as it was | `hash` NULL, one more in `reseals` |
 //! | will not go any more (`cancel`) | `cancel_requested` 1 | no row |
 //!
 //! On the person's other devices it is one sent text, without a `group_text` row. How many have read
@@ -282,7 +283,8 @@ pub(super) fn next_unopened(g: &Group<'_>, after: u64, to: u64) -> R<Option<(u64
 }
 
 /// Another device cannot open an entry of this one. If it may have it and the entry carries a text as
-/// that was sealed last, the text is sealed again. That can only help in another state than before.
+/// that was sealed last, the text is sealed again, three times at most. That can only help in another
+/// state than before.
 pub(super) fn not_opened(g: &Group<'_>, by: DeviceId, hash: EntryHash) -> R<bool> {
     let member = by != g.me && g.phase == GroupPhase::Member && g.now.allows(by);
     if !member || serve::shown(g, &[hash], &[by])? != [[hash]] {

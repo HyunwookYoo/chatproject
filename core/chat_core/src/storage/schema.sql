@@ -490,7 +490,8 @@ CREATE TABLE group_join (
     PRIMARY KEY(conversation,peer,installation)
 ) STRICT;
 -- This device's own texts. hash is the entry that carries the text (NULL: not sealed yet),
--- commit_hash the state it was sealed in. written_at_ms is the scheduler's time.
+-- commit_hash the state it was sealed in. reseals counts what others asked for with NotOpened, and not
+-- what a change of branch made necessary. written_at_ms is the scheduler's time.
 CREATE TABLE group_text (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),

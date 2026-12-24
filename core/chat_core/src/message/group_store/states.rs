@@ -637,6 +637,8 @@ pub(super) fn choose(g: &mut Group<'_>, wall: u64, taken: &mut Taken) -> R<()> {
 
 /// The own texts that were sealed in a state of the `old` branch that is not on the `new` one. They
 /// are marked as not sealed, so that a restart does not forget them, and so is the last read position.
+/// This has no limit, and does not count for the one in `texts::not_opened`: a member who asks for a
+/// text too often must not keep it from the others.
 fn lost_texts(g: &Group<'_>, old: &State, new: &State) -> R<Vec<MessageId>> {
     let lost = old.commits.iter().filter(|(epoch, hash)| {
         match new.commits.binary_search_by_key(epoch, |commit| commit.0) {
@@ -650,14 +652,14 @@ fn lost_texts(g: &Group<'_>, old: &State, new: &State) -> R<Vec<MessageId>> {
         let sealed = params![g.id.0.as_slice(), hash.0.as_slice()];
         let here = rows(
             g.tx,
-            "SELECT msg_id FROM group_text WHERE conversation=?1 AND commit_hash=?2 AND reseals<3",
+            "SELECT msg_id FROM group_text WHERE conversation=?1 AND commit_hash=?2",
             sealed,
             |r| bytes(r, 0).map(MessageId),
         )?;
         if !here.is_empty() {
             write(
                 g.tx,
-                "UPDATE group_text SET hash=NULL,commit_hash=NULL,reseals=reseals+1 WHERE conversation=?1 AND commit_hash=?2 AND reseals<3",
+                "UPDATE group_text SET hash=NULL,commit_hash=NULL WHERE conversation=?1 AND commit_hash=?2",
                 sealed,
             )?;
             texts.extend(here);

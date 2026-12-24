@@ -684,6 +684,67 @@ impl GroupNet {
     }
 }
 
+/// 1 uses up all that it can ask for, each time after a Commit of its own. Then their branch loses.
+#[tokio::test]
+async fn whoever_asks_too_often_does_not_lose_a_text() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    for n in 0..3 {
+        net.never_commit(n, true).await;
+    }
+    // 0 is not on their branch from the start.
+    net.commits(group, 1, &[2], 1).await;
+    net.link(1, 2).await;
+    net.settle().await;
+    let key = net.text(2, group, 1, "for everyone").await;
+    net.settle().await;
+    for asked in [true, true, true, false] {
+        let hash = net.newest_text(2, group).await;
+        net.commits(group, 1, &[2], 1).await;
+        net.settle().await;
+        assert_eq!(net.say_not_opened(1, 2, group, hash).await, asked);
+        net.settle().await;
+    }
+    net.commits(group, 0, &[], 8).await;
+    for n in 0..3 {
+        net.never_commit(n, false).await;
+    }
+    net.link(0, 1).await;
+    net.link(0, 2).await;
+    net.settle().await;
+    net.pass(120_000, 5_000).await;
+    net.together(group, 0, &[1, 2]).await;
+    net.all_show(group, &[0, 1, 2], &["for everyone"]).await;
+    assert_eq!((net.alerts(0, group), net.alerts(1, group)), (1, 1));
+    assert_eq!(net.state_of(2, key).await, DeliveryState::SentDirect);
+}
+
+/// 0 and 2 each go on alone, and 1 is on the longer of the two branches each time.
+#[tokio::test]
+async fn a_text_survives_any_number_of_branches() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    for n in 0..3 {
+        net.never_commit(n, true).await;
+    }
+    let key = net.text(1, group, 1, "still coming").await;
+    for branch in 1..=5 {
+        let winner = [2, 0][branch % 2];
+        net.commits(group, winner, &[1], if branch == 1 { 1 } else { 2 })
+            .await;
+        net.together(group, winner, &[1]).await;
+        net.pass(12_000, 1_000).await;
+        assert_eq!(net.sealed(1, group).await.0, branch);
+    }
+    assert_eq!(net.state_of(1, key).await, DeliveryState::Queued);
+    net.link_all().await;
+    net.settle().await;
+    net.pass(12_000, 1_000).await;
+    net.together(group, 0, &[1, 2]).await;
+    net.all_show(group, &[0, 1, 2], &["still coming"]).await;
+    assert_eq!((net.alerts(0, group), net.alerts(2, group)), (1, 1));
+}
+
 /// 3 is a stranger, 2 was removed, and 1 asks about what 0 did not write.
 #[tokio::test]
 async fn not_opened_counts_only_from_a_member_about_an_own_text() {
