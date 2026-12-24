@@ -607,6 +607,34 @@ async fn someone_who_is_leaving_can_change_their_mind() {
     assert_eq!(net.leaves(0, group).await.len(), 3);
 }
 
+/// The person comes back while a member that has not heard of that yet takes it out. Its old request
+/// lets it in again at once, so it never sees the Commit that took it out.
+#[tokio::test]
+async fn a_return_that_crosses_the_removal_gets_in() {
+    let (net, group) = GroupNet::team(&[&[0], &[1], &[2]]).await;
+    for n in [0, 1] {
+        net.never_commit(n, true).await;
+    }
+    net.leave(2, group).await;
+    for n in [0, 1] {
+        net.pass_until(async || net.members(n, group).await.len() == 2)
+            .await;
+    }
+    net.cut(0, 1).await;
+    let key = net.invited_again(0, group, 2).await;
+    net.accept(2, key).await;
+    net.pass_until(async || net.members(0, group).await.len() == 3)
+        .await;
+    net.never_commit(1, false).await;
+    net.pass_until(async || net.leaves(1, group).await.len() == 2)
+        .await;
+    net.link(0, 1).await;
+    net.settled_in(group, &[0, 1, 2]).await;
+    net.say(0, group, "again").await;
+    net.settle_after(500).await;
+    assert_eq!(net.texts(2, group).await, ["again"]);
+}
+
 /// Whether a member is linked decides which way it goes.
 #[tokio::test]
 async fn cancelling_before_getting_in() {

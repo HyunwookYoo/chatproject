@@ -662,6 +662,11 @@ impl Manager {
         for own in taken.asking.iter().chain(&taken.made) {
             known.heard(*own, me, now);
         }
+        // The pull that this starts brings the Commit before it, unless that one took this device out
+        // and its giver does not show it. Then only the giver's state tells where it stands.
+        if taken.fresh && taken.parent.is_some() && known.state {
+            known.stands.entry(from).or_default().strayed = true;
+        }
         // Where that Commit leads may be better than where this device is. A `Hello` asks where its
         // giver stands now, and so does the end of a pull.
         if taken.cannot_follow {
