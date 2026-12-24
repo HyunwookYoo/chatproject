@@ -35,6 +35,8 @@ ALTER TABLE outbox ADD COLUMN payload BLOB CHECK(payload IS NULL OR length(paylo
 -- back_at_ms: since when, after that, some are missing and the line waits for them (scheduler time).
 -- read_to: how far the others were told that this person has read, 0 if they were not. read_in is the
 -- state this device sealed that in (NULL: another own device did), read_at_ms when (scheduler time).
+-- ahead_from to ahead_to: the person read these on another device before they came here. Texts after
+-- the first lamport and up to the second one come in read.
 CREATE TABLE group_chat (
     conversation BLOB PRIMARY KEY NOT NULL CHECK(length(conversation)=32),
     tip BLOB NOT NULL CHECK(length(tip)=32),

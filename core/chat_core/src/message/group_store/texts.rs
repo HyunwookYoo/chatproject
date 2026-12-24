@@ -351,18 +351,26 @@ fn raise(g: &Group<'_>, person: PeerId, lamport: u64) -> R<bool> {
     )?;
     Ok(raised > 0)
 }
-/// After a change: whoever went has read nothing that is newer than the newest message here, and
-/// whoever is back reads what comes from now on.
+/// This person, or all, have read nothing that is newer than the newest message here.
+pub(super) fn end_reads(tx: &Transaction<'_>, group: GroupId, person: Option<PeerId>) -> R<()> {
+    write(
+        tx,
+        "UPDATE group_read SET lamport=min(lamport,max(since,(SELECT lamport_max FROM conversation WHERE id=?1))) WHERE conversation=?1 AND person=coalesce(?2,person)",
+        params![
+            group.0.as_slice(),
+            person.as_ref().map(|person| person.0.as_slice())
+        ],
+    )?;
+    Ok(())
+}
+/// After a change: the reads of whoever went end, and whoever is back reads what comes from now on.
+/// This person's own position stays one: it is told to the others, who would take a new one for a read.
 pub(super) fn follow_people(g: &Group<'_>, before: &Roster) -> R<()> {
     let went = |person: &&PeerId| !g.now.people.contains_key(person);
     for person in before.people.keys().filter(went) {
-        write(
-            g.tx,
-            "UPDATE group_read SET lamport=min(lamport,max(since,(SELECT lamport_max FROM conversation WHERE id=?1))) WHERE conversation=?1 AND person=?2",
-            params![g.id.0.as_slice(), person.0.as_slice()],
-        )?;
+        end_reads(g.tx, g.id, Some(*person))?;
     }
-    let came = |person: &&PeerId| !before.people.contains_key(person);
+    let came = |person: &&PeerId| **person != g.me.peer && !before.people.contains_key(person);
     for person in g.now.people.keys().filter(came) {
         if g.facts.stays_of(*person).over.is_empty() {
             continue;

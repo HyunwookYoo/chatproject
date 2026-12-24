@@ -216,6 +216,8 @@ pub(super) fn clear(
         |r| uint(r, 0),
     )?;
     texts::cancel(tx, group, false)?;
+    // Nobody tells this device who goes until it is back.
+    texts::end_reads(tx, group, None)?;
     drop_rows(tx, group, Some((me, local)))?;
     write(tx, "DELETE FROM mls_kv WHERE scope=?1", id)?;
     Ok(last.unwrap_or(0))

@@ -54,6 +54,34 @@ impl GroupNet {
         let view = groups.send_text(group, MessageId([id; 16]), body.into());
         view.await.unwrap().key
     }
+    async fn share_read(&self, n: usize) {
+        let account = &self.core(n).account;
+        let mut settings = account.queue_state().await.unwrap().services;
+        settings.share_read = true;
+        account.set_service_settings(settings).await.unwrap();
+    }
+    /// `n` says that it has read all that will ever come.
+    async fn claim_all(&self, n: usize, group: GroupId) {
+        let read = self.store(n).group_seal_read(group, i64::MAX as u64).await;
+        self.spread(n, group, &[read.unwrap()]).await;
+        self.settle_after(500).await;
+    }
+    async fn read_by(&self, n: usize, key: MessageKey) -> u32 {
+        message(self.core(n), key).await.unwrap().read_by
+    }
+    /// The person of these devices is taken out, and comes in again.
+    async fn out_and_back(&self, group: GroupId, devices: &[usize]) {
+        self.remove(0, group, devices[0]).await;
+        self.all_at(group, GroupPhase::Left, devices).await;
+        self.settle_after(500).await;
+        self.back(group, devices).await;
+    }
+    async fn back(&self, group: GroupId, devices: &[usize]) {
+        let key = self.invited_again(0, group, devices[0]).await;
+        self.accept(devices[0], key).await;
+        self.all_in(group, devices).await;
+        self.settle_after(500).await;
+    }
     async fn leave(&self, n: usize, group: GroupId) {
         self.core(n).account.groups().leave(group).await.unwrap();
     }
@@ -354,19 +382,10 @@ async fn nobody_reads_while_out() {
         }
         counts
     };
-    let account = &net.core(2).account;
-    let mut settings = account.queue_state().await.unwrap().services;
-    settings.share_read = true;
-    account.set_service_settings(settings).await.unwrap();
+    net.share_read(2).await;
     let before = net.text(0, group, 1, "before").await;
     net.settle_after(500).await;
-    let read = net.store(2).group_seal_read(group, i64::MAX as u64).await;
-    let account = &net.core(2).account;
-    account
-        .group_test_spread(group, vec![read.unwrap()])
-        .await
-        .unwrap();
-    net.settle_after(500).await;
+    net.claim_all(2, group).await;
     assert_eq!(counts(&[before]).await, [1, 1]);
 
     net.remove(0, group, 2).await;
@@ -376,10 +395,7 @@ async fn nobody_reads_while_out() {
     net.settle_after(500).await;
     assert_eq!(counts(&[before, meanwhile]).await, [1, 0, 1, 0]);
 
-    let key = net.invited_again(0, group, 2).await;
-    net.accept(2, key).await;
-    net.all_in(group, &[2]).await;
-    net.settle_after(500).await;
+    net.back(group, &[2]).await;
     let after = net.text(0, group, 3, "after").await;
     net.settle_after(500).await;
     let all = [before, meanwhile, after];
@@ -393,6 +409,65 @@ async fn nobody_reads_while_out() {
         .unwrap();
     net.settle_after(1_000).await;
     assert_eq!(counts(&all).await, [1, 0, 1, 1, 0, 1]);
+}
+
+/// The person of 1 and 2 has not read the text, and neither device may say so.
+#[tokio::test]
+async fn coming_back_reads_nothing() {
+    let (net, group) = GroupNet::team(&[&[0], &[1, 2]]).await;
+    for n in [1, 2] {
+        net.share_read(n).await;
+    }
+    let key = net.text(0, group, 1, "not seen yet").await;
+    net.settle_after(500).await;
+    let unread = async || {
+        (
+            net.look(1, group).await.unread,
+            net.look(2, group).await.unread,
+        )
+    };
+    assert_eq!(unread().await, (1, 1));
+    net.out_and_back(group, &[1, 2]).await;
+    net.go_on(12).await;
+    assert_eq!(unread().await, (1, 1));
+    assert_eq!(net.read_by(0, key).await, 0);
+}
+
+/// 1 was out in between, so it has not heard when 2 went.
+#[tokio::test]
+async fn nobody_reads_twice() {
+    let (net, group) = GroupNet::team(&[&[0], &[1], &[2]]).await;
+    net.share_read(2).await;
+    let first = net.text(0, group, 1, "first").await;
+    net.settle_after(500).await;
+    net.out_and_back(group, &[2]).await;
+    net.claim_all(2, group).await;
+    net.out_and_back(group, &[1]).await;
+    let new = net.text(0, group, 2, "new").await;
+    net.settle_after(500).await;
+    assert!(net.read_by(1, new).await <= 1);
+    let lamport = message(net.core(2), new).await.unwrap().lamport;
+    let groups = net.core(2).account.groups();
+    groups.mark_read(group, lamport).await.unwrap();
+    net.settle_after(1_000).await;
+    assert_eq!(
+        (net.read_by(0, new).await, net.read_by(1, new).await),
+        (1, 1)
+    );
+
+    // It does not hear at all that 2 goes, and finds it gone.
+    net.remove(0, group, 1).await;
+    net.all_at(group, GroupPhase::Left, &[1]).await;
+    net.remove(0, group, 2).await;
+    net.all_at(group, GroupPhase::Left, &[2]).await;
+    net.back(group, &[1]).await;
+    let last = net.text(0, group, 3, "last").await;
+    net.settle_after(500).await;
+    assert_eq!(
+        (net.read_by(0, last).await, net.read_by(1, last).await),
+        (0, 0)
+    );
+    assert_eq!(net.read_by(1, first).await, 0);
 }
 
 /// The clock is far ahead for one look, and right again after that.
