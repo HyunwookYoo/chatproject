@@ -52,9 +52,9 @@ impl GroupNet {
     async fn leave(&self, n: usize, group: GroupId) {
         self.core(n).account.groups().leave(group).await.unwrap();
     }
-    /// The person left 31 days ago on this device, which was off ever since and is so still.
-    async fn left_long_ago(&mut self, n: usize, group: GroupId) {
-        self.clocks(&[n], -31 * 86_400);
+    /// The person left this many days ago on this device, which was off ever since and is so still.
+    async fn left_long_ago(&mut self, n: usize, group: GroupId, days: i64) {
+        self.clocks(&[n], -days * 86_400);
         self.leave(n, group).await;
         self.stop(n).await;
     }
@@ -258,7 +258,7 @@ async fn a_leave_of_long_ago_has_a_minute_to_be_heard() {
     for linked in [true, false] {
         let (mut net, group) = GroupNet::team(&[&[0], &[1]]).await;
         net.stop(0).await;
-        net.left_long_ago(1, group).await;
+        net.left_long_ago(1, group, 31).await;
         net.start(1).await;
         net.start(0).await;
         for _ in 0..55 {
@@ -273,6 +273,21 @@ async fn a_leave_of_long_ago_has_a_minute_to_be_heard() {
         assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
         let left = if linked { 1 } else { 2 };
         assert_eq!(net.members(0, group).await.len(), left);
+    }
+}
+
+/// A phone that is never open for a minute would keep the group's keys for good.
+#[tokio::test]
+async fn a_leave_of_60_days_ago_waits_for_no_minute() {
+    for (days, phase) in [(59, GroupPhase::Leaving), (61, GroupPhase::Left)] {
+        let (mut net, group) = GroupNet::team(&[&[0], &[1]]).await;
+        net.stop(0).await;
+        net.left_long_ago(1, group, days).await;
+        net.start(1).await;
+        net.go_on(8).await;
+        assert_eq!(net.phase(1, group).await, Some(phase));
+        let look = net.look(1, group).await;
+        assert_eq!(look.states.is_empty(), phase == GroupPhase::Left);
     }
 }
 
@@ -353,7 +368,7 @@ async fn an_own_device_that_gave_up_does_not_end_it_for_the_other() {
     let (mut net, group) = GroupNet::team(&[&[0], &[1, 2]]).await;
     net.stop(0).await;
     net.stop(2).await;
-    net.left_long_ago(1, group).await;
+    net.left_long_ago(1, group, 31).await;
     net.start(1).await;
     net.go_on(65).await;
     assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));

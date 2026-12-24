@@ -11,7 +11,9 @@ use crate::account::{InstallationId, PeerId};
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::wire::Entry;
-use crate::group::{JOIN_KEY_MS, KEEP_MS, MAX_JOIN_PACKAGE, MAX_REFLECTED, StayId, mls};
+use crate::group::{
+    GIVE_UP_MS, JOIN_KEY_MS, KEEP_MS, MAX_JOIN_PACKAGE, MAX_REFLECTED, StayId, mls,
+};
 use crate::mls::MAX_PAST_EPOCHS;
 use crate::mls::group::{Opened, open};
 use crate::mls::identity::verify_leaf;
@@ -1347,14 +1349,16 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
 }
 
 /// Forgets the group if this device has waited to be out for `KEEP_MS`, or only says so (`Unheard`) if
-/// this is not the `last` look. Otherwise forgets what is older than that: entries and left states.
+/// this is not the `last` look. After `GIVE_UP_MS` there is no second one, which a phone that is only
+/// open for seconds never comes to. Otherwise forgets what is older than that: entries and left states.
 /// Changes, texts and the cards of members stay, and their joins until the KeyPackage expires. Of the
 /// account records only those stay that are the newest or that a kept state or entry needs. While
 /// nobody is known to have this device's last Commit, everything stays that it takes to follow its own
 /// ones. Its requests stay as long as a Welcome may still answer them.
 pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply> {
-    if leave::is_unheard(g, wall)? {
-        return Ok(match last {
+    let unheard = leave::unheard_for(g, wall)?;
+    if unheard > KEEP_MS {
+        return Ok(match last || unheard > GIVE_UP_MS {
             true => GroupDbReply::Stopped(leave::finish(g, wall)?),
             false => GroupDbReply::Unheard,
         });

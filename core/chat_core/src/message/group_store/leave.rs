@@ -14,7 +14,7 @@ use super::super::store::{integer, uint};
 use super::*;
 use crate::account::random_secret;
 use crate::group::change::{Change, ChangeBody};
-use crate::group::{KEEP_MS, MAX_NAMED_STAYS, StayId};
+use crate::group::{MAX_NAMED_STAYS, StayId};
 
 fn own(g: &Group<'_>, body: ChangeBody) -> R<Entry> {
     let change = Change::sign(g.id, &g.local.keys, body)?;
@@ -151,11 +151,11 @@ pub(super) fn is_last(g: &Group<'_>) -> R<bool> {
     let alone = g.phase == GroupPhase::Leaving && g.now.people.is_empty();
     Ok(alone && states::current(g)?.is_some())
 }
-/// Nobody told this device for long that it is out. A time ahead of now comes from a clock that was
-/// wrong, and the wait begins anew.
-pub(super) fn is_unheard(g: &Group<'_>, wall: u64) -> R<bool> {
+/// For how long nobody has told this device that it is out. A time ahead of now comes from a clock that
+/// was wrong, and the wait begins anew.
+pub(super) fn unheard_for(g: &Group<'_>, wall: u64) -> R<u64> {
     if g.phase != GroupPhase::Leaving {
-        return Ok(false);
+        return Ok(0);
     }
     let since = one(
         g.tx,
@@ -171,7 +171,7 @@ pub(super) fn is_unheard(g: &Group<'_>, wall: u64) -> R<bool> {
             params![g.id.0.as_slice(), integer(wall)?],
         )?;
     }
-    Ok(since < wall.saturating_sub(KEEP_MS))
+    Ok(wall.saturating_sub(since))
 }
 /// This device is done with the group, and forgets it with all its keys. The conversation stays with
 /// the title it had, and the person's own `Leave`s: with them an own device that was away brings
