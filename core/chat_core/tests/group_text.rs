@@ -789,6 +789,84 @@ async fn whoever_is_held_up_can_be_asked_again() {
     assert!(net.say_not_opened(2, 0, group, hash).await);
 }
 
+/// 1 asks as often as it can and withholds what it got from 2, who meets 0 only later.
+#[tokio::test]
+async fn whoever_asks_too_often_uses_up_nobody_elses_questions() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    for n in 0..3 {
+        net.never_commit(n, true).await;
+    }
+    net.link(0, 1).await;
+    net.settle().await;
+    let key = net.text(0, group, 1, "for both").await;
+    net.settle().await;
+    for asked in [true, true, true, false] {
+        let hash = net.newest_text(0, group).await;
+        net.commits(group, 1, &[0], 1).await;
+        net.settle().await;
+        assert_eq!(net.say_not_opened(1, 0, group, hash).await, asked);
+        net.settle().await;
+    }
+    net.cut(0, 1).await;
+    net.commits(group, 1, &[], 14).await;
+    let had = net.store(2).group_look(group).await.unwrap().entries;
+    let look = net.store(1).group_look(group).await.unwrap();
+    for (hash, kind, _) in look.entries {
+        if kind == COMMIT && had.iter().all(|entry| entry.0 != hash) {
+            net.give(group, (1, 1, 2), hash).await;
+        }
+    }
+    net.reread(group, &[2]).await;
+    net.link(0, 2).await;
+    net.settle().await;
+    net.pass(60_000, 5_000).await;
+    net.together(group, 0, &[2]).await;
+    net.all_show(group, &[0, 1, 2], &["for both"]).await;
+    assert_eq!((net.alerts(1, group), net.alerts(2, group)), (1, 1));
+    assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+}
+/// 1 and 2 are one person. 0 starts again in between.
+#[tokio::test]
+async fn each_person_may_ask_three_times() {
+    let mut net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.text(0, group, 1, "hi").await;
+    net.pass(12_000, 1_000).await;
+    let asks = [
+        (1, true),
+        (2, true),
+        (1, true),
+        (2, false),
+        (1, false),
+        (3, true),
+        (3, true),
+        (3, true),
+        (3, false),
+    ];
+    for (time, (by, again)) in asks.into_iter().enumerate() {
+        if [0, 3, 7].contains(&time) {
+            if time > 0 {
+                net.stop(0).await;
+                net.start(0).await;
+            }
+            for n in 0..4 {
+                net.never_commit(n, true).await;
+            }
+            for n in 1..4 {
+                net.link(0, n).await;
+            }
+            net.settle().await;
+        }
+        let hash = net.newest_text(0, group).await;
+        net.commits(group, 0, &[1, 2, 3], 1).await;
+        net.settle().await;
+        assert_eq!(net.say_not_opened(by, 0, group, hash).await, again);
+        net.settle().await;
+    }
+    net.all_show(group, &[0, 1, 2, 3], &["hi"]).await;
+}
+
 /// 1 uses up all that it can ask for, each time after a Commit of its own. Then their branch loses.
 #[tokio::test]
 async fn whoever_asks_too_often_does_not_lose_a_text() {

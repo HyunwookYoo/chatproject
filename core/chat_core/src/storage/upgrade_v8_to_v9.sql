@@ -155,12 +155,22 @@ CREATE TABLE group_text (
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
     hash BLOB CHECK(hash IS NULL OR length(hash)=32),
     commit_hash BLOB CHECK(commit_hash IS NULL OR length(commit_hash)=32),
-    reseals INTEGER NOT NULL CHECK(reseals BETWEEN 0 AND 3),
     written_at_ms INTEGER NOT NULL CHECK(written_at_ms>=0),
     PRIMARY KEY(conversation,msg_id)
 ) STRICT;
 CREATE INDEX group_text_hash ON group_text(conversation,hash);
--- The highest lamport each person has seen on any of their devices.
+-- How often each person asked for one of these texts with NotOpened and got it sealed again. What a
+-- change of branch made necessary is not counted. It goes with the text.
+CREATE TABLE group_reseal (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
+    person BLOB NOT NULL CHECK(length(person)=32),
+    times INTEGER NOT NULL CHECK(times BETWEEN 1 AND 3),
+    PRIMARY KEY(conversation,msg_id,person),
+    FOREIGN KEY(conversation,msg_id) REFERENCES group_text(conversation,msg_id) ON DELETE CASCADE
+) STRICT;
+-- The highest lamport each person has seen on any of their devices. A person who left and is back has
+-- one more row, for what came after the lamport `since`. An older row ends where they left.
 CREATE TABLE group_read (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     person BLOB NOT NULL CHECK(length(person)=32),

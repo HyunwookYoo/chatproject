@@ -369,7 +369,7 @@ fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
     )?;
     write(
         g.tx,
-        "INSERT INTO group_text VALUES(?1,?2,?3,?4,0,1)",
+        "INSERT INTO group_text VALUES(?1,?2,?3,?4,1)",
         params![
             g.id.0.as_slice(),
             msg_id.0.as_slice(),

@@ -9,7 +9,7 @@
 //! | is sealed, and only here | `outcome` 0 | `hash` and the state it was sealed in |
 //! | is sent: another device has it (`entries::handed`) | `outcome` 1 | the same |
 //! | its branch lost (`states::lost_texts`) | as it was | `hash` NULL |
-//! | others cannot open it (`not_opened`), three times at most | as it was | `hash` NULL, one more in `reseals` |
+//! | others cannot open it (`not_opened`) | as it was | `hash` NULL, one more for the person who asked in `group_reseal` |
 //! | will not go any more (`cancel`) | `cancel_requested` 1 | no row |
 //!
 //! On the person's other devices it is one sent text, without a `group_text` row. How many have read
@@ -99,7 +99,7 @@ pub(super) fn write_text(
     )?;
     write(
         g.tx,
-        "INSERT INTO group_text VALUES(?1,?2,NULL,NULL,0,?3)",
+        "INSERT INTO group_text VALUES(?1,?2,NULL,NULL,?3)",
         params![g.id.0.as_slice(), id.0.as_slice(), integer(now)?],
     )?;
     g.changed()?;
@@ -289,24 +289,32 @@ pub(super) fn next_unopened(
 }
 
 /// Another device cannot open an entry of this one. If it may have it and the entry carries a text as
-/// that was sealed last, the text is sealed again, three times at most. That can only help in another
-/// state than before.
+/// that was sealed last, the text is sealed again. That can only help in another state than before. Each
+/// person has three times for a text, so nobody can use up what another one needs.
 pub(super) fn not_opened(g: &Group<'_>, by: DeviceId, hash: EntryHash) -> R<bool> {
     let member = by != g.me && g.phase == GroupPhase::Member && g.now.allows(by);
     if !member || serve::shown(g, &[hash], &[by])? != [[hash]] {
         return Ok(false);
     }
     let current = states::current(g)?.ok_or_else(corrupt)?;
-    let again = write(
+    let counted = write(
         g.tx,
-        "UPDATE group_text SET hash=NULL,commit_hash=NULL,reseals=reseals+1 WHERE conversation=?1 AND hash=?2 AND commit_hash<>?3 AND reseals<3",
+        "INSERT INTO group_reseal SELECT conversation,msg_id,?4,1 FROM group_text WHERE conversation=?1 AND hash=?2 AND commit_hash<>?3 ON CONFLICT DO UPDATE SET times=times+1 WHERE times<3",
         params![
             g.id.0.as_slice(),
             hash.0.as_slice(),
-            current.hash.0.as_slice()
+            current.hash.0.as_slice(),
+            by.peer.0.as_slice()
         ],
     )?;
-    Ok(again > 0)
+    if counted > 0 {
+        write(
+            g.tx,
+            "UPDATE group_text SET hash=NULL,commit_hash=NULL WHERE conversation=?1 AND hash=?2",
+            params![g.id.0.as_slice(), hash.0.as_slice()],
+        )?;
+    }
+    Ok(counted > 0)
 }
 
 // Reads
