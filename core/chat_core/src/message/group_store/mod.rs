@@ -82,9 +82,11 @@ pub(crate) enum GroupDbOp {
         records: Vec<SignedRecord>,
         wall: u64,
     },
-    /// `linked`: a member's device is there to take a request.
+    /// `linked`: a member's device is there to take a request. `met`: the people with a device that
+    /// there has been a session with for a while.
     AskAgain {
         linked: bool,
+        met: Vec<PeerId>,
         at: Times,
     },
     /// Takes one entry. `seq` is its place in the giver's log, and the cursor for the giver moves
@@ -192,8 +194,8 @@ pub(crate) enum GroupDbReply {
     /// `AskAgain`.
     Mended(Vec<EntryHash>),
     /// After `AskAgain`: nobody let this person in, and no answer counts any more. The conversations
-    /// that show the invites.
-    GaveUp(Vec<ConversationId>),
+    /// whose cards show that now.
+    Stopped(Vec<ConversationId>),
     /// `Take` and `Settle`.
     Taken(Taken),
     /// `None`: there is no work, or this device may not do it now.
@@ -228,7 +230,7 @@ impl GroupDbReply {
             Self::Created { group, invites } => [&[*group], &invites[..]].concat(),
             Self::Invited(invites) => invites.clone(),
             Self::Accepted { group, .. } => vec![*group],
-            Self::GaveUp(invites) => invites.clone(),
+            Self::Stopped(invites) => invites.clone(),
             _ => Vec::new(),
         }
     }
@@ -459,7 +461,7 @@ pub(super) fn group_op(
             }
             GroupDbReply::Mended(entries)
         }
-        GroupDbOp::AskAgain { linked, at } => join::ask_again(&mut load()?, linked, at)?,
+        GroupDbOp::AskAgain { linked, met, at } => join::ask_again(&mut load()?, linked, &met, at)?,
         GroupDbOp::Take {
             from,
             seq,

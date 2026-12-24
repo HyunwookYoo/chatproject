@@ -465,17 +465,17 @@ impl TestPerson {
         let name = name.into();
         self.sign(group, ChangeBody::Accept { invite, name })
     }
-    /// An invite that nobody accepted. It does not expire while tests run.
+    /// An invite that nobody accepted. It is good for a week from the clock tests start at.
     pub fn invite(&self, group: GroupId, to: PeerId) -> TestChange {
-        self.invites(group, to, [1; 16])
+        self.invite_until(group, to, 1_800_604_800_000)
     }
-    pub fn invites(&self, group: GroupId, to: PeerId, random: [u8; 16]) -> TestChange {
+    pub fn invite_until(&self, group: GroupId, to: PeerId, expires_at_ms: u64) -> TestChange {
         let invite = ChangeBody::Invite {
             by: StayId(group.0),
             to,
-            random,
+            random: [1; 16],
             lifts: Vec::new(),
-            expires_at_ms: 4_000_000_000_000,
+            expires_at_ms,
         };
         self.sign(group, invite)
     }
@@ -804,6 +804,13 @@ impl Fixture {
             wall,
         };
         answer!(self.group(group, op).await?, GroupDbReply::Taken(taken) => taken)
+    }
+    /// Accepts an invite at any time, while the clock of the device stays right.
+    pub async fn group_accept(&self, key: MessageKey, name: &str, now: u64, wall: u64) -> R<()> {
+        let at = super::join::Times { now, wall };
+        let name = name.into();
+        let op = GroupDbOp::Accept { key, name, at };
+        self.group(key.conversation, op).await.map(|_| ())
     }
     pub async fn group_settle(&self, group: GroupId, wall: u64) -> R<Taken> {
         answer!(self.group(group, GroupDbOp::Settle { wall }).await?, GroupDbReply::Taken(taken) => taken)

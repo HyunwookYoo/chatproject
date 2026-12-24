@@ -39,6 +39,9 @@ pub(crate) struct Runtime {
     groups: Option<BTreeMap<GroupId, Known>>,
     /// One for each session with a device that shares a group.
     links: BTreeMap<DeviceId, Link>,
+    /// The connection to every device with a session, also one that shares no group, and since when
+    /// it is up (scheduler time).
+    met: BTreeMap<DeviceId, (usize, u64)>,
     /// Which devices take frame kind 19. A dropped link does not change that.
     versions: BTreeMap<DeviceId, Version>,
     /// People who share no group any more, and when their sessions end (scheduler time).
@@ -206,6 +209,7 @@ impl Manager {
             runtime.ticket = request.ticket;
             runtime.groups = None;
             runtime.links.clear();
+            runtime.met.clear();
             runtime.ends.clear();
         }
         if runtime.groups.is_some() {
@@ -255,6 +259,13 @@ impl Manager {
                     before = std::mem::take(&mut known.people);
                     let (members, stood) = (known.members.clone(), (known.tip, known.facts));
                     known.read(&status, me);
+                    // It named no group to the others in which it did not see its person yet.
+                    if !before.contains(&me.peer) && known.people.contains(&me.peer) {
+                        let links = runtime.links.iter_mut();
+                        for (_, link) in links.filter(|link| link.0.peer == me.peer) {
+                            link.lists = true;
+                        }
+                    }
                     if stood != (known.tip, known.facts) {
                         for device in std::mem::take(&mut known.refused) {
                             known.want(device, Want::All { facts: true });

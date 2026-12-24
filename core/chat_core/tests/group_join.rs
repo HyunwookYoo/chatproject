@@ -239,6 +239,11 @@ impl GroupNet {
             }
         }
     }
+    /// The 1:1 messages that `n` still has to send.
+    async fn queued(&self, n: usize) -> Vec<MessageKey> {
+        let messages = self.store(n).messages().await.unwrap();
+        messages.due_keys(u64::MAX / 4).await.unwrap()
+    }
     /// How the 1:1 conversation of `n` with `with` stands in the list.
     async fn place(&self, n: usize, with: usize) -> u64 {
         let messages = self.core(n).account.messages();
@@ -356,11 +361,13 @@ async fn nobody_is_in_before_accepting() {
 async fn declining_tells_nobody() {
     let (net, group, key) = invited().await;
     net.go_on(5).await;
-    let sent = frames(net.core(2)).await.len();
+    // Some requests go out again and again, whatever the user does.
+    let sent = async || BTreeSet::from_iter(frames(net.core(2)).await);
+    let before = sent().await;
     let groups = net.core(2).account.groups();
     groups.decline(key).await.unwrap();
     net.go_on(30).await;
-    assert_eq!(frames(net.core(2)).await.len(), sent);
+    assert_eq!(sent().await, before);
     assert_eq!(net.trace(2).await.sent, []);
     assert_eq!(net.card(2, key).await.state, InviteState::Declined);
     assert!(groups.join(key, "guest".into()).await.is_err());
@@ -375,22 +382,17 @@ async fn an_expired_invite_shows_no_join_and_a_late_answer_counts_for_7_days() {
     for (made, accepted, counts) in [(13, 7, true), (15, 9, false)] {
         let net = GroupNet::new(&[&[0], &[1]]).await;
         net.meet(0, 1).await;
-        let at = |n: usize, days: u64| net.core(n).clock.set_unix_seconds(NOW - days * 86_400);
-        at(0, made);
-        let group = net.create(0, &[1]).await;
-        at(0, 0);
-        let key = net.invite_at(1, 0).await;
+        let direct = net.direct(0, 1).await;
+        let group = net.create(0, &[]).await;
+        let ended = (7 - made) * 86_400;
+        let key = net.late_invite((0, 1), direct, group, ended).await;
         let groups = net.core(1).account.groups();
         assert_eq!(net.card(1, key).await.state, InviteState::Expired);
         let error = groups.join(key, "guest".into()).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::InviteExpired);
-        // Nobody can answer it any more, so it is not among the open ones.
-        assert!(net.view(0, group).await.unwrap().invited.is_empty());
 
-        at(1, accepted);
-        assert_eq!(net.card(1, key).await.state, InviteState::Open);
-        net.accept(1, key).await;
-        at(1, 0);
+        net.accept_late(1, key, group, -accepted * 86_400).await;
+        assert_eq!(net.card(1, key).await.state, InviteState::Joined);
         match counts {
             true => net.all_in(group, &[1]).await,
             false => net.go_on(20).await,
@@ -398,6 +400,14 @@ async fn an_expired_invite_shows_no_join_and_a_late_answer_counts_for_7_days() {
         let members = net.view(0, group).await.unwrap().members.len();
         assert_eq!(members == 2, counts, "{made} days");
         assert_eq!(net.is_in(1, group).await, counts);
+    }
+    // Nobody can answer an expired one any more, so it is not among the open ones.
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    net.meet(0, 1).await;
+    let group = net.create(0, &[1]).await;
+    for (days, open) in [(6, 1), (8, 0)] {
+        net.clocks(&[0], days * 86_400);
+        assert_eq!(net.view(0, group).await.unwrap().invited.len(), open);
     }
 }
 
@@ -1344,11 +1354,37 @@ async fn messages_with_one_id_from_two_devices_of_a_contact_do_no_harm() {
     net.tell(2, 0, 9).await;
 }
 
-/// When an invite was made of which an answer counts until five minutes after `NOW`.
-const MADE: i64 = 300 - 14 * 86_400;
+/// When an invite ended of which an answer counts until five minutes after `NOW`.
+const ENDED: i64 = 300 - 7 * 86_400;
 /// A time at which it still could be accepted, and one at which its answers count no more.
-const OPEN: i64 = MADE + 86_400;
+const OPEN: i64 = ENDED - 6 * 86_400;
 const OVER: i64 = 400;
+
+/// While its clock is off, a device can sign an account record that is no good for the others later. So
+/// these take the time as it was, and leave the clocks alone.
+impl GroupNet {
+    /// An invite from the founder that ended then.
+    async fn late_invite(
+        &self,
+        (from, to): (usize, usize),
+        direct: ConversationId,
+        group: GroupId,
+        ended: i64,
+    ) -> MessageKey {
+        let until = NOW.saturating_add_signed(ended) * 1000;
+        let invite = self.person(from);
+        let invite = invite.invite_until(group, self.id(to).peer, until);
+        let came = self.invite_comes((from, to), direct, &invite, "hiking", 1);
+        assert!(came.await);
+        self.invites(to, from).await[0]
+    }
+    async fn accept_late(&self, n: usize, key: MessageKey, group: GroupId, at: i64) {
+        let (store, at) = (self.store(n), NOW.saturating_add_signed(at) * 1000);
+        let name = self.name(n);
+        store.group_accept(key, &name, WALL, at).await.unwrap();
+        self.reread(group, &[n]).await;
+    }
+}
 
 /// A guest with a phone, 1, and a computer, 2, that both ask to get in. For the inviter the answer came
 /// too late.
@@ -1356,15 +1392,11 @@ async fn late_guest() -> (GroupNet, GroupId, MessageKey) {
     let net = GroupNet::new(&[&[0], &[1, 2]]).await;
     net.meet(0, 1).await;
     net.link(1, 2).await;
-    net.direct(0, 1).await;
-    net.clocks(&[0], MADE);
-    let group = net.create(0, &[1]).await;
-    net.clocks(&[0], 0);
-    let key = net.invite_at(1, 0).await;
+    let direct = net.direct(0, 1).await;
+    let group = net.create(0, &[]).await;
+    let key = net.late_invite((0, 1), direct, group, ENDED).await;
     net.clocks(&[0], OVER);
-    net.clocks(&[1], OPEN);
-    net.accept(1, key).await;
-    net.clocks(&[1], 0);
+    net.accept_late(1, key, group, OPEN).await;
     net.pass_until(async || net.view(2, group).await.is_some())
         .await;
     net.go_on(70).await;
@@ -1395,8 +1427,7 @@ async fn a_guest_that_nobody_lets_in_stops_asking() {
         net.advance(DAY / 4);
         net.settle().await;
         for n in own {
-            let messages = net.store(n).messages().await.unwrap();
-            assert_eq!(messages.due_keys(u64::MAX / 4).await.unwrap(), []);
+            assert_eq!(net.queued(n).await, []);
         }
     }
     assert_eq!(phases().await, [Some(GroupPhase::Left); 2]);
@@ -1406,7 +1437,8 @@ async fn a_guest_that_nobody_lets_in_stops_asking() {
     inviter.invite(group, person).await.unwrap();
     net.pass_until(async || net.invites(1, 0).await.len() == 2)
         .await;
-    let again = net.invites(1, 0).await[0];
+    let invites = net.invites(1, 0).await;
+    let again = *invites.iter().find(|invite| **invite != key).unwrap();
     net.accept(1, again).await;
     net.all_in(group, &own).await;
     assert_eq!(net.card(1, key).await.state, InviteState::Expired);
@@ -1414,58 +1446,224 @@ async fn a_guest_that_nobody_lets_in_stops_asking() {
 }
 
 /// One of a person's devices whose clock is behind still names the group to the other, which cannot tell
-/// that the first is not in either and tries for one more week. It does not name the group back.
+/// that the first is not in either. It looks once more, but asks nobody and does not name it back.
 #[tokio::test]
 async fn own_devices_do_not_keep_each_other_asking() {
-    let (net, group, _) = late_guest().await;
-    let phases = async || [net.phase(1, group).await, net.phase(2, group).await];
+    let (mut net, group, _) = late_guest().await;
+    // An answer would stay in the outbox.
+    net.stop(0).await;
+    let (waits, out) = (Some(GroupPhase::Joining), Some(GroupPhase::Left));
     net.clocks(&[1], OVER);
-    net.pass_until(async || phases().await[0] == Some(GroupPhase::Left))
+    net.pass_until(async || net.phase(1, group).await == out)
         .await;
     net.cut(1, 2).await;
     net.link(1, 2).await;
-    net.pass_until(async || phases().await[0] == Some(GroupPhase::Joining))
+    net.pass_until(async || net.phase(1, group).await == waits)
         .await;
+    assert_eq!(net.queued(1).await, []);
+    net.pass_until(async || net.phase(1, group).await == out)
+        .await;
+    // Now the other clock is right too, and that device did not look yet.
+    net.stop(2).await;
+    net.start(2).await;
     net.clocks(&[2], OVER);
-    net.pass_until(async || phases().await[1] == Some(GroupPhase::Left))
-        .await;
-    net.cut(1, 2).await;
     net.link(1, 2).await;
-    net.go_on(40).await;
-    let once_more = [Some(GroupPhase::Joining), Some(GroupPhase::Left)];
-    assert_eq!(phases().await, once_more);
-    net.clocks(&[1], OVER + 7 * 86_400 + 60);
-    net.pass_until(async || phases().await == [Some(GroupPhase::Left); 2])
-        .await;
+    net.go_on(20).await;
+    let phases = async || [net.phase(1, group).await, net.phase(2, group).await];
+    assert_eq!(phases().await, [out, waits]);
+    net.go_on(50).await;
+    assert_eq!(phases().await, [out; 2]);
 }
 
-/// An invite can say that it is good for ever. It is good for as long as any other, from the last time
-/// the person accepted one.
+/// Past the deadline a guest asks no more, but it may have been let in. It is out when somebody who
+/// would know did not say so, or when no Welcome can be left.
 #[tokio::test]
-async fn an_invite_without_an_end_ends_too() {
-    for again in [false, true] {
-        let net = GroupNet::new(&[&[0], &[1]]).await;
-        net.meet(0, 1).await;
-        let direct = net.direct(0, 1).await;
-        let group = ConversationId([7; 32]);
-        let guest = net.id(1).peer;
-        let endless = net.person(0).invite(group, guest);
-        assert!(net.invite_comes((0, 1), direct, &endless, "x", 1).await);
-        net.clocks(&[1], MADE);
-        net.accept(1, net.invites(1, 0).await[0]).await;
-        net.clocks(&[1], 0);
-        if again {
-            let other = net.person(0).invites(group, guest, [2; 16]);
-            assert!(net.invite_comes((0, 1), direct, &other, "y", 2).await);
-            net.accept(1, net.invites(1, 0).await[0]).await;
+async fn a_guest_is_out_when_somebody_would_have_told_it() {
+    for way in ["the inviter", "an own device", "an older app", "the time"] {
+        let (mut net, group, key) = late_guest().await;
+        for n in [0, 2] {
+            net.stop(n).await;
         }
-        net.go_on(70).await;
-        assert_eq!(net.phase(1, group).await, Some(GroupPhase::Joining));
         net.clocks(&[1], OVER);
-        net.go_on(70).await;
-        let ended = net.phase(1, group).await == Some(GroupPhase::Left);
-        assert_eq!(ended, !again);
+        net.go_on(100).await;
+        assert_eq!(net.phase(1, group).await, Some(GroupPhase::Joining));
+        assert_eq!(net.card(1, key).await.state, InviteState::Expired);
+        let other = match way {
+            "the inviter" => 0,
+            "an own device" | "an older app" => 2,
+            _ => {
+                net.clocks(&[1], OVER + 29 * 86_400);
+                net.go_on(70).await;
+                assert_eq!(net.phase(1, group).await, Some(GroupPhase::Joining));
+                net.clocks(&[1], OVER + 30 * 86_400);
+                net.go_on(40).await;
+                assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
+                continue;
+            }
+        };
+        net.start(other).await;
+        if way == "an older app" {
+            // It takes no word of groups, so it cannot say that this person is in.
+            let account = &net.core(2).account;
+            account.group_test_m8_peer(true).await.unwrap();
+            net.stop(1).await;
+            net.start(1).await;
+            net.clocks(&[1], OVER);
+        }
+        net.link(1, other).await;
+        net.go_on(20).await;
+        assert_eq!(
+            net.phase(1, group).await,
+            Some(GroupPhase::Joining),
+            "{way}, too early"
+        );
+        net.go_on(50).await;
+        assert!(net.linked(1, other).await, "{way}");
+        let out = net.phase(1, group).await == Some(GroupPhase::Left);
+        assert_eq!(out, way != "an older app", "{way}");
     }
+}
+
+/// The guest's only device is off for three weeks, and meanwhile the group let it in.
+#[tokio::test]
+async fn a_guest_that_was_off_past_the_deadline_still_gets_in() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    net.meet(0, 1).await;
+    let direct = net.direct(0, 1).await;
+    net.never_commit(0, true).await;
+    let group = net.create(0, &[]).await;
+    let key = net.late_invite((0, 1), direct, group, ENDED).await;
+    // It ends right after the answer went, before it hears anything of the group.
+    let guest = &net.core(1).account;
+    guest.group_test_m8_peer(true).await.unwrap();
+    net.accept_late(1, key, group, OPEN).await;
+    net.pass_until(async || net.asks(0, group, 1).await.is_some())
+        .await;
+    net.stop(1).await;
+    net.never_commit(0, false).await;
+    net.pass_until(async || net.leaves(0, group).await.len() == 2)
+        .await;
+
+    net.start(1).await;
+    // Its own account record has to be good when it starts.
+    net.settle().await;
+    let guest = net.store(1).group_status(group).await.unwrap();
+    assert!(guest.roster.people.is_empty());
+    net.backend.offline.store(true, Ordering::SeqCst);
+    net.clocks(&[1], OPEN + 21 * 86_400);
+    for _ in 0..60 {
+        net.advance(60_000);
+        net.settle().await;
+    }
+    assert!(!net.linked(0, 1).await);
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Joining));
+    assert_eq!(net.card(1, key).await.state, InviteState::Expired);
+    assert_eq!(net.queued(1).await, []);
+    net.backend.offline.store(false, Ordering::SeqCst);
+    net.stop(1).await;
+    net.start(1).await;
+    net.clocks(&[0, 1], OVER);
+    net.link(0, 1).await;
+    net.settle().await;
+    net.all_in(group, &[1]).await;
+    assert_eq!(net.card(1, key).await.state, InviteState::Joined);
+}
+
+/// An invite can say that it is good for ever. More than a week and some room for a wrong clock is
+/// refused, and what is taken ends for all devices at one time, whenever they heard of it.
+#[tokio::test]
+async fn an_invite_without_an_end_is_refused() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    net.meet(0, 1).await;
+    net.link(1, 2).await;
+    let direct = net.direct(0, 1).await;
+    let group = ConversationId([7; 32]);
+    let (inviter, guest) = (net.person(0), net.id(1).peer);
+    let longest = WALL + 37 * DAY;
+    for (at, (until, taken)) in
+        (1..).zip([(4 * WALL, false), (longest + 1, false), (longest, true)])
+    {
+        let invite = inviter.invite_until(group, guest, until);
+        for n in [1, 2] {
+            let came = net.invite_comes((0, n), direct, &invite, "x", at).await;
+            assert_eq!(came, taken, "until {until}");
+        }
+    }
+    let key = net.invites(1, 0).await[0];
+    net.accept(1, key).await;
+    net.pass_until(async || net.phase(2, group).await == Some(GroupPhase::Joining))
+        .await;
+    net.cut(1, 2).await;
+    for (days, state) in [(43, InviteState::Joined), (45, InviteState::Expired)] {
+        net.clocks(&[1, 2], days * 86_400);
+        net.go_on(70).await;
+        for n in [1, 2] {
+            assert_eq!(net.card(n, key).await.state, state, "{n} after {days} days");
+        }
+    }
+}
+
+/// A founder's group has no `Accept` that says since when, and here the first device got in when
+/// answers to the invite did not count any more. The devices 2 and 3 never meet the first one.
+#[tokio::test]
+async fn a_group_reaches_every_own_device_through_any_other() {
+    let net = GroupNet::new(&[&[0, 1, 2]]).await;
+    net.link(0, 1).await;
+    net.link(1, 2).await;
+    let group = net.create(0, &[]).await;
+    net.all_in(group, &[1, 2]).await;
+    assert!(!net.linked(0, 2).await);
+
+    let mut net = GroupNet::new(&[&[0], &[1, 2, 3]]).await;
+    net.meet(0, 1).await;
+    for n in [2, 3] {
+        net.stop(n).await;
+    }
+    let direct = net.direct(0, 1).await;
+    let group = net.create(0, &[]).await;
+    let key = net.late_invite((0, 1), direct, group, ENDED).await;
+    net.accept_late(1, key, group, OPEN).await;
+    net.all_in(group, &[1]).await;
+    for n in [2, 3] {
+        net.start(n).await;
+    }
+    net.clocks(&[0, 1, 2, 3], OVER);
+    net.link(2, 3).await;
+    net.link(1, 2).await;
+    net.all_in(group, &[2, 3]).await;
+    assert!(!net.linked(1, 3).await);
+}
+
+/// The inviter's device could not open the answer three times. Nobody can send a hidden message
+/// again by hand.
+#[tokio::test]
+async fn an_answer_that_failed_does_not_hold_back_the_next_one() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    net.meet(0, 1).await;
+    net.direct(0, 1).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.stop(0).await;
+    net.accept(1, key).await;
+    net.settle_after(500).await;
+    let failed = net.queued(1).await;
+    assert_eq!(failed.len(), 1);
+    let messages = net.store(1).messages().await.unwrap();
+    messages.mls_seal(failed[0], WALL).await.unwrap().unwrap();
+    let row = net.store(1).mls_outbox(failed[0]).await.unwrap();
+    assert_eq!(row.codec, Some(2));
+    for n in 0..3 {
+        net.until(async || messages.mls_reencrypt(failed[0], WALL + n).await.is_ok())
+            .await;
+    }
+    let row = net.store(1).mls_outbox(failed[0]).await.unwrap();
+    assert_eq!((row.codec, row.reencrypts), (None, 0));
+    net.go_on(70).await;
+    let next = net.queued(1).await;
+    assert!(next.len() == 1 && next != failed);
+    net.start(0).await;
+    net.link(0, 1).await;
+    net.all_in(group, &[1]).await;
 }
 
 /// The end of the invite is for whoever is not in. This person has been in for long.
@@ -1474,13 +1672,10 @@ async fn a_device_linked_long_after_the_invite_gets_in() {
     let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
     net.meet(0, 1).await;
     net.stop(2).await;
-    net.clocks(&[0], MADE);
-    let group = net.create(0, &[1]).await;
-    net.clocks(&[0], 0);
-    let key = net.invite_at(1, 0).await;
-    net.clocks(&[1], OPEN);
-    net.accept(1, key).await;
-    net.clocks(&[1], 0);
+    let direct = net.direct(0, 1).await;
+    let group = net.create(0, &[]).await;
+    let key = net.late_invite((0, 1), direct, group, ENDED).await;
+    net.accept_late(1, key, group, OPEN).await;
     net.all_in(group, &[1]).await;
     net.settle_after(500).await;
     net.start(2).await;
@@ -1489,9 +1684,38 @@ async fn a_device_linked_long_after_the_invite_gets_in() {
     net.all_in(group, &[2]).await;
 }
 
-/// The same when nobody tells it more than that: it tries for a week and stops.
+/// Which of a person's `Accept`s is named decides until when the other device tries.
 #[tokio::test]
-async fn a_device_that_hears_late_of_a_group_tries_for_a_week() {
+async fn an_own_device_names_the_accept_with_the_latest_end() {
+    let net = GroupNet::new(&[&[0, 1]]).await;
+    net.link(0, 1).await;
+    let (me, inviter) = (net.person(0), TestPerson::new(9));
+    let mut latest = BTreeMap::new();
+    // The order in which a device holds them is by hash, so one group would show nothing.
+    for group in (1..=8).map(|n| ConversationId([n; 32])) {
+        for days in [2, 1] {
+            let invite = inviter.invite_until(group, me.peer(), WALL + days * DAY);
+            let accept = me.take_up(group, "me", &invite);
+            net.told_of(1, 0, group, &accept).await;
+            latest.entry(group).or_insert(change_bytes(&accept));
+        }
+    }
+    net.cut(0, 1).await;
+    net.link(0, 1).await;
+    net.go_on(20).await;
+    let asked = net.asked(0, 1).await.into_iter();
+    let named = asked.filter_map(|frame| match frame {
+        GroupFrame::MyGroups(mine) if mine.len() == 8 => Some(mine),
+        _ => None,
+    });
+    let named = named.last().unwrap().into_iter();
+    let named: BTreeMap<_, _> = named.map(|mine| (mine.group, mine.accept)).collect();
+    assert!(named == latest);
+}
+
+/// Another own device says that the person is in a group, and nobody says more.
+#[tokio::test]
+async fn a_device_that_hears_of_a_group_and_no_more_stops() {
     let net = GroupNet::new(&[&[0, 1]]).await;
     net.link(0, 1).await;
     let group = ConversationId([7; 32]);
@@ -1499,10 +1723,8 @@ async fn a_device_that_hears_late_of_a_group_tries_for_a_week() {
     let (inviter, first) = (TestPerson::new(9), StayId(group.0));
     let accept = net.person(0).accept(group, "me", &inviter, first, &[]);
     net.told_of(0, 1, group, &accept).await;
-    net.go_on(70).await;
     assert_eq!(net.phase(1, group).await, Some(GroupPhase::Joining));
-    net.clocks(&[1], 7 * 86_400 + 60);
-    net.go_on(40).await;
+    net.go_on(70).await;
     assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
 }
 
@@ -1540,8 +1762,7 @@ async fn an_answer_after_the_inviter_left_goes_nowhere() {
     let before = net.store(1).group_look(group).await.unwrap();
     net.accept(2, key).await;
     net.go_on(40).await;
-    let messages = net.store(2).messages().await.unwrap();
-    assert_eq!(messages.due_keys(u64::MAX / 4).await.unwrap(), []);
+    assert_eq!(net.queued(2).await, []);
     assert_eq!(net.store(1).group_look(group).await.unwrap(), before);
     assert_eq!(net.members(0, group).await.len(), 1);
     // Nobody tells the guest. It ends as `a_guest_that_nobody_lets_in_stops_asking` shows.
@@ -1720,10 +1941,7 @@ async fn an_inviter_that_is_gone_does_not_keep_the_guest_from_asking_another() {
     for key in keys {
         net.accept(2, key).await;
     }
-    let queued = async || {
-        let messages = net.store(2).messages().await.unwrap();
-        messages.due_keys(u64::MAX / 4).await.unwrap().len()
-    };
+    let queued = async || net.queued(2).await.len();
     net.pass_until(async || queued().await == 1).await;
     net.settle_after(500).await;
     net.store(1).group_phase(group, 0).await.unwrap();

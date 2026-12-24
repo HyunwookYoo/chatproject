@@ -10,7 +10,7 @@ use crate::account::{PeerId, random_secret};
 use crate::group::card::DeviceJoin;
 use crate::group::change::{Change, ChangeBody};
 use crate::group::service::{InviteCard, InviteState};
-use crate::group::{INVITE_MS, LATE_ANSWER_MS, MAX_DEVICES, MAX_PEOPLE, StayId};
+use crate::group::{INVITE_MS, LATE_ANSWER_MS, MAX_DEVICES, MAX_INVITE_MS, MAX_PEOPLE, StayId};
 use crate::mls::payload::Content;
 use minicbor::{Decoder, Encoder};
 use std::collections::BTreeSet;
@@ -103,21 +103,23 @@ pub(super) fn send(g: &Group<'_>, peers: &[PeerId], wall: u64) -> R<Vec<Conversa
 pub(in crate::message) fn shown_as(title: &str) -> String {
     if title.is_empty() { NO_TITLE } else { title }.to_owned()
 }
-/// The `Invite` in a message to `to`. `None` if it is not that, if it names no group, or if it came
-/// with another message already: one invite is one card. Every part of the key counts for that, as
-/// another device of the sender can choose the same message id.
+/// The `Invite` in a message to `to`. `None` if it is not that, if it names no group, if it is good
+/// for too long, or if it came with another message already: one invite is one card. Every part of
+/// the key counts for that, as another device of the sender can choose the same message id.
 pub(in crate::message) fn read(
     tx: &Transaction<'_>,
     local: &LocalAccount,
     key: MessageKey,
     invite: &[u8],
     to: PeerId,
+    wall: u64,
 ) -> R<Option<Change>> {
     let Ok(invite) = Change::decode(invite) else {
         return Ok(None);
     };
     let fine = invite.signer == key.sender
-        && matches!(&invite.body, ChangeBody::Invite { to: named, .. } if *named == to)
+        && matches!(&invite.body, ChangeBody::Invite { to: named, expires_at_ms, .. }
+            if *named == to && *expires_at_ms <= wall.saturating_add(MAX_INVITE_MS))
         && join::can_be_group(tx, local, invite.group)?;
     let other = one(
         tx,
@@ -166,27 +168,37 @@ pub(in crate::message) fn keep(
     )?;
     Ok(())
 }
-fn set_state(tx: &Transaction<'_>, invite: &Change, state: u8) -> R<()> {
-    write(
+/// Whether the card is here and showed something else.
+fn set_state(tx: &Transaction<'_>, invite: &Change, state: u8) -> R<bool> {
+    let changed = write(
         tx,
-        "UPDATE group_invite SET state=?2 WHERE invite=?1",
+        "UPDATE group_invite SET state=?2 WHERE invite=?1 AND state<>?2",
         params![invite.id().0.as_slice(), state],
     )?;
-    Ok(())
+    Ok(changed > 0)
 }
 /// The invite of this `Accept` was taken up, wherever that was.
 pub(super) fn accepted(g: &Group<'_>, invite: &Change) -> R<()> {
-    set_state(g.tx, invite, JOINED)
+    set_state(g.tx, invite, JOINED)?;
+    Ok(())
 }
-/// Nothing came of this person's answers: they do not go out any more, and the cards show what they
-/// did before, which is that the invites expired. Returns the conversations that have them.
+/// The person is in after all, so the cards say so again.
+pub(super) fn came_in(g: &Group<'_>) -> R<()> {
+    for invite in g.facts.taken_up(g.me.peer) {
+        accepted(g, invite)?;
+    }
+    Ok(())
+}
+/// This person's answers count no more: they do not go out any more, and the cards show what they
+/// did before, which is that the invites expired. Returns the conversations where that is new.
 pub(super) fn take_back(g: &Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
     let mut conversations = Vec::new();
     for invite in g.facts.taken_up(g.me.peer) {
-        set_state(g.tx, invite, OPEN)?;
         let key = new_key(g, invite.signer)?;
         cancel_answers(g, key, wall)?;
-        conversations.push(key.conversation);
+        if set_state(g.tx, invite, OPEN)? {
+            conversations.push(key.conversation);
+        }
     }
     Ok(conversations)
 }

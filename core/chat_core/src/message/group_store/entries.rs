@@ -543,6 +543,10 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<()> {
         invite::accepted(g, accepted)?;
     }
     let before = std::mem::replace(&mut g.now, g.facts.roster());
+    let in_now = |roster: &Roster| roster.people.contains_key(&g.me.peer);
+    if in_now(&g.now) && !in_now(&before) {
+        invite::came_in(g)?;
+    }
     // What the group was before this device came in is no news.
     if g.phase == GroupPhase::Member && matches!(fact, Fact::Change(_)) {
         lines(g, &before, &fact, wall)?;

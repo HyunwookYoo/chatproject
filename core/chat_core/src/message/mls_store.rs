@@ -10,7 +10,7 @@ use super::group_store::invite;
 use super::mailbox_store::{record_frame, record_note};
 use super::mls_group::{check_own, group_row, signer_of, sql};
 use super::store::{
-    ANSWER_KIND, INVITE_KIND, Identity, TEXT_KIND, MessageDbReply, OpenFrom, bump, bytes, commit, ensure_conversation, find, integer,
+    ANSWER_KIND, INVITE_KIND, Identity, TEXT_KIND, MessageDbReply, OpenFrom, bump, bytes, cancel_row, commit, ensure_conversation, find, integer,
     invalid, missing, receipt_for, schedule_retry, target, touch, uint,
 };
 use super::types::*;
@@ -461,7 +461,11 @@ pub(super) fn reencrypt(
             params![key.conversation.0.as_slice(), key.sender.0.as_slice(), key.installation.0.as_slice(), key.id.0.as_slice()],
         )
         .map_err(sql)?;
-        touch(&tx, &[key])?;
+        // Nobody sees an answer to an invite, so nobody can retry it: the next one takes its place.
+        match outgoing.message.content {
+            Content::GroupAnswer { .. } => cancel_row(&tx, key, now)?,
+            _ => touch(&tx, &[key])?,
+        }
     }
     provider.storage().flush(&tx, key.conversation.0)?;
     finish(tx, fault)?;
@@ -1053,7 +1057,7 @@ pub(super) fn open_app(
                     false => Some(identity.peer),
                 };
                 let key = text.ok_or_else(invalid)?;
-                let invite = to.map(|to| invite::read(&tx, local, key, invite, to)).transpose()?;
+                let invite = to.map(|to| invite::read(&tx, local, key, invite, to, now as u64)).transpose()?;
                 match invite.flatten() {
                     None => Stored::Rejected,
                     Some(invite) => {

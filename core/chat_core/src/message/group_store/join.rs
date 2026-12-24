@@ -3,9 +3,10 @@
 //!
 //! - `phase` 0 without `joined_at_ms`: the person is in or has accepted, and this device asked for a
 //!   leaf. Until a Welcome gives it a state it asks again (`ask_again`), at most as often as
-//!   `rejoin_count` and `rejoin_after_ms` allow. A Welcome that is refused changes nothing in that.
+//!   `rejoin_count` and `rejoin_after_ms` allow, and until the `deadline`. A Welcome that is refused
+//!   changes nothing in that, and one that comes after the deadline still counts.
 //! - `phase` 0 with `joined_at_ms`: it is in.
-//! - `phase` 2: it is out, or nobody let it in while an answer could count (`give_up`). A new
+//! - `phase` 2: it is out, or nobody let it in and there is nothing to wait for (`stop`). A new
 //!   `Accept` starts over with new rows (`clear`); the conversation stays.
 use super::super::mls_group::signer_of;
 use super::super::mls_store::GLOBAL;
@@ -15,7 +16,7 @@ use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::service::InviteState;
 use crate::group::wire::MyGroup;
-use crate::group::{INVITE_MS, LATE_ANSWER_MS, MAX_DEVICES, MAX_PEOPLE, mls};
+use crate::group::{KEEP_MS, LATE_ANSWER_MS, MAX_DEVICES, MAX_PEOPLE, mls};
 use crate::mls::group::forget_key_package;
 use crate::mls::kv::KvStore;
 use crate::mls::membership::{
@@ -76,8 +77,8 @@ pub(super) fn accept(
     Ok((group, entries))
 }
 /// The groups this person is in or comes into, each with the `Accept` that says so. The founder
-/// needs none for the first stay. A device that is not in names no group whose answers count no more,
-/// or two of them would keep each other trying for ever.
+/// needs none for the first stay. A device that does not know that the person is in names no group
+/// past the `deadline`, or two of them would keep each other trying for ever.
 pub(super) fn mine(
     tx: &Transaction<'_>,
     local: &LocalAccount,
@@ -87,16 +88,18 @@ pub(super) fn mine(
     let mut mine = Vec::new();
     for group in serve::list(tx)? {
         let g = Group::load(tx, group, local, me)?;
-        let in_time = g.now.people.contains_key(&me.peer)
-            || last_answer(&g)?.is_some_and(|(_, last)| wall <= last);
-        if !matches!(g.phase, GroupPhase::Joining | GroupPhase::Member) || !in_time {
+        let named = g.now.people.contains_key(&me.peer)
+            || deadline(&g).is_some_and(|deadline| wall <= deadline);
+        if !matches!(g.phase, GroupPhase::Joining | GroupPhase::Member) || !named {
             continue;
         }
-        let accept = g
-            .facts
-            .accepts(me.peer)
-            .last()
-            .map(|accept| accept.encode());
+        // The one with the latest end, so that both devices have the same deadline.
+        let accepts = g.facts.accepts(me.peer).into_iter();
+        let accept = accepts.max_by_key(|accept| match &accept.body {
+            ChangeBody::Accept { invite, .. } => expiry(invite),
+            _ => None,
+        });
+        let accept = accept.map(|accept| accept.encode());
         mine.push(MyGroup {
             group,
             phase: 0,
@@ -170,13 +173,6 @@ fn come_in(
     if let Some(accept) = accept {
         let accept = Entry::Fact(Fact::Change(accept));
         entries.extend(entries::take_own(&mut g, &accept, at.wall)?);
-        if g.phase == GroupPhase::Joining && !entries.is_empty() {
-            write(
-                tx,
-                "UPDATE group_chat SET phase_at_ms=?2 WHERE conversation=?1",
-                params![group.0.as_slice(), integer(at.wall)?],
-            )?;
-        }
     }
     let record = Entry::Fact(Fact::Record(record));
     entries.extend(entries::take_own(&mut g, &record, at.wall)?);
@@ -257,62 +253,63 @@ fn ask(g: &mut Group<'_>, new: bool, wall: u64) -> R<Option<EntryHash>> {
     )?;
     g.join_at = join_at;
     let entry = entries::take_own(g, &Entry::Join(join.clone()), wall)?;
-    invite::answer(g, &join, new, wall)?;
+    if !is_over(g, wall) {
+        invite::answer(g, &join, new, wall)?;
+    }
     Ok(entry)
 }
 
-/// Since when this device tries to get in with what it knows, and until when an answer to one of the
-/// person's invites counts. `None` without such an answer. No honest invite is good for longer than
-/// `INVITE_MS` after it was accepted, whatever it says.
-fn last_answer(g: &Group<'_>) -> R<Option<(u64, u64)>> {
-    let expires = g.facts.taken_up(g.me.peer);
-    let expires = expires.filter_map(|invite| match invite.body {
+fn expiry(invite: &Change) -> Option<u64> {
+    match invite.body {
         ChangeBody::Invite { expires_at_ms, .. } => Some(expires_at_ms),
         _ => None,
-    });
-    let Some(expires) = expires.max() else {
-        return Ok(None);
-    };
-    let since = one(
-        g.tx,
-        "SELECT phase_at_ms FROM group_chat WHERE conversation=?1",
-        params![g.id.0.as_slice()],
-        |r| uint(r, 0),
-    )?
-    .ok_or_else(corrupt)?;
-    let last = expires.min(since.saturating_add(INVITE_MS));
-    Ok(Some((since, last.saturating_add(LATE_ANSWER_MS))))
-}
-/// Whether to stop trying: the person is not in, and no answer counts any more (design 8.1). A device
-/// that heard of the group later than that was told by one that is in, so it has as long again.
-fn is_over(g: &Group<'_>, wall: u64) -> R<bool> {
-    if g.now.people.contains_key(&g.me.peer) {
-        return Ok(false);
     }
-    Ok(last_answer(g)?.is_some_and(|(since, last)| {
-        let long = since.saturating_add(LATE_ANSWER_MS);
-        wall > if since > last { long } else { last }
-    }))
 }
-/// Nobody let this person in. What is left is the conversation, from which a later invite works.
-/// Returns the conversations with the invites.
-fn give_up(g: &Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
+/// Until when an answer to one of the person's invites counts. It comes from the invites alone, so
+/// it is the same on every device of the person, whenever that heard of the group. `None` without
+/// such an answer.
+fn deadline(g: &Group<'_>) -> Option<u64> {
+    let expires = g.facts.taken_up(g.me.peer).filter_map(expiry).max()?;
+    Some(expires.saturating_add(LATE_ANSWER_MS))
+}
+/// The person is not in as far as this device knows, and no answer counts any more (design 8.1).
+fn is_over(g: &Group<'_>, wall: u64) -> bool {
+    !g.now.people.contains_key(&g.me.peer) && deadline(g).is_some_and(|deadline| wall > deadline)
+}
+/// After the deadline this device asks no more, but somebody may have let it in while it was off.
+/// So it is out only when it `met` an inviter or an own device, which would have told it, or when no
+/// Welcome from before the deadline is kept any more. What is left then is the conversation, from
+/// which a later invite works.
+fn stop(g: &Group<'_>, met: &[PeerId], wall: u64) -> R<GroupDbReply> {
     let invites = invite::take_back(g, wall)?;
-    let last = clear(g.tx, g.id, g.me)?;
-    states::begin(g.tx, g.id, GroupPhase::Left, last, wall)?;
-    Ok(invites)
+    let knows = |peer: &PeerId| {
+        let mut taken = g.facts.taken_up(g.me.peer);
+        *peer == g.me.peer || taken.any(|invite| invite.signer == *peer)
+    };
+    let kept = deadline(g).is_some_and(|deadline| wall <= deadline.saturating_add(KEEP_MS));
+    if !kept || met.iter().any(knows) {
+        let last = clear(g.tx, g.id, g.me)?;
+        states::begin(g.tx, g.id, GroupPhase::Left, last, wall)?;
+    }
+    Ok(GroupDbReply::Stopped(invites))
 }
 
 /// Asks once more if this device still has no state and somebody could grant it: a member that it
 /// has had a session with for a while (`linked`), or an inviter, as long as this device does not
 /// know the group yet. Every member may have forgotten the request, or its Welcome was refused.
-pub(super) fn ask_again(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbReply> {
+/// `met` are the people with a device that it has had a session with for a while.
+pub(super) fn ask_again(
+    g: &mut Group<'_>,
+    linked: bool,
+    met: &[PeerId],
+    at: Times,
+) -> R<GroupDbReply> {
     let nothing = || Ok(GroupDbReply::Mended(Vec::new()));
     if g.phase != GroupPhase::Joining || states::current(g)?.is_some() {
         return nothing();
     }
-    if is_over(g, at.wall)? {
-        return Ok(GroupDbReply::GaveUp(give_up(g, at.wall)?));
+    if is_over(g, at.wall) {
+        return stop(g, met, at.wall);
     }
     let useful = if g.now.allows(g.me) {
         // Nobody can grant it while the group is full, and there it is not forgotten.

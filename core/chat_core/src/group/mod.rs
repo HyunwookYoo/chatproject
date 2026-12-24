@@ -57,6 +57,9 @@ pub(crate) const KEEP_STATES: usize = 12;
 /// How long an invite can be accepted, and how long after that the inviter still takes the answer.
 pub(crate) const INVITE_MS: u64 = 7 * 86_400_000;
 pub(crate) const LATE_ANSWER_MS: u64 = 7 * 86_400_000;
+/// An invite that says it is good for longer than this is refused: `INVITE_MS`, and room for a clock
+/// that is wrong.
+pub(crate) const MAX_INVITE_MS: u64 = INVITE_MS + 30 * 86_400_000;
 /// How long a device that came in keeps the private keys of the KeyPackage it came in with.
 pub(crate) const JOIN_KEY_MS: u64 = 7 * 86_400_000;
 /// How long a device that asked for a leaf waits, with a member's session, before it looks whether
