@@ -12,6 +12,7 @@
 //! A device that has everything another one gives, and still has not been where that one stands, asks
 //! for its `StateInfo`. The better of the two states stays, and whoever is in the other one asks to
 //! come in again (7.4, `ask_to_get_in`).
+use super::send::Asking;
 use super::*;
 use crate::account::auth;
 use crate::account::manager::mls;
@@ -57,8 +58,7 @@ pub(super) struct Link {
     /// How far it was asked, as a place in this device's log, for the texts of a group that this
     /// device missed. Only a device of this account is.
     pub(super) missed: BTreeMap<GroupId, u64>,
-    /// The texts that it was asked to seal again, and when it may be asked once more.
-    pub(super) unopened: BTreeMap<EntryHash, u64>,
+    pub(super) asking: Asking,
     /// Groups whose changes it was given without asking, as it does not know the group yet.
     given: BTreeSet<GroupId>,
 }
@@ -74,7 +74,7 @@ impl Link {
             rest: 0,
             lists,
             missed: BTreeMap::new(),
-            unopened: BTreeMap::new(),
+            asking: Asking::default(),
             given: BTreeSet::new(),
         }
     }
@@ -101,8 +101,8 @@ pub(super) enum Out {
     Pull(GroupId, u64),
     /// The text of an entry that this device missed, and the entry's place in this device's log.
     Plain(GroupId, u64, EntryHash),
-    /// Whether it made this one and seals its text again.
-    NotOpened(EntryHash),
+    /// Whether it made the entry at this place in this device's log and seals its text again.
+    NotOpened(GroupId, u64),
 }
 pub(super) enum Push {
     Put(GroupId, Vec<EntryHash>),
@@ -944,7 +944,7 @@ impl Manager {
         if let Some(next) = self.next_missed(device, request).await? {
             return Ok(Some(next));
         }
-        Ok(self.next_unopened(device))
+        self.next_unopened(device, request).await
     }
     pub(super) fn link_of(&mut self, device: DeviceId) -> Option<&mut Link> {
         self.messages.group.links.get_mut(&device)
@@ -1120,8 +1120,8 @@ impl Manager {
         self.group_soon();
         match (event.answer, out) {
             (Answer::Version(reply), _) => self.version_told(device, reply),
-            (Answer::Group(Ok(GroupReply::Busy)), Out::NotOpened(hash)) => {
-                self.unopened_again(device, hash);
+            (Answer::Group(Ok(GroupReply::Busy)), Out::NotOpened(group, seq)) => {
+                self.unopened_again(device, group, seq);
             }
             (Answer::Group(Err(_) | Ok(GroupReply::Busy)), out) => {
                 let about = match out {
@@ -1135,8 +1135,8 @@ impl Manager {
                     }
                     Out::Pull(group, _) => vec![group],
                     Out::Plain(group, seq, _) => return self.missed_again(device, group, seq),
-                    Out::NotOpened(hash) => {
-                        self.unopened_again(device, hash);
+                    Out::NotOpened(group, seq) => {
+                        self.unopened_again(device, group, seq);
                         Vec::new()
                     }
                     Out::Version => Vec::new(),

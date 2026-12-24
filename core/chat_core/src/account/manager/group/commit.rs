@@ -124,7 +124,7 @@ impl Plan {
         }
     }
 }
-fn random_to(most: u64) -> u64 {
+pub(super) fn random_to(most: u64) -> u64 {
     getrandom::u64().unwrap_or(0) % (most + 1)
 }
 

@@ -3,12 +3,14 @@
 //!
 //! What waits is in the rows (`group_store::texts`), and so is since when, so an app that is open for
 //! a few seconds at a time gets there too.
+use super::commit::random_to;
 use super::sync::{Out, Question, TURN_ENTRIES};
 use super::*;
 use crate::group::{ALONE_MS, READ_EVERY_MS};
 use crate::message::group_store::entries::NOTIFIER;
 use crate::message::group_store::texts::Due;
 use crate::message::mailbox_store::{MailboxDbOp, MailboxDbReply};
+use std::ops::Range;
 
 /// How long after a try that sealed nothing the next one comes, unless the group changes before.
 const SEAL_AGAIN_MS: u64 = 5_000;
@@ -16,6 +18,40 @@ const SEAL_AGAIN_MS: u64 = 5_000;
 const NOTIFY_GATHER_MS: u64 = 5_000;
 /// How long after a device was busy it is asked for a text once more.
 const UNOPENED_AGAIN_MS: u64 = 5_000;
+/// A device is asked about `TURN_ENTRIES` texts at most in this time.
+const ASKED_MS: u64 = 1_000;
+
+/// What one device is asked about the texts that do not open here, as long as its session lasts.
+#[derive(Default)]
+pub(super) struct Asking {
+    walks: BTreeMap<GroupId, Walk>,
+    /// The group that it was asked about last. The others have their turn before that one.
+    last: Option<GroupId>,
+    /// Since when it was asked about how many (scheduler time).
+    asked: (u64, usize),
+}
+impl Asking {
+    fn count_at(&self, now: u64) -> usize {
+        let (since, count) = self.asked;
+        if now.abs_diff(since) < ASKED_MS {
+            count
+        } else {
+            0
+        }
+    }
+}
+/// One way through a group's log. It goes past an entry that nobody has an answer for, and ends before
+/// the next one begins, so each entry has its turn however many others a member adds.
+#[derive(Clone)]
+struct Walk {
+    /// This device's state when it began. In another one it cannot open other entries.
+    tip: CommitHash,
+    to: u64,
+    /// After which place it still has to look and up to which one, the next part last.
+    left: Vec<Range<u64>>,
+    /// Not before (scheduler time).
+    at: u64,
+}
 
 /// Texts and reads that came and are not notified yet. The marks for the texts are in the database.
 pub(super) struct Notices {
@@ -43,6 +79,23 @@ impl Known {
         let read = self.waiting.read_after;
         let read = read.filter(|last| (met || alone) && passed(*last, READ_EVERY_MS));
         read.map(|_| Due::Read)
+    }
+    /// The walk that a device is on, or its next one. That begins anywhere, or a session that is always
+    /// short would never come to the end.
+    fn walk(&self, last: Option<&Walk>) -> Option<Walk> {
+        let to = self.waiting.unopened;
+        let from = match last {
+            Some(walk) if !walk.left.is_empty() && to > 0 => return Some(walk.clone()),
+            Some(walk) if walk.tip == self.tip => walk.to,
+            _ => 0,
+        };
+        let middle = from + random_to(to.checked_sub(from).filter(|new| *new > 0)?);
+        Some(Walk {
+            tip: self.tip,
+            to,
+            left: vec![from..middle, middle..to],
+            at: 0,
+        })
     }
     pub(super) fn is_catching_up(&self) -> bool {
         self.pull.is_some() || !self.due.is_empty()
@@ -107,35 +160,75 @@ impl Manager {
         self.group_work_soon(group);
     }
 
-    /// The next text that `device` is to be asked to seal again. Only its maker can, and nobody else
-    /// knows who that is, so each member's device is asked once.
-    fn unopened_for(&self, device: DeviceId) -> Option<(GroupId, EntryHash)> {
+    /// Which group's texts `device` is asked to seal again now. Only the maker of one can, and nobody
+    /// else knows who that is, so each member's device is asked.
+    fn unopened_for(&self, device: DeviceId) -> Option<(GroupId, Walk)> {
         let now = self.schedule_now();
         let runtime = &self.messages.group;
         let link = runtime.links.get(&device)?;
-        if link.unopened.len() >= MAX_PAGE {
+        let asking = &link.asking;
+        if link.rest_until > now || asking.count_at(now) == TURN_ENTRIES {
             return None;
         }
-        let mut groups = runtime.groups.iter().flatten();
-        groups.find_map(|(group, known)| {
+        let groups = runtime.groups.as_ref()?;
+        let turns = |later| {
+            let of = groups.iter();
+            of.filter(move |(group, _)| (Some(**group) > asking.last) == later)
+        };
+        turns(true).chain(turns(false)).find_map(|(group, known)| {
             let asks = known.members.contains(&device)
                 && !known.is_catching_up()
                 && !known.is_apart(device);
-            let mut unopened = known.waiting.unopened.iter().filter(|_| asks);
-            let hash = unopened.find(|hash| link.unopened.get(hash).is_none_or(|at| *at <= now));
-            hash.map(|hash| (*group, *hash))
+            let walk = known.walk(asking.walks.get(group));
+            let walk = walk.filter(|walk| asks && walk.at <= now)?;
+            Some((*group, walk))
         })
     }
-    pub(super) fn next_unopened(&mut self, device: DeviceId) -> Option<(Out, Question)> {
-        let (group, hash) = self.unopened_for(device)?;
-        self.link_of(device)?.unopened.insert(hash, u64::MAX);
-        let frame = GroupFrame::NotOpened { group, hash };
-        Some((Out::NotOpened(hash), Question::Group(frame)))
+    pub(super) async fn next_unopened(
+        &mut self,
+        device: DeviceId,
+        request: Request,
+    ) -> Result<Option<(Out, Question)>, CoreError> {
+        while let Some((group, mut walk)) = self.unopened_for(device)
+            && let Some(Range {
+                start: after,
+                end: to,
+            }) = walk.left.pop()
+        {
+            let op = GroupDbOp::Unopened { after, to };
+            let reply = self.groups_db(group, op, request).await;
+            let Ok(GroupDbReply::Missed(next)) = reply else {
+                self.rest(device, []);
+                return reply.map(|_| None);
+            };
+            let rest = next.map(|(seq, _)| seq..to);
+            walk.left.extend(rest.filter(|rest| !rest.is_empty()));
+            let now = self.schedule_now();
+            let Some(link) = self.link_of(device) else {
+                return Ok(None);
+            };
+            let asking = &mut link.asking;
+            asking.walks.insert(group, walk);
+            if let Some((seq, hash)) = next {
+                asking.last = Some(group);
+                asking.asked = match asking.count_at(now) {
+                    0 => (now, 1),
+                    count => (asking.asked.0, count + 1),
+                };
+                let frame = GroupFrame::NotOpened { group, hash };
+                let out = Out::NotOpened(group, seq);
+                return Ok(Some((out, Question::Group(frame))));
+            }
+        }
+        Ok(None)
     }
-    pub(super) fn unopened_again(&mut self, device: DeviceId, hash: EntryHash) {
+    /// `device` could not say. The other groups do not wait for that.
+    pub(super) fn unopened_again(&mut self, device: DeviceId, group: GroupId, seq: u64) {
         let at = self.schedule_now().saturating_add(UNOPENED_AGAIN_MS);
-        if let Some(link) = self.link_of(device) {
-            link.unopened.insert(hash, at);
+        let link = self.link_of(device);
+        if let Some(walk) = link.and_then(|link| link.asking.walks.get_mut(&group)) {
+            walk.left.push(seq - 1..seq);
+            walk.at = at;
         }
     }
     /// `from` cannot open an entry of this device.

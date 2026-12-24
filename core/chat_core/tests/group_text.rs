@@ -58,10 +58,10 @@ impl GroupNet {
         let look = self.store(n).group_look(group).await.unwrap();
         (look.own_texts, look.own_reads)
     }
-    /// The texts that it has only as an entry that it cannot open.
+    /// 0 if it has no text only as an entry that it cannot open.
     async fn lacks(&self, n: usize, group: GroupId) -> u64 {
         let status = self.store(n).group_status(group).await.unwrap();
-        status.missed + status.waiting.unopened.len() as u64
+        status.missed + status.waiting.unopened
     }
     async fn gaps(&self, n: usize, group: GroupId) -> usize {
         let look = self.store(n).group_look(group).await.unwrap();
@@ -567,6 +567,121 @@ async fn not_opened_is_resealed_three_times_at_most() {
     }
     net.all_show(group, &[0, 1], &["hi"]).await;
     assert_eq!(net.alerts(1, group), 1);
+}
+
+/// 0 was away for so long that nobody can open its text. Before it is back, 1 gives 2 broken copies
+/// of entries, some of them in another group.
+#[tokio::test]
+async fn junk_does_not_keep_a_text_from_being_asked_for() {
+    for (here, elsewhere) in [(64, 0), (150, 450), (450, 150)] {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.found(&[0, 1, 2]).await;
+        let other = net.found(&[0, 1, 2]).await;
+        let key = net.text(0, group, 1, "from afar").await;
+        net.text(0, other, 1, "there too").await;
+        net.pass(12_000, 1_000).await;
+        for (group, junk) in [(group, here), (other, elsewhere)] {
+            let hash = net.newest_text(0, group).await;
+            net.commits(group, 1, &[2], 14).await;
+            net.broken(group, (0, 1, 2), hash, 1..1 + junk / 2).await;
+            // The entry itself is in the middle of them.
+            net.give(group, (0, 1, 2), hash).await;
+            net.broken(group, (0, 1, 2), hash, 1 + junk / 2..junk + 70)
+                .await;
+        }
+        net.reread(group, &[2]).await;
+        net.reread(other, &[2]).await;
+        net.link(0, 2).await;
+        net.settle().await;
+        net.pass(120_000, 2_000).await;
+        net.all_show(group, &[2], &["from afar"]).await;
+        net.all_show(other, &[2], &["there too"]).await;
+        assert_eq!(net.alerts(2, group), 1);
+        assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+    }
+}
+/// The group with the junk comes first where groups are gone through in order.
+#[tokio::test]
+async fn junk_in_one_group_does_not_hold_up_another() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let mut groups = [net.found(&[0, 1, 2]).await, net.found(&[0, 1, 2]).await];
+    groups.sort();
+    for group in groups {
+        net.text(0, group, 1, "from afar").await;
+    }
+    net.pass(12_000, 1_000).await;
+    for (group, junk) in groups.into_iter().zip([400, 0]) {
+        let hash = net.newest_text(0, group).await;
+        net.commits(group, 1, &[2], 14).await;
+        net.broken(group, (0, 1, 2), hash, 1..1 + junk).await;
+        net.give(group, (0, 1, 2), hash).await;
+        net.reread(group, &[2]).await;
+    }
+    net.link(0, 2).await;
+    net.settle().await;
+    net.pass(5_000, 1_000).await;
+    net.all_show(groups[1], &[2], &["from afar"]).await;
+}
+/// 0 and 2 meet for 2 s at a time. That is not enough for all the junk before the text.
+#[tokio::test]
+async fn short_sessions_get_to_every_text() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.text(0, group, 1, "from afar").await;
+    net.pass(12_000, 1_000).await;
+    let hash = net.newest_text(0, group).await;
+    net.commits(group, 1, &[2], 14).await;
+    net.broken(group, (0, 1, 2), hash, 1..160).await;
+    net.give(group, (0, 1, 2), hash).await;
+    net.reread(group, &[2]).await;
+    let mut sessions = 0;
+    while net.texts(2, group).await.is_empty() {
+        sessions += 1;
+        assert!(sessions < 100);
+        net.link(0, 2).await;
+        net.settle().await;
+        net.pass(2_000, 1_000).await;
+        net.cut(0, 2).await;
+    }
+    net.all_show(group, &[2], &["from afar"]).await;
+}
+impl GroupNet {
+    /// `to` gets an entry that `from` has, as if `member` passed it on.
+    async fn give(
+        &self,
+        group: GroupId,
+        (from, member, to): (usize, usize, usize),
+        hash: EntryHash,
+    ) {
+        let giver = self.store(from);
+        let bodies = giver.group_bodies(group, self.id(member), &[hash]).await;
+        self.take(group, (member, to), &bodies.unwrap()[0]).await;
+    }
+    async fn take(&self, group: GroupId, (member, to): (usize, usize), body: &[u8]) {
+        let store = self.store(to);
+        let taken = store.group_take(group, self.id(member), body, WALL).await;
+        assert!(taken.unwrap().fresh);
+    }
+    /// The same of copies that nobody can open, one for each number from 1 on.
+    async fn broken(
+        &self,
+        group: GroupId,
+        (from, member, to): (usize, usize, usize),
+        hash: EntryHash,
+        copies: std::ops::Range<u16>,
+    ) {
+        let giver = self.store(from);
+        let bodies = giver.group_bodies(group, self.id(member), &[hash]).await;
+        let body = bodies.unwrap().remove(0);
+        for copy in copies {
+            let mut broken = body.clone();
+            let end = broken.len() - 2;
+            for (byte, change) in broken[end..].iter_mut().zip(copy.to_be_bytes()) {
+                *byte ^= change;
+            }
+            self.take(group, (member, to), &broken).await;
+        }
+    }
 }
 
 /// 3 is a stranger, 2 was removed, and 1 asks about what 0 did not write.

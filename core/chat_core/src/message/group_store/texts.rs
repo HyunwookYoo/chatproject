@@ -239,11 +239,10 @@ pub struct Waiting {
     pub text_since: Option<u64>,
     /// When the last read position was sealed (scheduler time), if there is a newer one.
     pub read_after: Option<u64>,
-    /// The newest texts that no state here opens, though this device was in when they were sealed.
-    pub unopened: Vec<EntryHash>,
+    /// The place in the log of the newest entry that no state here opens, though this device was in
+    /// when it was sealed. 0 if there is none.
+    pub unopened: u64,
 }
-/// How many of those are asked about. More of them come when these are done with.
-const MAX_UNOPENED: u8 = 64;
 pub(super) fn waiting(g: &Group<'_>, lost: bool) -> R<Waiting> {
     if !may_seal(g) || states::current(g)?.is_none() {
         return Ok(Waiting::default());
@@ -255,20 +254,31 @@ pub(super) fn waiting(g: &Group<'_>, lost: bool) -> R<Waiting> {
         id,
         |r| Ok(r.get::<_, Option<i64>>(0)?.map(i64::unsigned_abs)),
     )?;
-    let mut unopened = Vec::new();
-    if !lost {
-        unopened = rows(
-            g.tx,
-            "SELECT hash FROM group_entry WHERE conversation=?1 AND state=2 AND kind=2 AND length(tag)=16 ORDER BY seq DESC LIMIT ?2",
-            params![g.id.0.as_slice(), MAX_UNOPENED],
-            |r| bytes(r, 0).map(EntryHash),
-        )?;
-    }
+    let newest = one(
+        g.tx,
+        &format!("SELECT seq FROM group_entry WHERE {UNOPENED} ORDER BY seq DESC LIMIT 1"),
+        id,
+        |r| uint(r, 0),
+    )?;
     Ok(Waiting {
         text_since: since.flatten(),
         read_after: untold_read(g)?.map(|read| read.1),
-        unopened,
+        unopened: newest.filter(|_| !lost).unwrap_or(0),
     })
+}
+/// Entries whose text its maker is asked for. One that says it is a read position is not among them:
+/// whoever changed what an entry says made another entry, which its maker does not know.
+const UNOPENED: &str = "conversation=?1 AND state=2 AND kind=2 AND tag IS NOT X''";
+/// The first of them after this place and up to that one.
+pub(super) fn next_unopened(g: &Group<'_>, after: u64, to: u64) -> R<Option<(u64, EntryHash)>> {
+    one(
+        g.tx,
+        &format!(
+            "SELECT seq,hash FROM group_entry WHERE {UNOPENED} AND seq>?2 AND seq<=?3 ORDER BY seq LIMIT 1"
+        ),
+        params![g.id.0.as_slice(), integer(after)?, integer(to)?],
+        |r| Ok((uint(r, 0)?, EntryHash(bytes(r, 1)?))),
+    )
 }
 
 /// Another device cannot open an entry of this one. If it may have it and the entry carries a text as

@@ -156,6 +156,11 @@ pub(crate) enum GroupDbOp {
         by: DeviceId,
         hash: EntryHash,
     },
+    /// The first entry after one place in the log and up to another that this device cannot open.
+    Unopened {
+        after: u64,
+        to: u64,
+    },
     /// The person has seen everything up to here on this device.
     Read {
         lamport: u64,
@@ -636,6 +641,9 @@ pub(super) fn group_op(
         GroupDbOp::Seal { due, now, wall } => texts::seal(&load()?, due, now, wall)?,
         GroupDbOp::NotOpened { by, hash } => {
             GroupDbReply::Again(texts::not_opened(&load()?, by, hash)?)
+        }
+        GroupDbOp::Unopened { after, to } => {
+            GroupDbReply::Missed(texts::next_unopened(&load()?, after, to)?)
         }
         GroupDbOp::Read { lamport } => GroupDbReply::Read(texts::read(&load()?, lamport)?),
         GroupDbOp::Handed {
