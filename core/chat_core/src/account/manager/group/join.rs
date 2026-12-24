@@ -53,6 +53,17 @@ impl Manager {
             }
             GroupRequest::Remove(group, peer) => (group, GroupDbOp::Remove { peer, wall }),
             GroupRequest::Rename(group, title) => (group, GroupDbOp::Rename { title, wall }),
+            GroupRequest::Text(group, id, body) => {
+                let now = self.schedule_now();
+                let op = GroupDbOp::Write {
+                    id,
+                    body,
+                    now,
+                    wall,
+                };
+                (group, op)
+            }
+            GroupRequest::Read(group, lamport) => (group, GroupDbOp::Read { lamport }),
         };
         Ok(match self.groups_db(group, op, request).await? {
             GroupDbReply::Created { group, .. } => {
@@ -69,6 +80,15 @@ impl Manager {
             }
             GroupDbReply::Card(card) => GroupResponse::Card(card),
             GroupDbReply::View(view) => GroupResponse::View(*view),
+            GroupDbReply::Written(text) => {
+                self.group_has_more(group);
+                GroupResponse::Text(text)
+            }
+            GroupDbReply::Read(items) => {
+                self.group_has_more(group);
+                self.publish_notify(items);
+                GroupResponse::Done
+            }
             _ => GroupResponse::Done,
         })
     }

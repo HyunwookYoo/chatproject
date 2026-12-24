@@ -118,6 +118,9 @@ pub(super) fn follow(g: &mut Group<'_>, wall: u64) -> R<()> {
         params![g.id.0.as_slice(), phase, integer(wall)?],
     )?;
     g.phase = view::phase(g.tx, g.id)?.ok_or_else(corrupt)?;
+    if out {
+        texts::cancel(g.tx, g.id, true)?;
+    }
     if g.phase == GroupPhase::Member {
         entries::start(g, wall)?;
     }

@@ -2,7 +2,7 @@ use super::types::*;
 use super::wire::{Frame, ReceiptFrame, ReceiptKind, TextFrame};
 use crate::{
     CoreError, ErrorCode,
-    account::{InstallationId, PeerId, storage::schema::LocalAccount},
+    account::{InstallationId, PeerId, contacts::Contact, storage::schema::LocalAccount},
     storage::worker::StorageHandle,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -715,7 +715,7 @@ pub(crate) fn execute(
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         MessageDbOp::SealRouting(id, content, issued_at_ms) => super::mls_store::fixture_seal_routing(c, identity, local, id, content, issued_at_ms),
         MessageDbOp::MlsGroupOp(id, op) => super::mls_group::group_op(c, identity, local, id, op, mls_fault!(fault)),
-        MessageDbOp::Mailbox(op) => super::mailbox_store::mailbox_op(c, identity, op, mls_fault!(fault)),
+        MessageDbOp::Mailbox(op) => super::mailbox_store::mailbox_op(c, identity, &local.contacts, op, mls_fault!(fault)),
         MessageDbOp::Push(op) => super::push_store::push_op(c, identity, local, op, mls_fault!(fault)),
         MessageDbOp::Queue(op) => super::queue_store::queue_op(c, identity, local, op, mls_fault!(fault)),
         MessageDbOp::Group(id, op) => super::group_store::group_op(c, identity, local, id, op, mls_fault!(fault)),
@@ -725,7 +725,7 @@ pub(crate) fn execute(
         }
         MessageDbOp::NotifyItems(keys, read) => {
             let tx = c.transaction().map_err(sql_error)?;
-            let items = notify_items(&tx, &keys, &read)?;
+            let items = notify_items(&tx, &local.contacts, &keys, &read)?;
             commit(tx,#[cfg(all(feature="test-hooks",debug_assertions))] fault)?;
             Ok(MessageDbReply::Notify(items))
         }
@@ -1588,6 +1588,7 @@ impl MessageDbOp {
 /// the next text alerts. One that came read already clears or updates what it shows.
 pub(super) fn notify_items(
     tx: &Transaction<'_>,
+    contacts: &[Contact],
     keys: &[MessageKey],
     read: &[ConversationId],
 ) -> R<Vec<crate::event::NotifyItem>> {
@@ -1629,14 +1630,18 @@ pub(super) fn notify_items(
                 )
                 .map_err(sql_error)?;
             let silenced = new_messages > 0 && ended.contains(&conversation);
+            let (title, preview) = match peer {
+                // The alias is the actor's (`publish_notify`).
+                Some(_) => (String::new(), last_unread_preview(tx, conversation, unread)?),
+                None => super::group_store::view::notice(tx, contacts, conversation, unread)?,
+            };
             Ok(crate::event::NotifyItem {
                 conversation,
                 peer: peer.map(PeerId),
                 new_messages: if silenced { 0 } else { new_messages },
                 unread,
-                // The alias is the actor's (`publish_notify`); the store has no contacts.
-                title: String::new(),
-                preview: last_unread_preview(tx, conversation, unread)?,
+                title,
+                preview,
                 silenced,
             })
         })
@@ -2832,7 +2837,7 @@ fn mark_read(
     // Ruling R21: what the notification shows follows the read (cancelled once nothing is
     // unread, else updated without alerting); a read that changed nothing leaves it.
     let notify = if changed > 0 || ended {
-        notify_items(&tx, &[], &[id])?
+        notify_items(&tx, &local.contacts, &[], &[id])?
     } else {
         Vec::new()
     };

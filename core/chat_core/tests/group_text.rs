@@ -1,0 +1,1022 @@
+#![cfg(all(feature = "test-hooks", debug_assertions))]
+// The shared harness carries helpers these tests do not use.
+#![allow(dead_code, unused_imports)]
+//! People write in a group: everybody gets each text once, whatever the devices and their links do,
+//! and nobody who is out reads one (M9 design 7.1, 7.4, 8.5, 9.1, 10).
+include!("support/group_people.rs");
+use chat_core::NotifyItem;
+
+/// `group_entry.kind`.
+const APP: u8 = 2;
+const COMMIT: u8 = 3;
+/// `message.kind`.
+const GAP: u8 = 7;
+
+impl GroupNet {
+    /// `n` writes a text with the app's own call.
+    async fn text(&self, n: usize, group: GroupId, id: u8, body: &str) -> MessageKey {
+        let groups = self.core(n).account.groups();
+        let view = groups.send_text(group, MessageId([id; 16]), body.into());
+        view.await.unwrap().key
+    }
+    async fn read(&self, n: usize, group: GroupId, lamport: u64) {
+        let groups = self.core(n).account.groups();
+        groups.mark_read(group, lamport).await.unwrap();
+    }
+    async fn share_read(&self, n: usize, share: bool) {
+        let account = &self.core(n).account;
+        let mut settings = account.queue_state().await.unwrap().services;
+        settings.share_read = share;
+        account.set_service_settings(settings).await.unwrap();
+    }
+    async fn state_of(&self, n: usize, key: MessageKey) -> DeliveryState {
+        delivery(self.core(n), key).await
+    }
+    async fn lamport(&self, n: usize, key: MessageKey) -> u64 {
+        message(self.core(n), key).await.unwrap().lamport
+    }
+    async fn read_by(&self, n: usize, key: MessageKey) -> u32 {
+        message(self.core(n), key).await.unwrap().read_by
+    }
+    /// What `n` was notified of in the group, oldest first.
+    fn notices(&self, n: usize, group: GroupId) -> Vec<NotifyItem> {
+        let events = self.core(n).events.0.lock().unwrap();
+        let items = events.iter().filter_map(|event| match event {
+            CoreEvent::Notify { items } => Some(items.clone()),
+            _ => None,
+        });
+        let items = items.flatten().filter(|item| item.conversation == group);
+        items.collect()
+    }
+    /// How many new texts it was notified of.
+    fn alerts(&self, n: usize, group: GroupId) -> u32 {
+        let notices = self.notices(n, group);
+        notices.iter().map(|item| item.new_messages).sum()
+    }
+    /// The texts and the read positions that `n` has sealed, and how many it has of others.
+    async fn sealed(&self, n: usize, group: GroupId) -> (usize, usize) {
+        let look = self.store(n).group_look(group).await.unwrap();
+        (look.own_texts, look.own_reads)
+    }
+    /// The texts that it has only as an entry that it cannot open.
+    async fn lacks(&self, n: usize, group: GroupId) -> u64 {
+        let status = self.store(n).group_status(group).await.unwrap();
+        status.missed + status.waiting.unopened.len() as u64
+    }
+    async fn gaps(&self, n: usize, group: GroupId) -> usize {
+        let look = self.store(n).group_look(group).await.unwrap();
+        look.messages.iter().filter(|line| line.0 == GAP).count()
+    }
+    /// These devices show just these texts, and no line that some are missing.
+    async fn all_show(&self, group: GroupId, cores: &[usize], texts: &[&str]) {
+        for n in cores {
+            assert_eq!(self.texts(*n, group).await, texts, "{n}");
+            assert_eq!(self.gaps(*n, group).await, 0, "{n}");
+        }
+    }
+    async fn epoch(&self, n: usize, group: GroupId) -> u64 {
+        let status = self.store(n).group_status(group).await.unwrap();
+        status.tip.commits.last().unwrap().0
+    }
+    /// All of them are in the state that `first` is in.
+    async fn together(&self, group: GroupId, first: usize, others: &[usize]) {
+        let tip = async |n: usize| {
+            let status = self.store(n).group_status(group).await.unwrap();
+            *status.tip.commits.last().unwrap()
+        };
+        for n in others {
+            assert_eq!(tip(*n).await, tip(first).await, "{n}");
+        }
+    }
+    /// Lets this much of the schedulers' time go by in steps, and everything that comes of it happen.
+    async fn pass(&self, ms: u64, step: u64) {
+        for _ in 0..ms / step {
+            self.advance(step);
+            self.settle().await;
+        }
+    }
+    /// `by` makes this many Commits that only these others get.
+    async fn commits(&self, group: GroupId, by: usize, others: &[usize], commits: usize) {
+        let store = self.store(by);
+        for _ in 0..commits {
+            let made = store.group_make(group, None, &[], &[], &[], WALL).await;
+            made.unwrap();
+        }
+        for n in others {
+            carry(group, &store, &self.store(*n), WALL).await.unwrap();
+            let log = store.group_heads(group, self.id(*n)).await.unwrap();
+            let log: Vec<_> = log.into_iter().map(|head| head.1).collect();
+            store.group_handed(group, &log, self.id(*n)).await.unwrap();
+        }
+        self.reread(group, &[&[by], others].concat()).await;
+    }
+    /// `to` gets the bodies of all Commits and texts that `from` has, as if a `member` passed them on
+    /// who does not keep to the rules.
+    async fn leak(
+        &self,
+        group: GroupId,
+        (from, member, to): (usize, usize, usize),
+        but: Option<EntryHash>,
+    ) {
+        let look = self.store(from).group_look(group).await.unwrap();
+        for (hash, kind, _) in look.entries {
+            if ![APP, COMMIT].contains(&kind) || Some(hash) == but {
+                continue;
+            }
+            let (giver, taker) = (self.store(from), self.store(to));
+            let bodies = giver.group_bodies(group, self.id(member), &[hash]).await;
+            for body in bodies.unwrap() {
+                let taken = taker.group_take(group, self.id(from), &body, WALL).await;
+                taken.unwrap();
+            }
+        }
+    }
+    /// The frames of this kind that `n` has sent.
+    async fn frames(&self, n: usize, wanted: impl Fn(&GroupFrame) -> bool) -> usize {
+        let sent = self.trace(n).await.sent.into_iter();
+        sent.filter(|frame| wanted(&GroupFrame::decode(&frame.1).unwrap()))
+            .count()
+    }
+    async fn say_not_opened(&self, by: usize, to: usize, group: GroupId, hash: EntryHash) -> bool {
+        let frame = GroupFrame::NotOpened { group, hash }.encode();
+        let account = &self.core(by).account;
+        let reply = account.group_test_exchange(self.id(to), frame.to_vec());
+        let (_, inner) = opened(&reply.await.unwrap());
+        match GroupReply::decode(&inner).unwrap() {
+            reply if reply == GroupReply::Ok => true,
+            reply if reply == GroupReply::Refused => false,
+            _ => panic!("no answer"),
+        }
+    }
+    /// The entry that carries the newest own text of `n`.
+    async fn newest_text(&self, n: usize, group: GroupId) -> EntryHash {
+        let look = self.store(n).group_look(group).await.unwrap();
+        look.newest_text.unwrap()
+    }
+}
+
+// Sending
+
+/// The first person has two devices.
+#[tokio::test]
+async fn a_text_reaches_everyone_once() {
+    let net = GroupNet::new(&[&[0, 1], &[2], &[3], &[4]]).await;
+    let group = net.found(&[0, 1, 2, 3, 4]).await;
+    net.link_all().await;
+    net.settle().await;
+    let key = net.text(0, group, 1, "9 am?").await;
+    net.settle().await;
+    net.all_show(group, &[0, 1, 2, 3, 4], &["9 am?"]).await;
+    for (n, alerts) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 1)] {
+        assert_eq!(net.alerts(n, group), alerts, "{n}");
+        let look = net.store(n).group_look(group).await.unwrap();
+        assert_eq!((look.direct, look.unread), (0, u64::from(alerts)), "{n}");
+        let view = message(net.core(n), key).await.unwrap();
+        assert_eq!(view.outgoing, n < 2, "{n}");
+        assert!(n > 1 || view.state == DeliveryState::SentDirect, "{n}");
+    }
+    // The app may not know that its call came through.
+    net.text(0, group, 1, "9 am?").await;
+    let groups = net.core(0).account.groups();
+    let other = groups.send_text(group, MessageId([1; 16]), "10 am?".into());
+    let code = other.await.unwrap_err().code;
+    assert_eq!(code, ErrorCode::MessageConflict);
+    net.settle().await;
+    net.all_show(group, &[0, 2], &["9 am?"]).await;
+    assert_eq!(net.alerts(2, group), 1);
+}
+
+#[tokio::test]
+async fn sent_means_another_device_has_it() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let key = net.text(0, group, 1, "hi").await;
+    net.pass(20_000, 1_000).await;
+    assert_eq!(net.sealed(0, group).await.0, 1);
+    assert_eq!(net.state_of(0, key).await, DeliveryState::Queued);
+    net.link(0, 1).await;
+    net.settle().await;
+    assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+    net.link(1, 2).await;
+    net.settle().await;
+    net.all_show(group, &[1, 2], &["hi"]).await;
+}
+
+/// As long as in 1:1, and no longer.
+#[tokio::test]
+async fn a_text_is_as_long_as_in_1_1() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    let longest = "w".repeat(16_384);
+    net.text(0, group, 1, &longest).await;
+    net.settle().await;
+    net.all_show(group, &[1], &[&longest]).await;
+    let groups = net.core(0).account.groups();
+    let send = async |body: String| {
+        let sent = groups.send_text(group, MessageId([2; 16]), body).await;
+        sent.unwrap_err().code
+    };
+    assert_eq!(send("w".repeat(16_385)).await, ErrorCode::MessageTooLarge);
+    assert_eq!(send(String::new()).await, ErrorCode::InvalidMessage);
+    let elsewhere = groups.send_text(net.id_of_nothing(), MessageId([2; 16]), "hi".into());
+    let code = elsewhere.await.unwrap_err().code;
+    assert_eq!(code, ErrorCode::NotAvailable);
+    assert!(net.is_in(0, group).await, "still open");
+}
+impl GroupNet {
+    fn id_of_nothing(&self) -> GroupId {
+        ConversationId([9; 32])
+    }
+}
+
+/// Nobody can follow: a guest waits at the door while no device commits.
+#[tokio::test]
+async fn texts_flow_while_changes_wait() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    for n in 0..3 {
+        net.never_commit(n, true).await;
+    }
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        net.link(a, b).await;
+    }
+    net.settle().await;
+    let (guest, first) = (net.person(3), StayId(group.0));
+    let accept = guest.accept(group, "guest", &net.person(0), first, &[]);
+    let record = guest.published(&net.records[&net.cores[3].account]);
+    let join = net.store(3).group_ask(group, WALL).await.unwrap();
+    let mut asked = Vec::new();
+    for entry in [&accept.entry, &record.entry, &join] {
+        asked.push(net.change(0, group, entry).await);
+    }
+    net.spread(0, group, &asked).await;
+    net.pass(20_000, 5_000).await;
+    let before = net.epoch(1, group).await;
+    let mut all = Vec::new();
+    for id in 1..=10 {
+        let body = format!("text {id}");
+        net.text(usize::from(id % 3), group, id, &body).await;
+        net.settle().await;
+        all.push(body);
+    }
+    let all: Vec<_> = all.iter().map(String::as_str).collect();
+    net.all_show(group, &[0, 1, 2], &all).await;
+    assert_eq!(net.asks(1, group, 3).await, Some(WALL), "still waits");
+    assert_eq!(net.epoch(1, group).await, before);
+}
+
+// Nobody who is out reads it
+
+/// The removed device is not linked, so it still thinks that it is in. Somebody gives it everything.
+#[tokio::test]
+async fn a_text_right_after_a_removal_is_closed_to_the_removed() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    net.text(0, group, 1, "before").await;
+    net.settle().await;
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(2).peer).await.unwrap();
+    net.text(0, group, 2, "after").await;
+    net.settle().await;
+    net.all_show(group, &[0, 1], &["before", "after"]).await;
+    net.leak(group, (0, 1, 2), None).await;
+    net.all_show(group, &[2], &["before"]).await;
+}
+
+/// 1 wrote it on a branch that lost, and hears of the removal together with the other branch, where
+/// the removed one still has a leaf.
+#[tokio::test]
+async fn a_text_sealed_again_is_closed_to_the_removed_too() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    for n in [0, 2] {
+        net.never_commit(n, true).await;
+    }
+    net.commits(group, 1, &[], 1).await;
+    net.text(1, group, 1, "again").await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.0, 1);
+    // 1 did not know of a removal when it sealed this one.
+    let old = net.newest_text(1, group).await;
+    net.commits(group, 0, &[2], 3).await;
+    net.write(0, group, "to all").await;
+    let removal = net.person(0).remove(group, net.id(2).peer);
+    net.change(0, group, &removal.entry).await;
+    net.reread(group, &[0]).await;
+    net.link(0, 1).await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.0, 2, "not sealed again");
+    net.together(group, 0, &[1]).await;
+    net.all_show(group, &[0, 1], &["again", "to all"]).await;
+    assert_eq!(net.alerts(0, group), 1);
+    // What it was given is of its own branch: it could open a text that was sealed there.
+    net.leak(group, (1, 0, 2), Some(old)).await;
+    net.all_show(group, &[2], &["to all"]).await;
+}
+
+/// It knows whom to take out, and no Commit of it comes to anything. Then the text waits. That does
+/// not hold up the other groups.
+#[tokio::test]
+async fn a_text_waits_when_the_removal_cannot_be_committed() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let other = net.found(&[0, 1, 2]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    for n in [0, 1] {
+        net.never_commit(n, true).await;
+    }
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(2).peer).await.unwrap();
+    let key = net.text(0, group, 1, "after").await;
+    net.text(0, other, 1, "other").await;
+    net.settle().await;
+    net.all_show(other, &[1], &["other"]).await;
+    net.pass(60_000, 5_000).await;
+    assert_eq!(net.sealed(0, group).await.0, 0);
+    assert_eq!(net.state_of(0, key).await, DeliveryState::Queued);
+    // 1 commits. 0 only gets that Commit, and seals at once.
+    net.never_commit(1, false).await;
+    net.pass(20_000, 1_000).await;
+    net.all_show(group, &[0, 1], &["after"]).await;
+    net.leak(group, (0, 1, 2), None).await;
+    net.all_show(group, &[2], &[]).await;
+}
+
+/// A device that is a member's and waits for its first state, and one whose branch lost.
+#[tokio::test]
+async fn a_text_waits_for_a_state() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0]).await;
+    // Its person is in, and it has asked for its leaf.
+    let (guest, first) = (net.person(1), StayId(group.0));
+    let accept = guest.accept(group, "guest", &net.person(0), first, &[]);
+    let record = guest.published(&net.records[&net.cores[1].account]);
+    let join = net.store(1).group_ask(group, WALL).await.unwrap();
+    for entry in [&accept.entry, &record.entry, &join] {
+        net.change(0, group, entry).await;
+    }
+    for hash in net.store(0).group_facts(group, net.id(1)).await.unwrap() {
+        let bodies = net.store(0).group_bodies(group, net.id(1), &[hash]).await;
+        for body in bodies.unwrap() {
+            let taken = net.store(1).group_take(group, net.id(0), &body, WALL).await;
+            taken.unwrap();
+        }
+    }
+    net.reread(group, &[0, 1]).await;
+    let key = net.text(1, group, 1, "early").await;
+    net.pass(20_000, 5_000).await;
+    assert_eq!(net.state_of(1, key).await, DeliveryState::Queued);
+    assert_eq!(net.sealed(1, group).await.0, 0);
+    net.link(0, 1).await;
+    net.pass(20_000, 1_000).await;
+    net.all_show(group, &[0], &["early"]).await;
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+}
+
+/// 2 is out and does not know. What it writes from then on comes to nobody.
+#[tokio::test]
+async fn a_removed_devices_texts_are_dropped() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(2).peer).await.unwrap();
+    net.pass(20_000, 1_000).await;
+    let key = net.text(2, group, 1, "still here").await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(2, group).await.0, 1);
+    net.link(2, 1).await;
+    net.pass(12_000, 1_000).await;
+    net.all_show(group, &[0, 1], &[]).await;
+    assert_eq!(net.alerts(1, group), 0);
+    assert_eq!(net.phase(2, group).await, Some(GroupPhase::Left));
+    assert_eq!(net.state_of(2, key).await, DeliveryState::Cancelled);
+}
+
+// Another state
+
+/// 1 and 2 were on a branch that is shorter than the one 0 is on.
+#[tokio::test]
+async fn a_text_from_the_losing_branch_arrives_once() {
+    for (apart, name) in [((1, 3), "switch"), ((7, 12), "rejoin")] {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.found(&[0, 1, 2]).await;
+        for n in 0..3 {
+            net.never_commit(n, true).await;
+            net.share_read(n, true).await;
+        }
+        net.commits(group, 1, &[2], apart.0).await;
+        net.commits(group, 0, &[], apart.1).await;
+        net.link(1, 2).await;
+        net.settle().await;
+        let first = net.text(2, group, 1, "one").await;
+        net.settle().await;
+        let second = net.text(2, group, 2, "two").await;
+        net.settle().await;
+        for key in [first, second] {
+            net.read(1, group, net.lamport(1, key).await).await;
+            net.pass(6_000, 1_000).await;
+        }
+        net.text(1, group, 3, "three").await;
+        net.settle().await;
+        assert_eq!(net.read_by(2, second).await, 1, "{name}");
+        assert_eq!(net.sealed(1, group).await, (1, 2), "{name}");
+
+        for n in 0..3 {
+            net.never_commit(n, false).await;
+        }
+        net.link(0, 1).await;
+        net.link(0, 2).await;
+        net.settle().await;
+        net.pass(120_000, 5_000).await;
+        net.together(group, 0, &[1, 2]).await;
+        let all = ["one", "two", "three"];
+        net.all_show(group, &[0, 1, 2], &all).await;
+        for (n, alerts) in [(0, 3), (1, 2), (2, 1)] {
+            assert_eq!(net.alerts(n, group), alerts, "{name} {n}");
+            assert_eq!(net.lacks(n, group).await, 0, "{name} {n}");
+        }
+        // The second position went again, and not the first.
+        assert_eq!(net.sealed(1, group).await, (2, 3), "{name}");
+        assert_eq!(net.sealed(2, group).await.0, 4, "{name}");
+        assert_eq!(net.read_by(0, second).await, 1, "{name}");
+    }
+}
+
+/// The first text was sealed before the changes, and the second one waited for them.
+#[tokio::test]
+async fn an_offline_text_survives_six_epochs() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.text(1, group, 1, "first").await;
+    net.pass(12_000, 1_000).await;
+    net.text(1, group, 2, "second").await;
+    net.settle().await;
+    assert_eq!(net.sealed(1, group).await.0, 1);
+    net.commits(group, 0, &[2], 6).await;
+    net.link_all().await;
+    net.settle().await;
+    net.pass(12_000, 1_000).await;
+    net.all_show(group, &[0, 1, 2], &["first", "second"]).await;
+    for (n, alerts) in [(0, 2), (1, 0), (2, 2)] {
+        assert_eq!(net.alerts(n, group), alerts, "{n}");
+    }
+}
+
+/// More than one turn seals.
+#[tokio::test]
+async fn many_offline_texts_go_out_in_order() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    let all: Vec<_> = (0..40).map(|n| format!("text {n}")).collect();
+    for (id, body) in (0..).zip(&all) {
+        net.text(1, group, id, body).await;
+    }
+    net.link(0, 1).await;
+    net.settle().await;
+    let all: Vec<_> = all.iter().map(String::as_str).collect();
+    net.all_show(group, &[0, 1], &all).await;
+    assert_eq!(net.alerts(0, group), 40);
+}
+
+/// After more epochs than anyone keeps the keys of, the others ask for it.
+#[tokio::test]
+async fn a_text_that_nobody_can_open_is_sealed_again() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let key = net.text(1, group, 1, "old").await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.0, 1);
+    net.commits(group, 0, &[2], 14).await;
+    net.link_all().await;
+    net.settle().await;
+    net.pass(12_000, 1_000).await;
+    net.all_show(group, &[0, 1, 2], &["old"]).await;
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+    for n in [0, 2] {
+        assert_eq!(net.alerts(n, group), 1, "{n}");
+        assert_eq!(net.lacks(n, group).await, 0, "{n}");
+        // Each other device at most once in the 5 s that one may need to catch up.
+        let asked = net.frames(n, |f| matches!(f, GroupFrame::NotOpened { .. }));
+        let asked = asked.await;
+        assert!(asked <= 6, "{n}: {asked}");
+    }
+    assert_eq!(net.sealed(1, group).await.0, 2);
+}
+
+#[tokio::test]
+async fn an_offline_text_goes_out_after_10_s_without_a_peer() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.pass(10_000, 1_000).await;
+    net.text(0, group, 1, "alone").await;
+    net.pass(9_000, 1_000).await;
+    assert_eq!(net.sealed(0, group).await.0, 0);
+    net.pass(2_000, 1_000).await;
+    assert_eq!(net.sealed(0, group).await.0, 1);
+}
+
+/// The wait begins once, not at each start.
+#[tokio::test]
+async fn a_phone_that_is_open_for_8_s_sends_its_text() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.settle().await;
+    net.text(1, group, 1, "short").await;
+    net.pass(8_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.0, 0);
+    net.stop(1).await;
+    net.open(1).await;
+    net.settle().await;
+    net.pass(8_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.0, 1);
+}
+
+// Asking for a text again
+
+#[tokio::test]
+async fn not_opened_is_resealed_three_times_at_most() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    for n in 0..2 {
+        net.never_commit(n, true).await;
+    }
+    net.link(0, 1).await;
+    net.settle().await;
+    net.text(0, group, 1, "hi").await;
+    net.settle().await;
+    let mut hash = net.newest_text(0, group).await;
+    // It would only be sealed in the same state again.
+    assert!(!net.say_not_opened(1, 0, group, hash).await);
+    for time in 1..=4 {
+        net.commits(group, 0, &[1], 1).await;
+        net.settle().await;
+        assert_eq!(net.say_not_opened(1, 0, group, hash).await, time < 4);
+        net.settle().await;
+        assert_eq!(net.sealed(0, group).await.0, 1 + time.min(3));
+        let new = net.newest_text(0, group).await;
+        // An entry that does not carry the text any more is no reason.
+        assert!(!net.say_not_opened(1, 0, group, hash).await);
+        hash = new;
+    }
+    net.all_show(group, &[0, 1], &["hi"]).await;
+    assert_eq!(net.alerts(1, group), 1);
+}
+
+/// 3 is a stranger, 2 was removed, and 1 asks about what 0 did not write.
+#[tokio::test]
+async fn not_opened_counts_only_from_a_member_about_an_own_text() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.link(0, 1).await;
+    net.link(0, 2).await;
+    net.meet(0, 3).await;
+    net.settle().await;
+    net.text(0, group, 1, "mine").await;
+    net.text(1, group, 2, "yours").await;
+    net.settle().await;
+    let mine = net.newest_text(0, group).await;
+    let yours = net.newest_text(1, group).await;
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(2).peer).await.unwrap();
+    // The session of somebody who is out goes a while later.
+    net.settle_after(100).await;
+    let before = net.sealed(0, group).await;
+    if net.linked(0, 2).await {
+        assert!(!net.say_not_opened(2, 0, group, mine).await);
+    }
+    assert!(!net.say_not_opened(3, 0, group, mine).await);
+    for hash in [yours, EntryHash([7; 32])] {
+        assert!(!net.say_not_opened(1, 0, group, hash).await);
+    }
+    assert!(!net.say_not_opened(1, 0, net.id_of_nothing(), mine).await);
+    net.settle().await;
+    assert_eq!(net.sealed(0, group).await, before);
+    assert!(net.is_in(0, group).await);
+}
+
+/// One was missed on a branch that lost, one is of a later version. Neither can be had this way.
+#[tokio::test]
+async fn nobody_is_asked_for_what_sealing_again_does_not_help() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.store(0).group_seal_unknown(group).await.unwrap();
+    net.store(0).group_seal_bytes(group).await.unwrap();
+    net.commits(group, 1, &[], 7).await;
+    net.commits(group, 0, &[], 12).await;
+    net.write(0, group, "missed").await;
+    net.commits(group, 0, &[], 1).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    net.pass(90_000, 5_000).await;
+    net.together(group, 0, &[1]).await;
+    let asked = net.frames(1, |f| matches!(f, GroupFrame::NotOpened { .. }));
+    assert_eq!(asked.await, 0);
+}
+
+// Going
+
+#[tokio::test]
+async fn leaving_cancels_waiting_texts() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let kept = net.text(1, group, 1, "sealed").await;
+    net.pass(12_000, 1_000).await;
+    let key = net.text(1, group, 2, "never").await;
+    net.settle().await;
+    let groups = net.core(1).account.groups();
+    groups.leave(group).await.unwrap();
+    assert_eq!(net.state_of(1, key).await, DeliveryState::Cancelled);
+    assert_eq!(net.state_of(1, kept).await, DeliveryState::Queued);
+    let late = groups.send_text(group, MessageId([3; 16]), "late".into());
+    assert_eq!(late.await.unwrap_err().code, ErrorCode::NotAvailable);
+    assert_eq!(net.sealed(1, group).await.0, 1);
+    net.pass(12_000, 1_000).await;
+    net.link(1, 2).await;
+    net.pass(30_000, 1_000).await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
+    assert_eq!(net.state_of(1, key).await, DeliveryState::Cancelled);
+    let texts = net.texts(2, group).await;
+    assert!(!texts.contains(&"never".into()));
+    let sent = net.frames(1, |f| match f {
+        GroupFrame::Put { entries, .. } => entries.iter().any(|entry| entry[2] == APP),
+        _ => false,
+    });
+    assert_eq!(sent.await, 0);
+}
+
+/// Everybody else is told of each way out by a Commit, or it takes 30 days. None of the texts waits
+/// for ever.
+#[tokio::test]
+async fn no_text_waits_in_a_group_that_is_left() {
+    // Removed, while a sealed and a written text are here.
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    let sealed = net.text(1, group, 1, "sealed").await;
+    net.pass(12_000, 1_000).await;
+    let written = net.text(1, group, 2, "written").await;
+    net.settle().await;
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(1).peer).await.unwrap();
+    // The session that still tells it is one of its own, not the rest of an earlier one.
+    net.pass(20_000, 1_000).await;
+    net.link(1, 0).await;
+    net.settle().await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
+    for key in [sealed, written] {
+        assert_eq!(net.state_of(1, key).await, DeliveryState::Cancelled);
+    }
+    net.all_show(group, &[0], &[]).await;
+
+    // Alone.
+    let group = net.found(&[0]).await;
+    let key = net.text(0, group, 1, "to nobody").await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(0, group).await.0, 1);
+    net.core(0).account.groups().leave(group).await.unwrap();
+    assert_eq!(net.phase(0, group).await, Some(GroupPhase::Left));
+    assert_eq!(net.state_of(0, key).await, DeliveryState::Cancelled);
+}
+
+/// A text comes while the person leaves: not stored, not shown, not notified.
+#[tokio::test]
+async fn whoever_is_leaving_is_not_notified() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    for n in 0..2 {
+        net.never_commit(n, true).await;
+    }
+    net.link(0, 1).await;
+    net.settle().await;
+    net.core(1).account.groups().leave(group).await.unwrap();
+    net.settle().await;
+    net.cut(0, 1).await;
+    net.store(0).group_seal(group, "late").await.unwrap();
+    net.link(0, 1).await;
+    net.settle().await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Leaving));
+    net.all_show(group, &[1], &[]).await;
+    assert_eq!(net.notices(1, group).len(), 0);
+}
+
+// Reading
+
+/// The second person has two devices.
+#[tokio::test]
+async fn read_counts_people_not_devices() {
+    let net = GroupNet::new(&[&[0, 1], &[2, 3], &[4]]).await;
+    let group = net.found(&[0, 1, 2, 3, 4]).await;
+    for n in 0..5 {
+        net.share_read(n, true).await;
+    }
+    net.link_all().await;
+    net.settle().await;
+    let key = net.text(0, group, 1, "hi").await;
+    net.settle().await;
+    let lamport = net.lamport(0, key).await;
+    net.read(2, group, lamport).await;
+    net.settle().await;
+    assert_eq!(net.read_by(0, key).await, 1);
+    // What is read on one device is read on the person's others, and gone from the notification.
+    let look = net.store(3).group_look(group).await.unwrap();
+    assert_eq!(look.unread, 0);
+    let last = net.notices(3, group).pop().unwrap();
+    assert_eq!((last.new_messages, last.unread, last.preview), (0, 0, None));
+    for n in [3, 0, 1] {
+        net.read(n, group, lamport).await;
+        net.pass(6_000, 1_000).await;
+    }
+    for n in 0..5 {
+        assert_eq!(net.read_by(n, key).await, 1, "{n}");
+    }
+    assert_eq!(net.sealed(3, group).await.1, 0, "the others know it");
+    net.read(4, group, lamport).await;
+    net.settle().await;
+    for n in 0..5 {
+        assert_eq!(net.read_by(n, key).await, 2, "{n}");
+    }
+}
+
+/// 1 shares it and 2 does not.
+#[tokio::test]
+async fn reads_go_at_most_every_5_s_and_only_when_shared() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.share_read(1, true).await;
+    net.share_read(2, false).await;
+    net.link_all().await;
+    net.settle().await;
+    let mut keys = Vec::new();
+    for id in 1..=4 {
+        let key = net.text(0, group, id, &format!("text {id}")).await;
+        net.settle().await;
+        for n in [1, 2] {
+            net.read(n, group, net.lamport(n, key).await).await;
+        }
+        net.settle().await;
+        keys.push(key);
+    }
+    // The first one went at once, and the last one goes when it may.
+    assert_eq!(net.sealed(1, group).await.1, 1);
+    assert_eq!(net.read_by(0, keys[0]).await, 1);
+    assert_eq!(net.read_by(0, keys[3]).await, 0);
+    net.pass(4_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.1, 1);
+    net.pass(20_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.1, 2);
+    for n in 0..3 {
+        assert_eq!(net.read_by(n, keys[3]).await, 1, "{n}");
+        assert_eq!(net.sealed(n, group).await.1, [0, 2, 0][n], "{n}");
+    }
+    let look = net.store(2).group_look(group).await.unwrap();
+    assert_eq!(look.unread, 0, "but it is read there");
+    // What was read before the person began to share it stays untold.
+    net.share_read(2, true).await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(2, group).await.1, 0);
+}
+
+/// Nor does a position that waits go out once the person shares it no more.
+#[tokio::test]
+async fn a_read_that_waits_is_not_told_after_sharing_ends() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.share_read(1, true).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    let mut last = 0;
+    for id in 1..=2 {
+        let key = net.text(0, group, id, "hi").await;
+        net.settle().await;
+        last = net.lamport(1, key).await;
+        net.read(1, group, last).await;
+        net.settle().await;
+    }
+    net.share_read(1, false).await;
+    net.pass(12_000, 1_000).await;
+    net.share_read(1, true).await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.1, 1);
+    net.read(1, group, last).await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.1, 2);
+}
+
+/// The 5 s count on while the app is closed.
+#[tokio::test]
+async fn a_phone_that_is_open_for_8_s_tells_what_it_read() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.share_read(1, true).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    let mut key = None;
+    for id in 1..=2 {
+        let text = net.text(0, group, id, "hi").await;
+        net.settle().await;
+        net.read(1, group, net.lamport(1, text).await).await;
+        net.settle().await;
+        key = Some(text);
+    }
+    net.stop(1).await;
+    net.advance(4_000);
+    net.open(1).await;
+    net.link(0, 1).await;
+    net.pass(3_000, 1_000).await;
+    assert_eq!(net.read_by(0, key.unwrap()).await, 1);
+}
+
+/// 1 cannot open the position, which was sealed while it was out. Nothing is missing.
+#[tokio::test]
+async fn a_missed_read_leaves_no_gap() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.commits(group, 1, &[], 7).await;
+    net.commits(group, 0, &[2], 12).await;
+    net.store(0).group_seal_read(group, 1).await.unwrap();
+    net.commits(group, 0, &[2], 1).await;
+    net.link_all().await;
+    net.settle().await;
+    net.pass(120_000, 5_000).await;
+    net.together(group, 0, &[1, 2]).await;
+    for n in 0..3 {
+        assert_eq!(net.gaps(n, group).await, 0, "{n}");
+        let asked = net.frames(n, |f| matches!(f, GroupFrame::NotOpened { .. }));
+        assert_eq!(asked.await, 0, "{n}");
+    }
+}
+
+/// 2 is out, and 1 says a number that no text has.
+#[tokio::test]
+async fn only_a_member_says_what_it_read_and_no_number_breaks_anything() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    let key = net.text(0, group, 1, "hi").await;
+    net.settle().await;
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(2).peer).await.unwrap();
+    net.pass(5_000, 1_000).await;
+    let lamport = net.lamport(0, key).await;
+    let read = net.store(2).group_seal_read(group, lamport).await.unwrap();
+    let bodies = net.store(2).group_bodies(group, net.id(0), &[read]).await;
+    let store = net.store(0);
+    let taken = store
+        .group_take(group, net.id(1), &bodies.unwrap()[0], WALL)
+        .await;
+    assert!(taken.unwrap().fresh);
+    net.reread(group, &[0]).await;
+    assert_eq!(net.read_by(0, key).await, 0);
+
+    let read = net
+        .store(1)
+        .group_seal_read(group, i64::MAX as u64)
+        .await
+        .unwrap();
+    net.spread(1, group, &[read]).await;
+    net.settle().await;
+    assert_eq!(net.read_by(0, key).await, 1);
+    net.read(1, group, u64::MAX).await;
+    net.text(1, group, 2, "still here").await;
+    net.settle().await;
+    net.all_show(group, &[0, 1], &["hi", "still here"]).await;
+}
+
+// Notifying
+
+/// 1 has the founder as a contact, and 2 has not.
+#[tokio::test]
+async fn a_notification_names_the_group_and_the_sender() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    link(net.core(0), net.core(1)).await;
+    befriend(net.core(1), net.core(0)).await;
+    let contacts = net.core(1).account.contacts().await.unwrap();
+    let alias = contacts[0].alias.clone();
+    assert!(!alias.is_empty() && alias != "founder");
+    net.link_all().await;
+    net.settle().await;
+    net.text(0, group, 1, "9 am?").await;
+    net.settle().await;
+    for (n, name) in [(1, alias.as_str()), (2, "founder")] {
+        let notices = net.notices(n, group);
+        let [item] = &notices[..] else {
+            panic!("{n}: {notices:?}")
+        };
+        assert_eq!((item.title.as_str(), item.peer), ("hiking", None), "{n}");
+        assert_eq!(item.preview, Some(format!("{name}: 9 am?")), "{n}");
+        assert_eq!((item.new_messages, item.unread), (1, 1), "{n}");
+        assert!(!format!("{item:?}").contains("hiking"));
+    }
+    net.text(1, group, 2, "or 10?").await;
+    net.settle().await;
+    let last = net.notices(2, group).pop().unwrap();
+    let other = net.name_in(2, group, 1).await;
+    assert_eq!(last.preview, Some(format!("{other}: or 10? 외 1개")));
+    assert_eq!((last.new_messages, last.unread), (1, 2));
+}
+impl GroupNet {
+    async fn name_in(&self, n: usize, group: GroupId, person: usize) -> String {
+        let of = self.id(person).peer;
+        let members = self.members(n, group).await.into_iter();
+        members.filter(|m| m.0 == of).map(|m| m.1).next().unwrap()
+    }
+}
+
+/// What came while the app was off is one notification, and each text is in it once.
+#[tokio::test]
+async fn texts_that_came_together_are_notified_together() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    for id in 0..30 {
+        net.write(0, group, &format!("text {id}")).await;
+    }
+    net.reread(group, &[0]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    assert_eq!(net.texts(1, group).await.len(), 30);
+    let notices = net.notices(1, group);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!((notices[0].new_messages, notices[0].unread), (30, 30));
+}
+
+/// The app ends after it stored a text and before it notified it.
+#[tokio::test]
+async fn a_text_stored_before_a_crash_is_notified_after_it() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    let hash = net.write(0, group, "hi").await;
+    let bodies = net.store(0).group_bodies(group, net.id(1), &[hash]).await;
+    let store = net.store(1);
+    let taken = store
+        .group_take(group, net.id(0), &bodies.unwrap()[0], WALL)
+        .await;
+    assert_eq!(taken.unwrap().stored.len(), 1);
+    net.stop(1).await;
+    net.open(1).await;
+    net.settle().await;
+    net.pass(20_000, 1_000).await;
+    assert_eq!(net.alerts(1, group), 1);
+    net.stop(1).await;
+    net.open(1).await;
+    net.settle().await;
+    net.pass(20_000, 1_000).await;
+    assert_eq!(net.alerts(1, group), 0, "a new core has its own list");
+}
+
+/// The app of the writer, or that of the reader, ends at any write of any step.
+#[tokio::test]
+async fn a_text_comes_once_whichever_write_fails() {
+    for n in 0..2 {
+        let mut net = GroupNet::new(&[&[0], &[1]]).await;
+        let group = net.found(&[0, 1]).await;
+        net.link(0, 1).await;
+        net.settle().await;
+        let (mut all, mut failed) = (Vec::new(), true);
+        while failed {
+            let writes = all.len() as u32;
+            let (id, body) = (MessageId([writes as u8 + 1; 16]), format!("text {writes}"));
+            let before = net.alerts(1, group);
+            net.store(n).group_fail_in(Some(writes)).await.unwrap();
+            let groups = net.core(0).account.groups();
+            let sent = groups.send_text(group, id, body.clone()).await.is_ok();
+            let mut quiet = 0;
+            while quiet < 4 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let mut idle = true;
+                for core in net.on() {
+                    // One whose storage failed does nothing any more.
+                    idle &= core.account.group_test_idle().await.unwrap_or(true);
+                }
+                quiet = if idle { quiet + 1 } else { 0 };
+            }
+            let left = net.store(n).group_fail_in(None).await.ok().flatten();
+            failed = left.is_none();
+            let mut alerts = net.alerts(1, group) - before;
+            let again = if n == 1 { 0 } else { before + alerts };
+            net.stop(n).await;
+            net.open(n).await;
+            if !sent {
+                let groups = net.core(0).account.groups();
+                groups.send_text(group, id, body.clone()).await.unwrap();
+            }
+            net.link(0, 1).await;
+            net.settle().await;
+            net.pass(6_000, 1_000).await;
+            alerts += net.alerts(1, group) - again;
+            assert_eq!(alerts, 1, "{n} {writes}");
+            all.push(body);
+        }
+        assert!(all.len() > 5, "{}", all.len());
+        let all: Vec<_> = all.iter().map(String::as_str).collect();
+        net.all_show(group, &[0, 1], &all).await;
+        assert_eq!(net.sealed(0, group).await.0, all.len());
+    }
+}

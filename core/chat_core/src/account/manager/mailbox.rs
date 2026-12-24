@@ -817,7 +817,7 @@ impl Manager {
         })
     }
 
-    async fn mailbox_db(
+    pub(super) async fn mailbox_db(
         &mut self,
         op: MailboxDbOp,
         request: Request,
@@ -1600,7 +1600,10 @@ impl Manager {
         if now >= at {
             let op = MailboxDbOp::TakeNotify {
                 holder: None,
-                running: mailbox.pulls.keys().copied().chain(fetching).collect(),
+                // The group work notifies its own.
+                running: (mailbox.pulls.keys().copied().chain(fetching))
+                    .chain([crate::message::group_store::entries::NOTIFIER])
+                    .collect(),
                 read: Vec::new(),
             };
             if let Ok(MailboxDbReply::Notify(items)) = self.mailbox_db(op, request).await {

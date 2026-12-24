@@ -48,7 +48,7 @@ pub use crate::mailbox::verdict::{QueueMode, Verdict};
 
 pub(crate) mod invite;
 mod intro;
-mod contacts;
+pub(crate) mod contacts;
 mod safety;
 pub use invite::parse_invite;
 pub use types::{EndpointHint, InvitePreview, ContactView, SafetyDisplay};

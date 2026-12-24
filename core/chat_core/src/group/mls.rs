@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use super::{
     ASK_EARLY_S, CONTEXT_EXTENSION, ChangeId, DeviceId, GroupId, LEAF_EXTENSION, R, invalid,
 };
-use crate::message::ConversationId;
+use crate::message::{ConversationId, MessageId};
 use crate::mls::MlsProvider;
 use crate::mls::group::{
     CIPHERSUITE, MAX_KEY_PACKAGE_BYTES, MAX_MLS_MESSAGE_BYTES, credential_with_key, group_config,
@@ -212,19 +212,81 @@ pub fn is_in(p: &MlsProvider, group: GroupId) -> R<bool> {
     Ok(load_group(p, &group.0)?.is_active())
 }
 
-/// The epoch in which a member sealed this Commit or application message, read without opening it.
-/// `None` for anything else.
-pub fn sealed_in(group: GroupId, message: &[u8], commit: bool) -> Option<u64> {
-    let kind = if commit {
-        ContentType::Commit
-    } else {
-        ContentType::Application
-    };
-    let message @ ProtocolMessage::PrivateMessage(_) = protocol_message(message)? else {
+/// The epoch in which a member sealed this Commit, read without opening it. `None` for anything else.
+pub fn sealed_in(group: GroupId, commit: &[u8]) -> Option<u64> {
+    sealed(group, commit, ContentType::Commit).map(|sealed| sealed.0)
+}
+/// The same of an application message, and what it says of itself.
+pub fn marked(group: GroupId, message: &[u8]) -> Option<(u64, Option<Mark>)> {
+    let (epoch, aad) = sealed(group, message, ContentType::Application)?;
+    Some((epoch, Mark::decode(&aad)))
+}
+fn sealed(group: GroupId, message: &[u8], kind: ContentType) -> Option<(u64, Vec<u8>)> {
+    let message = protocol_message(message)?;
+    let ProtocolMessage::PrivateMessage(private) = &message else {
         return None;
     };
     (message.content_type() == kind && *message.group_id() == group_id_of(&group.0))
-        .then(|| message.epoch().as_u64())
+        .then(|| (message.epoch().as_u64(), private.aad().to_vec()))
+}
+
+/// What an application message says of itself to a member that cannot open it: such a device has to
+/// know whether it lacks a text, and whether that is one it got sealed another time. Whoever passes
+/// the message on could change this, but then nobody can open it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// A read position. Nobody misses one.
+    Read,
+    /// Stands for one text, each time it is sealed, without telling whose it is.
+    Text([u8; 16]),
+}
+impl Mark {
+    pub fn text(maker: DeviceId, id: MessageId) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"ChatProject/m9/text/v1");
+        hash.update(maker.peer.0);
+        hash.update(maker.installation.0);
+        hash.update(id.0);
+        let mut tag = [0; 16];
+        tag.copy_from_slice(&hash.finalize()[..16]);
+        Self::Text(tag)
+    }
+    /// Empty for a read position.
+    pub fn tag(&self) -> &[u8] {
+        match self {
+            Self::Read => &[],
+            Self::Text(tag) => tag,
+        }
+    }
+    fn encode(&self) -> Vec<u8> {
+        let kind = match self {
+            Self::Read => 1,
+            Self::Text(_) => 2,
+        };
+        [&[kind], self.tag()].concat()
+    }
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        match bytes.split_first()? {
+            (1, []) => Some(Self::Read),
+            (2, tag) => tag.try_into().ok().map(Self::Text),
+            _ => None,
+        }
+    }
+}
+
+/// Seals an application message in the state.
+pub fn seal(
+    p: &MlsProvider,
+    signer: &SignatureKeyPair,
+    group: GroupId,
+    mark: Mark,
+    plaintext: &[u8],
+) -> R<Vec<u8>> {
+    let mut mls = load_group(p, &group.0)?;
+    mls.set_aad(mark.encode());
+    let sealed = mls.create_message(p, signer, plaintext);
+    let sealed = sealed.map_err(|_| invalid())?.tls_serialize_detached();
+    sealed.map_err(|_| invalid())
 }
 
 /// The leaf that a KeyPackage asks for. An expired KeyPackage is an error.
@@ -375,8 +437,7 @@ fn step(
     check: &dyn Fn(&Seen, &Seen) -> Result<(), Refusal>,
 ) -> Applied {
     // Members only ever send a Commit encrypted, so a public one is not from a member.
-    let (Some(_), Some(message)) = (sealed_in(group, commit, true), protocol_message(commit))
-    else {
+    let (Some(_), Some(message)) = (sealed_in(group, commit), protocol_message(commit)) else {
         return Applied::Invalid;
     };
     let Ok(mut mls) = load_group(p, &group.0) else {

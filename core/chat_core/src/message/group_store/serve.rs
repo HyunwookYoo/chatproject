@@ -441,6 +441,7 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
     });
     // Whoever is leaving asks for no texts.
     let reads = g.phase != GroupPhase::Leaving;
+    let lost = states::lost(g)?.is_some();
     Ok(GroupStatus {
         named,
         tip: Tip {
@@ -457,7 +458,8 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         roster: g.now.clone(),
         phase: g.phase,
         state: state.is_some(),
-        lost: states::lost(g)?.is_some(),
+        waiting: texts::waiting(g, lost)?,
+        lost,
         missed: if reads { missed::newest(g)? } else { 0 },
         untold: reads && missed::untold(g)?.is_some(),
         back_at_ms: missed::back_at(g)?,

@@ -151,7 +151,7 @@ impl Manager {
         let runtime = &mut self.messages.group;
         let mut groups = runtime.groups.iter_mut().flatten();
         let due = groups.find_map(|(group, known)| {
-            let catching_up = known.pull.is_some() || !known.due.is_empty();
+            let catching_up = known.is_catching_up();
             let plan = known.plan.as_mut()?;
             let why = plan.due(me, &runtime.links, times, catching_up)?;
             Some((*group, why))
@@ -174,7 +174,6 @@ impl Manager {
     }
     /// Before a text is sealed: takes out everyone who has to go, or they could read it. This waits
     /// for no turn and no other device.
-    #[allow(dead_code)] // Called by what seals texts (M9 Task 12).
     pub(super) async fn group_commit_removals(
         &mut self,
         group: GroupId,

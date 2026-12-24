@@ -4,9 +4,9 @@
 //! `entries` takes entries, `serve` gives them to others, `states` follows the group's MLS states.
 //! `missed` keeps track of the texts that went by while this device was out of the group's branch.
 //! `invite` has the invites and answers, which go from person to person, and `join` brings this
-//! device into a group and `leave` out of it.
+//! device into a group and `leave` out of it. `texts` has what the people write and have read.
 //! The rules they apply are in `crate::group`.
-mod entries;
+pub(crate) mod entries;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) mod fixture;
 pub(super) mod invite;
@@ -15,11 +15,12 @@ mod leave;
 mod missed;
 mod serve;
 mod states;
+pub(crate) mod texts;
 pub(super) mod view;
 
 use super::mls_store::{Fault, finish};
 use super::store::{Identity, MessageDbReply, bump, integer, sql_error};
-use super::types::{ConversationId, GroupPhase, MessageId, MessageKey};
+use super::types::{ConversationId, GroupPhase, MessageId, MessageKey, MessageView};
 use crate::account::storage::schema::LocalAccount;
 use crate::account::{PeerId, SignedRecord};
 use crate::group::card::StateInfo;
@@ -39,6 +40,7 @@ use openmls_traits::OpenMlsProvider as _;
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
 pub use states::Judged;
 use std::collections::BTreeMap;
+use texts::{Due, Waiting};
 
 type R<T> = Result<T, CoreError>;
 
@@ -136,6 +138,27 @@ pub(crate) enum GroupDbOp {
         /// See `grant`.
         winner_here: bool,
         wall: u64,
+    },
+    /// Writes a text of this device. It waits to be sealed. `now` is the scheduler's.
+    Write {
+        id: MessageId,
+        body: String,
+        now: u64,
+        wall: u64,
+    },
+    Seal {
+        due: Due,
+        now: u64,
+        wall: u64,
+    },
+    /// `by` cannot open this entry of this device.
+    NotOpened {
+        by: DeviceId,
+        hash: EntryHash,
+    },
+    /// The person has seen everything up to here on this device.
+    Read {
+        lamport: u64,
     },
     /// Another device has these entries.
     Handed {
@@ -263,6 +286,18 @@ pub(crate) enum GroupDbReply {
     Taken(Taken),
     /// `None`: there is no work, or this device may not do it now.
     Committed(Option<MadeCommit>),
+    Written(MessageView),
+    /// `None`: nothing is due, or this device cannot seal. `more`: another text waits.
+    Sealed {
+        entry: Option<EntryHash>,
+        more: bool,
+    },
+    /// After `Seal`: the state still has a leaf that has to go.
+    Busy,
+    /// After `NotOpened`: whether the text is sealed again.
+    Again(bool),
+    /// The notification that `Read` changed.
+    Read(Vec<crate::event::NotifyItem>),
     /// The texts that went from queued to sent, also after `Fetched`.
     Handed(Vec<MessageKey>),
     Status(Box<GroupStatus>),
@@ -332,6 +367,8 @@ pub struct Taken {
     /// Own texts that only a branch this device left has. They wait to be sealed again.
     pub reseal: Vec<MessageId>,
     pub stored: Vec<MessageKey>,
+    /// Another device of this account read something here.
+    pub read: bool,
     /// There is a branch that this device cannot enter by itself. Its `StateInfo` tells whether it
     /// wins; a branch that took this device's leaf out and waits for its Welcome does.
     pub cannot_follow: bool,
@@ -361,6 +398,7 @@ pub struct GroupStatus {
     pub joins: BTreeMap<DeviceId, u64>,
     pub phase: GroupPhase,
     pub state: bool,
+    pub waiting: Waiting,
     /// Another branch wins, and this device cannot go there by itself.
     pub lost: bool,
     /// The place in the log of the newest text that this device missed, 0 if there is none.
@@ -410,15 +448,7 @@ impl<'a> Group<'a> {
                 |r| super::store::uint(r, 0),
             )
             .map_err(sql_error)?;
-        let mut facts = ChangeSet::new(id);
-        for body in rows(
-            tx,
-            "SELECT body FROM group_change WHERE conversation=?1",
-            params![id.0.as_slice()],
-            |r| r.get::<_, Vec<u8>>(0),
-        )? {
-            facts.insert(Entry::stored_fact(&body)?)?;
-        }
+        let facts = facts(tx, id)?;
         let now = facts.roster();
         Ok(Self {
             tx,
@@ -461,6 +491,19 @@ impl<'a> Group<'a> {
         )?;
         Ok(())
     }
+}
+
+fn facts(c: &Connection, group: GroupId) -> R<ChangeSet> {
+    let mut facts = ChangeSet::new(group);
+    for body in rows(
+        c,
+        "SELECT body FROM group_change WHERE conversation=?1",
+        params![group.0.as_slice()],
+        |r| r.get::<_, Vec<u8>>(0),
+    )? {
+        facts.insert(Entry::stored_fact(&body)?)?;
+    }
+    Ok(facts)
 }
 
 impl From<Identity> for DeviceId {
@@ -584,6 +627,17 @@ pub(super) fn group_op(
             winner_here,
             wall,
         } => GroupDbReply::Committed(states::commit(&load()?, why, winner_here, wall)?),
+        GroupDbOp::Write {
+            id,
+            body,
+            now,
+            wall,
+        } => GroupDbReply::Written(texts::write_text(&load()?, id, body, now, wall)?),
+        GroupDbOp::Seal { due, now, wall } => texts::seal(&load()?, due, now, wall)?,
+        GroupDbOp::NotOpened { by, hash } => {
+            GroupDbReply::Again(texts::not_opened(&load()?, by, hash)?)
+        }
+        GroupDbOp::Read { lamport } => GroupDbReply::Read(texts::read(&load()?, lamport)?),
         GroupDbOp::Handed {
             hashes,
             by,
@@ -613,8 +667,11 @@ pub(super) fn group_op(
         GroupDbOp::Missed { after } => GroupDbReply::Missed(missed::next(&load()?, after)?),
         GroupDbOp::Plain { to, hash } => GroupDbReply::Plain(missed::plain(&load()?, to, hash)?),
         GroupDbOp::TakePlain { hash, record, wall } => {
-            missed::take(&load()?, hash, record, wall)?;
-            GroupDbReply::Done
+            let stored = missed::take(&load()?, hash, record, wall)?;
+            GroupDbReply::Taken(Taken {
+                stored: Vec::from_iter(stored),
+                ..Taken::default()
+            })
         }
         GroupDbOp::WaitForMissed { now } => {
             missed::wait(&load()?, now)?;

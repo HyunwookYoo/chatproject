@@ -223,7 +223,7 @@ pub(super) fn begin(
     let joined = (phase == GroupPhase::Member).then_some(wall);
     write(
         tx,
-        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
+        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,0)",
         params![
             group.0.as_slice(),
             wall,
@@ -636,7 +636,7 @@ pub(super) fn choose(g: &mut Group<'_>, wall: u64, taken: &mut Taken) -> R<()> {
 }
 
 /// The own texts that were sealed in a state of the `old` branch that is not on the `new` one. They
-/// are marked as not sealed, so that a restart does not forget them.
+/// are marked as not sealed, so that a restart does not forget them, and so is the last read position.
 fn lost_texts(g: &Group<'_>, old: &State, new: &State) -> R<Vec<MessageId>> {
     let lost = old.commits.iter().filter(|(epoch, hash)| {
         match new.commits.binary_search_by_key(epoch, |commit| commit.0) {
@@ -646,6 +646,7 @@ fn lost_texts(g: &Group<'_>, old: &State, new: &State) -> R<Vec<MessageId>> {
     });
     let mut texts = Vec::new();
     for (_, hash) in lost {
+        texts::lost_read(g, *hash)?;
         let sealed = params![g.id.0.as_slice(), hash.0.as_slice()];
         let here = rows(
             g.tx,
@@ -656,7 +657,7 @@ fn lost_texts(g: &Group<'_>, old: &State, new: &State) -> R<Vec<MessageId>> {
         if !here.is_empty() {
             write(
                 g.tx,
-                "UPDATE group_text SET hash=NULL,commit_hash=NULL WHERE conversation=?1 AND commit_hash=?2 AND reseals<3",
+                "UPDATE group_text SET hash=NULL,commit_hash=NULL,reseals=reseals+1 WHERE conversation=?1 AND commit_hash=?2 AND reseals<3",
                 sealed,
             )?;
             texts.extend(here);

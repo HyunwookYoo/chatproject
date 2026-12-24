@@ -1759,11 +1759,11 @@ impl Fixture {
                 "BEGIN;
                  UPDATE storage_meta SET message_revision=message_revision+1;
                  INSERT INTO conversation SELECT {group},NULL,5,{group},message_revision,1,2 FROM storage_meta;
-                 INSERT INTO group_chat VALUES({group},{group},0,0,10,11,12,0,0,'hiking',4,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+                 INSERT INTO group_chat VALUES({group},{group},0,0,10,11,12,0,0,'hiking',4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,0);
                  INSERT INTO push_tag VALUES({group},{id},NULL,NULL,1,0);
                  INSERT INTO message VALUES({group},{person},{install},{id},4,{group},{group},20,20,'9 am?',0,0,20,NULL,0,0,NULL,NULL,x'',1);
                  INSERT INTO message VALUES({group},{own},{install},{id},5,{group},{group},21,21,'9 am',1,0,NULL,NULL,1,0,NULL,NULL,x'',1);
-                 INSERT INTO group_text VALUES({group},{id},NULL,NULL,0);
+                 INSERT INTO group_text VALUES({group},{id},NULL,NULL,0,21);
                  INSERT INTO group_read VALUES({group},{person},5),({group},{reader},7),({group},{behind},4),({group},{own},9);
                  COMMIT;"
             ))

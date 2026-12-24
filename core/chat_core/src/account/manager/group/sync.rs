@@ -21,7 +21,7 @@ use crate::message::group_store::{Carried, Judged};
 use crate::mls::wire::{MlsFrame, MlsReply};
 
 /// Entries that one turn of the actor takes, and that one `Put` carries.
-const TURN_ENTRIES: usize = 16;
+pub(super) const TURN_ENTRIES: usize = 16;
 /// How long a new hash is held back before it is named to the others, with those that came with it.
 const NEWS_GATHER: Duration = Duration::from_millis(50);
 /// A device that has given for this long lets the next one give.
@@ -57,6 +57,8 @@ pub(super) struct Link {
     /// How far it was asked, as a place in this device's log, for the texts of a group that this
     /// device missed. Only a device of this account is.
     pub(super) missed: BTreeMap<GroupId, u64>,
+    /// The texts that it was asked to seal again, and when it may be asked once more.
+    pub(super) unopened: BTreeMap<EntryHash, u64>,
     /// Groups whose changes it was given without asking, as it does not know the group yet.
     given: BTreeSet<GroupId>,
 }
@@ -72,6 +74,7 @@ impl Link {
             rest: 0,
             lists,
             missed: BTreeMap::new(),
+            unopened: BTreeMap::new(),
             given: BTreeSet::new(),
         }
     }
@@ -98,6 +101,8 @@ pub(super) enum Out {
     Pull(GroupId, u64),
     /// The text of an entry that this device missed, and the entry's place in this device's log.
     Plain(GroupId, u64, EntryHash),
+    /// Whether it made this one and seals its text again.
+    NotOpened(EntryHash),
 }
 pub(super) enum Push {
     Put(GroupId, Vec<EntryHash>),
@@ -936,7 +941,10 @@ impl Manager {
         if let Some(next) = self.next_pull(device, request).await? {
             return Ok(Some(next));
         }
-        self.next_missed(device, request).await
+        if let Some(next) = self.next_missed(device, request).await? {
+            return Ok(Some(next));
+        }
+        Ok(self.next_unopened(device))
     }
     pub(super) fn link_of(&mut self, device: DeviceId) -> Option<&mut Link> {
         self.messages.group.links.get_mut(&device)
@@ -1112,6 +1120,9 @@ impl Manager {
         self.group_soon();
         match (event.answer, out) {
             (Answer::Version(reply), _) => self.version_told(device, reply),
+            (Answer::Group(Ok(GroupReply::Busy)), Out::NotOpened(hash)) => {
+                self.unopened_again(device, hash);
+            }
             (Answer::Group(Err(_) | Ok(GroupReply::Busy)), out) => {
                 let about = match out {
                     Out::Hello(groups) => groups,
@@ -1124,6 +1135,10 @@ impl Manager {
                     }
                     Out::Pull(group, _) => vec![group],
                     Out::Plain(group, seq, _) => return self.missed_again(device, group, seq),
+                    Out::NotOpened(hash) => {
+                        self.unopened_again(device, hash);
+                        Vec::new()
+                    }
                     Out::Version => Vec::new(),
                 };
                 self.rest(device, about);
@@ -1353,6 +1368,7 @@ impl Manager {
                 || runtime.links.get(device).is_some_and(|l| l.conn == conn)
         });
         linked
+            && !self.is_sending()
             && runtime.links.iter().all(quiet)
             && runtime
                 .groups
@@ -1508,10 +1524,10 @@ impl Manager {
                     _ => GroupReply::Busy,
                 }
             }
-            // `NotOpened` comes with the task that asks it.
-            GroupFrame::MyGroups(_) | GroupFrame::NotOpened { .. } | GroupFrame::Plain { .. } => {
-                GroupReply::Refused
+            GroupFrame::NotOpened { group, hash } => {
+                self.not_opened(from, group, hash, request).await?
             }
+            GroupFrame::MyGroups(_) | GroupFrame::Plain { .. } => GroupReply::Refused,
         })
     }
     /// Pulls from a device that asked something itself, if this one asks it too.

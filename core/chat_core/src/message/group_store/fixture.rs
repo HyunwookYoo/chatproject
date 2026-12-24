@@ -12,15 +12,14 @@ use crate::account::{
 };
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
+use crate::group::mls::Mark;
 use crate::group::wire::Entry;
 use crate::group::{CONTEXT_EXTENSION, LEAF_EXTENSION, StayId, mls};
 use crate::mls::identity::{MlsCredential, binding_message, mls_signer};
 use crate::mls::kv::KvStore;
-use crate::mls::membership::load_group;
 use crate::mls::payload::{ChatMessage, Content};
 use crate::storage_fixture::Fixture;
 use ed25519_dalek::{Signer, SigningKey};
-use openmls::prelude::tls_codec::Serialize as _;
 use openmls::prelude::{Capabilities, ExtensionType, KeyPackage, KeyPackageBuilder, Lifetime};
 use openmls_basic_credential::SignatureKeyPair;
 use sha2::{Digest, Sha256};
@@ -125,6 +124,11 @@ pub struct GroupLook {
     pub cursors: Vec<u64>,
     /// Rows of 1:1 work, which a group never makes.
     pub direct: usize,
+    /// Entries of this device that carry a text, and that carry a read position.
+    pub own_texts: usize,
+    pub own_reads: usize,
+    /// The one that carries this device's newest text.
+    pub newest_text: Option<EntryHash>,
 }
 
 pub(super) fn test_op(
@@ -250,7 +254,7 @@ pub(super) fn test_op(
             assert!(lost > 0);
             GroupTestReply::Known
         }
-        GroupTestOp::Look => GroupTestReply::Look(Box::new(look(tx, group)?)),
+        GroupTestOp::Look => GroupTestReply::Look(Box::new(look(tx, group, me)?)),
         GroupTestOp::Phase(phase) => {
             write(
                 tx,
@@ -306,19 +310,8 @@ fn newest(tx: &Transaction<'_>, group: GroupId) -> R<u64> {
 }
 fn seal_bytes(g: &Group<'_>, bytes: &[u8]) -> R<Vec<u8>> {
     let state = states::current(g)?.ok_or_else(corrupt)?;
-    let provider = states::open(g, &state)?;
-    let (signer, _) = super::super::mls_group::signer_of(g.local);
-    let mut mls = load_group(&provider, &g.id.0)?;
-    let sealed = mls.create_message(&provider, &signer, bytes);
-    let sealed = sealed.map_err(|_| corrupt())?.tls_serialize_detached();
-    g.flush(&provider)?;
-    let entry = Entry::App {
-        epoch: state.epoch,
-        ciphertext: sealed.map_err(|_| corrupt())?,
-    }
-    .encode();
-    entries::keep(g, &entry, 1, Some(g.me), newest(g.tx, g.id)?)?;
-    Ok(entry)
+    let mark = Mark::text(g.me, MessageId([0; 16]));
+    texts::seal_app(g, &state, mark, bytes, newest(g.tx, g.id)?)
 }
 /// Seals this in the current state as an entry. A text is a sent message too.
 fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
@@ -326,7 +319,6 @@ fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
         .into_iter()
         .find(|state| state.current)
         .ok_or_else(corrupt)?;
-    let (signer, _) = super::super::mls_group::signer_of(g.local);
     let mut random = [0; 32];
     random.copy_from_slice(crate::account::random_secret()?.as_bytes());
     let msg_id = MessageId(std::array::from_fn(|n| random[n]));
@@ -344,19 +336,17 @@ fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
         sent_at_ms: 1,
         content,
     };
-    let provider = states::open(g, &state)?;
-    let ciphertext = crate::mls::group::seal(&provider, &signer, &g.id.0, &message)?;
-    g.flush(&provider)?;
-    let entry = Entry::App {
-        epoch: state.epoch,
-        ciphertext,
-    }
-    .encode();
-    let hash = entries::keep(g, &entry, 1, Some(g.me), newest(g.tx, g.id)?)?;
+    let mark = match &message.content {
+        Content::GroupRead { .. } => Mark::Read,
+        _ => Mark::text(g.me, msg_id),
+    };
+    let plaintext = message.encode_padded()?;
+    let entry = texts::seal_app(g, &state, mark, &plaintext, newest(g.tx, g.id)?)?;
+    let hash = Entry::hash(&entry);
     let Content::Text { body } = message.content else {
         return Ok(entry);
     };
-    entries::carries(g, hash, msg_id)?;
+    entries::carries(g, hash, g.me, msg_id)?;
     write(
         g.tx,
         "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?6,1,1,?7,1,0,NULL,NULL,1,0,NULL,NULL,X'',1)",
@@ -377,7 +367,7 @@ fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
     )?;
     write(
         g.tx,
-        "INSERT INTO group_text VALUES(?1,?2,?3,?4,0)",
+        "INSERT INTO group_text VALUES(?1,?2,?3,?4,0,1)",
         params![
             g.id.0.as_slice(),
             msg_id.0.as_slice(),
@@ -388,11 +378,21 @@ fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
     Ok(entry)
 }
 
-fn look(tx: &Transaction<'_>, group: GroupId) -> R<GroupLook> {
+fn look(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<GroupLook> {
     let id = params![group.0.as_slice()];
     let count = |table: &str| -> R<usize> {
         let sql = format!("SELECT count(*) FROM {table} WHERE conversation=?1");
         Ok(one(tx, &sql, params![group.0.as_slice()], |r| uint(r, 0))?.unwrap_or(0) as usize)
+    };
+    let own = |tag: i64| -> R<usize> {
+        let sql = "SELECT count(*) FROM group_entry WHERE conversation=?1 AND maker_peer=?2 AND maker_install=?3 AND length(tag)=?4";
+        let of = params![
+            group.0.as_slice(),
+            me.peer.0.as_slice(),
+            me.installation.0.as_slice(),
+            tag
+        ];
+        Ok(one(tx, sql, of, |r| uint(r, 0))?.unwrap_or(0) as usize)
     };
     Ok(GroupLook {
         entries: rows(
@@ -436,6 +436,14 @@ fn look(tx: &Transaction<'_>, group: GroupId) -> R<GroupLook> {
             |r| uint(r, 0),
         )?,
         direct: count("outbox")? + count("receipt_job")?,
+        own_texts: own(16)?,
+        own_reads: own(0)?,
+        newest_text: one(
+            tx,
+            "SELECT t.hash FROM group_text t JOIN message m USING(conversation,msg_id) WHERE conversation=?1 AND t.hash IS NOT NULL AND m.outgoing=1 ORDER BY m.lamport DESC LIMIT 1",
+            id,
+            |r| super::super::store::bytes(r, 0).map(EntryHash),
+        )?,
     })
 }
 /// A person whose keys come from a seed, like those of `group_account`.

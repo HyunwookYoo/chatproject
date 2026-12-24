@@ -1669,12 +1669,13 @@ impl Manager {
         Ok(stored)
     }
 
-    /// Fills in each item's title (the contact's alias), and tells a wake push's fetch once a
+    /// Fills in the title of each contact's item (the alias), and tells a wake push's fetch once a
     /// notification of its conversation shows a text in the generic one's place (or clears it).
     /// That notification does not alert again: `notify_items` keeps it silent (Ruling R13).
     pub(super) fn push_notify_items(&mut self, items: &mut [crate::event::NotifyItem]) {
         if let Ok(local) = self.local() {
-            for item in items.iter_mut() {
+            // A group's title comes with it.
+            for item in items.iter_mut().filter(|item| item.peer.is_some()) {
                 item.title = local
                     .contacts
                     .iter()

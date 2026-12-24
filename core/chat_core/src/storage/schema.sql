@@ -378,6 +378,8 @@ INSERT INTO service_local VALUES(1,1,1,1,0);
 -- out_from to out_until: the epochs that went by while this device was on a branch that lost, until a
 -- Welcome brought it back. back_in is that Welcome's Commit until a line says that texts are missing.
 -- back_at_ms: since when, after that, some are missing and the line waits for them (scheduler time).
+-- read_to: how far the others were told that this person has read, 0 if they were not. read_in is the
+-- state this device sealed that in (NULL: another own device did), read_at_ms when (scheduler time).
 CREATE TABLE group_chat (
     conversation BLOB PRIMARY KEY NOT NULL CHECK(length(conversation)=32),
     tip BLOB NOT NULL CHECK(length(tip)=32),
@@ -397,6 +399,9 @@ CREATE TABLE group_chat (
     out_until INTEGER CHECK((out_until IS NULL) = (out_from IS NULL) AND (out_until IS NULL OR out_until>out_from)),
     back_in BLOB CHECK(back_in IS NULL OR (length(back_in)=32 AND out_from IS NOT NULL)),
     back_at_ms INTEGER CHECK(back_at_ms IS NULL OR (back_at_ms>=0 AND back_in IS NOT NULL)),
+    read_to INTEGER NOT NULL CHECK(read_to>=0),
+    read_in BLOB CHECK(read_in IS NULL OR length(read_in)=32),
+    read_at_ms INTEGER NOT NULL CHECK(read_at_ms>=0),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
 ) STRICT;
 -- kind: 1 signed change, 2 account record. person is who signed it.
@@ -430,6 +435,8 @@ CREATE UNIQUE INDEX group_state_current ON group_state(conversation) WHERE snaps
 -- that maker that an App carries, so NULL in one that is done means that there is no text in it.
 -- state: 0 waiting, 1 done, 2 could not be opened, 3 dropped, 4 a text sealed while this device was
 -- out: another device of this account may have it, 5 opened, but not to be read by this version.
+-- tag: what an App says of itself without being opened (group/mls.rs, Mark). 16 bytes stand for the
+-- text in it, the same each time it is sealed, and none for a read position. NULL: it says nothing.
 -- came and went: the devices that got or lost their leaf by this Commit, 64 bytes each
 -- (installation, peer). NULL until it is applied. They say which entries a device may have. went is
 -- only on the entry this device made the state from, so never when a Welcome gave the state.
@@ -445,6 +452,7 @@ CREATE TABLE group_entry (
     maker_peer BLOB CHECK(maker_peer IS NULL OR length(maker_peer)=32),
     maker_install BLOB CHECK((maker_install IS NULL) = (maker_peer IS NULL) AND (maker_install IS NULL OR length(maker_install)=32)),
     msg_id BLOB CHECK(msg_id IS NULL OR length(msg_id)=16),
+    tag BLOB CHECK(tag IS NULL OR length(tag) IN (0,16)),
     state INTEGER NOT NULL CHECK(state IN (0,1,2,3,4,5)),
     recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0),
     came BLOB CHECK(came IS NULL OR length(came)%64=0),
@@ -455,6 +463,8 @@ CREATE TABLE group_entry (
 CREATE INDEX group_entry_commit ON group_entry(conversation,commit_hash) WHERE kind=3;
 CREATE INDEX group_entry_waiting ON group_entry(conversation) WHERE state=0;
 CREATE INDEX group_entry_missed ON group_entry(conversation) WHERE state=4;
+CREATE INDEX group_entry_unopened ON group_entry(conversation) WHERE state=2;
+CREATE INDEX group_entry_tag ON group_entry(conversation,tag) WHERE length(tag)=16;
 -- How far this device has taken each other device's entries, by that device's seq.
 CREATE TABLE group_cursor (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
@@ -480,15 +490,17 @@ CREATE TABLE group_join (
     PRIMARY KEY(conversation,peer,installation)
 ) STRICT;
 -- This device's own texts. hash is the entry that carries the text (NULL: not sealed yet),
--- commit_hash the state it was sealed in.
+-- commit_hash the state it was sealed in. written_at_ms is the scheduler's time.
 CREATE TABLE group_text (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
     hash BLOB CHECK(hash IS NULL OR length(hash)=32),
     commit_hash BLOB CHECK(commit_hash IS NULL OR length(commit_hash)=32),
     reseals INTEGER NOT NULL CHECK(reseals BETWEEN 0 AND 3),
+    written_at_ms INTEGER NOT NULL CHECK(written_at_ms>=0),
     PRIMARY KEY(conversation,msg_id)
 ) STRICT;
+CREATE INDEX group_text_hash ON group_text(conversation,hash);
 -- The highest lamport each person has seen on any of their devices.
 CREATE TABLE group_read (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),

@@ -646,8 +646,10 @@ async fn the_old_state_stays_until_the_welcome() {
     net.in_one_state(group, 0, &[1, 2]).await;
     net.say(2, group, "back again").await;
     net.settle().await;
-    assert_eq!(net.texts(0, group).await, ["back again"]);
-    assert_eq!(net.texts(1, group).await, ["while we wait", "back again"]);
+    // What 2 wrote there was sealed again.
+    for n in [0, 1] {
+        assert_eq!(net.texts(n, group).await, ["while we wait", "back again"]);
+    }
 }
 
 /// They left it to the device that wins to give them new leaves, and it went without doing so.
@@ -1053,7 +1055,7 @@ async fn texts_missed_while_out_come_from_my_other_device_or_leave_one_gap_line(
     }
 }
 
-/// Not every entry of that time is a text. My other device can tell.
+/// Not every entry of that time is a text. A read position says so itself, and nobody is asked for it.
 #[tokio::test]
 async fn an_entry_without_a_text_leaves_no_line() {
     let net = GroupNet::new(&[&[0], &[1, 2]]).await;
@@ -1068,7 +1070,7 @@ async fn an_entry_without_a_text_leaves_no_line() {
     assert_eq!(net.texts(1, group).await, missed);
     assert_eq!(net.gaps(1, group).await, 0);
     assert!(net.missed(1, group).await.is_empty());
-    assert_eq!(net.plain(1, 2).await, 3);
+    assert_eq!(net.plain(1, 2).await, 2);
 }
 
 /// My other device opened it, but its version cannot tell what is in it, or cannot keep the text.

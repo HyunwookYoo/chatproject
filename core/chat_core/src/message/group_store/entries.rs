@@ -2,6 +2,7 @@
 //!
 //! An entry goes in waiting, and `settle` applies what it can until nothing moves any more. So a
 //! device that dies in between, or gets entries in any order, ends in the same place.
+use super::super::mailbox_store::mark_notify;
 use super::super::mls_store::TEXT_LIMIT;
 use super::super::store::{bytes, find, integer, invalid, uint};
 use super::serve::may_give;
@@ -10,6 +11,7 @@ use super::*;
 use crate::account::{InstallationId, PeerId};
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
+use crate::group::mls::Mark;
 use crate::group::wire::Entry;
 use crate::group::{
     GIVE_UP_MS, JOIN_KEY_MS, KEEP_MS, MAX_JOIN_PACKAGE, MAX_REFLECTED, StayId, mls,
@@ -40,6 +42,8 @@ pub(super) const MISSED: u8 = 4;
 /// It opened, but this version cannot tell what is in it, or cannot keep the text, or the person was
 /// leaving. It does not need to be sealed again.
 const UNREADABLE: u8 = 5;
+/// The holder of a group text's `mailbox_notify` row. No device has this id.
+pub(crate) const NOTIFIER: InstallationId = InstallationId([0; 32]);
 /// `message.kind` of the lines a change makes.
 const JOINED_LINE: u8 = 3;
 const LEFT_LINE: u8 = 4;
@@ -50,7 +54,7 @@ const START_LINE: u8 = 8;
 /// How many ways to put a list of reflected changes together are tried.
 const MAX_WAYS: usize = 256;
 /// A text that says it is further ahead of the last known lamport than this is only this far ahead.
-const LAMPORT_LEAD: u64 = 1_000_000;
+pub(super) const LAMPORT_LEAD: u64 = 1_000_000;
 
 fn refused() -> CoreError {
     CoreError::new(ErrorCode::AccountRestricted, "group_entry_refused")
@@ -64,6 +68,8 @@ struct Head {
     commit: Option<CommitHash>,
     parent: Option<CommitHash>,
     maker: Option<DeviceId>,
+    /// Of an `App` that says so.
+    mark: Option<Mark>,
 }
 /// Refuses what no honest device passes on: an `App` or a `Commit` that holds something else, and
 /// an invite that nobody accepted, which would tell the group whom somebody asked.
@@ -74,6 +80,7 @@ fn head(group: GroupId, entry: &Entry) -> R<Head> {
         commit: None,
         parent: None,
         maker: None,
+        mark: None,
     };
     match entry {
         Entry::Fact(Fact::Change(change)) if matches!(change.body, ChangeBody::Invite { .. }) => {
@@ -81,13 +88,14 @@ fn head(group: GroupId, entry: &Entry) -> R<Head> {
         }
         Entry::Fact(_) => {}
         Entry::App { epoch, ciphertext } => {
-            if mls::sealed_in(group, ciphertext, false) != Some(*epoch) {
+            let (sealed_in, mark) = mls::marked(group, ciphertext).ok_or_else(invalid)?;
+            if sealed_in != *epoch {
                 return Err(invalid());
             }
-            (head.kind, head.epoch) = (APP, Some(*epoch));
+            (head.kind, head.epoch, head.mark) = (APP, Some(*epoch), mark);
         }
         Entry::Commit { parent, commit, .. } => {
-            let epoch = mls::sealed_in(group, commit, true).and_then(|epoch| epoch.checked_add(1));
+            let epoch = mls::sealed_in(group, commit).and_then(|epoch| epoch.checked_add(1));
             (head.kind, head.epoch) = (COMMIT, Some(epoch.ok_or_else(invalid)?));
             head.commit = Some(CommitHash(Sha256::digest(commit).into()));
             head.parent = Some(*parent);
@@ -159,7 +167,7 @@ fn insert(g: &Group<'_>, head: &Head, body: &[u8], state: u8, wall: u64) -> R<En
     let hash = Entry::hash(body);
     write(
         g.tx,
-        "INSERT INTO group_entry(conversation,hash,kind,epoch,commit_hash,parent,body,maker_peer,maker_install,state,recorded_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        "INSERT INTO group_entry(conversation,hash,kind,epoch,commit_hash,parent,body,maker_peer,maker_install,state,recorded_at_ms,tag) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         params![
             g.id.0.as_slice(),
             hash.0.as_slice(),
@@ -173,7 +181,8 @@ fn insert(g: &Group<'_>, head: &Head, body: &[u8], state: u8, wall: u64) -> R<En
                 .as_ref()
                 .map(|maker| maker.installation.0.as_slice()),
             state,
-            integer(wall)?
+            integer(wall)?,
+            head.mark.as_ref().map(Mark::tag)
         ],
     )?;
     Ok(hash)
@@ -1190,15 +1199,36 @@ fn take_app(
                     pass.taken.stored.extend(stored);
                     can_keep(message, body)
                 }
+                Content::GroupRead { lamport } => {
+                    pass.taken.read |= texts::take_read(g, maker, *lamport)?;
+                    true
+                }
                 content => !matches!(content, Content::Custom { .. }),
             },
             None => false,
         };
         return Ok(Some(if read { DONE } else { UNREADABLE }));
     }
-    let missed = missed::was_out(g, epoch)?;
-    let state = if missed { MISSED } else { NOT_OPENED };
-    Ok((epoch <= current.epoch).then_some(state))
+    if epoch > current.epoch {
+        return Ok(None);
+    }
+    Ok(Some(
+        match mls::marked(g.id, ciphertext).and_then(|m| m.1) {
+            Some(Mark::Text(tag)) if had_before(g, row.seq, tag)? => DONE,
+            Some(Mark::Text(_)) | None if missed::was_out(g, epoch)? => MISSED,
+            _ => NOT_OPENED,
+        },
+    ))
+}
+/// Whether the text of an entry that cannot be opened came with another one. Then nothing is missing,
+/// and this device can tell its account's other ones what is in it.
+fn had_before(g: &Group<'_>, seq: u64, tag: [u8; 16]) -> R<bool> {
+    let had = write(
+        g.tx,
+        "UPDATE group_entry SET (maker_peer,maker_install,msg_id)=(SELECT maker_peer,maker_install,msg_id FROM group_entry WHERE conversation=?1 AND length(tag)=16 AND tag=?3 AND kind=2 AND state=1 AND msg_id IS NOT NULL LIMIT 1) WHERE seq=?2 AND EXISTS(SELECT 1 FROM group_entry WHERE conversation=?1 AND length(tag)=16 AND tag=?3 AND kind=2 AND state=1 AND msg_id IS NOT NULL)",
+        params![g.id.0.as_slice(), integer(seq)?, tag.as_slice()],
+    )?;
+    Ok(had > 0)
 }
 
 /// Where a text goes in the list. Its sender may say any lamport, and a device that comes in later
@@ -1254,7 +1284,7 @@ pub(super) fn store_text(
         id: message.msg_id,
     };
     if find(g.tx, key)?.is_some() {
-        carries(g, hash, key.id)?;
+        carries(g, hash, maker, key.id)?;
         return Ok(None);
     }
     if !can_keep(message, body) {
@@ -1285,16 +1315,37 @@ pub(super) fn store_text(
         "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?3 WHERE id=?1",
         params![g.id.0.as_slice(), lamport, !own],
     )?;
-    carries(g, hash, key.id)?;
+    if !own {
+        mark_notify(g.tx, key, NOTIFIER)?;
+    }
+    carries(g, hash, maker, key.id)?;
     g.changed()?;
     Ok(Some(key))
 }
-/// Keeps which of its maker's texts an entry carries. It may not be the one that the text came with.
-pub(super) fn carries(g: &Group<'_>, hash: EntryHash, text: MessageId) -> R<()> {
+/// Keeps which of its maker's texts an entry carries. It may not be the one that the text came with,
+/// and others that this device cannot open may carry it too: they are done with.
+pub(super) fn carries(g: &Group<'_>, hash: EntryHash, maker: DeviceId, text: MessageId) -> R<()> {
+    let mark = Mark::text(maker, text);
     write(
         g.tx,
-        "UPDATE group_entry SET msg_id=?3 WHERE conversation=?1 AND hash=?2",
-        params![g.id.0.as_slice(), hash.0.as_slice(), text.0.as_slice()],
+        "UPDATE group_entry SET msg_id=?3,tag=?4 WHERE conversation=?1 AND hash=?2",
+        params![
+            g.id.0.as_slice(),
+            hash.0.as_slice(),
+            text.0.as_slice(),
+            mark.tag()
+        ],
+    )?;
+    write(
+        g.tx,
+        "UPDATE group_entry SET state=1,maker_peer=?3,maker_install=?4,msg_id=?5 WHERE conversation=?1 AND length(tag)=16 AND tag=?2 AND kind=2 AND state IN (2,4)",
+        params![
+            g.id.0.as_slice(),
+            mark.tag(),
+            maker.peer.0.as_slice(),
+            maker.installation.0.as_slice(),
+            text.0.as_slice()
+        ],
     )?;
     Ok(())
 }
@@ -1354,7 +1405,8 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
 /// Changes, texts and the cards of members stay, and their joins until the KeyPackage expires. Of the
 /// account records only those stay that are the newest or that a kept state or entry needs. While
 /// nobody is known to have this device's last Commit, everything stays that it takes to follow its own
-/// ones. Its requests stay as long as a Welcome may still answer them.
+/// ones, and so does each of its texts that nobody has. Its requests stay as long as a Welcome may
+/// still answer them.
 pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply> {
     let unheard = leave::unheard_for(g, wall)?;
     if unheard > KEEP_MS {
@@ -1396,7 +1448,7 @@ pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply>
     write(
         g.tx,
         &format!(
-            "DELETE FROM group_entry WHERE conversation=?1 AND recorded_at_ms<?2 AND NOT (?3 AND kind IN (3,4,5) AND maker_peer IS ?4 AND maker_install IS ?5) AND seq NOT IN ({})",
+            "DELETE FROM group_entry WHERE conversation=?1 AND recorded_at_ms<?2 AND NOT (?3 AND kind IN (3,4,5) AND maker_peer IS ?4 AND maker_install IS ?5) AND seq NOT IN ({}) AND hash NOT IN (SELECT hash FROM group_text t JOIN message m USING(conversation,msg_id) WHERE t.conversation=?1 AND t.hash IS NOT NULL AND m.outgoing=1 AND m.outcome=0)",
             kept.join(",")
         ),
         params![
@@ -1406,6 +1458,11 @@ pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply>
             g.me.peer.0.as_slice(),
             g.me.installation.0.as_slice()
         ],
+    )?;
+    write(
+        g.tx,
+        "DELETE FROM group_text WHERE conversation=?1 AND hash IS NOT NULL AND NOT EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=?1 AND e.hash=group_text.hash)",
+        params![g.id.0.as_slice()],
     )?;
     states::prune(g, wall)?;
     if states::beaten(g)?.is_none() {

@@ -4,7 +4,7 @@ use std::fmt;
 use super::GroupId;
 use crate::account::PeerId;
 use crate::message::service::{MessageReply, MessageRequest};
-use crate::message::{GroupPhase, MessageKey};
+use crate::message::{GroupPhase, MessageId, MessageKey, MessageView};
 use crate::{AccountHandle, CoreError};
 
 #[derive(Clone)]
@@ -24,11 +24,14 @@ pub(crate) enum GroupRequest {
     Leave(GroupId),
     Remove(GroupId, PeerId),
     Rename(GroupId, String),
+    Text(GroupId, MessageId, String),
+    Read(GroupId, u64),
 }
 pub(crate) enum GroupResponse {
     Group(GroupId),
     Card(InviteCard),
     View(GroupView),
+    Text(MessageView),
     Done,
 }
 
@@ -170,6 +173,25 @@ impl GroupHandle {
     /// Gives the group another title. Only the founder may.
     pub async fn rename(&self, group: GroupId, title: String) -> Result<(), CoreError> {
         self.ask(GroupRequest::Rename(group, title)).await?;
+        Ok(())
+    }
+    /// Writes a text to everyone in the group. It is stored at once and goes out by itself, however
+    /// long that takes. The same `id` with the same text again changes nothing.
+    pub async fn send_text(
+        &self,
+        group: GroupId,
+        id: MessageId,
+        body: String,
+    ) -> Result<MessageView, CoreError> {
+        match self.ask(GroupRequest::Text(group, id, body)).await? {
+            GroupResponse::Text(view) => Ok(view),
+            _ => unreachable!(),
+        }
+    }
+    /// The person has seen everything up to this lamport. The members hear of it if the person
+    /// shares that.
+    pub async fn mark_read(&self, group: GroupId, lamport: u64) -> Result<(), CoreError> {
+        self.ask(GroupRequest::Read(group, lamport)).await?;
         Ok(())
     }
     pub async fn view(&self, group: GroupId) -> Result<GroupView, CoreError> {

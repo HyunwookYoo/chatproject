@@ -30,9 +30,10 @@ pub(super) fn came_back(g: &Group<'_>, old: &State, new: &State) -> R<()> {
             new.hash.0.as_slice()
         ],
     )?;
+    // A read position is nothing to miss.
     write(
         g.tx,
-        "UPDATE group_entry SET state=4 WHERE conversation=?1 AND kind=2 AND state=2 AND epoch>=(SELECT out_from FROM group_chat WHERE conversation=?1) AND epoch<?2",
+        "UPDATE group_entry SET state=4 WHERE conversation=?1 AND kind=2 AND state=2 AND tag IS NOT X'' AND epoch>=(SELECT out_from FROM group_chat WHERE conversation=?1) AND epoch<?2",
         params![g.id.0.as_slice(), integer(new.epoch)?],
     )?;
     Ok(())
@@ -110,13 +111,13 @@ pub(super) fn plain(g: &Group<'_>, to: DeviceId, hash: EntryHash) -> R<Carried> 
     Ok(text.map_or(Carried::Unknown, Carried::Text))
 }
 /// Takes what another device of this account says is the text of an entry, `None` if it has none. A
-/// record that cannot be it changes nothing, and the entry stays missed.
+/// record that cannot be it changes nothing, and the entry stays missed. Returns the text if it is new.
 pub(super) fn take(
     g: &Group<'_>,
     hash: EntryHash,
     record: Option<PlainRecord>,
     wall: u64,
-) -> R<()> {
+) -> R<Option<MessageKey>> {
     let seq = one(
         g.tx,
         "SELECT seq FROM group_entry WHERE conversation=?1 AND hash=?2 AND state=?3",
@@ -125,7 +126,7 @@ pub(super) fn take(
     )?;
     // Whoever is leaving reads no more.
     let Some(seq) = seq.filter(|_| g.phase == GroupPhase::Member) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(record) = record else {
         write(
@@ -133,7 +134,7 @@ pub(super) fn take(
             "UPDATE group_entry SET state=?2 WHERE seq=?1",
             params![integer(seq)?, DONE],
         )?;
-        return Ok(());
+        return Ok(None);
     };
     let maker = DeviceId {
         installation: record.sender_install,
@@ -141,7 +142,7 @@ pub(super) fn take(
     };
     let fine = record.conversation == g.id && record.kind == TEXT_KIND && maker != g.me;
     if !fine {
-        return Ok(());
+        return Ok(None);
     }
     let key = MessageKey {
         conversation: g.id,
@@ -158,7 +159,7 @@ pub(super) fn take(
             body: record.body.clone(),
         },
     };
-    store_text(g, maker, &message, &record.body, hash, wall)?;
+    let stored = store_text(g, maker, &message, &record.body, hash, wall)?;
     // It may have been here before, sealed another time.
     if find(g.tx, key)?.is_some() {
         write(
@@ -172,7 +173,7 @@ pub(super) fn take(
             ],
         )?;
     }
-    Ok(())
+    Ok(stored)
 }
 
 /// The Commit that brought this device back, if texts are missing since and no line says so.

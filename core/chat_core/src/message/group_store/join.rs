@@ -215,6 +215,7 @@ pub(super) fn clear(
         id,
         |r| uint(r, 0),
     )?;
+    texts::cancel(tx, group, false)?;
     drop_rows(tx, group, Some((me, local)))?;
     write(tx, "DELETE FROM mls_kv WHERE scope=?1", id)?;
     Ok(last.unwrap_or(0))

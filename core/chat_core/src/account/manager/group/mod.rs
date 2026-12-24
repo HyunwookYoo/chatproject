@@ -14,6 +14,7 @@ use crate::group::{
     ASK_AGAIN_MS, CommitHash, DeviceId, EntryHash, GroupId, LINK_MS, MAX_HELLOS, MAX_ONLINE,
     MAX_PAGE, UNHEARD_MS,
 };
+use crate::message::group_store::texts::Waiting;
 use crate::message::group_store::{GroupDbOp, GroupDbReply, GroupStatus, NOT_FOUND, Taken};
 use crate::message::store::{MessageDbOp, MessageDbReply};
 use crate::message::types::GroupPhase;
@@ -23,9 +24,11 @@ use tokio::time::Instant;
 mod commit;
 mod join;
 mod missed;
+mod send;
 pub(super) mod sync;
 use commit::Plan;
 use missed::Missed;
+use send::Notices;
 pub(crate) use sync::GroupEvent;
 use sync::{Link, Pull, Want};
 
@@ -57,6 +60,7 @@ pub(crate) struct Runtime {
     pulls: u64,
     /// Stands for the account records that the groups were read with.
     records: [u8; 32],
+    notices: Option<Notices>,
     /// When there is work again before the next tick.
     pub(super) turn_at: Option<Instant>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -116,6 +120,9 @@ struct Known {
     /// as a device turns out to be `ahead`.
     look_at: u64,
     missed: Missed,
+    waiting: Waiting,
+    /// Nothing is sealed before (scheduler time).
+    seal_after: u64,
     /// The devices with a session that said where they stand.
     stands: BTreeMap<DeviceId, Stand>,
     /// Entries come from one device at a time, or two would give the same ones.
@@ -150,6 +157,8 @@ impl Known {
             lost: false,
             look_at: 0,
             missed: Missed::new(status),
+            waiting: Waiting::default(),
+            seal_after: 0,
             stands: BTreeMap::new(),
             pull: None,
             due: VecDeque::new(),
@@ -162,6 +171,7 @@ impl Known {
         known
     }
     fn read(&mut self, status: &GroupStatus, me: DeviceId) {
+        self.waiting = status.waiting.clone();
         if let Some((epoch, tip)) = status.tip.commits.last() {
             (self.epoch, self.tip) = (*epoch, *tip);
         }
@@ -200,7 +210,7 @@ impl Known {
     fn took_all(&mut self, device: DeviceId, ahead: bool) {
         let stand = self.stands.entry(device).or_default();
         self.stale |= stand.ahead != ahead;
-        stand.ahead = ahead;
+        (stand.ahead, stand.gave) = (ahead, true);
         if ahead {
             self.look_at = 0;
         }
@@ -216,6 +226,8 @@ struct Stand {
     strayed: bool,
     /// See `took_all`.
     ahead: bool,
+    /// This device took everything it gives, once on this session.
+    gave: bool,
 }
 struct Heard {
     /// Not earlier, so that its maker can give it to everyone first. What came together has the
@@ -240,7 +252,14 @@ impl Manager {
     ) -> Result<GroupDbReply, CoreError> {
         let reply = self.message_db(MessageDbOp::Group(group, op), request);
         match reply.await {
-            Ok(MessageDbReply::GroupDb(reply)) => Ok(reply),
+            Ok(MessageDbReply::GroupDb(reply)) => {
+                if let GroupDbReply::Taken(taken) = &reply
+                    && (taken.read || !taken.stored.is_empty())
+                {
+                    self.has_notices(taken.read.then_some(group));
+                }
+                Ok(reply)
+            }
             Ok(_) => Err(unavailable(ErrorCode::InvalidMessage)),
             Err(error) => {
                 // A 1:1 conversation took its id back from a false group (`join::drop_false`).
@@ -297,6 +316,10 @@ impl Manager {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
         self.messages.group.groups = Some(BTreeMap::new());
+        // The app may have ended before it notified what came.
+        if !open.is_empty() {
+            self.has_notices(None);
+        }
         for id in open.into_iter().chain(over) {
             if let Err(error) = self.refresh_group(id, request).await {
                 self.messages.group.groups = None;
@@ -364,6 +387,7 @@ impl Manager {
                         }
                     }
                     if (stood, lost) != ((known.tip, known.facts), known.lost) {
+                        known.seal_after = 0;
                         for device in std::mem::take(&mut known.refused) {
                             known.want(device, Want::All { facts: true });
                         }
@@ -494,9 +518,11 @@ impl Manager {
         if self.group_turn(request).await.is_err() {
             return;
         }
+        let now = self.schedule_now();
         let runtime = &mut self.messages.group;
         let groups = || runtime.groups.iter().flat_map(BTreeMap::values);
-        runtime.turn_at = if groups().any(Known::can_go_on) {
+        let seals = |known: &Known| known.to_seal(now, runtime.linked_by).is_some();
+        runtime.turn_at = if groups().any(|known| known.can_go_on() || seals(known)) {
             Some(Instant::now())
         } else {
             groups().filter_map(Known::news_at).min()
@@ -511,6 +537,8 @@ impl Manager {
         self.take_entries(request).await?;
         self.start_pulls(request).await?;
         self.refresh_stale(request).await?;
+        self.seal_texts(request).await;
+        self.notify_group(request).await?;
         self.tell_apart();
         self.ask_to_get_in(request).await?;
         self.tell_missed(request).await?;
@@ -762,6 +790,7 @@ mod tests {
             lost: true,
             missed: 0,
             untold: false,
+            waiting: Default::default(),
             back_at_ms: None,
             unproven: false,
             keys_at_ms: 0,

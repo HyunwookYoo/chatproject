@@ -23,7 +23,7 @@ use super::store::{
 };
 use super::types::{ConversationId, MessageId, MessageKey};
 use crate::CoreError;
-use crate::account::{InstallationId, PeerId};
+use crate::account::{InstallationId, PeerId, contacts::Contact};
 use crate::mailbox::{
     MAILBOX_MAX_DELAY_MS, MAILBOX_RETENTION_MS, PAGE_MAX_ENTRIES, UPTIME_GAP_MS, UPTIME_WINDOW_MS,
     verdict::{MailboxFact, QueueMode},
@@ -82,6 +82,7 @@ pub(super) fn mark_notify(tx: &Transaction, key: MessageKey, holder: Installatio
 /// returns the notification for them (those still unread, per conversation) and for `read`.
 fn take_notify(
     tx: &Transaction,
+    contacts: &[Contact],
     holder: Option<InstallationId>,
     running: &[InstallationId],
     read: &[ConversationId],
@@ -122,7 +123,7 @@ fn take_notify(
         )
         .map_err(sql)?;
     }
-    super::store::notify_items(tx, &keys, read)
+    super::store::notify_items(tx, contacts, &keys, read)
 }
 
 /// Appends one entry; `None` when the same body is already logged, or when it is too large to
@@ -466,6 +467,7 @@ pub(crate) struct QueueFacts {
 pub(super) fn mailbox_op(
     c: &mut Connection,
     identity: Identity,
+    contacts: &[Contact],
     op: MailboxDbOp,
     fault: Fault,
 ) -> R<MessageDbReply> {
@@ -579,7 +581,7 @@ pub(super) fn mailbox_op(
             read,
         } => {
             let tx = c.transaction().map_err(sql)?;
-            let items = take_notify(&tx, holder, &running, &read)?;
+            let items = take_notify(&tx, contacts, holder, &running, &read)?;
             finish(tx, fault)?;
             MailboxDbReply::Notify(items)
         }
@@ -790,6 +792,12 @@ pub(super) fn mailbox_op(
                     "UPDATE OR IGNORE receipt_job SET kind=1 WHERE kind=2;
                      DELETE FROM receipt_job WHERE kind=2;
                      DELETE FROM mls_receipt WHERE kind=2;",
+                )
+                .map_err(sql)?;
+                // Nor are the groups told what the person has read so far.
+                tx.execute(
+                    "DELETE FROM group_read WHERE person=?1",
+                    params![identity.peer.0.as_slice()],
                 )
                 .map_err(sql)?;
             }
@@ -1816,7 +1824,7 @@ mod tests {
             peer: PeerId([0; 32]),
             installation: InstallationId([0; 32]),
         };
-        let mut run = |op| mailbox_op(&mut c, me, op, super::super::mls_store::NO_FAULT).unwrap();
+        let mut run = |op| mailbox_op(&mut c, me, &[], op, super::super::mls_store::NO_FAULT).unwrap();
         let read = |reply| match reply {
             MessageDbReply::Mailbox(MailboxDbReply::ServiceSettings(settings)) => settings,
             _ => panic!("missing service settings"),
@@ -1953,7 +1961,7 @@ mod tests {
         };
         let facts = |c: &mut Connection, hourly| {
             let op = MailboxDbOp::QueueFacts { now, hourly };
-            match mailbox_op(c, me, op, super::super::mls_store::NO_FAULT).unwrap() {
+            match mailbox_op(c, me, &[], op, super::super::mls_store::NO_FAULT).unwrap() {
                 MessageDbReply::Mailbox(MailboxDbReply::Queue(facts)) => facts
                     .devices
                     .iter()

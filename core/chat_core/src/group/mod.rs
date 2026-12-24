@@ -72,6 +72,10 @@ pub(crate) const ASK_AGAIN_MS: u64 = 30_000;
 pub(crate) const UNHEARD_MS: u64 = 60_000;
 /// How long a device that leaves waits at most, however short its app is open.
 pub(crate) const GIVE_UP_MS: u64 = 60 * 86_400_000;
+/// How old a text gets before it is sealed though no member's device is linked.
+pub(crate) const ALONE_MS: u64 = 10_000;
+/// Between two read positions that a device tells the others.
+pub(crate) const READ_EVERY_MS: u64 = 5_000;
 /// How long after a start the devices that are on may take to be linked.
 pub(crate) const LINK_MS: u64 = 5_000;
 /// How long another device's word that its branch wins counts, unless it says so again.
