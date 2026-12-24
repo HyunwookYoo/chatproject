@@ -756,7 +756,8 @@ async fn whoever_was_removed_comes_back_into_the_same_conversation() {
     })
     .await;
     // The invite was for one stay, and that one is over.
-    net.accept(2, key).await;
+    let join = net.core(2).account.groups().join(key, net.name(2)).await;
+    assert_eq!(join.unwrap_err().code, ErrorCode::NotAvailable);
     assert_eq!(net.view(2, group).await.unwrap().phase, GroupPhase::Left);
     net.say(0, group, "away").await;
     net.settle_after(500).await;

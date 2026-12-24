@@ -12,7 +12,7 @@ use crate::group::roster::Roster;
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
 use crate::group::{
     ASK_AGAIN_MS, CommitHash, DeviceId, EntryHash, GroupId, LINK_MS, MAX_HELLOS, MAX_ONLINE,
-    MAX_PAGE,
+    MAX_PAGE, UNHEARD_MS,
 };
 use crate::message::group_store::{GroupDbOp, GroupDbReply, GroupStatus, NOT_FOUND, Taken};
 use crate::message::store::{MessageDbOp, MessageDbReply};
@@ -102,6 +102,9 @@ struct Known {
     /// An entry came since this was read.
     stale: bool,
     upkeep_at: u64,
+    /// The last upkeep found that nobody has heard for too long that the person left. The next one ends
+    /// that.
+    unheard: bool,
     /// This device is in.
     state: bool,
     /// The person left, and this device passes that on.
@@ -141,6 +144,7 @@ impl Known {
             seen: BTreeSet::new(),
             stale: false,
             upkeep_at: 0,
+            unheard: false,
             state: false,
             leaving: false,
             lost: false,
@@ -539,10 +543,16 @@ impl Manager {
         let group = *group;
         known.upkeep_at = now.saturating_add(UPKEEP_MS);
         known.stale = true;
+        let last = std::mem::take(&mut known.unheard);
         self.groups_db(group, GroupDbOp::Settle { wall }, request)
             .await?;
-        self.groups_db(group, GroupDbOp::Prune { wall }, request)
-            .await?;
+        let op = GroupDbOp::Prune { last, wall };
+        if let GroupDbReply::Unheard = self.groups_db(group, op, request).await?
+            && let Some(known) = self.known_group(group)
+        {
+            known.upkeep_at = now.saturating_add(UNHEARD_MS);
+            known.unheard = true;
+        }
         Ok(())
     }
 }

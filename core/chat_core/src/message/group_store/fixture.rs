@@ -929,7 +929,8 @@ impl Fixture {
         answer!(self.group(group, GroupDbOp::Status).await?, GroupDbReply::Status(status) => *status)
     }
     pub async fn group_prune(&self, group: GroupId, wall: u64) -> R<()> {
-        answer!(self.group(group, GroupDbOp::Prune { wall }).await?, GroupDbReply::Done => ())
+        let op = GroupDbOp::Prune { last: true, wall };
+        answer!(self.group(group, op).await?, GroupDbReply::Done | GroupDbReply::Stopped(_) => ())
     }
     /// All pages.
     pub async fn group_facts(&self, group: GroupId, to: DeviceId) -> R<Vec<EntryHash>> {

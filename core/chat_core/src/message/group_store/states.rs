@@ -627,7 +627,8 @@ pub(super) fn choose(g: &mut Group<'_>, wall: u64, taken: &mut Taken) -> R<()> {
         Some((_, _, false)) if g.now.allows(g.me) => taken.cannot_follow = true,
         Some((_, _, false)) if g.phase != GroupPhase::Left => {
             taken.removed_me = true;
-            return leave::finish(g, wall);
+            taken.cards.extend(leave::finish(g, wall)?);
+            return Ok(());
         }
         _ => {}
     }

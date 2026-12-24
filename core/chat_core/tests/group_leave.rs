@@ -52,6 +52,12 @@ impl GroupNet {
     async fn leave(&self, n: usize, group: GroupId) {
         self.core(n).account.groups().leave(group).await.unwrap();
     }
+    /// The person left 31 days ago on this device, which was off ever since and is so still.
+    async fn left_long_ago(&mut self, n: usize, group: GroupId) {
+        self.clocks(&[n], -31 * 86_400);
+        self.leave(n, group).await;
+        self.stop(n).await;
+    }
     async fn remove(&self, n: usize, group: GroupId, whom: usize) {
         let groups = self.core(n).account.groups();
         groups.remove(group, self.id(whom).peer).await.unwrap();
@@ -237,10 +243,53 @@ async fn leaving_unheard_ends_after_30_days() {
         net.days(&[1], 29).await;
         assert_eq!(net.phase(1, group).await, Some(GroupPhase::Leaving));
         net.days(&[1], 31).await;
+        net.go_on(60).await;
         assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
         let look = net.look(1, group).await;
         assert!(look.entries.is_empty() && look.states.is_empty());
         assert_eq!(net.texts(1, group).await, ["kept"]);
+    }
+}
+
+/// It was off for all of the 30 days, and nobody has heard of the leave yet. Whoever comes in the
+/// first minute does.
+#[tokio::test]
+async fn a_leave_of_long_ago_has_a_minute_to_be_heard() {
+    for linked in [true, false] {
+        let (mut net, group) = GroupNet::team(&[&[0], &[1]]).await;
+        net.stop(0).await;
+        net.left_long_ago(1, group).await;
+        net.start(1).await;
+        net.start(0).await;
+        for _ in 0..55 {
+            net.advance(1_000);
+            net.settle().await;
+        }
+        assert_eq!(net.phase(1, group).await, Some(GroupPhase::Leaving));
+        if linked {
+            net.link(0, 1).await;
+        }
+        net.go_on(20).await;
+        assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
+        let left = if linked { 1 } else { 2 };
+        assert_eq!(net.members(0, group).await.len(), left);
+    }
+}
+
+/// The clock is far ahead for one look, and right again after that.
+#[tokio::test]
+async fn a_clock_that_jumps_does_not_end_a_leave() {
+    let (mut net, group) = GroupNet::team(&[&[0], &[1]]).await;
+    net.stop(0).await;
+    net.leave(1, group).await;
+    net.go_on(5).await;
+    for _ in 0..2 {
+        let before = net.look(1, group).await;
+        net.days(&[1], 31).await;
+        net.clocks(&[1], 0);
+        net.go_on(70).await;
+        assert_eq!(net.phase(1, group).await, Some(GroupPhase::Leaving));
+        assert_eq!(net.look(1, group).await, before);
     }
 }
 
@@ -264,6 +313,91 @@ async fn the_last_member_leaves_at_once() {
     net.pass_until(async || net.members(1, group).await.len() == 1)
         .await;
     net.leave(1, group).await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
+}
+
+/// An own device that is done with the group knew nobody else in it. That says nothing of the group,
+/// so the one that knows a guest goes on telling it.
+#[tokio::test]
+async fn an_own_device_that_was_alone_does_not_end_it_for_the_other() {
+    let mut net = GroupNet::new(&[&[0, 1], &[2]]).await;
+    net.link(0, 1).await;
+    net.meet(1, 2).await;
+    let group = net.create(1, &[]).await;
+    net.settled_in(group, &[0, 1]).await;
+    net.stop(0).await;
+    net.invite(1, group, 2).await;
+    let key = net.invite_at(2, 1).await;
+    net.accept(2, key).await;
+    net.settled_in(group, &[1, 2]).await;
+    net.stop(1).await;
+    net.start(0).await;
+    net.leave(0, group).await;
+    assert_eq!(net.phase(0, group).await, Some(GroupPhase::Left));
+
+    net.start(1).await;
+    net.link(0, 1).await;
+    net.all_at(group, GroupPhase::Leaving, &[1]).await;
+    net.settle_after(500).await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Leaving));
+    net.link(1, 2).await;
+    net.pass_until(async || net.members(2, group).await.len() == 1)
+        .await;
+    net.all_at(group, GroupPhase::Left, &[1]).await;
+    assert_eq!(net.leaves(2, group).await, BTreeSet::from([net.id(2)]));
+}
+
+/// The first device is done because its 30 days went by, not because anybody heard of it.
+#[tokio::test]
+async fn an_own_device_that_gave_up_does_not_end_it_for_the_other() {
+    let (mut net, group) = GroupNet::team(&[&[0], &[1, 2]]).await;
+    net.stop(0).await;
+    net.stop(2).await;
+    net.left_long_ago(1, group).await;
+    net.start(1).await;
+    net.go_on(65).await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
+    net.start(2).await;
+    net.link(1, 2).await;
+    net.all_at(group, GroupPhase::Leaving, &[2]).await;
+    net.settle_after(500).await;
+    assert_eq!(net.phase(2, group).await, Some(GroupPhase::Leaving));
+    net.start(0).await;
+    net.link(0, 2).await;
+    net.all_at(group, GroupPhase::Left, &[2]).await;
+    assert_eq!(net.members(0, group).await.len(), 1);
+}
+
+/// A device that never got in has nobody to tell, and is done when another own one is. A word about
+/// the first time in the group says nothing of the second one.
+#[tokio::test]
+async fn an_old_word_does_not_end_a_later_leave() {
+    let net = GroupNet::new(&[&[0, 1]]).await;
+    net.link(0, 1).await;
+    let (me, inviter) = (net.person(0), TestPerson::new(9));
+    let group = ConversationId([7; 32]);
+    let [first, second] = [1, 2].map(|days| {
+        let invite = inviter.invite_until(group, me.peer(), WALL + days * DAY);
+        let accept = me.take_up(group, "me", &invite);
+        (accept, me.leave(group, &[StayId(invite.id.0)]))
+    });
+    net.names(0, 1, group, &[(0, &first.0), (1, &first.1)])
+        .await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Leaving));
+    net.names(0, 1, group, &[(0, &second.0)]).await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Joining));
+    net.names(0, 1, group, &[(1, &second.1)]).await;
+    net.names(0, 1, group, &[(2, &first.1)]).await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Leaving));
+
+    // With one time only, its end is the end.
+    let group = ConversationId([8; 32]);
+    let invite = inviter.invite_until(group, me.peer(), WALL + DAY);
+    let accept = me.take_up(group, "me", &invite);
+    let leave = me.leave(group, &[StayId(invite.id.0)]);
+    net.names(0, 1, group, &[(0, &accept), (1, &leave)]).await;
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Leaving));
+    net.names(0, 1, group, &[(2, &leave)]).await;
     assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
 }
 
@@ -323,6 +457,7 @@ async fn two_invites_make_one_member_and_one_leave_ends_both() {
         assert_eq!(members.iter().filter(|m| m.0 == person).count(), 1);
         assert_eq!(members.len(), 3);
     }
+    net.link(0, 3).await;
     net.leave(2, group).await;
     net.all_at(group, GroupPhase::Left, &[2, 3]).await;
     net.settle_after(500).await;
@@ -377,11 +512,63 @@ async fn a_leave_also_ends_the_stay_that_only_the_other_device_knew() {
     for n in [0, 1] {
         net.start(n).await;
         net.link(n, 3).await;
+        net.link(n, 2).await;
     }
     net.link(0, 1).await;
     net.all_at(group, GroupPhase::Left, &[2, 3]).await;
     for n in [0, 1] {
         assert_eq!(net.members(n, group).await.len(), 2);
+    }
+}
+
+/// The same, but the person is back by a new invite before the two devices meet. The stay that only
+/// the other device knew ends, and the new one goes on.
+#[tokio::test]
+async fn a_return_outlives_the_stay_that_only_the_other_device_knew() {
+    // Whether the person was out already when it came back, or still on its way.
+    for out in [true, false] {
+        let (mut net, group, keys) = invited_twice().await;
+        net.accept(2, keys[0]).await;
+        net.settled_in(group, &[0, 1, 2, 3]).await;
+        for n in [0, 1, 2] {
+            net.stop(n).await;
+        }
+        net.accept(3, keys[1]).await;
+        net.stop(3).await;
+        for n in [0, 1, 2] {
+            net.start(n).await;
+        }
+        net.link(0, 1).await;
+        net.link(0, 2).await;
+        for n in [0, 1] {
+            net.never_commit(n, !out).await;
+        }
+        net.leave(2, group).await;
+        let phase = if out {
+            GroupPhase::Left
+        } else {
+            GroupPhase::Leaving
+        };
+        net.all_at(group, phase, &[2]).await;
+        net.settle_after(500).await;
+        let key = net.invited_again(0, group, 2).await;
+        net.accept(2, key).await;
+        for n in [0, 1] {
+            net.never_commit(n, false).await;
+        }
+        net.settled_in(group, &[0, 1, 2]).await;
+
+        net.start(3).await;
+        net.link(2, 3).await;
+        net.settled_in(group, &[0, 1, 2, 3]).await;
+        net.go_on(40).await;
+        for n in [2, 3] {
+            assert_eq!(net.phase(n, group).await, Some(GroupPhase::Member));
+        }
+        for n in [0, 1, 2, 3] {
+            assert_eq!(net.members(n, group).await.len(), 3);
+            assert_eq!(net.stays(n, group, 2).await.len(), 1);
+        }
     }
 }
 
@@ -664,6 +851,111 @@ async fn cancelling_before_getting_in() {
     assert!(net.is_listed(1, group).await);
 }
 
+/// The stay that an invite was for is over, so the card says so on every own device, whichever of the
+/// invite and the leave it hears of first. Another invite is something else.
+#[tokio::test]
+async fn a_cancelled_invite_cannot_be_used_again() {
+    // Whether the other device was on when the person took the invite up, and when it gave up.
+    for (heard, linked) in [(true, true), (true, false), (false, false)] {
+        let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
+        net.meet(0, 1).await;
+        net.link(1, 2).await;
+        net.meet(0, 2).await;
+        net.direct(0, 1).await;
+        net.never_commit(0, true).await;
+        let group = net.create(0, &[1]).await;
+        let keys = [net.invite_at(1, 0).await, net.invite_at(2, 0).await];
+        net.settle_after(500).await;
+        if !heard {
+            net.stop(2).await;
+        }
+        net.accept(1, keys[0]).await;
+        if heard {
+            net.pass_until(async || net.card(2, keys[1]).await.state == InviteState::Joined)
+                .await;
+        }
+        if heard && !linked {
+            net.stop(2).await;
+        }
+        net.settle_after(500).await;
+        let direct = keys[0].conversation;
+        let before = net.events(1, direct);
+        net.leave(1, group).await;
+        assert_eq!(net.card(1, keys[0]).await.state, InviteState::Declined);
+        assert!(net.events(1, direct) > before);
+        if !linked {
+            net.start(2).await;
+            assert_ne!(net.card(2, keys[1]).await.state, InviteState::Declined);
+            net.link(1, 2).await;
+        }
+        net.pass_until(async || net.card(2, keys[1]).await.state == InviteState::Declined)
+            .await;
+        net.pass_until(async || net.events(2, direct) > 0).await;
+        for (n, key) in [1, 2].into_iter().zip(keys) {
+            let groups = net.core(n).account.groups();
+            let error = groups.join(key, "guest".into()).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotAvailable);
+        }
+        net.never_commit(0, false).await;
+        net.go_on(40).await;
+        let again = net.invited_again(0, group, 1).await;
+        net.accept(1, again).await;
+        net.all_in(group, &[1, 2]).await;
+        net.settle_after(500).await;
+        assert_eq!(net.card(1, again).await.state, InviteState::Joined);
+        for (n, key) in [1, 2].into_iter().zip(keys) {
+            assert_eq!(net.card(n, key).await.state, InviteState::Declined);
+        }
+    }
+}
+
+/// The other own device says that the person left before the invite comes here.
+#[tokio::test]
+async fn an_invite_that_comes_after_its_leave_is_used_up() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    net.meet(0, 1).await;
+    net.link(1, 2).await;
+    let direct = net.direct(0, 1).await;
+    let group = ConversationId([7; 32]);
+    let (inviter, guest) = (net.person(0), net.person(1));
+    let invite = inviter.invite_until(group, guest.peer(), WALL + DAY);
+    let leave = guest.leave(group, &[StayId(invite.id.0)]);
+    net.names(1, 2, group, &[(1, &leave)]).await;
+    assert!(net.invite_comes((0, 2), direct, &invite, "x", 1).await);
+    let key = net.invites(2, 0).await[0];
+    assert_eq!(net.card(2, key).await.state, InviteState::Declined);
+
+    // And of a second one after it, when the group is over here.
+    let invite = inviter.invite_until(group, guest.peer(), WALL + 2 * DAY);
+    let leave = guest.leave(group, &[StayId(invite.id.0)]);
+    assert!(net.invite_comes((0, 2), direct, &invite, "x", 2).await);
+    let mut new = net.invites(2, 0).await.into_iter();
+    let new = new.find(|invite| *invite != key).unwrap();
+    assert_eq!(net.card(2, new).await.state, InviteState::Open);
+    let told = net.events(2, direct);
+    net.names(1, 2, group, &[(1, &leave)]).await;
+    assert_eq!(net.card(2, new).await.state, InviteState::Declined);
+    net.pass_until(async || net.events(2, direct) > told).await;
+}
+
+/// The founder took the person out, and only the devices themselves say that this stay is over.
+#[tokio::test]
+async fn the_invite_of_a_removed_person_is_used_up_too() {
+    let (net, group) = GroupNet::team(&[&[0], &[1, 2]]).await;
+    let keys = [net.invite_at(1, 0).await, net.invite_at(2, 0).await];
+    let told = [1, 2].map(|n| net.events(n, keys[0].conversation));
+    net.remove(0, group, 1).await;
+    net.all_at(group, GroupPhase::Left, &[1, 2]).await;
+    for ((n, key), told) in [1, 2].into_iter().zip(keys).zip(told) {
+        net.pass_until(async || net.events(n, key.conversation) > told)
+            .await;
+        assert_eq!(net.card(n, key).await.state, InviteState::Declined);
+        let groups = net.core(n).account.groups();
+        let error = groups.join(key, "guest".into()).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotAvailable);
+    }
+}
+
 /// It was let in while it was off, and gave up before it knew.
 #[tokio::test]
 async fn a_welcome_that_comes_after_the_cancel_brings_nobody_in() {
@@ -845,6 +1137,12 @@ async fn an_old_accept_brings_nobody_back() {
         net.start(2).await;
         assert_eq!(net.phase(2, group).await, Some(GroupPhase::Member));
         net.link(1, 2).await;
+        net.all_at(group, GroupPhase::Leaving, &[2]).await;
+        net.go_on(40).await;
+        assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
+        assert_eq!(net.phase(2, group).await, Some(GroupPhase::Leaving));
+        net.start(0).await;
+        net.link(0, 2).await;
         net.all_at(group, GroupPhase::Left, &[2]).await;
         net.go_on(40).await;
         for n in [1, 2] {
@@ -852,7 +1150,6 @@ async fn an_old_accept_brings_nobody_back() {
             assert!(net.look(n, group).await.entries.is_empty());
         }
         // A new invite that the person takes up is something else.
-        net.start(0).await;
         net.link(0, 1).await;
         let key = net.invited_again(0, group, 1).await;
         net.accept(1, key).await;

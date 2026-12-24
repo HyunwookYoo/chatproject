@@ -156,7 +156,10 @@ pub(crate) enum GroupDbOp {
         to: DeviceId,
         hashes: Vec<EntryHash>,
     },
+    /// `last`: this device already looked a while ago whether it has waited for long enough to be out
+    /// (`UNHEARD_MS`).
     Prune {
+        last: bool,
         wall: u64,
     },
     /// The groups this device is in or comes into. Of all groups, so the operation's id is zero.
@@ -250,9 +253,12 @@ pub(crate) enum GroupDbReply {
     Mended(News),
     /// After `AskIn`: it is too early, and then (scheduler time) it is not.
     Later(u64),
-    /// After `AskIn`: nobody let this person in, and no answer counts any more. The conversations
-    /// whose cards show that now.
+    /// After `AskIn`: nobody let this person in, and no answer counts any more. After `Prune`: this
+    /// device has waited for long enough to be out. The conversations whose cards show that now.
     Stopped(Vec<ConversationId>),
+    /// After `Prune`: this device has waited for long enough to be out, and this was not the `last`
+    /// look.
+    Unheard,
     /// `Take` and `Settle`.
     Taken(Taken),
     /// `None`: there is no work, or this device may not do it now.
@@ -589,10 +595,7 @@ pub(super) fn group_op(
         GroupDbOp::Bodies { to, hashes } => {
             GroupDbReply::Bodies(serve::bodies(&load()?, to, &hashes)?)
         }
-        GroupDbOp::Prune { wall } => {
-            entries::prune(&mut load()?, wall)?;
-            GroupDbReply::Done
-        }
+        GroupDbOp::Prune { last, wall } => entries::prune(&mut load()?, last, wall)?,
         GroupDbOp::List => {
             let (open, over) = serve::list(&tx)?;
             GroupDbReply::Groups(open, over)

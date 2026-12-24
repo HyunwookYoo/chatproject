@@ -67,6 +67,9 @@ pub(crate) const JOIN_KEY_MS: u64 = 7 * 86_400_000;
 /// How long a device waits for a Welcome before it asks for one (again), and for missed texts before
 /// a line says that they are missing. Both begin once, not at each start of the app.
 pub(crate) const ASK_AGAIN_MS: u64 = 30_000;
+/// Between the two looks that end the wait of a device that leaves. After a start a member may still
+/// come and hear of it, and a clock that is far ahead for one look ends nothing.
+pub(crate) const UNHEARD_MS: u64 = 60_000;
 /// How long after a start the devices that are on may take to be linked.
 pub(crate) const LINK_MS: u64 = 5_000;
 /// How long another device's word that its branch wins counts, unless it says so again.

@@ -168,27 +168,53 @@ pub(in crate::message) fn keep(
     )?;
     Ok(())
 }
-/// The conversation of the card, if that is here and showed something else.
-fn set_state(tx: &Transaction<'_>, invite: &Change, state: u8) -> R<Option<ConversationId>> {
+/// The conversation of the card, if that is here and showed something else. The stay has the
+/// invite's id.
+fn set_state(tx: &Transaction<'_>, stay: StayId, state: u8) -> R<Option<ConversationId>> {
     count_write()?;
     one(
         tx,
         "UPDATE group_invite SET state=?2 WHERE invite=?1 AND state<>?2 RETURNING conversation",
-        params![invite.id().0.as_slice(), state],
+        params![stay.0.as_slice(), state],
         |r| bytes(r, 0).map(ConversationId),
     )
+}
+/// The person left these stays, so their invites cannot be used again, on none of its devices.
+/// Returns the conversations whose cards say so now.
+pub(super) fn used_up(tx: &Transaction<'_>, leave: &Change) -> R<Vec<ConversationId>> {
+    let ChangeBody::Leave { stays } = &leave.body else {
+        return Ok(Vec::new());
+    };
+    let mut conversations = Vec::new();
+    for stay in stays {
+        conversations.extend(set_state(tx, *stay, DECLINED)?);
+    }
+    if !conversations.is_empty() {
+        bump(tx)?;
+    }
+    Ok(conversations)
+}
+/// Shows this on the card of an invite that the person took up, unless the person has left that stay.
+fn show(g: &Group<'_>, invite: &Change, state: u8) -> R<Option<ConversationId>> {
+    let stay = StayId(invite.id().0);
+    let state = if is_used_up(g, stay) { DECLINED } else { state };
+    set_state(g.tx, stay, state)
+}
+fn is_used_up(g: &Group<'_>, stay: StayId) -> bool {
+    let mut leaves = g.facts.leaves(g.me.peer);
+    leaves.any(|leave| ends_one(leave, &[stay]))
 }
 /// The invite of this `Accept` was taken up, wherever that was. Returns the conversation whose card
 /// says so now.
 pub(super) fn accepted(g: &Group<'_>, invite: &Change) -> R<Option<ConversationId>> {
-    set_state(g.tx, invite, JOINED)
+    show(g, invite, JOINED)
 }
 /// The person is in after all, so the cards say so again. Returns the conversations where that is
 /// new.
 pub(super) fn came_in(g: &Group<'_>) -> R<Vec<ConversationId>> {
     let mut conversations = Vec::new();
     for invite in g.facts.taken_up(g.me.peer) {
-        conversations.extend(set_state(g.tx, invite, JOINED)?);
+        conversations.extend(show(g, invite, JOINED)?);
     }
     Ok(conversations)
 }
@@ -200,14 +226,15 @@ pub(super) fn take_back(g: &Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
     for invite in g.facts.taken_up(g.me.peer) {
         let key = new_key(g, invite.signer)?;
         cancel_answers(g, key, wall)?;
-        conversations.extend(set_state(g.tx, invite, OPEN)?);
+        conversations.extend(show(g, invite, OPEN)?);
     }
     if !conversations.is_empty() {
         bump(g.tx)?;
     }
     Ok(conversations)
 }
-/// An invite may come here after its `Accept`: to a device that gets the group's changes first.
+/// An invite may come here after its `Accept` or its `Leave`: to a device that gets the group's
+/// changes first.
 pub(in crate::message) fn catch_up(
     tx: &Transaction<'_>,
     local: &LocalAccount,
@@ -216,7 +243,8 @@ pub(in crate::message) fn catch_up(
 ) -> R<()> {
     if view::phase(tx, invite.group)?.is_some() {
         let g = Group::load(tx, invite.group, local, me)?;
-        if g.facts.accept(StayId(invite.id().0)).is_some() {
+        let stay = StayId(invite.id().0);
+        if g.facts.accept(stay).is_some() || is_used_up(&g, stay) {
             accepted(&g, invite)?;
         }
     }
@@ -293,7 +321,7 @@ pub(super) fn decline(tx: &Transaction<'_>, me: PeerId, key: MessageKey, wall: u
     if state != InviteState::Open {
         return Err(CoreError::new(ErrorCode::NotAvailable, "group_joined"));
     }
-    set_state(tx, &invite, DECLINED)?;
+    set_state(tx, StayId(invite.id().0), DECLINED)?;
     let revision = integer(bump(tx)?)?;
     write(
         tx,

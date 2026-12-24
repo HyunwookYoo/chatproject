@@ -73,8 +73,12 @@ pub(super) fn accept(
     let invite = Box::new(invite);
     let accept = Change::sign(group, &local.keys, ChangeBody::Accept { invite, name })?;
     let entry = Entry::Fact(Fact::Change(accept.clone())).encode();
+    let phase = view::phase(tx, group)?;
     let news = come_in(tx, local, me, group, Some(accept), at)?;
-    entries::make_own(tx, group, me, Entry::hash(&entry))?;
+    // Whoever knew of the leave comes back with this, so the leave does not end it (`leave::end_rest`).
+    if !matches!(phase, Some(GroupPhase::Leaving | GroupPhase::Left)) {
+        entries::make_own(tx, group, me, Entry::hash(&entry))?;
+    }
     Ok((group, news))
 }
 /// What this device says about its groups to the person's other ones (`leave::named`). A device that
@@ -159,6 +163,7 @@ fn come_in(
     let phase = view::phase(tx, group)?;
     // Whoever is leaving and comes back asks like a new guest, if it has to ask at all.
     let begins = !matches!(phase, Some(GroupPhase::Joining | GroupPhase::Member));
+    let mut news = News::default();
     if matches!(phase, None | Some(GroupPhase::Left)) {
         let left = match phase {
             None => Vec::new(),
@@ -168,10 +173,9 @@ fn come_in(
             }
         };
         let joining = GroupPhase::Joining;
-        leave::start_over(tx, (local, me), group, joining, left, at.wall)?;
+        news.cards = leave::start_over(tx, (local, me), group, joining, left, at.wall)?;
     }
     let mut g = Group::load(tx, group, local, me)?;
-    let mut news = News::default();
     if let Some(accept) = accept {
         let accept = Entry::Fact(Fact::Change(accept));
         entries::take_own(&mut g, &accept, at.wall, &mut news)?;
@@ -290,9 +294,9 @@ fn is_over(g: &Group<'_>, wall: u64) -> bool {
 /// when no Welcome from before the deadline is kept any more. What is left then is the conversation,
 /// from which a later invite works.
 fn stop(g: &mut Group<'_>, wall: u64) -> R<GroupDbReply> {
-    let invites = invite::take_back(g, wall)?;
+    let mut invites = invite::take_back(g, wall)?;
     if deadline(g).is_none_or(|deadline| wall > deadline.saturating_add(KEEP_MS)) {
-        leave::finish(g, wall)?;
+        invites.extend(leave::finish(g, wall)?);
     }
     Ok(GroupDbReply::Stopped(invites))
 }

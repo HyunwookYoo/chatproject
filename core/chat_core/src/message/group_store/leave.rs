@@ -4,7 +4,7 @@
 //! | phase | comes from | keeps | goes on when |
 //! |---|---|---|---|
 //! | Joining, Member | see `join` | everything | every stay of the person that is known here is over (`follow`) |
-//! | Leaving | a `Leave` of any own device, or a `Remove` | everything, but takes no text | a Commit takes the person out, nobody else is in, an own device is done, or `KEEP_MS` went by (`finish`) |
+//! | Leaving | a `Leave` of any own device, or a `Remove` | everything, but takes no text | a Commit takes the person out, nobody else is in, `KEEP_MS` went by, or this device has no state and an own one is done (`finish`) |
 //! | Left | `finish`, or a guest gave up | the conversation, the title and the person's own `Leave`s | the person accepts another invite (`join::come_in`) |
 //!
 //! A `Leaving` that turns out to have a living stay goes back. All of this is worked out from the
@@ -126,7 +126,7 @@ pub(super) fn follow(g: &mut Group<'_>, wall: u64) -> R<()> {
 
 /// Another own device left while this one did not know, and here the person had taken up one more
 /// invite: that stay ends too, or the person would still be in. Only the device that took it up can
-/// tell that this was not a return, and what brings back a removed person is one.
+/// tell that this was not a return (`join::accept`), and what brings back a removed person is one.
 pub(super) fn end_rest(g: &Group<'_>) -> R<Option<Entry>> {
     let mut stays = Vec::new();
     for accept in g.facts.accepts(g.me.peer) {
@@ -176,8 +176,8 @@ pub(super) fn is_unheard(g: &Group<'_>, wall: u64) -> R<bool> {
 /// This device is done with the group, and forgets it with all its keys. The conversation stays with
 /// the title it had, and the person's own `Leave`s: with them an own device that was away brings
 /// nobody back with an old `Accept`. After a `Remove` there is none, so this signs one, which only
-/// the own devices hear of.
-pub(super) fn finish(g: &mut Group<'_>, wall: u64) -> R<()> {
+/// the own devices hear of. Returns the conversations whose cards show that now.
+pub(super) fn finish(g: &mut Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
     let me = g.me.peer;
     let mut left: Vec<_> = g.facts.leaves(me).cloned().collect();
     let mut over = Vec::from_iter(g.facts.stays_of(me).over);
@@ -197,16 +197,17 @@ pub(super) fn finish(g: &mut Group<'_>, wall: u64) -> R<()> {
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
     )?;
     let (title, joined_at) = shown.ok_or_else(corrupt)?;
-    start_over(g.tx, (g.local, g.me), g.id, GroupPhase::Left, left, wall)?;
+    let cards = start_over(g.tx, (g.local, g.me), g.id, GroupPhase::Left, left, wall)?;
     write(
         g.tx,
         "UPDATE group_chat SET title=?2,joined_at_ms=?3 WHERE conversation=?1",
         params![g.id.0.as_slice(), title, joined_at],
     )?;
     *g = Group::load(g.tx, g.id, g.local, g.me)?;
-    Ok(())
+    Ok(cards)
 }
 /// New rows for a group in place of those of an earlier time in it, with the `Leave`s that ended it.
+/// Returns the conversations whose cards show that now.
 pub(super) fn start_over(
     tx: &Transaction<'_>,
     (local, me): (&LocalAccount, DeviceId),
@@ -214,23 +215,28 @@ pub(super) fn start_over(
     phase: GroupPhase,
     left: Vec<Change>,
     wall: u64,
-) -> R<()> {
+) -> R<Vec<ConversationId>> {
     let last = join::clear(tx, group, me, local)?;
     states::begin(tx, group, phase, last, wall)?;
     let g = Group::load(tx, group, local, me)?;
+    let mut cards = Vec::new();
     for leave in left {
-        keep_leave(&g, leave)?;
+        cards.extend(keep_leave(&g, leave)?);
     }
-    Ok(())
+    Ok(cards)
 }
-fn keep_leave(g: &Group<'_>, leave: Change) -> R<()> {
+fn keep_leave(g: &Group<'_>, leave: Change) -> R<Vec<ConversationId>> {
+    let cards = invite::used_up(g.tx, &leave)?;
     let leave = Fact::Change(leave);
     let body = Entry::Fact(leave.clone()).encode();
-    entries::store_fact(g, &leave, &body)
+    entries::store_fact(g, &leave, &body)?;
+    Ok(cards)
 }
 
 /// Another device of this account says that the person left, or that it has forgotten the group too
-/// (`done`).
+/// (`done`). That one may have known nobody else in the group, or have given up after `KEEP_MS`, so
+/// a device with a state goes on until a member has heard of it. One without a state has nobody to
+/// wait for, but the word must be about every stay: an old one says nothing of a later leave.
 pub(super) fn heard(
     tx: &Transaction<'_>,
     (local, me): (&LocalAccount, DeviceId),
@@ -241,20 +247,23 @@ pub(super) fn heard(
     let (group, mut news) = (leave.group, News::default());
     let phase = view::phase(tx, group)?;
     if phase.is_none() {
-        start_over(tx, (local, me), group, GroupPhase::Left, vec![leave], wall)?;
+        news.cards = start_over(tx, (local, me), group, GroupPhase::Left, vec![leave], wall)?;
         return Ok(news);
     }
     let mut g = Group::load(tx, group, local, me)?;
     if phase == Some(GroupPhase::Left) {
         if !g.facts.contains(leave.id()) {
-            keep_leave(&g, leave)?;
+            news.cards = keep_leave(&g, leave)?;
         }
         return Ok(news);
     }
-    let leave = Entry::Fact(Fact::Change(leave));
-    entries::take_own(&mut g, &leave, wall, &mut news)?;
-    if done && g.phase == GroupPhase::Leaving {
-        finish(&mut g, wall)?;
+    let entry = Entry::Fact(Fact::Change(leave.clone()));
+    entries::take_own(&mut g, &entry, wall, &mut news)?;
+    if done && g.phase == GroupPhase::Leaving && states::current(&g)?.is_none() {
+        let over = g.facts.stays_of(me.peer).over;
+        if over.iter().all(|stay| invite::ends_one(&leave, &[*stay])) {
+            news.cards.extend(finish(&mut g, wall)?);
+        }
     }
     Ok(news)
 }

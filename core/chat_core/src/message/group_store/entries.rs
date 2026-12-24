@@ -411,7 +411,7 @@ pub(super) fn settle(g: &mut Group<'_>, only: Option<u64>, wall: u64) -> R<Taken
     if pass.facts || pass.states {
         states::choose(g, wall, &mut pass.taken)?;
         if leave::is_last(g)? {
-            leave::finish(g, wall)?;
+            pass.taken.cards.extend(leave::finish(g, wall)?);
         }
     }
     if g.phase == GroupPhase::Left {
@@ -571,8 +571,16 @@ pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
 }
 fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken) -> R<()> {
     let mine = |g: &Group<'_>| g.facts.stays_of(g.me.peer).living.len();
-    let left = matches!(&fact, Fact::Change(change) if change.signer == g.me.peer && matches!(change.body, ChangeBody::Leave { .. }));
-    let stays = if left { mine(g) } else { 0 };
+    let left = match &fact {
+        Fact::Change(change) if change.signer == g.me.peer => {
+            matches!(change.body, ChangeBody::Leave { .. }).then_some(change)
+        }
+        _ => None,
+    };
+    if let Some(leave) = left {
+        taken.cards.extend(invite::used_up(g.tx, leave)?);
+    }
+    let stays = left.map(|_| mine(g));
     store_fact(g, &fact, body)?;
     g.facts.insert(fact.clone())?;
     if let Fact::Change(Change {
@@ -593,7 +601,7 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
     if g.phase == GroupPhase::Member && matches!(fact, Fact::Change(_)) {
         lines(g, &before, &fact, wall)?;
     }
-    if mine(g) < stays
+    if stays.is_some_and(|stays| mine(g) < stays)
         && let Some(Entry::Fact(rest)) = leave::end_rest(g)?
     {
         add_own(g, rest, wall, taken)?;
@@ -1338,15 +1346,18 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
     Ok(sent)
 }
 
-/// Forgets the group if this device has waited to be out for `KEEP_MS`. Otherwise forgets what is older
-/// than that: entries and left states. Changes, texts and the cards of
-/// members stay, and their joins until the KeyPackage expires. Of the account records only those
-/// stay that are the newest or that a kept state or entry needs. While nobody is known to have this
-/// device's last Commit, everything stays that it takes to follow its own ones. Its requests stay as
-/// long as a Welcome may still answer them.
-pub(super) fn prune(g: &mut Group<'_>, wall: u64) -> R<()> {
+/// Forgets the group if this device has waited to be out for `KEEP_MS`, or only says so (`Unheard`) if
+/// this is not the `last` look. Otherwise forgets what is older than that: entries and left states.
+/// Changes, texts and the cards of members stay, and their joins until the KeyPackage expires. Of the
+/// account records only those stay that are the newest or that a kept state or entry needs. While
+/// nobody is known to have this device's last Commit, everything stays that it takes to follow its own
+/// ones. Its requests stay as long as a Welcome may still answer them.
+pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply> {
     if leave::is_unheard(g, wall)? {
-        return leave::finish(g, wall);
+        return Ok(match last {
+            true => GroupDbReply::Stopped(leave::finish(g, wall)?),
+            false => GroupDbReply::Unheard,
+        });
     }
     let g = &*g;
     let oldest = wall.saturating_sub(KEEP_MS);
@@ -1448,7 +1459,7 @@ pub(super) fn prune(g: &mut Group<'_>, wall: u64) -> R<()> {
             )?;
         }
     }
-    Ok(())
+    Ok(GroupDbReply::Done)
 }
 /// The changes and records that a kept state or entry names.
 fn named(g: &Group<'_>) -> R<BTreeSet<ChangeId>> {
