@@ -243,7 +243,7 @@ pub enum Mark {
 impl Mark {
     pub fn text(maker: DeviceId, id: MessageId) -> Self {
         let mut hash = Sha256::new();
-        hash.update(b"ChatProject/m9/text/v1");
+        hash.update(b"ChatProject/group/text/v1");
         hash.update(maker.peer.0);
         hash.update(maker.installation.0);
         hash.update(id.0);
@@ -583,7 +583,8 @@ fn enter(p: &MlsProvider, welcome: &[u8], check: &dyn Fn(&Seen, DeviceId) -> R<(
 mod tests {
     use super::*;
     use crate::account::{
-        DeviceKind, Generation, IdentityRecord, PeerId, RecordDevice, Secret32, derive_device,
+        DeviceKind, Generation, IdentityRecord, InstallationId, PeerId, RecordDevice, Secret32,
+        derive_device,
     };
     use crate::group::wire::MAX_ENTRY;
     use crate::group::{MAX_DEVICES, MAX_JOIN_PACKAGE};
@@ -803,6 +804,20 @@ mod tests {
         let seen = dev.seen();
         let leaf = seen.leaves.iter().find(|leaf| leaf.device == of.id());
         leaf.unwrap().join_at
+    }
+
+    /// Every version has to give a text the same mark.
+    #[test]
+    fn the_mark_of_a_text_is_fixed() {
+        let maker = DeviceId {
+            peer: PeerId([1; 32]),
+            installation: InstallationId([2; 32]),
+        };
+        let mark = Mark::text(maker, MessageId([3; 16]));
+        let fixed = [
+            42, 43, 218, 25, 48, 10, 44, 62, 72, 84, 189, 13, 237, 49, 120, 104,
+        ];
+        assert_eq!(mark.tag(), fixed);
     }
 
     #[test]
