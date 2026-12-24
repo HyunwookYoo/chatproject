@@ -1346,6 +1346,37 @@ async fn an_old_account_record_does_not_come_back() {
     );
 }
 
+/// A sync gives the changes before the Commits, so what names an old account record comes last.
+#[tokio::test]
+async fn an_old_account_record_waits_for_the_commit_that_names_it() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let start = b.group_look(group).await.unwrap().changes;
+    let record = |seq| team.person(1).record(&[102], seq);
+    let take = async |phone: &Phone, seq| {
+        let entry = record(seq).entry;
+        phone.group_take(group, phone.id, &entry, 2_000).await
+    };
+    take(a, 20).await.unwrap();
+    a.group_make(group, None, &[], &[], &[record(20).id], 2_000)
+        .await
+        .unwrap();
+    take(b, 99).await.unwrap();
+    carry(group, a, b, 2_000).await.unwrap();
+    assert_eq!(tip(b, group).await, tip(a, group).await);
+
+    // Any number of others stay no longer than until the next `Prune`, and nobody is given them.
+    let facts = b.group_facts(group, a.id).await.unwrap();
+    for seq in 21..60 {
+        take(b, seq).await.unwrap();
+    }
+    assert_eq!(b.group_facts(group, a.id).await.unwrap(), facts);
+    b.group_prune(group, 2_000).await.unwrap();
+    // What it had, the one that the Commit names, and the newest.
+    assert_eq!(b.group_look(group).await.unwrap().changes, start + 2);
+}
+
 #[tokio::test]
 async fn heads_start_at_the_join_and_stop_at_the_removal() {
     let team = team(2).await;

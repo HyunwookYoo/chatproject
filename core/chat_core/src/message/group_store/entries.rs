@@ -251,9 +251,9 @@ fn tables(g: &Group<'_>) -> R<BTreeSet<EntryHash>> {
     Ok(bodies.iter().map(|body| Entry::hash(body)).collect())
 }
 
-/// A change, a join or a card outlives its log entry, so its own table is asked too. A record that
-/// `prune` would drop counts as known, or two devices would give it back to each other for ever. A
-/// device that is still coming in cannot tell yet which ones it needs.
+/// A change, a join or a card outlives its log entry, so its own table is asked too. An old account
+/// record is taken like a new one: the Commit that names it may come after it. `prune` drops it if
+/// none does, and `fact_entries` gives it to nobody until then.
 fn known(g: &Group<'_>, entry: &Entry, hash: EntryHash) -> R<bool> {
     let logged = one(
         g.tx,
@@ -263,10 +263,6 @@ fn known(g: &Group<'_>, entry: &Entry, hash: EntryHash) -> R<bool> {
     )?;
     Ok(logged.is_some()
         || match entry {
-            Entry::Fact(Fact::Record(record)) if g.facts.outdated(record) => {
-                let id = ChangeId(record.hash);
-                g.facts.contains(id) || (states::current(g)?.is_some() && !named(g)?.contains(&id))
-            }
             Entry::Fact(fact) => g.facts.contains(fact.id()),
             Entry::Join(join) => !newer(g, JOINS, join.device, join.join_at, hash)?,
             Entry::Card(card) => !newer(g, CARDS, card.device, card.serial, hash)?,

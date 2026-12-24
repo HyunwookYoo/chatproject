@@ -121,12 +121,6 @@ impl ChangeSet {
         self.records().remove(&person)
     }
 
-    /// Whether a newer record of its person is here.
-    pub fn outdated(&self, record: &SignedRecord) -> bool {
-        self.record(signer(record))
-            .is_some_and(|newest| position(newest) > position(record))
-    }
-
     /// The change that began a stay. The founder's first stay has none.
     pub fn accept(&self, stay: StayId) -> Option<ChangeId> {
         let mut accepts = self.changes().filter(|(_, change)| {
