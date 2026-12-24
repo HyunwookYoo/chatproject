@@ -16,9 +16,11 @@ use crate::group::wire::Entry;
 use crate::group::{CONTEXT_EXTENSION, LEAF_EXTENSION, StayId, mls};
 use crate::mls::identity::{MlsCredential, binding_message, mls_signer};
 use crate::mls::kv::KvStore;
+use crate::mls::membership::load_group;
 use crate::mls::payload::{ChatMessage, Content};
 use crate::storage_fixture::Fixture;
 use ed25519_dalek::{Signer, SigningKey};
+use openmls::prelude::tls_codec::Serialize as _;
 use openmls::prelude::{Capabilities, ExtensionType, KeyPackage, KeyPackageBuilder, Lifetime};
 use openmls_basic_credential::SignatureKeyPair;
 use sha2::{Digest, Sha256};
@@ -55,6 +57,8 @@ pub(crate) enum GroupTestOp {
     Seal {
         content: Content,
     },
+    /// Seals bytes that are no message.
+    SealBytes(Vec<u8>),
     QueueTexts,
     /// Puts bytes into the log as an `App` of the current epoch, also ones that nobody can read.
     Plant {
@@ -160,6 +164,10 @@ pub(super) fn test_op(
         GroupTestOp::Seal { content } => {
             let g = Group::load(tx, group, local, me)?;
             GroupTestReply::Entry(seal(&g, content)?)
+        }
+        GroupTestOp::SealBytes(bytes) => {
+            let g = Group::load(tx, group, local, me)?;
+            GroupTestReply::Entry(seal_bytes(&g, &bytes)?)
         }
         GroupTestOp::QueueTexts => {
             write(
@@ -286,6 +294,22 @@ fn newest(tx: &Transaction<'_>, group: GroupId) -> R<u64> {
         |r| r.get::<_, Option<i64>>(0),
     )?;
     Ok(newest.flatten().unwrap_or(1) as u64)
+}
+fn seal_bytes(g: &Group<'_>, bytes: &[u8]) -> R<Vec<u8>> {
+    let state = states::current(g)?.ok_or_else(corrupt)?;
+    let provider = states::open(g, &state)?;
+    let (signer, _) = super::super::mls_group::signer_of(g.local);
+    let mut mls = load_group(&provider, &g.id.0)?;
+    let sealed = mls.create_message(&provider, &signer, bytes);
+    let sealed = sealed.map_err(|_| corrupt())?.tls_serialize_detached();
+    g.flush(&provider)?;
+    let entry = Entry::App {
+        epoch: state.epoch,
+        ciphertext: sealed.map_err(|_| corrupt())?,
+    }
+    .encode();
+    entries::keep(g, &entry, 1, Some(g.me), newest(g.tx, g.id)?)?;
+    Ok(entry)
 }
 /// Seals this in the current state as an entry. A text is a sent message too.
 fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
@@ -872,7 +896,11 @@ impl Fixture {
         why: CommitWhy,
         wall: u64,
     ) -> R<Option<MadeCommit>> {
-        let op = GroupDbOp::Commit { why, wall };
+        let op = GroupDbOp::Commit {
+            why,
+            winner_here: false,
+            wall,
+        };
         answer!(self.group(group, op).await?, GroupDbReply::Committed(made) => made)
     }
     pub async fn group_handed(
@@ -996,6 +1024,17 @@ impl Fixture {
         let content = Content::GroupRead { lamport };
         self.group_seal_content(group, content).await
     }
+    /// Seals a message of a kind that only a later version knows.
+    pub async fn group_seal_unknown(&self, group: GroupId) -> R<EntryHash> {
+        let (kind, data) = (99, vec![1]);
+        let content = Content::Custom { kind, data };
+        self.group_seal_content(group, content).await
+    }
+    /// Seals what no version can read.
+    pub async fn group_seal_bytes(&self, group: GroupId) -> R<EntryHash> {
+        let op = GroupTestOp::SealBytes(vec![0; 100]);
+        answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry_hash(&entry))
+    }
     async fn group_seal_content(&self, group: GroupId, content: Content) -> R<EntryHash> {
         let op = GroupTestOp::Seal { content };
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry_hash(&entry))
@@ -1055,7 +1094,11 @@ impl Fixture {
     pub async fn group_ask_in(&self, group: GroupId, now: u64, wall: u64) -> R<Vec<EntryHash>> {
         let at = super::join::Times { now, wall };
         let op = GroupDbOp::AskIn { linked: true, at };
-        answer!(self.group(group, op).await?, GroupDbReply::Mended(entries) => entries)
+        match self.group(group, op).await? {
+            GroupDbReply::Mended(entries) => Ok(entries),
+            GroupDbReply::Later(_) => Ok(Vec::new()),
+            _ => unreachable!(),
+        }
     }
     pub async fn group_lose_keys(&self, group: GroupId) -> R<()> {
         answer!(self.group_test(group, GroupTestOp::LoseKeys).await?, GroupTestReply::Known => ())

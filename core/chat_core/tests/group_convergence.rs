@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use chat_core::account::{InstallationId, PeerId};
 use chat_core::group_fixture::{
-    CommitHash, DeviceId, MAX_PEOPLE, Person, Roster, TIP_COMMITS, Tip, Work, compare, ends,
+    CommitHash, DeviceId, MAX_PEOPLE, Person, Roster, TIP_COMMITS, Tip, Work, compare, ends, grant,
     turn_wait_ms, work,
 };
 
@@ -479,6 +479,19 @@ impl Sim {
         }
     }
 
+    /// Whether a device that lost has a session with one that stands on a branch that wins.
+    fn winner_here(&self, i: usize) -> bool {
+        let device = &self.devices[i];
+        let mut others = device.sees.iter().map(|j| &self.devices[*j]);
+        device.lost_since.is_some()
+            && others.any(|other| {
+                let (theirs, mine) = (self.commit(other.head), self.commit(device.head));
+                device.roster.allows(other.id)
+                    && self.common(other.head, device.head) != other.head
+                    && compare(&theirs.tip, &mine.tip, &device.roster).is_lt()
+            })
+    }
+
     /// The device keeps its old state, and commits in it, until a Welcome comes.
     fn ask_in(&mut self, i: usize, best: usize) {
         let me = self.devices[i].id;
@@ -490,6 +503,10 @@ impl Sim {
         if self.now < since + 30 * SECOND {
             return self.after(since + 30 * SECOND - self.now, Event::Settle(i));
         }
+        // Only a device that stands there tells it that it has lost.
+        if !self.winner_here(i) {
+            return;
+        }
         self.devices[i].rejoins.push(self.now);
         self.publish(i, vec![Item::Join(me, self.now)]);
     }
@@ -498,7 +515,9 @@ impl Sim {
         let device = &self.devices[i];
         let leaves = &self.commit(device.head).leaves;
         let leaves: Vec<_> = leaves.iter().map(|(id, at)| (*id, *at)).collect();
-        work(&device.roster, device.id, &leaves, &device.joins)
+        let mut joins = device.joins.clone();
+        grant(&mut joins, &leaves, self.winner_here(i));
+        work(&device.roster, device.id, &leaves, &joins)
     }
 
     fn take_turn(&mut self, i: usize) {
@@ -655,6 +674,9 @@ impl Sim {
                     if self.devices[i].on && self.devices[j].on {
                         self.devices[i].sees.insert(j);
                         self.send(i, self.devices[i].known, &[j]);
+                        if self.devices[i].lost_since.is_some() {
+                            self.settle(i);
+                        }
                     }
                 }
                 Event::Gone(i, j) => {

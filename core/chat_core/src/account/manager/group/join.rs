@@ -107,34 +107,29 @@ impl Manager {
 
     /// A device that waits for a Welcome looks from time to time whether to ask once more, or to stop.
     /// Every member may have forgotten the request, and none would say so. The first look comes a
-    /// while after the start, or after its branch lost, when others had time to tell what happened in
-    /// the group.
+    /// little after the start, or when it has everything that a member's device gives and is still
+    /// out.
     pub(super) async fn ask_to_get_in(&mut self, request: Request) -> Result<(), CoreError> {
         let at = self.group_times();
         let runtime = &mut self.messages.group;
         let mut due = Vec::new();
         for (group, known) in runtime.groups.iter_mut().flatten() {
-            if (known.state && !known.lost) || known.look_at > at.now {
-                continue;
+            if known.has_to_look(at.now) {
+                known.look_at = at.now.saturating_add(ASK_AGAIN_MS);
+                known.stale |= known.lost;
+                due.push((*group, known.is_behind()));
             }
-            let first = known.look_at == 0;
-            known.look_at = at.now.saturating_add(ASK_AGAIN_MS);
-            known.stale |= known.lost;
-            if first {
-                continue;
-            }
-            let linked = runtime.links.iter().any(|(device, link)| {
-                known.members.contains(device)
-                    && runtime.versions.get(device) == Some(&Version::M9)
-                    && link.since.saturating_add(ASK_AGAIN_MS) <= at.now
-            });
-            due.push((*group, linked));
         }
         for (group, linked) in due {
             let op = GroupDbOp::AskIn { linked, at };
             match self.groups_db(group, op, request).await? {
                 GroupDbReply::Mended(entries) if !entries.is_empty() => {
                     self.group_spread(group, entries, request).await;
+                }
+                GroupDbReply::Later(at) => {
+                    if let Some(known) = self.known_group(group) {
+                        known.look_at = at;
+                    }
                 }
                 GroupDbReply::Stopped(_) => self.refresh_group(group, request).await?,
                 _ => {}

@@ -35,6 +35,8 @@ const NOT_OPENED: u8 = 2;
 pub(super) const DROPPED: u8 = 3;
 /// A text sealed while this device was on a branch that lost (`missed`).
 pub(super) const MISSED: u8 = 4;
+/// It opened, but this version cannot tell what is in it. It may be a text.
+const UNREADABLE: u8 = 5;
 /// `message.kind` of the lines a change makes.
 const JOINED_LINE: u8 = 3;
 const LEFT_LINE: u8 = 4;
@@ -707,15 +709,6 @@ pub(super) fn asking(g: &Group<'_>, leaves: &[Leaf]) -> R<BTreeMap<DeviceId, Dev
     Ok(asking)
 }
 
-/// The requests that this device grants. On a branch that lost nobody gets a new leaf for an old one:
-/// it would bring them nowhere, and the branch would get longer each time.
-pub(super) fn to_grant(g: &Group<'_>, leaves: &[Leaf]) -> R<BTreeMap<DeviceId, DeviceJoin>> {
-    let mut asking = asking(g, leaves)?;
-    if states::lost(g)?.is_some() {
-        asking.retain(|device, _| leaves.iter().all(|leaf| leaf.device != *device));
-    }
-    Ok(asking)
-}
 /// The newest request of this device, while it has the key for a Welcome: `prune` drops both at once.
 pub(super) fn own_request(g: &Group<'_>) -> R<Option<DeviceJoin>> {
     let Some(join) = device_body(g, g.me)? else {
@@ -1138,7 +1131,8 @@ fn take_app(
         {
             pass.taken.stored.push(key);
         }
-        return Ok(Some(DONE));
+        let unreadable = message.is_none_or(|m| matches!(m.content, Content::Custom { .. }));
+        return Ok(Some(if unreadable { UNREADABLE } else { DONE }));
     }
     let missed = missed::was_out(g, epoch)?;
     let state = if missed { MISSED } else { NOT_OPENED };

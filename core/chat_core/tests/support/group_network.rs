@@ -22,6 +22,8 @@ struct GroupNet {
     backend: Arc<Backend>,
     /// The record of each person, by account seed.
     records: BTreeMap<u8, SignedPacket>,
+    /// How far the schedulers' time went on.
+    passed: std::cell::Cell<u64>,
 }
 
 /// A record of `account` with the devices of these seeds; `step` makes a newer one. Its generation is
@@ -42,6 +44,7 @@ impl GroupNet {
             cores: Vec::new(),
             backend: Arc::new(Backend::default()),
             records: BTreeMap::new(),
+            passed: Default::default(),
         };
         let mut seeds = Vec::new();
         for (account, cores) in (1u8..).zip(devices) {
@@ -178,9 +181,43 @@ impl GroupNet {
         }
     }
     async fn start(&mut self, n: usize) {
+        self.start_at(n, NOW).await;
+    }
+    /// The core starts at the time that it is for the others by now.
+    async fn open(&mut self, n: usize) {
+        self.start_at(n, NOW + self.passed.get() / 1000).await;
+    }
+    /// Opens the core again and again for this long, each time with sessions to these others, until
+    /// this is so. That has to come within two minutes. Returns how often it was opened.
+    async fn opened_until(
+        &mut self,
+        n: usize,
+        others: &[usize],
+        seconds: u64,
+        done: impl AsyncFn(&Self) -> bool,
+    ) -> u64 {
+        for times in 1..=120 / seconds {
+            self.open(n).await;
+            for other in others {
+                self.link(*other, n).await;
+            }
+            self.settle().await;
+            for _ in 0..seconds / 5 {
+                self.advance(5_000);
+                self.settle().await;
+            }
+            if done(self).await {
+                return times;
+            }
+            self.stop(n).await;
+        }
+        panic!("nothing came of it");
+    }
+    async fn start_at(&mut self, n: usize, unix_seconds: u64) {
         let backend = self.backend.clone();
         let core = &mut self.cores[n];
-        core.on = Some(start_as(core.account, core.dir.take().unwrap(), backend).await);
+        let dir = core.dir.take().unwrap();
+        core.on = Some(start_as_at(core.account, dir, backend, unix_seconds).await);
     }
 
     fn on(&self) -> impl Iterator<Item = &Fixture> {
@@ -188,6 +225,7 @@ impl GroupNet {
     }
     /// Moves the scheduler's time of every core.
     fn advance(&self, ms: u64) {
+        self.passed.set(self.passed.get() + ms);
         for core in self.on() {
             core.clock.advance_monotonic_ms(ms);
         }

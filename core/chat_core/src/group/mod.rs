@@ -62,9 +62,11 @@ pub(crate) const LATE_ANSWER_MS: u64 = 7 * 86_400_000;
 pub(crate) const MAX_INVITE_MS: u64 = INVITE_MS + 30 * 86_400_000;
 /// How long a device that came in keeps the private keys of the KeyPackage it came in with.
 pub(crate) const JOIN_KEY_MS: u64 = 7 * 86_400_000;
-/// How long a device that asked for a leaf waits, with a member's session, before it looks whether
-/// to ask again.
+/// How long a device waits for a Welcome before it asks for one (again), and for missed texts before
+/// a line says that they are missing. Both begin once, not at each start of the app.
 pub(crate) const ASK_AGAIN_MS: u64 = 30_000;
+/// How long after a start the devices that are on may take to be linked.
+pub(crate) const LINK_MS: u64 = 5_000;
 /// How long another device's word that its branch wins counts, unless it says so again.
 pub(crate) const LOST_MS: u64 = 86_400_000;
 /// A state that says it is further ahead than this is not believed.

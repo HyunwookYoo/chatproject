@@ -52,8 +52,6 @@ pub(super) struct Link {
     /// It did not answer: nothing is asked before `rest_until` (scheduler time).
     pub(super) rest_until: u64,
     rest: u64,
-    /// Since when it is up (scheduler time).
-    pub(super) since: u64,
     /// It is a device of this account that is still to be told this account's groups.
     pub(super) lists: bool,
     /// How far it was asked, as a place in this device's log, for the texts of a group that this
@@ -63,7 +61,7 @@ pub(super) struct Link {
     given: BTreeSet<GroupId>,
 }
 impl Link {
-    fn new(conn: usize, say: BTreeSet<GroupId>, since: u64, lists: bool) -> Self {
+    fn new(conn: usize, say: BTreeSet<GroupId>, lists: bool) -> Self {
         Self {
             conn,
             out: None,
@@ -72,7 +70,6 @@ impl Link {
             left_out: BTreeSet::new(),
             rest_until: 0,
             rest: 0,
-            since,
             lists,
             missed: BTreeMap::new(),
             given: BTreeSet::new(),
@@ -224,7 +221,7 @@ impl Known {
         }
     }
     /// Whether `device` stands where this one has not been.
-    fn is_apart(&self, device: DeviceId) -> bool {
+    pub(super) fn is_apart(&self, device: DeviceId) -> bool {
         let stand = self.stands.get(&device);
         let tip = stand.and_then(|stand| stand.tip);
         self.state && tip.is_some_and(|tip| !self.commits.contains(&tip))
@@ -399,7 +396,7 @@ impl Manager {
 
     /// Follows the sessions that came and went since the last turn.
     pub(super) fn link_sessions(&mut self) {
-        let (sessions, now) = (self.group_sessions(), self.schedule_now());
+        let sessions = self.group_sessions();
         let Ok(me) = self.group_me() else { return };
         let runtime = &mut self.messages.group;
         let Some(groups) = &mut runtime.groups else {
@@ -422,7 +419,7 @@ impl Manager {
             // An own device may lack a group, and only this account's devices can tell it.
             let own = device.peer == me.peer && !groups.is_empty();
             if (own || !shared.is_empty()) && !runtime.links.contains_key(device) {
-                let link = Link::new(session.conn.stable_id(), shared, now, own);
+                let link = Link::new(session.conn.stable_id(), shared, own);
                 runtime.links.insert(*device, link);
             }
         }
@@ -432,7 +429,11 @@ impl Manager {
             }
             known.due.retain(|due| runtime.links.contains_key(&due.0));
             let stands = &mut known.stands;
-            stands.retain(|device, _| runtime.links.contains_key(device));
+            stands.retain(|device, stand| {
+                let stays = runtime.links.contains_key(device);
+                known.stale |= stand.ahead && !stays;
+                stays
+            });
         }
     }
 
@@ -700,7 +701,11 @@ impl Manager {
         }
         let op = GroupDbOp::Judge { from, info, now };
         let judged = self.groups_db(group, op, request).await?;
-        if !matches!(judged, GroupDbReply::Judged(Judged::Theirs)) {
+        let ahead = matches!(judged, GroupDbReply::Judged(Judged::Theirs));
+        if let Some(known) = self.known_group(group) {
+            known.took_all(from, ahead);
+        }
+        if !ahead {
             return Ok(());
         }
         // A Welcome to that branch may be here already.
@@ -958,7 +963,10 @@ impl Manager {
                     break;
                 }
                 Step::Ask(Ask::State) if apart => return out(GroupFrame::StateInfo { group }),
-                Step::Ask(Ask::State) => known.pull = None,
+                Step::Ask(Ask::State) => {
+                    known.pull = None;
+                    known.took_all(device, !known.state);
+                }
                 Step::Page(page) if !page.has_next() => {
                     page.left.retain(|(seq, hash)| {
                         let fine = !link.left_out.contains(hash);
@@ -1322,8 +1330,10 @@ impl Manager {
             let quiet = quiet && !self.asks_for_missed(*device);
             link.out.is_none() && (older || quiet)
         };
+        let now = self.schedule_now();
         let settled = |known: &Known| {
-            !known.stale && known.pull.is_none() && known.due.is_empty() && known.news.is_empty()
+            let done = !known.stale && !known.has_to_look(now) && known.pull.is_none();
+            done && known.due.is_empty() && known.news.is_empty()
         };
         let sessions = self.group_sessions();
         let linked = sessions.iter().all(|(device, session)| {

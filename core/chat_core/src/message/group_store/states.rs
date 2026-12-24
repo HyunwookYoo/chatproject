@@ -9,7 +9,8 @@ use crate::group::change::{Change, ChangeBody, found_group};
 use crate::group::choose::{self, compare};
 use crate::group::mls::{self, Applied, Refusal, Seen};
 use crate::group::wire::{Entry, MAX_ENTRY};
-use crate::group::{KEEP_BACK, KEEP_MS, KEEP_STATES, MAX_LEAD, TIP_COMMITS, valid, work::work};
+use crate::group::work::{grant, work};
+use crate::group::{KEEP_BACK, KEEP_MS, KEEP_STATES, MAX_LEAD, TIP_COMMITS, valid};
 use crate::mls::kv::KvStore;
 use crate::mls::membership::TOO_LARGE;
 use minicbor::{Decoder, Encoder};
@@ -222,7 +223,7 @@ pub(super) fn begin(
     let joined = (phase == GroupPhase::Member).then_some(wall);
     write(
         tx,
-        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL,NULL,NULL,NULL)",
+        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
         params![
             group.0.as_slice(),
             wall,
@@ -439,6 +440,7 @@ pub(super) fn join(
     };
     let mut leaves = Leaves::default();
     let mut reseal = Vec::new();
+    let first = old.is_none();
     if let Some((old, before, snapshot)) = old {
         // The same state must not be made again either: its message keys would start anew.
         if compare(&tip(&state, &seen), &tip(&old, &before), &g.now).is_ge() {
@@ -452,10 +454,11 @@ pub(super) fn join(
     put(g, &state, None, wall)?;
     g.flush(&provider)?;
     at(g, hash, epoch)?;
+    // The requests of a guest do not count against it once it is in.
     write(
         g.tx,
-        "UPDATE group_chat SET joined_at_ms=?2 WHERE conversation=?1",
-        params![g.id.0.as_slice(), integer(wall)?],
+        "UPDATE group_chat SET joined_at_ms=?2,rejoin_count=iif(?3,0,rejoin_count),rejoin_after_ms=iif(?3,0,rejoin_after_ms) WHERE conversation=?1",
+        params![g.id.0.as_slice(), integer(wall)?, first],
     )?;
     Ok(Joined::Yes { leaves, reseal })
 }
@@ -511,8 +514,9 @@ fn against(g: &Group<'_>, info: &StateInfo, mine: &Tip) -> Judged {
         Judged::Theirs
     }
 }
-/// Keeps what `from` said if its state wins (`lost`). Welcomes to its branch that this device did not
-/// want before are looked at again: one may be for a request that it still has the key of.
+/// Keeps what `from` said if its state wins (`lost`), and since when, unless this device had lost
+/// already. Welcomes to its branch that this device did not want before are looked at again: one may
+/// be for a request that it still has the key of.
 pub(super) fn judge(g: &Group<'_>, from: DeviceId, info: &StateInfo, now: u64) -> R<Judged> {
     let record = g.facts.record(from.peer);
     let said = info.group == g.id
@@ -525,8 +529,13 @@ pub(super) fn judge(g: &Group<'_>, from: DeviceId, info: &StateInfo, now: u64) -
     if judged == Judged::Theirs {
         write(
             g.tx,
-            "UPDATE group_chat SET lost_to=?2,lost_at_ms=?3 WHERE conversation=?1",
-            params![g.id.0.as_slice(), info.encode(), integer(now)?],
+            "UPDATE group_chat SET lost_to=?2,lost_at_ms=?3,waits_since_ms=iif(?4,waits_since_ms,?3) WHERE conversation=?1",
+            params![
+                g.id.0.as_slice(),
+                info.encode(),
+                integer(now)?,
+                lost(g)?.is_some()
+            ],
         )?;
         let news = info.tip.commits.iter();
         for (_, commit) in news.filter(|commit| !mine.commits.contains(commit)) {
@@ -676,7 +685,12 @@ pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
 }
 
 /// Makes one Commit of all the work there is (design 7.1).
-pub(super) fn commit(g: &Group<'_>, why: CommitWhy, wall: u64) -> R<Option<MadeCommit>> {
+pub(super) fn commit(
+    g: &Group<'_>,
+    why: CommitWhy,
+    winner_here: bool,
+    wall: u64,
+) -> R<Option<MadeCommit>> {
     let removals_only = why == CommitWhy::Removals;
     let Some(state) = current(g)? else {
         return Ok(None);
@@ -697,7 +711,8 @@ pub(super) fn commit(g: &Group<'_>, why: CommitWhy, wall: u64) -> R<Option<MadeC
     loop {
         let mut asked = BTreeMap::new();
         if !removals_only {
-            asked = entries::to_grant(g, &seen.leaves)?;
+            asked = entries::asking(g, &seen.leaves)?;
+            grant(&mut asked, &leaves, winner_here);
         }
         let mut joins: BTreeMap<_, _> = asked
             .iter()

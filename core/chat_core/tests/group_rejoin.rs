@@ -384,17 +384,210 @@ async fn rejoins_wait_30_s_and_stop_at_3_a_day() {
     assert_eq!(net.rejoins(&[1]).await, [4]);
 }
 
+/// The 30 s go on while the app is closed. A phone is often open for less.
+#[tokio::test]
+async fn a_phone_that_is_open_for_seconds_comes_back() {
+    for seconds in [25, 10] {
+        let mut net = GroupNet::new(&[&[0], &[1]]).await;
+        let group = net.split(&[1]).await;
+        let asked = async |net: &GroupNet| {
+            let entries = net.store(0).group_look(group).await.unwrap().entries;
+            entries.iter().filter(|entry| entry.1 == JOIN).count()
+        };
+        let before = asked(&net).await;
+        net.stop(1).await;
+        let back = async |net: &GroupNet| net.tip(1, group).await == net.tip(0, group).await;
+        let times = net.opened_until(1, &[0], seconds, back).await;
+        assert!(times * seconds <= 60, "{times} times {seconds} s");
+        assert_eq!(asked(&net).await, before + 1);
+    }
+}
+
+/// This device looked already, and nobody was there who could let it in.
+#[tokio::test]
+async fn a_winner_that_comes_a_little_later_is_asked_at_once() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.split(&[1]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    net.stop(1).await;
+    net.pass(30_000, 30_000).await;
+    net.open(1).await;
+    net.pass(10_000, 5_000).await;
+    assert_eq!(net.rejoins(&[1]).await, [0]);
+    net.link(0, 1).await;
+    net.pass(5_000, 5_000).await;
+    assert_eq!(net.rejoins(&[1]).await, [1]);
+    assert!(net.lost(1, group).await);
+}
+
+/// They count from when this loss was heard of, however long ago the device had lost before.
+#[tokio::test]
+async fn a_new_loss_waits_anew() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.go_on(group, 0, &[], 7).await;
+    net.go_on(group, 1, &[], 10).await;
+    net.reread(group, &[0, 1]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    // 0 lost after 0 s and after 20 s, and won between.
+    for (by, commits, lost) in [(0, 0, true), (0, 6, false), (1, 6, true)] {
+        net.go_on(group, by, &[], commits).await;
+        net.reread(group, &[by]).await;
+        net.settle().await;
+        assert_eq!(net.lost(0, group).await, lost);
+        net.pass(10_000, 5_000).await;
+    }
+    net.pass(15_000, 5_000).await;
+    assert_eq!(net.rejoins(&[0, 1]).await, [0, 0]);
+    net.pass(10_000, 5_000).await;
+    assert_eq!(net.rejoins(&[0, 1]).await, [1, 0]);
+}
+
+/// The clock was an hour ahead when the device heard of the loss.
+#[tokio::test]
+async fn a_clock_set_back_makes_no_wait_longer() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.split(&[1]).await;
+    assert_eq!(net.judge(1, group, 0, WALL + HOUR).await, Judged::Theirs);
+    for (after, asked) in [(0, 0), (29_999, 0), (30_000, 1)] {
+        let made = net.store(1).group_ask_in(group, WALL + after, WALL).await;
+        assert_eq!(made.unwrap().len(), asked, "{after}");
+    }
+}
+
+/// 1 and 2 heard of the branch that wins, and then 0 was gone. Only they can help 3, which cannot open
+/// a Commit of theirs.
+#[tokio::test]
+async fn a_lost_branch_lets_its_own_back_in_while_the_winner_is_away() {
+    for met in [false, true] {
+        let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+        let group = net.split(&[1, 2, 3]).await;
+        for (a, b) in [(1, 2), (1, 3), (2, 3)] {
+            net.link(a, b).await;
+        }
+        for n in [1, 2] {
+            if met {
+                net.link(0, n).await;
+            }
+        }
+        net.settle().await;
+        for (n, lost) in [(1, met), (2, met), (3, false)] {
+            assert_eq!(net.lost(n, group).await, lost);
+        }
+        net.stop(0).await;
+        net.store(3).group_lose_keys(group).await.unwrap();
+        let made = net.store(1).group_renew(group, WALL).await.unwrap();
+        net.spread(1, group, &made.unwrap().entries).await;
+        net.settle().await;
+        assert_ne!(net.tip(3, group).await, net.tip(1, group).await);
+        net.pass(60_000, 5_000).await;
+        for n in [2, 3] {
+            assert_eq!(net.tip(n, group).await, net.tip(1, group).await, "{met}");
+        }
+        assert_eq!(net.rejoins(&[1, 2, 3]).await, [0, 0, 1]);
+
+        // The branch of 0 still wins.
+        net.open(0).await;
+        for n in [1, 2, 3] {
+            net.link(0, n).await;
+        }
+        net.settle().await;
+        net.pass(120_000, 5_000).await;
+        net.in_one_state(group, 0, &[1, 2, 3]).await;
+    }
+}
+
+/// 1 let 2 in from a third branch. 2 once lost to 1, but now only to 0, which is gone. 3 needs its help.
+#[tokio::test]
+async fn a_device_half_way_to_the_winner_lets_others_in() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.go_on(group, 0, &[], 18).await;
+    net.go_on(group, 1, &[3], 12).await;
+    net.go_on(group, 2, &[], 7).await;
+    net.reread(group, &[0, 1, 2, 3]).await;
+    net.never_commit(0, true).await;
+    for (a, b) in [(1, 2), (2, 0)] {
+        net.link(a, b).await;
+        net.settle().await;
+    }
+    net.pass(60_000, 5_000).await;
+    assert_eq!(net.tip(2, group).await, net.tip(1, group).await);
+    assert!(net.lost(2, group).await && !net.lost(1, group).await);
+    net.stop(0).await;
+
+    net.store(3).group_lose_keys(group).await.unwrap();
+    let made = net.store(1).group_renew(group, WALL).await.unwrap();
+    net.never_commit(1, true).await;
+    net.link(2, 3).await;
+    net.spread(1, group, &made.unwrap().entries).await;
+    net.settle().await;
+    assert_ne!(net.tip(3, group).await, net.tip(2, group).await);
+    net.pass(60_000, 5_000).await;
+    assert_eq!(net.tip(3, group).await, net.tip(2, group).await);
+}
+
+/// Everyone who is there has lost to a branch of which nobody is there.
+#[tokio::test]
+async fn two_halves_that_lost_to_an_absent_branch_find_each_other() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3], &[4]]).await;
+    let group = net.found(&[0, 1, 2, 3, 4]).await;
+    net.go_on(group, 0, &[], 18).await;
+    net.go_on(group, 1, &[2], 12).await;
+    net.go_on(group, 3, &[4], 7).await;
+    net.reread(group, &[0, 1, 2, 3, 4]).await;
+    for (a, b) in [(1, 2), (3, 4), (0, 1), (0, 2), (0, 3), (0, 4)] {
+        net.link(a, b).await;
+    }
+    net.settle().await;
+    net.stop(0).await;
+    for (a, b) in [(1, 3), (1, 4), (2, 3), (2, 4)] {
+        net.link(a, b).await;
+    }
+    net.settle().await;
+    for n in 1..5 {
+        assert!(net.lost(n, group).await, "{n}");
+    }
+    net.pass(60_000, 5_000).await;
+    for n in 2..5 {
+        assert_eq!(net.tip(n, group).await, net.tip(1, group).await, "{n}");
+    }
+    assert_eq!(net.rejoins(&[1, 2, 3, 4]).await, [0, 0, 1, 1]);
+
+    net.open(0).await;
+    for n in 1..5 {
+        net.link(0, n).await;
+    }
+    net.settle().await;
+    net.pass(120_000, 5_000).await;
+    net.in_one_state(group, 0, &[1, 2, 3, 4]).await;
+}
+
 /// Otherwise everyone could wait to come back into a branch where nobody is.
 #[tokio::test]
 async fn a_device_that_waits_still_commits() {
-    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-    let group = net.split(&[1, 2]).await;
-    net.never_commit(0, true).await;
-    net.link(0, 1).await;
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let group = net.split(&[1, 2, 3]).await;
+    for n in [0, 3] {
+        net.never_commit(n, true).await;
+    }
+    for (a, b) in [(0, 1), (0, 3), (1, 3)] {
+        net.link(a, b).await;
+    }
     net.settle().await;
     net.pass(40_000, 5_000).await;
-    assert_eq!(net.rejoins(&[1]).await, [1]);
-    let before = net.tip(1, group).await;
+    assert_eq!(net.rejoins(&[1, 3]).await, [1, 1]);
+    let leaf = async || {
+        let status = net.store(1).group_status(group).await.unwrap();
+        let mut leaves = status.leaves.into_iter();
+        leaves
+            .find(|leaf| leaf.device == net.id(3))
+            .unwrap()
+            .join_at
+    };
+    let (before, asked_at) = (net.tip(1, group).await, leaf().await);
     let removal = net.person(0).remove(group, net.core(2).peer);
     let removal = net.change(1, group, &removal.entry).await;
     net.spread(1, group, &[removal]).await;
@@ -402,6 +595,8 @@ async fn a_device_that_waits_still_commits() {
     assert_eq!(net.tip(1, group).await.0, before.0 + 1);
     let status = net.store(1).group_status(group).await.unwrap();
     assert!(!status.tip.leaves.contains(&net.id(2)));
+    // The device that wins is there to give 3 its new leaf.
+    assert_eq!(leaf().await, asked_at);
 }
 
 #[tokio::test]
@@ -431,6 +626,25 @@ async fn the_old_state_stays_until_the_welcome() {
     net.settle().await;
     assert_eq!(net.texts(0, group).await, ["back again"]);
     assert_eq!(net.texts(1, group).await, ["while we wait", "back again"]);
+}
+
+/// They left it to the device that wins to give them new leaves, and it went without doing so.
+#[tokio::test]
+async fn what_the_winner_did_not_do_is_done_when_it_goes() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.split(&[1, 2]).await;
+    net.never_commit(0, true).await;
+    net.link_all().await;
+    net.settle().await;
+    let before = net.tip(1, group).await;
+    net.pass(60_000, 5_000).await;
+    assert_eq!(net.rejoins(&[1, 2]).await, [1, 1]);
+    assert_eq!(net.tip(1, group).await, before);
+    net.cut(0, 1).await;
+    net.cut(0, 2).await;
+    net.pass(30_000, 5_000).await;
+    assert!(net.tip(1, group).await.0 > before.0);
+    assert_eq!(net.tip(2, group).await, net.tip(1, group).await);
 }
 
 // What another device says
@@ -766,6 +980,32 @@ async fn an_entry_without_a_text_leaves_no_line() {
     assert_eq!(net.plain(1, 2).await, 3);
 }
 
+/// My other device opened it, but its version cannot tell what is in it. It may be a text.
+#[tokio::test]
+async fn what_my_other_device_cannot_read_leaves_a_line() {
+    for a_message in [true, false] {
+        let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+        let group = net.found(&[0, 1, 2]).await;
+        let missed = ["are you there", "one of us is"];
+        let store = net.store(0);
+        let sealed = match a_message {
+            true => store.group_seal_unknown(group).await,
+            false => store.group_seal_bytes(group).await,
+        };
+        sealed.unwrap();
+        net.go_on_without_1(group, missed).await;
+        net.link_all().await;
+        net.settle().await;
+        net.pass(90_000, 5_000).await;
+        net.in_one_state(group, 0, &[1, 2]).await;
+        assert_eq!(net.texts(1, group).await, missed);
+        assert_eq!(net.plain(1, 2).await, 3);
+        assert_eq!(net.missed(1, group).await.len(), 1, "{a_message}");
+        assert_eq!(net.gaps(1, group).await, 1, "{a_message}");
+        assert_eq!([net.gaps(0, group).await, net.gaps(2, group).await], [0; 2]);
+    }
+}
+
 /// It got the entry, but does not know more of it than this one.
 #[tokio::test]
 async fn my_other_device_may_have_been_out_too() {
@@ -805,6 +1045,24 @@ async fn my_other_device_has_30_s_before_the_line_and_gives_the_texts_later_too(
     net.pass(60_000, 10_000).await;
     assert_eq!(net.gaps(1, group).await, 1);
     assert_eq!(net.plain(1, 2).await, 2);
+}
+
+/// Those 30 s go on while the app is closed too.
+#[tokio::test]
+async fn a_phone_that_is_open_for_seconds_shows_the_line() {
+    for seconds in [25, 10] {
+        let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.found(&[0, 1, 2]).await;
+        net.go_on_without_1(group, ["one", "two"]).await;
+        net.comes_back(group).await;
+        assert_eq!(net.gaps(1, group).await, 0);
+        net.stop(1).await;
+        let told = async |net: &GroupNet| net.gaps(1, group).await > 0;
+        let times = net.opened_until(1, &[0], seconds, told).await;
+        assert!(times * seconds <= 50, "{times} times {seconds} s");
+        net.pass(60_000, 10_000).await;
+        assert_eq!(net.gaps(1, group).await, 1);
+    }
 }
 
 /// It is asked for all of them first, however late it came.
@@ -880,9 +1138,25 @@ async fn a_restart_after_the_welcome_loses_no_text() {
     net.start(1).await;
     net.link(1, 2).await;
     net.settle().await;
-    net.pass(60_000, 10_000).await;
     assert_eq!(net.texts(1, group).await, missed);
+    net.pass(60_000, 10_000).await;
     assert_eq!(net.gaps(1, group).await, 0);
+}
+
+/// The clock was ahead when the device came back.
+#[tokio::test]
+async fn a_clock_set_back_does_not_put_the_line_off() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.go_on_without_1(group, ["one", "two"]).await;
+    net.pass(5 * MINUTE, MINUTE).await;
+    net.stop(1).await;
+    net.open(1).await;
+    net.comes_back(group).await;
+    net.stop(1).await;
+    net.start(1).await;
+    net.pass(30_000, 5_000).await;
+    assert_eq!(net.gaps(1, group).await, 1);
 }
 
 /// A device that is out twice has two gaps, and one that missed nothing has none.

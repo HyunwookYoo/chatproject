@@ -21,14 +21,27 @@ pub(super) struct Missed {
     /// When that moves on, and to where. One that comes meanwhile waits for the next time, or many
     /// could put it off for ever.
     next: Option<(u64, u64)>,
-    /// When a line has to say that texts are missing.
-    tell_at: Option<u64>,
+    /// A line still has to say that texts are missing.
+    untold: bool,
+    /// Since when it waits for them, as that is stored.
+    back_at: Option<u64>,
 }
 impl Missed {
-    pub(super) fn read(&mut self, status: &GroupStatus, now: u64) {
+    /// What was missed before the start can be asked for at once.
+    pub(super) fn new(status: &GroupStatus) -> Self {
+        Self {
+            ask_to: status.missed,
+            ..Self::default()
+        }
+    }
+    pub(super) fn read(&mut self, status: &GroupStatus) {
         self.newest = status.missed;
-        let later = self.tell_at.unwrap_or(now.saturating_add(ASK_AGAIN_MS));
-        self.tell_at = status.untold.then_some(later);
+        (self.untold, self.back_at) = (status.untold, status.back_at_ms);
+    }
+    /// Whether the line waited long enough. A time ahead of now comes from a clock that was wrong.
+    fn is_late(&self, now: u64) -> bool {
+        let since = |at| now.checked_sub(at).is_none_or(|ms| ms >= ASK_AGAIN_MS);
+        self.back_at.is_some_and(since)
     }
     fn go_on(&mut self, now: u64) {
         if let Some((_, to)) = self.next.take_if(|next| next.0 <= now) {
@@ -95,8 +108,8 @@ impl Manager {
         self.rest(device, []);
     }
 
-    /// Writes the lines that are due. This account's other devices had some time to come, and one
-    /// that is there is asked for everything first.
+    /// Writes the lines that are due. This account's other devices had some time to come, counted from
+    /// the return and not from each start, and one that is there is asked for everything first.
     pub(super) async fn tell_missed(&mut self, request: Request) -> Result<(), CoreError> {
         let now = self.schedule_now();
         let runtime = &mut self.messages.group;
@@ -113,16 +126,20 @@ impl Manager {
                         && self.may_have(device, group).is_some()
             })
         };
+        let wall = self.services.clock.wall_ms();
         let mut due = Vec::new();
         for (group, known) in runtime.groups.iter().flatten() {
-            let late = known.missed.tell_at.is_some_and(|at| at <= now);
-            if late && !known.members.iter().any(|device| asks(*device, *group)) {
-                due.push(*group);
+            let missed = &known.missed;
+            if missed.untold != missed.back_at.is_some() {
+                due.push((*group, GroupDbOp::WaitForMissed { now }));
+            } else if missed.is_late(now)
+                && runtime.linked_by <= now
+                && !known.members.iter().any(|device| asks(*device, *group))
+            {
+                due.push((*group, GroupDbOp::TellMissed { wall }));
             }
         }
-        for group in due {
-            let wall = self.services.clock.wall_ms();
-            let op = GroupDbOp::TellMissed { wall };
+        for (group, op) in due {
             self.groups_db(group, op, request).await?;
             if let Some(known) = self.known_group(group) {
                 known.stale = true;

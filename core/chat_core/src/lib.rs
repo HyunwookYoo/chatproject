@@ -40,7 +40,7 @@ pub mod group_fixture {
     pub use crate::group::choose::{Tip, compare, ends};
     pub use crate::group::roster::{Person, Roster};
     pub use crate::group::wire::{GroupFrame, GroupHello, GroupReply, MyGroup};
-    pub use crate::group::work::{Work, turn_wait_ms, work};
+    pub use crate::group::work::{Work, grant, turn_wait_ms, work};
     pub use crate::group::{ChangeId, CommitHash, DeviceId, EntryHash, GroupId, MAX_PEOPLE, StayId, TIP_COMMITS};
 }
 

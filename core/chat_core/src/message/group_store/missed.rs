@@ -183,6 +183,25 @@ pub(super) fn untold(g: &Group<'_>) -> R<Option<CommitHash>> {
         |r| bytes(r, 0).map(CommitHash),
     )
 }
+/// Since when the line waits for the texts.
+pub(super) fn back_at(g: &Group<'_>) -> R<Option<u64>> {
+    one(
+        g.tx,
+        "SELECT back_at_ms FROM group_chat WHERE conversation=?1 AND back_at_ms IS NOT NULL",
+        params![g.id.0.as_slice()],
+        |r| uint(r, 0),
+    )
+}
+/// Begins that wait, or ends it when no text is missing any more: one that comes later has its own.
+pub(super) fn wait(g: &Group<'_>, now: u64) -> R<()> {
+    let missing = untold(g)?.is_some();
+    write(
+        g.tx,
+        "UPDATE group_chat SET back_at_ms=iif(?3,?2,NULL) WHERE conversation=?1",
+        params![g.id.0.as_slice(), integer(now)?, missing],
+    )?;
+    Ok(())
+}
 /// Writes that line. Its text is the name of this device's person, like that of the line at the start.
 pub(super) fn tell(g: &Group<'_>, wall: u64) -> R<()> {
     let Some(back_in) = untold(g)? else {
@@ -193,7 +212,7 @@ pub(super) fn tell(g: &Group<'_>, wall: u64) -> R<()> {
     }
     write(
         g.tx,
-        "UPDATE group_chat SET back_in=NULL WHERE conversation=?1",
+        "UPDATE group_chat SET back_in=NULL,back_at_ms=NULL WHERE conversation=?1",
         params![g.id.0.as_slice()],
     )?;
     g.changed()

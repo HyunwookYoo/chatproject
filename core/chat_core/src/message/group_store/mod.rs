@@ -89,7 +89,7 @@ pub(crate) enum GroupDbOp {
         wall: u64,
     },
     /// Asks for a leaf again: this device has no state, or has lost to a branch it cannot go to.
-    /// `linked`: a member's device is there to take a request.
+    /// `linked`: a member's device is there that gave everything it has, and this one is still out.
     AskIn {
         linked: bool,
         at: Times,
@@ -119,6 +119,8 @@ pub(crate) enum GroupDbOp {
     /// Makes one Commit.
     Commit {
         why: CommitWhy,
+        /// See `grant`.
+        winner_here: bool,
         wall: u64,
     },
     /// Another device has these entries.
@@ -180,6 +182,11 @@ pub(crate) enum GroupDbOp {
         record: Option<PlainRecord>,
         wall: u64,
     },
+    /// Texts are missing since this device came back, or none are any more: keeps the scheduler's time
+    /// of that, or forgets it.
+    WaitForMissed {
+        now: u64,
+    },
     /// Nobody has the missed texts, so a line says that they are missing.
     TellMissed {
         wall: u64,
@@ -228,6 +235,8 @@ pub(crate) enum GroupDbReply {
     Mine(Vec<MyGroup>),
     /// What the group's other devices do not have yet, after `Learn`, `Records` and `AskIn`.
     Mended(Vec<EntryHash>),
+    /// After `AskIn`: it is too early, and then (scheduler time) it is not.
+    Later(u64),
     /// After `AskIn`: nobody let this person in, and no answer counts any more. The conversations
     /// whose cards show that now.
     Stopped(Vec<ConversationId>),
@@ -316,7 +325,7 @@ pub struct GroupStatus {
     pub tip: Tip,
     pub leaves: Vec<Leaf>,
     pub roster: Roster,
-    /// The `join_at` of each device whose request this device can grant.
+    /// The `join_at` of each device whose request a Commit can grant.
     pub joins: BTreeMap<DeviceId, u64>,
     pub phase: GroupPhase,
     pub state: bool,
@@ -326,6 +335,8 @@ pub struct GroupStatus {
     pub missed: u64,
     /// Texts are missing since this device came back, and no line in the conversation says so.
     pub untold: bool,
+    /// Since when (scheduler time), as far as `WaitForMissed` kept it.
+    pub back_at_ms: Option<u64>,
     /// Another member could have this device's last Commit, and none is known to.
     pub unproven: bool,
     /// Since when this device's leaf in this state has its keys.
@@ -525,9 +536,11 @@ pub(super) fn group_op(
         GroupDbOp::Settle { wall } => {
             GroupDbReply::Taken(entries::settle(&mut load()?, None, wall)?)
         }
-        GroupDbOp::Commit { why, wall } => {
-            GroupDbReply::Committed(states::commit(&load()?, why, wall)?)
-        }
+        GroupDbOp::Commit {
+            why,
+            winner_here,
+            wall,
+        } => GroupDbReply::Committed(states::commit(&load()?, why, winner_here, wall)?),
         GroupDbOp::Handed {
             hashes,
             by,
@@ -558,6 +571,10 @@ pub(super) fn group_op(
         GroupDbOp::Plain { to, hash } => GroupDbReply::Plain(missed::plain(&load()?, to, hash)?),
         GroupDbOp::TakePlain { hash, record, wall } => {
             missed::take(&load()?, hash, record, wall)?;
+            GroupDbReply::Done
+        }
+        GroupDbOp::WaitForMissed { now } => {
+            missed::wait(&load()?, now)?;
             GroupDbReply::Done
         }
         GroupDbOp::TellMissed { wall } => {

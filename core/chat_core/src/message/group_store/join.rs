@@ -17,7 +17,7 @@ use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::service::InviteState;
 use crate::group::wire::MyGroup;
-use crate::group::{KEEP_MS, LATE_ANSWER_MS, LOST_MS, MAX_DEVICES, MAX_PEOPLE, mls};
+use crate::group::{ASK_AGAIN_MS, KEEP_MS, LATE_ANSWER_MS, LOST_MS, MAX_DEVICES, MAX_PEOPLE, mls};
 use crate::mls::kv::KvStore;
 use crate::mls::membership::{
     REJOIN_MIN_GAP_MS, REJOIN_WINDOW_MS, after_rejoin, may_rejoin, rejoin_count_now,
@@ -290,10 +290,10 @@ fn stop(g: &Group<'_>, wall: u64) -> R<GroupDbReply> {
     Ok(GroupDbReply::Stopped(invites))
 }
 
-/// Asks for a leaf once more if this device needs one and somebody could grant it: a member that it
-/// has had a session with for a while (`linked`), or an inviter, as long as this device does not
-/// know the group yet. It needs one while it has no state, as every member may have forgotten the
-/// request or its Welcome was refused, and while its own branch has lost.
+/// Asks for a leaf once more if this device needs one and somebody could grant it: a member that is
+/// there (`linked`), or an inviter, as long as this device does not know the group yet. It needs one
+/// while it has no state, as every member may have forgotten the request or its Welcome was refused,
+/// and while its own branch has lost. It gives them a while to do without that (`waits_since`).
 pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbReply> {
     let nothing = || Ok(GroupDbReply::Mended(Vec::new()));
     match (g.phase, states::lost(g)?) {
@@ -316,6 +316,12 @@ pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbRep
     } else {
         invite::can_answer(g)?
     };
+    if useful {
+        let ready = waits_since(g, at.now)?.saturating_add(ASK_AGAIN_MS);
+        if ready > at.now {
+            return Ok(GroupDbReply::Later(ready));
+        }
+    }
     let (count, kept) = one(
         g.tx,
         "SELECT rejoin_count,rejoin_after_ms FROM group_chat WHERE conversation=?1",
@@ -342,6 +348,26 @@ pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbRep
     }
     let asked = ask(g, false, at.wall)?;
     Ok(GroupDbReply::Mended(asked.into_iter().collect()))
+}
+
+/// Since when this device waits for a Welcome: since now if that is not known. A time ahead of now
+/// comes from a clock that was wrong, and would make the wait longer.
+fn waits_since(g: &Group<'_>, now: u64) -> R<u64> {
+    let kept = one(
+        g.tx,
+        "SELECT waits_since_ms FROM group_chat WHERE conversation=?1 AND waits_since_ms<=?2",
+        params![g.id.0.as_slice(), integer(now)?],
+        |r| uint(r, 0),
+    )?;
+    if let Some(since) = kept {
+        return Ok(since);
+    }
+    write(
+        g.tx,
+        "UPDATE group_chat SET waits_since_ms=?2 WHERE conversation=?1",
+        params![g.id.0.as_slice(), integer(now)?],
+    )?;
+    Ok(now)
 }
 
 /// A request of this device, as the log has it.

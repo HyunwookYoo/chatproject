@@ -73,6 +73,16 @@ pub fn work(
     work
 }
 
+/// Leaves out the requests that a device does not grant now. Its branch has lost, and a device of the
+/// one that wins is linked (`winner_here`): that one gives a new leaf for an old one where it counts,
+/// and here the branch would only get longer. With nobody of that branch there, whoever cannot follow
+/// this one has only this one to let it back in.
+pub fn grant<T>(asking: &mut BTreeMap<DeviceId, T>, leaves: &[(DeviceId, u64)], winner_here: bool) {
+    if winner_here {
+        asking.retain(|device, _| leaves.iter().all(|leaf| leaf.0 != *device));
+    }
+}
+
 /// The work a turn was set for. New work is never put in: a member that keeps making some up and
 /// doing it itself holds the turn off once for each item it has in here, and then no more.
 #[derive(Default)]
@@ -208,6 +218,16 @@ mod tests {
         let joins = at(&devices, 1).into_iter().collect();
         let work = work(&roster(&devices), OTHER, &at(&devices[..1], 1), &joins);
         assert_eq!(work.add[0], device(200, 200));
+    }
+
+    #[test]
+    fn a_lost_branch_gives_no_new_leaf_for_an_old_one_while_the_winner_is_here() {
+        let (old, new) = (device(1, 1), device(2, 2));
+        for (winner_here, granted) in [(false, vec![old, new]), (true, vec![new])] {
+            let mut asking = BTreeMap::from([(old, 8), (new, 8)]);
+            grant(&mut asking, &[(old, 7)], winner_here);
+            assert!(asking.into_keys().eq(granted));
+        }
     }
 
     #[test]

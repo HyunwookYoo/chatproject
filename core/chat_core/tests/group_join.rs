@@ -637,6 +637,83 @@ async fn a_request_that_everybody_forgot_is_made_again() {
     assert!(Some(leaf.unwrap().join_at) > asked);
 }
 
+/// The guest's phone is open for some seconds at a time. Everybody forgot its request, or its inviter
+/// could do nothing with the answer when that came.
+#[tokio::test]
+async fn a_guest_that_is_open_for_seconds_gets_in() {
+    for (seconds, forgot) in [(25, true), (10, true), (25, false), (10, false)] {
+        let (mut net, group, key) = invited().await;
+        if forgot {
+            for n in [0, 1] {
+                net.never_commit(n, true).await;
+            }
+            net.accept(2, key).await;
+            net.pass_until(async || net.asks(1, group, 2).await.is_some())
+                .await;
+            net.settle().await;
+            net.stop(2).await;
+            for n in [0, 1] {
+                net.store(n).group_forget(group, net.id(2)).await.unwrap();
+                net.reread(group, &[n]).await;
+                net.never_commit(n, false).await;
+            }
+        } else {
+            net.store(0).group_phase(group, 2).await.unwrap();
+            net.accept(2, key).await;
+            net.pass_until(async || net.queued(2).await.is_empty())
+                .await;
+            net.settle().await;
+            net.stop(2).await;
+            net.store(0).group_phase(group, 0).await.unwrap();
+            net.reread(group, &[0]).await;
+        }
+        let got_in = async |net: &GroupNet| net.is_in(2, group).await;
+        net.opened_until(2, &[0], seconds, got_in).await;
+    }
+}
+
+/// What it asked for before it was in does not keep it from coming back later.
+#[tokio::test]
+async fn a_guest_that_asked_three_times_can_still_rejoin() {
+    for (asks, losses) in [(4, 1), (3, 2)] {
+        guest_loses_its_keys(asks, losses).await;
+    }
+}
+
+/// It asked this often before it was in, and has to come back this often then.
+async fn guest_loses_its_keys(asks: usize, losses: usize) {
+    let (net, group, key) = invited().await;
+    for n in [0, 1] {
+        net.never_commit(n, true).await;
+    }
+    net.accept(2, key).await;
+    let mut asked = BTreeSet::new();
+    net.pass_until(async || {
+        asked.extend(net.asks(0, group, 2).await);
+        asked.len() == asks
+    })
+    .await;
+    for n in [0, 1] {
+        net.never_commit(n, false).await;
+    }
+    net.all_in(group, &[2]).await;
+    net.settle_after(500).await;
+
+    let tip = async |n: usize| {
+        let status = net.store(n).group_status(group).await.unwrap();
+        status.tip.commits.last().copied()
+    };
+    for _ in 0..losses {
+        net.store(2).group_lose_keys(group).await.unwrap();
+        let made = net.store(0).group_renew(group, WALL).await.unwrap();
+        net.spread(0, group, &made.unwrap().entries).await;
+        net.settle().await;
+        assert_ne!(tip(2).await, tip(0).await);
+        net.go_on(70).await;
+        assert_eq!(tip(2).await, tip(0).await);
+    }
+}
+
 /// Three times in a day and no more, however long nobody grants it.
 #[tokio::test]
 async fn a_device_asks_again_three_times_a_day() {

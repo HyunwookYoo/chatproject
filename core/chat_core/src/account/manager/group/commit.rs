@@ -4,7 +4,7 @@
 //! whoever does not do its part, leaves it to be done. The actor looks at the turns at each of its
 //! ticks, which it has anyway.
 use super::*;
-use crate::group::work::{Goal, Work, keys_last_ms, turn_wait_ms, work};
+use crate::group::work::{Goal, Work, grant, keys_last_ms, turn_wait_ms, work};
 use crate::group::{TURN_MS, WAIT_MS, WAIT_SPREAD_MS};
 use crate::message::group_store::CommitWhy;
 
@@ -40,7 +40,12 @@ struct Turn {
 impl Plan {
     /// `None` while this device may not commit: it is out, it is not in yet, or nobody else is known
     /// to have its last Commit. `before` is the plan from when the group was read last.
-    pub(super) fn read(status: &GroupStatus, me: DeviceId, before: Option<Self>) -> Option<Self> {
+    pub(super) fn read(
+        status: &GroupStatus,
+        me: DeviceId,
+        winner_here: bool,
+        before: Option<Self>,
+    ) -> Option<Self> {
         let mut others: BTreeSet<_> = status.tip.leaves.iter().copied().collect();
         let may = others.remove(&me)
             && status.phase == GroupPhase::Member
@@ -51,10 +56,12 @@ impl Plan {
         }
         let leaves = status.leaves.iter().map(|leaf| (leaf.device, leaf.join_at));
         let leaves: Vec<_> = leaves.collect();
-        let work = work(&status.roster, me, &leaves, &status.joins);
+        let mut joins = status.joins.clone();
+        grant(&mut joins, &leaves, winner_here);
+        let work = work(&status.roster, me, &leaves, &joins);
         let mut turn = before.and_then(|before| before.turn);
         if let Some(now) = &mut turn
-            && now.goal.follow(&status.roster, &leaves, &status.joins)
+            && now.goal.follow(&status.roster, &leaves, &joins)
         {
             now.at = None;
         }
@@ -62,7 +69,7 @@ impl Plan {
         turn = turn.filter(|turn| turn.goal.is_empty() == idle);
         if turn.is_none() && !idle {
             turn = Some(Turn {
-                goal: Goal::new(&work, &status.joins),
+                goal: Goal::new(&work, &joins),
                 ..Turn::default()
             });
         }
@@ -192,7 +199,12 @@ impl Manager {
             return Ok(false);
         }
         let wall = self.services.clock.wall_ms();
-        let op = GroupDbOp::Commit { why, wall };
+        let known = self.known_group(group);
+        let op = GroupDbOp::Commit {
+            why,
+            winner_here: known.is_some_and(|known| known.winner_here()),
+            wall,
+        };
         let GroupDbReply::Committed(made) = self.groups_db(group, op, request).await? else {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };

@@ -11,7 +11,8 @@ use crate::account::publication::SignedRecord;
 use crate::group::roster::Roster;
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
 use crate::group::{
-    ASK_AGAIN_MS, CommitHash, DeviceId, EntryHash, GroupId, MAX_HELLOS, MAX_ONLINE, MAX_PAGE,
+    ASK_AGAIN_MS, CommitHash, DeviceId, EntryHash, GroupId, LINK_MS, MAX_HELLOS, MAX_ONLINE,
+    MAX_PAGE,
 };
 use crate::message::group_store::{GroupDbOp, GroupDbReply, GroupStatus, NOT_FOUND, Taken};
 use crate::message::store::{MessageDbOp, MessageDbReply};
@@ -41,6 +42,8 @@ pub(crate) struct Runtime {
     ticket: u64,
     /// `None` until they are read.
     groups: Option<BTreeMap<GroupId, Known>>,
+    /// Until then the devices that are on may still come (scheduler time).
+    linked_by: u64,
     /// One for each session with a device that shares a group.
     links: BTreeMap<DeviceId, Link>,
     /// Which devices take frame kind 19. A dropped link does not change that.
@@ -94,11 +97,13 @@ struct Known {
     /// An entry came since this was read.
     stale: bool,
     upkeep_at: u64,
-    /// This device is in. Until then it looks at `look_at` whether to ask again.
+    /// This device is in.
     state: bool,
     /// Another branch wins and only a Welcome brings this device there. It asks for one like a device
     /// that is not in.
     lost: bool,
+    /// When a device that needs a Welcome looks whether to ask for one: from time to time, and as soon
+    /// as a device turns out to be `ahead`.
     look_at: u64,
     missed: Missed,
     /// The devices with a session that said where they stand.
@@ -131,7 +136,7 @@ impl Known {
             state: false,
             lost: false,
             look_at: 0,
-            missed: Missed::default(),
+            missed: Missed::new(status),
             stands: BTreeMap::new(),
             pull: None,
             due: VecDeque::new(),
@@ -156,8 +161,34 @@ impl Known {
         self.members.extend(status.tip.leaves.iter().copied());
         self.members.remove(&me);
         self.seen.extend(self.members.iter().copied());
-        self.plan = Plan::read(status, me, self.plan.take());
+        self.missed.read(status);
+        self.plan = Plan::read(status, me, self.winner_here(), self.plan.take());
         self.stale = false;
+    }
+    /// Whether it is time to see if this device has to ask for a Welcome.
+    fn has_to_look(&self, now: u64) -> bool {
+        (self.lost || !self.state) && self.look_at <= now
+    }
+    /// Whether a device is linked to whose state only a Welcome brings this one.
+    fn is_behind(&self) -> bool {
+        let mut stands = self.stands.iter();
+        stands.any(|(device, stand)| {
+            stand.ahead && self.members.contains(device) && (!self.state || self.is_apart(*device))
+        })
+    }
+    /// See `grant`.
+    fn winner_here(&self) -> bool {
+        self.lost && self.is_behind()
+    }
+    /// This device took everything that `device` gives, and still only a Welcome brings it there
+    /// (`ahead`), or not.
+    fn took_all(&mut self, device: DeviceId, ahead: bool) {
+        let stand = self.stands.entry(device).or_default();
+        self.stale |= stand.ahead != ahead;
+        stand.ahead = ahead;
+        if ahead {
+            self.look_at = 0;
+        }
     }
 }
 /// Where another device and this one stand in a group, as each told the other last.
@@ -166,6 +197,8 @@ struct Stand {
     /// `None`: it has only the first state, or none.
     tip: Option<CommitHash>,
     told: Option<CommitHash>,
+    /// See `took_all`.
+    ahead: bool,
 }
 struct Heard {
     /// Not earlier, so that its maker can give it to everyone first. What came together has the
@@ -229,9 +262,11 @@ impl Manager {
     /// Reads the groups, once for each lifecycle.
     pub(super) async fn load_groups(&mut self, request: Request) -> Result<(), CoreError> {
         self.group_me()?;
+        let now = self.schedule_now();
         let runtime = &mut self.messages.group;
         if runtime.ticket != request.ticket {
             runtime.ticket = request.ticket;
+            runtime.linked_by = now.saturating_add(LINK_MS);
             runtime.groups = None;
             runtime.links.clear();
             runtime.ends.clear();
@@ -256,7 +291,7 @@ impl Manager {
     /// Reads one group again after it changed, and lets that take effect: who is told of it, whose
     /// account record is kept, whose sessions end.
     async fn refresh_group(&mut self, group: GroupId, request: Request) -> Result<(), CoreError> {
-        let (me, now) = (self.group_me()?, self.schedule_now());
+        let me = self.group_me()?;
         let GroupDbReply::Status(status) =
             self.groups_db(group, GroupDbOp::Status, request).await?
         else {
@@ -284,11 +319,6 @@ impl Manager {
                     let members = known.members.clone();
                     let (stood, lost) = ((known.tip, known.facts), known.lost);
                     known.read(&status, me);
-                    // A look that is set already stays, or a member could put it off for ever with
-                    // claims that end soon.
-                    if known.lost && !lost && known.look_at <= now {
-                        known.look_at = now.saturating_add(ASK_AGAIN_MS);
-                    }
                     // Whoever said so may have been wrong, and another branch may still win.
                     if lost && !known.lost {
                         known
@@ -318,6 +348,7 @@ impl Manager {
                 std::collections::btree_map::Entry::Vacant(place) => {
                     before = BTreeSet::new();
                     let known = place.insert(Known::new(group, &status, me));
+                    known.look_at = runtime.linked_by;
                     for (device, link) in &mut runtime.links {
                         if known.members.contains(device) {
                             link.say(group);
@@ -327,7 +358,6 @@ impl Manager {
                     known
                 }
             };
-            known.missed.read(&status, now);
             for person in &known.people {
                 runtime.ends.remove(person);
             }
@@ -653,5 +683,57 @@ impl Manager {
     }
     pub(super) fn is_m8_peer(&self) -> bool {
         self.messages.group.m8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::InstallationId;
+    use crate::group::choose::Tip;
+
+    const MINE: CommitHash = CommitHash([1; 32]);
+    const OTHER: CommitHash = CommitHash([2; 32]);
+
+    fn device(n: u8) -> DeviceId {
+        DeviceId {
+            peer: PeerId([n; 32]),
+            installation: InstallationId([n; 32]),
+        }
+    }
+
+    /// What a device said once does not count for ever: it may stay silent about what changed.
+    #[test]
+    fn only_a_member_on_another_branch_is_the_winner() {
+        let status = GroupStatus {
+            tip: Tip {
+                commits: vec![(1, MINE)],
+                leaves: vec![device(1), device(2)],
+            },
+            leaves: Vec::new(),
+            roster: Roster::default(),
+            joins: BTreeMap::new(),
+            phase: GroupPhase::Member,
+            state: true,
+            lost: true,
+            missed: 0,
+            untold: false,
+            back_at_ms: None,
+            unproven: false,
+            keys_at_ms: 0,
+            facts: [0; 32],
+            records: Vec::new(),
+        };
+        let winner_here = |from: DeviceId, tip: CommitHash, ahead: bool| {
+            let mut known = Known::new(crate::message::ConversationId([3; 32]), &status, device(1));
+            known.stands.entry(from).or_default().tip = Some(tip);
+            known.took_all(from, ahead);
+            known.winner_here()
+        };
+        assert!(winner_here(device(2), OTHER, true));
+        // It did not win, this device has its Commits by now, or it is not in the group any more.
+        assert!(!winner_here(device(2), OTHER, false));
+        assert!(!winner_here(device(2), MINE, true));
+        assert!(!winner_here(device(4), OTHER, true));
     }
 }

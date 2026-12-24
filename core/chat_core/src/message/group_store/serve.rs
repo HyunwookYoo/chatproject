@@ -2,7 +2,6 @@
 use super::super::store::{bytes, integer, uint};
 use super::entries::{
     APP, COMMIT, DROPPED, FACT, JOIN, REFLECTED, asking, device, handed, leaves, own_request,
-    to_grant,
 };
 use super::states::{self, hash_or_null};
 use super::*;
@@ -432,7 +431,7 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
                 .unwrap_or_default(),
             leaves: leaves.iter().map(|leaf| leaf.device).collect(),
         },
-        joins: to_grant(g, &leaves)?
+        joins: asking(g, &leaves)?
             .into_iter()
             .map(|(device, join)| (device, join.join_at))
             .collect(),
@@ -442,6 +441,7 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         lost: states::lost(g)?.is_some(),
         missed: missed::newest(g)?,
         untold: missed::untold(g)?.is_some(),
+        back_at_ms: missed::back_at(g)?,
         unproven: state
             .as_ref()
             .is_some_and(|state| states::unproven(g, state, &leaves)),
