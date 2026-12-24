@@ -1073,6 +1073,25 @@ async fn an_entry_without_a_text_leaves_no_line() {
     assert_eq!(net.plain(1, 2).await, 2);
 }
 
+/// A member may say of a read position that it is a text. My other device opened it.
+#[tokio::test]
+async fn my_other_device_can_tell_that_there_is_no_text() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let missed = ["are you there", "one of us is"];
+    let store = net.store(0);
+    store.group_seal_misnamed_read(group, 1).await.unwrap();
+    net.go_on_without_1(group, missed).await;
+    net.link_all().await;
+    net.settle().await;
+    net.pass(90_000, 5_000).await;
+    net.in_one_state(group, 0, &[1, 2]).await;
+    assert_eq!(net.texts(1, group).await, missed);
+    assert_eq!(net.gaps(1, group).await, 0);
+    assert!(net.missed(1, group).await.is_empty());
+    assert_eq!(net.plain(1, 2).await, 3);
+}
+
 /// My other device opened it, but its version cannot tell what is in it, or cannot keep the text.
 #[tokio::test]
 async fn what_my_other_device_cannot_read_leaves_a_line() {

@@ -296,6 +296,50 @@ async fn a_leave_of_60_days_ago_waits_for_no_minute() {
     }
 }
 
+/// The text was sealed before, so others could still have got it from this device until now.
+#[tokio::test]
+async fn a_text_is_cancelled_when_the_wait_ends() {
+    for days in [31, 61] {
+        let (mut net, group) = GroupNet::team(&[&[0], &[1]]).await;
+        net.stop(0).await;
+        let key = net.text(1, group, 1, "nobody has it").await;
+        net.go_on(12).await;
+        net.left_long_ago(1, group, days).await;
+        net.start(1).await;
+        if days < 60 {
+            assert_eq!(delivery(net.core(1), key).await, DeliveryState::Queued);
+        }
+        net.go_on(if days < 60 { 65 } else { 8 }).await;
+        assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
+        let state = delivery(net.core(1), key).await;
+        assert_eq!(state, DeliveryState::Cancelled, "{days}");
+    }
+}
+
+/// The person leaves on 1, and 2 has a text that was not sealed yet.
+#[tokio::test]
+async fn a_text_is_cancelled_when_the_person_leaves_on_another_device() {
+    let (net, group) = GroupNet::team(&[&[0], &[1, 2]]).await;
+    net.cut(0, 1).await;
+    if net.linked(0, 2).await {
+        net.cut(0, 2).await;
+    }
+    net.cut(1, 2).await;
+    let key = net.text(2, group, 1, "too late").await;
+    net.settle().await;
+    net.leave(1, group).await;
+    assert_eq!(delivery(net.core(2), key).await, DeliveryState::Queued);
+    net.link(1, 2).await;
+    net.settle().await;
+    assert_eq!(net.phase(2, group).await, Some(GroupPhase::Leaving));
+    let state = delivery(net.core(2), key).await;
+    assert_eq!(state, DeliveryState::Cancelled);
+    net.link(0, 2).await;
+    net.all_at(group, GroupPhase::Left, &[2]).await;
+    let texts = net.store(0).group_look(group).await.unwrap().messages;
+    assert!(texts.iter().all(|message| message.0 != 1));
+}
+
 /// 2 says that it has read all that will ever come, and goes. Nothing from after that counts it, also
 /// not when it is back.
 #[tokio::test]

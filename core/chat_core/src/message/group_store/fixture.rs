@@ -1065,14 +1065,23 @@ impl Fixture {
         let op = GroupTestOp::SealBytes(vec![0; 100]);
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry_hash(&entry))
     }
+    /// Seals a read position that says it is a text.
+    pub async fn group_seal_misnamed_read(&self, group: GroupId, lamport: u64) -> R<EntryHash> {
+        let content = Content::GroupRead { lamport };
+        self.group_seal_as_text(group, content).await
+    }
     /// Seals a text that not even its sender keeps.
     pub async fn group_seal_only(&self, group: GroupId, body: &str) -> R<EntryHash> {
+        let content = Content::Text { body: body.into() };
+        self.group_seal_as_text(group, content).await
+    }
+    async fn group_seal_as_text(&self, group: GroupId, content: Content) -> R<EntryHash> {
         let message = ChatMessage {
             msg_id: MessageId([9; 16]),
             lamport: 1,
             prev_hash: [0; 32],
             sent_at_ms: 1,
-            content: Content::Text { body: body.into() },
+            content,
         };
         let op = GroupTestOp::SealBytes(message.encode_padded().unwrap().to_vec());
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry_hash(&entry))

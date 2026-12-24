@@ -378,7 +378,8 @@ async fn a_text_waits_for_a_state() {
     assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
 }
 
-/// 2 is out and does not know. What it writes from then on comes to nobody.
+/// 2 is out and does not know. After the Commit that says so, nothing that it writes comes in from
+/// itself. A device that has not heard of the removal could still pass it on (17).
 #[tokio::test]
 async fn a_removed_devices_texts_are_dropped() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
