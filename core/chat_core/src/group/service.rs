@@ -21,6 +21,9 @@ pub(crate) enum GroupRequest {
     Join(MessageKey, String),
     Decline(MessageKey),
     View(GroupId),
+    Leave(GroupId),
+    Remove(GroupId, PeerId),
+    Rename(GroupId, String),
 }
 pub(crate) enum GroupResponse {
     Group(GroupId),
@@ -151,6 +154,22 @@ impl GroupHandle {
     /// Nobody is told.
     pub async fn decline(&self, key: MessageKey) -> Result<(), CoreError> {
         self.ask(GroupRequest::Decline(key)).await?;
+        Ok(())
+    }
+    /// Leaves the group on all devices of this account, or gives up before getting in. Whoever is
+    /// left makes that so in the group. The conversation and what is in it stay.
+    pub async fn leave(&self, group: GroupId) -> Result<(), CoreError> {
+        self.ask(GroupRequest::Leave(group)).await?;
+        Ok(())
+    }
+    /// Takes a member out. Only the founder may, and only the founder can invite the person again.
+    pub async fn remove(&self, group: GroupId, peer: PeerId) -> Result<(), CoreError> {
+        self.ask(GroupRequest::Remove(group, peer)).await?;
+        Ok(())
+    }
+    /// Gives the group another title. Only the founder may.
+    pub async fn rename(&self, group: GroupId, title: String) -> Result<(), CoreError> {
+        self.ask(GroupRequest::Rename(group, title)).await?;
         Ok(())
     }
     pub async fn view(&self, group: GroupId) -> Result<GroupView, CoreError> {

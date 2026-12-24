@@ -123,7 +123,8 @@ pub(super) fn take(
         params![g.id.0.as_slice(), hash.0.as_slice(), MISSED],
         |r| uint(r, 0),
     )?;
-    let Some(seq) = seq else {
+    // Whoever is leaving reads no more.
+    let Some(seq) = seq.filter(|_| g.phase == GroupPhase::Member) else {
         return Ok(());
     };
     let Some(record) = record else {

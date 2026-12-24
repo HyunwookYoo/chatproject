@@ -977,7 +977,7 @@ impl Fixture {
         answer!(self.group(group, op).await?, GroupDbReply::Bodies(bodies) => bodies)
     }
     pub async fn group_list(&self) -> R<Vec<GroupId>> {
-        answer!(self.group(ConversationId([0; 32]), GroupDbOp::List).await?, GroupDbReply::Groups(groups) => groups)
+        answer!(self.group(ConversationId([0; 32]), GroupDbOp::List).await?, GroupDbReply::Groups(groups, _) => groups)
     }
     pub async fn group_cursor(&self, group: GroupId, from: DeviceId) -> R<u64> {
         answer!(self.group(group, GroupDbOp::Cursor { from }).await?, GroupDbReply::Cursor(after) => after)
@@ -1117,7 +1117,7 @@ impl Fixture {
         let at = super::join::Times { now, wall };
         let op = GroupDbOp::AskIn { linked: true, at };
         match self.group(group, op).await? {
-            GroupDbReply::Mended(entries) => Ok(entries),
+            GroupDbReply::Mended(news) => Ok(news.entries),
             GroupDbReply::Later(_) => Ok(Vec::new()),
             _ => unreachable!(),
         }
@@ -1193,20 +1193,23 @@ impl Fixture {
         group: GroupId,
         changes: &[&TestChange],
         record: &TestChange,
-        join: &[u8],
+        join: Option<&[u8]>,
         at: u64,
     ) -> R<Vec<u8>> {
         let fact = |change: &TestChange| Entry::stored_fact(&change.entry).unwrap().encode();
         // The third field of the entry. `Entry::decode` would not read one of another group.
-        let mut d = minicbor::Decoder::new(join);
-        d.array().unwrap();
-        d.u8().unwrap();
-        d.u8().unwrap();
+        let inner = |join| {
+            let mut d = minicbor::Decoder::new(join);
+            d.array().unwrap();
+            d.u8().unwrap();
+            d.u8().unwrap();
+            d.bytes().unwrap().to_vec()
+        };
         let content = Content::GroupAnswer {
             group,
             changes: changes.iter().map(|change| fact(change)).collect(),
             record: fact(record),
-            join: Some(d.bytes().unwrap().to_vec()),
+            join: join.map(inner),
         };
         self.seal_content(direct, content, at).await
     }

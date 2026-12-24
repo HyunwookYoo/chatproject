@@ -742,7 +742,8 @@ async fn a_removed_device_hears_of_it_from_any_member() {
     net.link(2, 1).await;
     net.settle().await;
     assert!(net.store(2).group_list().await.unwrap().is_empty());
-    assert_eq!(net.texts(2, group).await, ["before"]);
+    // It hears first that it is out. From then on it takes no text, not even one from before.
+    assert!(net.texts(2, group).await.is_empty());
     net.advance(10_001);
     net.until(async || !net.linked(1, 2).await).await;
 }

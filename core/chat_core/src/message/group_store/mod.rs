@@ -4,13 +4,14 @@
 //! `entries` takes entries, `serve` gives them to others, `states` follows the group's MLS states.
 //! `missed` keeps track of the texts that went by while this device was out of the group's branch.
 //! `invite` has the invites and answers, which go from person to person, and `join` brings this
-//! device into a group.
+//! device into a group and `leave` out of it.
 //! The rules they apply are in `crate::group`.
 mod entries;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) mod fixture;
 pub(super) mod invite;
 pub(crate) mod join;
+mod leave;
 mod missed;
 mod serve;
 mod states;
@@ -72,6 +73,19 @@ pub(crate) enum GroupDbOp {
         wall: u64,
     },
     View {
+        wall: u64,
+    },
+    /// This person goes. `linked`: a member's device is there that hears of it at once.
+    Leave {
+        linked: bool,
+        wall: u64,
+    },
+    Remove {
+        peer: PeerId,
+        wall: u64,
+    },
+    Rename {
+        title: String,
         wall: u64,
     },
     /// The groups of this person, for the person's other devices. The operation's id is zero.
@@ -226,15 +240,14 @@ pub(crate) enum GroupDbReply {
     },
     Invited(Vec<ConversationId>),
     Card(InviteCard),
-    /// What the group's other devices do not have yet.
     Accepted {
         group: GroupId,
-        entries: Vec<EntryHash>,
+        news: News,
     },
     View(Box<GroupView>),
     Mine(Vec<MyGroup>),
-    /// What the group's other devices do not have yet, after `Learn`, `Records` and `AskIn`.
-    Mended(Vec<EntryHash>),
+    /// After `Learn`, `Records` and `AskIn`, and what this person changed.
+    Mended(News),
     /// After `AskIn`: it is too early, and then (scheduler time) it is not.
     Later(u64),
     /// After `AskIn`: nobody let this person in, and no answer counts any more. The conversations
@@ -257,7 +270,8 @@ pub(crate) enum GroupDbReply {
         more: bool,
     },
     Bodies(Vec<Vec<u8>>),
-    Groups(Vec<GroupId>),
+    /// The second ones are over, and the person's other devices are told so.
+    Groups(Vec<GroupId>, Vec<GroupId>),
     Cursor(u64),
     Missing(Vec<EntryHash>),
     /// For each device in the order asked.
@@ -279,12 +293,22 @@ impl GroupDbReply {
         match self {
             Self::Created { group, invites } => [&[*group], &invites[..]].concat(),
             Self::Invited(invites) => invites.clone(),
-            Self::Accepted { group, .. } => vec![*group],
+            Self::Accepted { group, news } => [&[*group], &news.cards[..]].concat(),
+            Self::Mended(news) => news.cards.clone(),
             Self::Stopped(invites) => invites.clone(),
             Self::Taken(taken) => taken.cards.clone(),
             _ => Vec::new(),
         }
     }
+}
+
+/// What came of an operation on this device's side.
+#[derive(Default)]
+pub(crate) struct News {
+    /// What the group's other devices do not have yet.
+    pub entries: Vec<EntryHash>,
+    /// The conversations with an invite whose card shows something else now.
+    pub cards: Vec<ConversationId>,
 }
 
 /// What one entry changed. `Settle` answers with it too, for all waiting entries together.
@@ -309,8 +333,10 @@ pub struct Taken {
     /// After a move to another branch: the requests that no Commit of it granted. Perhaps nobody
     /// else in it has them.
     pub asking: Vec<EntryHash>,
-    /// The conversations with an invite whose card says now that this person is in.
+    /// The conversations with an invite whose card shows something else now.
     pub cards: Vec<ConversationId>,
+    /// What this device made because of the entry.
+    pub made: Vec<EntryHash>,
 }
 
 pub struct MadeCommit {
@@ -343,6 +369,8 @@ pub struct GroupStatus {
     pub keys_at_ms: u64,
     /// What `GroupHello.facts` carries.
     pub facts: [u8; 32],
+    /// Stands for what the person's other devices are told of the group. `None` if that is nothing.
+    pub named: Option<[u8; 32]>,
     /// The newest account record of each member.
     pub(crate) records: Vec<SignedRecord>,
 }
@@ -502,25 +530,34 @@ pub(super) fn group_op(
         }
         GroupDbOp::Card { key, wall } => GroupDbReply::Card(invite::card(&tx, key, wall)?),
         GroupDbOp::Accept { key, name, at } => {
-            let (group, entries) = join::accept(&tx, local, me, key, name, at)?;
-            GroupDbReply::Accepted { group, entries }
+            let (group, news) = join::accept(&tx, local, me, key, name, at)?;
+            GroupDbReply::Accepted { group, news }
         }
         GroupDbOp::Decline { key, wall } => {
             invite::decline(&tx, me.peer, key, wall)?;
             GroupDbReply::Done
         }
         GroupDbOp::View { wall } => GroupDbReply::View(Box::new(view::view(&load()?, wall)?)),
+        GroupDbOp::Leave { linked, wall } => {
+            GroupDbReply::Mended(leave::leave(&mut load()?, linked, wall)?)
+        }
+        GroupDbOp::Remove { peer, wall } => {
+            GroupDbReply::Mended(leave::remove(&mut load()?, peer, wall)?)
+        }
+        GroupDbOp::Rename { title, wall } => {
+            GroupDbReply::Mended(leave::rename(&mut load()?, title, wall)?)
+        }
         GroupDbOp::Mine { wall } => GroupDbReply::Mine(join::mine(&tx, local, me, wall)?),
         GroupDbOp::Learn { mine, at } => {
             GroupDbReply::Mended(join::learn(&tx, local, me, mine, at)?)
         }
         GroupDbOp::Records { records, wall } => {
-            let (mut g, mut entries) = (load()?, Vec::new());
+            let (mut g, mut news) = (load()?, News::default());
             for record in records {
                 let entry = Entry::Fact(Fact::Record(record));
-                entries.extend(entries::take_own(&mut g, &entry, wall)?);
+                entries::take_own(&mut g, &entry, wall, &mut news)?;
             }
-            GroupDbReply::Mended(entries)
+            GroupDbReply::Mended(news)
         }
         GroupDbOp::AskIn { linked, at } => join::ask_in(&mut load()?, linked, at)?,
         GroupDbOp::Info { to } => GroupDbReply::Info(states::info(&load()?, to)?.map(Box::new)),
@@ -553,10 +590,13 @@ pub(super) fn group_op(
             GroupDbReply::Bodies(serve::bodies(&load()?, to, &hashes)?)
         }
         GroupDbOp::Prune { wall } => {
-            entries::prune(&load()?, wall)?;
+            entries::prune(&mut load()?, wall)?;
             GroupDbReply::Done
         }
-        GroupDbOp::List => GroupDbReply::Groups(serve::list(&tx)?),
+        GroupDbOp::List => {
+            let (open, over) = serve::list(&tx)?;
+            GroupDbReply::Groups(open, over)
+        }
         GroupDbOp::Cursor { from } => GroupDbReply::Cursor(entries::cursor(&tx, group, from)?),
         GroupDbOp::Missing { from, heads } => {
             GroupDbReply::Missing(entries::not_here(&load()?, from, &heads)?)

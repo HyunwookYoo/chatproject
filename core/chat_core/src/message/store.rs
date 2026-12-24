@@ -785,7 +785,9 @@ pub(crate) fn execute(
             } else {
                 (0, [0; 32])
             };
-            let mut q=c.prepare("SELECT id FROM conversation WHERE (?1=0 OR (change_revision,id)<(?2,?3)) ORDER BY change_revision DESC,id DESC LIMIT ?4").map_err(sql_error)?;
+            // A group that the person gave up before getting in, or that only another own device had, is
+            // no conversation. The row stays: a later invite goes on with it.
+            let mut q=c.prepare("SELECT id FROM conversation c WHERE (?1=0 OR (change_revision,id)<(?2,?3)) AND NOT EXISTS(SELECT 1 FROM group_chat g WHERE g.conversation=c.id AND g.phase>0 AND g.joined_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM message m WHERE m.conversation=c.id)) ORDER BY change_revision DESC,id DESC LIMIT ?4").map_err(sql_error)?;
             let ids = q
                 .query_map(
                     params![before.is_some(), change, id.as_slice(), take + 1],

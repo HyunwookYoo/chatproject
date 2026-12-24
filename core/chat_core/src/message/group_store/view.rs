@@ -36,9 +36,14 @@ pub(super) fn view(g: &Group<'_>, wall: u64) -> Result<GroupView, CoreError> {
         me: *peer == g.me.peer,
         contact: invite::is_contact(g, *peer),
     });
+    let title = match g.phase {
+        // The changes are gone.
+        GroupPhase::Left => summary(g.tx, g.id)?.title,
+        _ => g.now.title.clone(),
+    };
     Ok(GroupView {
         id: g.id,
-        title: g.now.title.clone(),
+        title,
         phase: g.phase,
         connecting: g.now.people.contains_key(&g.me.peer) && states::current(g)?.is_none(),
         i_am_owner: g.now.owner == Some(g.me.peer),

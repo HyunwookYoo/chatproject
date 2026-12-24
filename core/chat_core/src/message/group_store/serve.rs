@@ -403,13 +403,20 @@ pub(super) fn fetched(g: &Group<'_>, by: DeviceId, after: u64) -> R<Vec<MessageK
     let given = shown(g, &hashes, &[by])?.remove(0);
     handed(g, &given, by)
 }
-pub(super) fn list(c: &Connection) -> R<Vec<GroupId>> {
-    rows(
-        c,
-        "SELECT conversation FROM group_chat WHERE phase<2 ORDER BY conversation",
-        [],
-        |r| bytes(r, 0).map(super::super::types::ConversationId),
-    )
+/// The groups this device is in, comes into or leaves, and those that it left and still has a word
+/// about for the person's other devices.
+pub(super) fn list(c: &Connection) -> R<(Vec<GroupId>, Vec<GroupId>)> {
+    let list = |which| {
+        rows(
+            c,
+            &format!("SELECT conversation FROM group_chat g WHERE {which} ORDER BY conversation"),
+            [],
+            |r| bytes(r, 0).map(ConversationId),
+        )
+    };
+    let over =
+        "phase=2 AND EXISTS(SELECT 1 FROM group_change c WHERE c.conversation=g.conversation)";
+    Ok((list("phase<2")?, list(over)?))
 }
 
 pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
@@ -423,7 +430,19 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
     for hash in hashes {
         facts.update(hash.0);
     }
+    let named = leave::named(g);
+    let named = (!named.is_empty()).then(|| {
+        let mut hash = Sha256::new();
+        for named in named {
+            hash.update([named.phase]);
+            hash.update(Sha256::digest(&named.accept));
+        }
+        hash.finalize().into()
+    });
+    // Whoever is leaving asks for no texts.
+    let reads = g.phase != GroupPhase::Leaving;
     Ok(GroupStatus {
+        named,
         tip: Tip {
             commits: state
                 .as_ref()
@@ -439,8 +458,8 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         phase: g.phase,
         state: state.is_some(),
         lost: states::lost(g)?.is_some(),
-        missed: missed::newest(g)?,
-        untold: missed::untold(g)?.is_some(),
+        missed: if reads { missed::newest(g)? } else { 0 },
+        untold: reads && missed::untold(g)?.is_some(),
         back_at_ms: missed::back_at(g)?,
         unproven: state
             .as_ref()

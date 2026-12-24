@@ -7,8 +7,8 @@
 //!   changes nothing in that, and one that comes after the deadline still counts.
 //! - `phase` 0 with `joined_at_ms`: it is in. If another branch wins that it cannot go to
 //!   (`states::lost`), it asks in the same way, and keeps the state it has until a Welcome comes.
-//! - `phase` 2: it is out, or nobody let it in and there is nothing to wait for (`stop`). A new
-//!   `Accept` starts over with new rows (`clear`); the conversation stays.
+//! - `phase` 2: it is out (`leave`), or nobody let it in and there is nothing to wait for (`stop`). A
+//!   new `Accept` starts over with new rows; the conversation stays.
 use super::super::mls_group::signer_of;
 use super::super::mls_store::GLOBAL;
 use super::super::store::{conversation_id, integer, invalid, uint};
@@ -17,7 +17,9 @@ use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::service::InviteState;
 use crate::group::wire::MyGroup;
-use crate::group::{ASK_AGAIN_MS, KEEP_MS, LATE_ANSWER_MS, LOST_MS, MAX_DEVICES, MAX_PEOPLE, mls};
+use crate::group::{
+    ASK_AGAIN_MS, KEEP_MS, LATE_ANSWER_MS, LOST_MS, MAX_DEVICES, MAX_PEOPLE, StayId, mls,
+};
 use crate::mls::kv::KvStore;
 use crate::mls::membership::{
     REJOIN_MIN_GAP_MS, REJOIN_WINDOW_MS, after_rejoin, may_rejoin, rejoin_count_now,
@@ -62,23 +64,22 @@ pub(super) fn accept(
     key: MessageKey,
     name: String,
     at: Times,
-) -> R<(GroupId, Vec<EntryHash>)> {
+) -> R<(GroupId, News)> {
     let (invite, state) = invite::answerable(tx, me.peer, key, at.wall)?;
     let group = invite.group;
     if state == InviteState::Joined {
-        return Ok((group, Vec::new()));
-    }
-    if view::phase(tx, group)? == Some(GroupPhase::Leaving) {
-        return Err(CoreError::new(ErrorCode::NotAvailable, "group_leaving"));
+        return Ok((group, News::default()));
     }
     let invite = Box::new(invite);
     let accept = Change::sign(group, &local.keys, ChangeBody::Accept { invite, name })?;
-    let entries = come_in(tx, local, me, group, Some(accept), at)?;
-    Ok((group, entries))
+    let entry = Entry::Fact(Fact::Change(accept.clone())).encode();
+    let news = come_in(tx, local, me, group, Some(accept), at)?;
+    entries::make_own(tx, group, me, Entry::hash(&entry))?;
+    Ok((group, news))
 }
-/// The groups this person is in or comes into, each with the `Accept` that says so. The founder
-/// needs none for the first stay. A device that does not know that the person is in names no group
-/// past the `deadline`, or two of them would keep each other trying for ever.
+/// What this device says about its groups to the person's other ones (`leave::named`). A device that
+/// does not know that the person is in names no stay past the `deadline`, or two of them would keep
+/// each other trying for ever.
 pub(super) fn mine(
     tx: &Transaction<'_>,
     local: &LocalAccount,
@@ -86,68 +87,61 @@ pub(super) fn mine(
     wall: u64,
 ) -> R<Vec<MyGroup>> {
     let mut mine = Vec::new();
-    for group in serve::list(tx)? {
+    let (open, over) = serve::list(tx)?;
+    for group in open.into_iter().chain(over) {
         let g = Group::load(tx, group, local, me)?;
-        let named = g.now.people.contains_key(&me.peer)
+        let living = g.now.people.contains_key(&me.peer)
             || deadline(&g).is_some_and(|deadline| wall <= deadline);
-        if !matches!(g.phase, GroupPhase::Joining | GroupPhase::Member) || !named {
-            continue;
-        }
-        // The one with the latest end, so that both devices have the same deadline.
-        let accepts = g.facts.accepts(me.peer).into_iter();
-        let accept = accepts.max_by_key(|accept| match &accept.body {
-            ChangeBody::Accept { invite, .. } => expiry(invite),
-            _ => None,
-        });
-        let accept = accept.map(|accept| accept.encode());
-        mine.push(MyGroup {
-            group,
-            phase: 0,
-            accept: accept.unwrap_or_default(),
-        });
+        let named = leave::named(&g).into_iter();
+        mine.extend(named.filter(|named| living || named.phase != 0));
     }
     Ok(mine)
 }
-/// Another device of this account is in this group, or comes into it.
+/// Another device of this account is in this group, or comes into it, or left it.
 pub(super) fn learn(
     tx: &Transaction<'_>,
     local: &LocalAccount,
     me: DeviceId,
     mine: MyGroup,
     at: Times,
-) -> R<Vec<EntryHash>> {
-    let accept = match mine.accept.as_slice() {
+) -> R<News> {
+    let change = match mine.accept.as_slice() {
         [] => None,
-        accept => Some(Change::decode(accept)?),
+        change => Some(Change::decode(change)?),
     };
-    let own = |accept: &Change| {
-        accept.group == mine.group
-            && accept.signer == me.peer
-            && matches!(accept.body, ChangeBody::Accept { .. })
+    let stay = match &change {
+        None => StayId(mine.group.0),
+        Some(change) if change.group != mine.group || change.signer != me.peer => {
+            return Err(invalid());
+        }
+        Some(change) => match &change.body {
+            ChangeBody::Accept { invite, .. } if mine.phase == 0 => StayId(invite.id().0),
+            ChangeBody::Leave { .. } if mine.phase != 0 => {
+                if !can_be_group(tx, local, mine.group)? {
+                    return Err(invalid());
+                }
+                let (leave, done) = (change.clone(), mine.phase == 2);
+                return leave::heard(tx, (local, me), leave, done, at.wall);
+            }
+            _ => return Err(invalid()),
+        },
     };
-    if !accept.iter().all(own) {
-        return Err(invalid());
-    }
-    // What another device says about leaving comes with leaving.
-    let phase = view::phase(tx, mine.group)?;
-    if mine.phase != 0 || phase == Some(GroupPhase::Leaving) {
-        return Ok(Vec::new());
-    }
-    if phase.is_some() {
+    if let Some(phase) = view::phase(tx, mine.group)? {
         let g = Group::load(tx, mine.group, local, me)?;
-        if accept
-            .as_ref()
-            .is_none_or(|accept| g.facts.contains(accept.id()))
-        {
-            return Ok(Vec::new());
+        let known = match &change {
+            Some(accept) => g.facts.contains(accept.id()),
+            None => phase != GroupPhase::Left,
+        };
+        // That device was away when the person left.
+        if known || g.facts.stays_of(me.peer).over.contains(&stay) {
+            return Ok(News::default());
         }
     }
-    come_in(tx, local, me, mine.group, accept, at)
+    come_in(tx, local, me, mine.group, change, at)
 }
 
 /// The person is in the group by `accept`, or founded it: this device takes that as a change. If it
-/// has no state it asks for a leaf, and a second invite is then a second person to ask. Returns the
-/// entries for the others.
+/// has no state it asks for a leaf, and a second invite is then a second person to ask.
 fn come_in(
     tx: &Transaction<'_>,
     local: &LocalAccount,
@@ -155,7 +149,7 @@ fn come_in(
     group: GroupId,
     accept: Option<Change>,
     at: Times,
-) -> R<Vec<EntryHash>> {
+) -> R<News> {
     if !can_be_group(tx, local, group)? {
         return Err(invalid());
     }
@@ -163,19 +157,27 @@ fn come_in(
     let record =
         record.ok_or_else(|| CoreError::new(ErrorCode::NotAvailable, "group_needs_record"))?;
     let phase = view::phase(tx, group)?;
-    let begins = matches!(phase, None | Some(GroupPhase::Left));
-    if begins {
-        let last = clear(tx, group, me, local)?;
-        states::begin(tx, group, GroupPhase::Joining, last, at.wall)?;
+    // Whoever is leaving and comes back asks like a new guest, if it has to ask at all.
+    let begins = !matches!(phase, Some(GroupPhase::Joining | GroupPhase::Member));
+    if matches!(phase, None | Some(GroupPhase::Left)) {
+        let left = match phase {
+            None => Vec::new(),
+            Some(_) => {
+                let g = Group::load(tx, group, local, me)?;
+                g.facts.leaves(me.peer).cloned().collect()
+            }
+        };
+        let joining = GroupPhase::Joining;
+        leave::start_over(tx, (local, me), group, joining, left, at.wall)?;
     }
     let mut g = Group::load(tx, group, local, me)?;
-    let mut entries = Vec::new();
+    let mut news = News::default();
     if let Some(accept) = accept {
         let accept = Entry::Fact(Fact::Change(accept));
-        entries.extend(entries::take_own(&mut g, &accept, at.wall)?);
+        entries::take_own(&mut g, &accept, at.wall, &mut news)?;
     }
     let record = Entry::Fact(Fact::Record(record));
-    entries.extend(entries::take_own(&mut g, &record, at.wall)?);
+    entries::take_own(&mut g, &record, at.wall, &mut news)?;
     if begins {
         write(
             tx,
@@ -187,15 +189,21 @@ fn come_in(
         )?;
         g.shown()?;
     }
-    if !entries.is_empty() && states::current(&g)?.is_none() {
-        entries.extend(ask(&mut g, true, at.wall)?);
+    let asks = !news.entries.is_empty() && g.phase == GroupPhase::Joining;
+    if asks && states::current(&g)?.is_none() {
+        ask(&mut g, true, at.wall, &mut news)?;
     }
-    Ok(entries)
+    Ok(news)
 }
 
 /// Forgets the group of an earlier time in it. Returns the last `join_at`, which the next one has
 /// to be above.
-fn clear(tx: &Transaction<'_>, group: GroupId, me: DeviceId, local: &LocalAccount) -> R<u64> {
+pub(super) fn clear(
+    tx: &Transaction<'_>,
+    group: GroupId,
+    me: DeviceId,
+    local: &LocalAccount,
+) -> R<u64> {
     let id = params![group.0.as_slice()];
     let last = one(
         tx,
@@ -237,7 +245,7 @@ fn drop_rows(tx: &Transaction<'_>, group: GroupId, me: Option<(DeviceId, &LocalA
 
 /// Asks for a leaf with a new KeyPackage. The keys of the one before stay: its Welcome may be on
 /// its way. `new`: after a new `Accept`.
-fn ask(g: &mut Group<'_>, new: bool, wall: u64) -> R<Option<EntryHash>> {
+fn ask(g: &mut Group<'_>, new: bool, wall: u64, news: &mut News) -> R<()> {
     let join_at = wall.max(g.join_at.saturating_add(1));
     let (signer, credential) = signer_of(g.local);
     let provider = MlsProvider::new(KvStore::load(g.tx, GLOBAL)?);
@@ -252,12 +260,12 @@ fn ask(g: &mut Group<'_>, new: bool, wall: u64) -> R<Option<EntryHash>> {
         params![g.id.0.as_slice(), integer(join_at)?],
     )?;
     g.join_at = join_at;
-    let entry = entries::take_own(g, &Entry::Join(join.clone()), wall)?;
+    entries::take_own(g, &Entry::Join(join.clone()), wall, news)?;
     // The inviters are asked only by someone who is not in yet.
     if states::current(g)?.is_none() && !is_over(g, wall) {
         invite::answer(g, &join, new, wall)?;
     }
-    Ok(entry)
+    Ok(())
 }
 
 fn expiry(invite: &Change) -> Option<u64> {
@@ -281,11 +289,10 @@ fn is_over(g: &Group<'_>, wall: u64) -> bool {
 /// That another device says nothing of it proves nothing, as that one may not know. So it is out only
 /// when no Welcome from before the deadline is kept any more. What is left then is the conversation,
 /// from which a later invite works.
-fn stop(g: &Group<'_>, wall: u64) -> R<GroupDbReply> {
+fn stop(g: &mut Group<'_>, wall: u64) -> R<GroupDbReply> {
     let invites = invite::take_back(g, wall)?;
     if deadline(g).is_none_or(|deadline| wall > deadline.saturating_add(KEEP_MS)) {
-        let last = clear(g.tx, g.id, g.me, g.local)?;
-        states::begin(g.tx, g.id, GroupPhase::Left, last, wall)?;
+        leave::finish(g, wall)?;
     }
     Ok(GroupDbReply::Stopped(invites))
 }
@@ -293,9 +300,11 @@ fn stop(g: &Group<'_>, wall: u64) -> R<GroupDbReply> {
 /// Asks for a leaf once more if this device needs one and somebody could grant it: a member that is
 /// there (`linked`), or an inviter, as long as this device does not know the group yet. It needs one
 /// while it has no state, as every member may have forgotten the request or its Welcome was refused,
-/// and while its own branch has lost. It gives them a while to do without that (`waits_since`).
+/// and while its own branch has lost. It gives them a while to do without that (`waits_since`). A person
+/// who gave up before getting in is told of here too, if nobody was there for that (`linked`: a
+/// member is).
 pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbReply> {
-    let nothing = || Ok(GroupDbReply::Mended(Vec::new()));
+    let nothing = || Ok(GroupDbReply::Mended(News::default()));
     match (g.phase, states::lost(g)?) {
         (GroupPhase::Joining, _) if states::current(g)?.is_none() => {}
         // Who said so may have been wrong, or be gone for good. If it is true, it is said again.
@@ -304,6 +313,10 @@ pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbRep
             return nothing();
         }
         (GroupPhase::Member, Some(_)) if g.now.allows(g.me) => {}
+        (GroupPhase::Leaving, _) if !linked => {
+            leave::tell_inviters(g, at.wall)?;
+            return nothing();
+        }
         _ => return nothing(),
     }
     if is_over(g, at.wall) {
@@ -346,8 +359,9 @@ pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbRep
     if !asks {
         return nothing();
     }
-    let asked = ask(g, false, at.wall)?;
-    Ok(GroupDbReply::Mended(asked.into_iter().collect()))
+    let mut news = News::default();
+    ask(g, false, at.wall, &mut news)?;
+    Ok(GroupDbReply::Mended(news))
 }
 
 /// Since when this device waits for a Welcome: since now if that is not known. A time ahead of now

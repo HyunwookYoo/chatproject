@@ -418,7 +418,8 @@ impl Manager {
             let shared = groups.iter().filter(|g| g.1.members.contains(device));
             let shared: BTreeSet<_> = shared.map(|g| *g.0).collect();
             // An own device may lack a group, and only this account's devices can tell it.
-            let own = device.peer == me.peer && !groups.is_empty();
+            let has_one = !groups.is_empty() || !runtime.over.is_empty();
+            let own = device.peer == me.peer && has_one;
             if (own || !shared.is_empty()) && !runtime.links.contains_key(device) {
                 let link = Link::new(session.conn.stable_id(), shared, own);
                 runtime.links.insert(*device, link);
@@ -658,8 +659,8 @@ impl Manager {
         } else if let Some(heard) = known.news.get_mut(&hash) {
             heard.by.insert(from);
         }
-        for join in &taken.asking {
-            known.heard(*join, me, now);
+        for own in taken.asking.iter().chain(&taken.made) {
+            known.heard(*own, me, now);
         }
         // Where that Commit leads may be better than where this device is. A `Hello` asks where its
         // giver stands now, and so does the end of a pull.
@@ -774,7 +775,7 @@ impl Manager {
     }
     /// Devices with a session that hear of new entries: also one that was just removed, for the
     /// Commit that says so. The others get everything after their first `Hello`.
-    fn listeners(&self, group: GroupId) -> Vec<DeviceId> {
+    pub(super) fn listeners(&self, group: GroupId) -> Vec<DeviceId> {
         let runtime = &self.messages.group;
         let known = runtime.groups.as_ref().and_then(|g| g.get(&group));
         let seen = known.into_iter().flat_map(|known| &known.seen);

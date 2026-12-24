@@ -35,7 +35,8 @@ const NOT_OPENED: u8 = 2;
 pub(super) const DROPPED: u8 = 3;
 /// A text sealed while this device was on a branch that lost (`missed`).
 pub(super) const MISSED: u8 = 4;
-/// It opened, but this version cannot tell what is in it, or cannot keep the text.
+/// It opened, but this version cannot tell what is in it, or cannot keep the text, or the person was
+/// leaving. It does not need to be sealed again.
 const UNREADABLE: u8 = 5;
 /// `message.kind` of the lines a change makes.
 const JOINED_LINE: u8 = 3;
@@ -111,11 +112,46 @@ pub(super) fn put(g: &Group<'_>, entry: &Entry, wall: u64) -> R<Option<EntryHash
     }
     insert(g, &head(g.id, entry)?, &body, WAITING, wall).map(Some)
 }
-/// Takes an entry of this device. Its hash, unless it was here.
-pub(super) fn take_own(g: &mut Group<'_>, entry: &Entry, wall: u64) -> R<Option<EntryHash>> {
+/// Takes an entry of this device, unless it is here.
+pub(super) fn take_own(g: &mut Group<'_>, entry: &Entry, wall: u64, news: &mut News) -> R<()> {
     let body = entry.encode();
     let taken = take(g, g.me, None, &body, wall)?;
-    Ok(taken.fresh.then(|| Entry::hash(&body)))
+    news.entries.extend(taken.fresh.then(|| Entry::hash(&body)));
+    news.entries.extend(taken.made);
+    news.cards.extend(taken.cards);
+    Ok(())
+}
+/// Notes that this device itself made a change, and did not get it from another own one.
+pub(super) fn make_own(
+    tx: &Transaction<'_>,
+    group: GroupId,
+    me: DeviceId,
+    hash: EntryHash,
+) -> R<()> {
+    write(
+        tx,
+        "UPDATE group_entry SET maker_peer=?3,maker_install=?4 WHERE conversation=?1 AND hash=?2",
+        params![
+            group.0.as_slice(),
+            hash.0.as_slice(),
+            me.peer.0.as_slice(),
+            me.installation.0.as_slice()
+        ],
+    )?;
+    Ok(())
+}
+pub(super) fn made_here(g: &Group<'_>, hash: EntryHash) -> R<bool> {
+    let made = one(
+        g.tx,
+        "SELECT 1 FROM group_entry WHERE conversation=?1 AND hash=?2 AND maker_install=?3",
+        params![
+            g.id.0.as_slice(),
+            hash.0.as_slice(),
+            g.me.installation.0.as_slice()
+        ],
+        |_| Ok(()),
+    )?;
+    Ok(made.is_some())
 }
 fn insert(g: &Group<'_>, head: &Head, body: &[u8], state: u8, wall: u64) -> R<EntryHash> {
     let hash = Entry::hash(body);
@@ -374,6 +410,12 @@ pub(super) fn settle(g: &mut Group<'_>, only: Option<u64>, wall: u64) -> R<Taken
     }
     if pass.facts || pass.states {
         states::choose(g, wall, &mut pass.taken)?;
+        if leave::is_last(g)? {
+            leave::finish(g, wall)?;
+        }
+    }
+    if g.phase == GroupPhase::Left {
+        return Ok(pass.taken);
     }
     if pass.taken.moved {
         let asking = asking(g, &leaves(g)?)?.into_values();
@@ -402,8 +444,7 @@ fn step(g: &mut Group<'_>, row: &Row, pass: &mut Pass) -> R<bool> {
     };
     let state = match entry {
         Entry::Fact(fact) => {
-            let cards = add(g, fact, &row.body, pass.wall)?;
-            pass.taken.cards.extend(cards);
+            add(g, fact, &row.body, pass.wall, &mut pass.taken)?;
             pass.facts = true;
             Some(DONE)
         }
@@ -528,8 +569,10 @@ pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
     )?;
     Ok(())
 }
-/// Returns the conversations with an invite whose card says now that this person is in.
-fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<Vec<ConversationId>> {
+fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken) -> R<()> {
+    let mine = |g: &Group<'_>| g.facts.stays_of(g.me.peer).living.len();
+    let left = matches!(&fact, Fact::Change(change) if change.signer == g.me.peer && matches!(change.body, ChangeBody::Leave { .. }));
+    let stays = if left { mine(g) } else { 0 };
     store_fact(g, &fact, body)?;
     g.facts.insert(fact.clone())?;
     if let Fact::Change(Change {
@@ -539,26 +582,29 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64) -> R<Vec<Conversat
         ..
     }) = &fact
     {
-        invite::accepted(g, accepted)?;
+        taken.cards.extend(invite::accepted(g, accepted)?);
     }
     let before = std::mem::replace(&mut g.now, g.facts.roster());
     let in_now = |roster: &Roster| roster.people.contains_key(&g.me.peer);
-    let mut cards = Vec::new();
     if in_now(&g.now) && !in_now(&before) {
-        cards = invite::came_in(g)?;
+        taken.cards.extend(invite::came_in(g)?);
     }
     // What the group was before this device came in is no news.
     if g.phase == GroupPhase::Member && matches!(fact, Fact::Change(_)) {
         lines(g, &before, &fact, wall)?;
     }
-    Ok(cards)
+    if mine(g) < stays
+        && let Some(Entry::Fact(rest)) = leave::end_rest(g)?
+    {
+        add_own(g, rest, wall, taken)?;
+    }
+    leave::follow(g, wall)
 }
 /// A change of a group that this device is just making.
-pub(super) fn add_own(g: &mut Group<'_>, fact: Fact, wall: u64) -> R<()> {
+pub(super) fn add_own(g: &mut Group<'_>, fact: Fact, wall: u64, taken: &mut Taken) -> R<()> {
     let body = Entry::Fact(fact.clone()).encode();
-    keep(g, &body, DONE, Some(g.me), wall)?;
-    add(g, fact, &body, wall)?;
-    Ok(())
+    taken.made.push(keep(g, &body, DONE, Some(g.me), wall)?);
+    add(g, fact, &body, wall, taken)
 }
 
 /// Writes who came or went and what the group is called now into the conversation. The line is the
@@ -601,7 +647,7 @@ fn lines(g: &Group<'_>, before: &Roster, fact: &Fact, wall: u64) -> R<()> {
 }
 /// The line over everything this device will ever see of the group. It comes from the stay, so
 /// there is one for each time the person is in the group.
-fn start(g: &Group<'_>, wall: u64) -> R<()> {
+pub(super) fn start(g: &Group<'_>, wall: u64) -> R<()> {
     // Nobody, if the Welcome came after the person was removed again.
     let me = g.now.people.get(&g.me.peer);
     let Some((me, stay)) = me.and_then(|me| Some((me, me.stays.first()?))) else {
@@ -956,6 +1002,9 @@ fn passed(g: &Group<'_>, commits: &[(u64, CommitHash)]) -> R<()> {
 /// Whether this device asked for a leaf that it does not have yet. On a branch that lost any Welcome
 /// for one of its requests brings it further.
 fn wants_in(g: &Group<'_>) -> R<bool> {
+    if g.phase == GroupPhase::Leaving {
+        return Ok(false);
+    }
     let mine = leaves(g)?.into_iter().find(|leaf| leaf.device == g.me);
     Ok(mine.is_none_or(|leaf| leaf.join_at < g.join_at) || states::lost(g)?.is_some())
 }
@@ -1123,6 +1172,8 @@ fn take_app(
         }
         let read = match &message {
             Some(message) => match &message.content {
+                // Whoever is leaving reads no more.
+                Content::Text { .. } if g.phase == GroupPhase::Leaving => false,
                 Content::Text { body } => {
                     let hash = Entry::hash(&row.body);
                     let stored = store_text(g, maker, message, body, hash, pass.wall)?;
@@ -1287,12 +1338,17 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
     Ok(sent)
 }
 
-/// Forgets what is older than `KEEP_MS`: entries and left states. Changes, texts and the cards of
+/// Forgets the group if this device has waited to be out for `KEEP_MS`. Otherwise forgets what is older
+/// than that: entries and left states. Changes, texts and the cards of
 /// members stay, and their joins until the KeyPackage expires. Of the account records only those
 /// stay that are the newest or that a kept state or entry needs. While nobody is known to have this
 /// device's last Commit, everything stays that it takes to follow its own ones. Its requests stay as
 /// long as a Welcome may still answer them.
-pub(super) fn prune(g: &Group<'_>, wall: u64) -> R<()> {
+pub(super) fn prune(g: &mut Group<'_>, wall: u64) -> R<()> {
+    if leave::is_unheard(g, wall)? {
+        return leave::finish(g, wall);
+    }
+    let g = &*g;
     let oldest = wall.saturating_sub(KEEP_MS);
     let lost = states::lost(g)?;
     // What this device came in with. A Welcome of a branch that wins later may need its keys for a

@@ -168,28 +168,27 @@ pub(in crate::message) fn keep(
     )?;
     Ok(())
 }
-/// Whether the card is here and showed something else.
-fn set_state(tx: &Transaction<'_>, invite: &Change, state: u8) -> R<bool> {
-    let changed = write(
+/// The conversation of the card, if that is here and showed something else.
+fn set_state(tx: &Transaction<'_>, invite: &Change, state: u8) -> R<Option<ConversationId>> {
+    count_write()?;
+    one(
         tx,
-        "UPDATE group_invite SET state=?2 WHERE invite=?1 AND state<>?2",
+        "UPDATE group_invite SET state=?2 WHERE invite=?1 AND state<>?2 RETURNING conversation",
         params![invite.id().0.as_slice(), state],
-    )?;
-    Ok(changed > 0)
+        |r| bytes(r, 0).map(ConversationId),
+    )
 }
-/// The invite of this `Accept` was taken up, wherever that was.
-pub(super) fn accepted(g: &Group<'_>, invite: &Change) -> R<()> {
-    set_state(g.tx, invite, JOINED)?;
-    Ok(())
+/// The invite of this `Accept` was taken up, wherever that was. Returns the conversation whose card
+/// says so now.
+pub(super) fn accepted(g: &Group<'_>, invite: &Change) -> R<Option<ConversationId>> {
+    set_state(g.tx, invite, JOINED)
 }
 /// The person is in after all, so the cards say so again. Returns the conversations where that is
 /// new.
 pub(super) fn came_in(g: &Group<'_>) -> R<Vec<ConversationId>> {
     let mut conversations = Vec::new();
     for invite in g.facts.taken_up(g.me.peer) {
-        if set_state(g.tx, invite, JOINED)? {
-            conversations.push(conversation_id(g.me.peer, invite.signer)?);
-        }
+        conversations.extend(set_state(g.tx, invite, JOINED)?);
     }
     Ok(conversations)
 }
@@ -201,9 +200,7 @@ pub(super) fn take_back(g: &Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
     for invite in g.facts.taken_up(g.me.peer) {
         let key = new_key(g, invite.signer)?;
         cancel_answers(g, key, wall)?;
-        if set_state(g.tx, invite, OPEN)? {
-            conversations.push(key.conversation);
-        }
+        conversations.extend(set_state(g.tx, invite, OPEN)?);
     }
     if !conversations.is_empty() {
         bump(g.tx)?;
@@ -329,36 +326,74 @@ pub(super) fn invited(g: &Group<'_>, wall: u64) -> R<Vec<PeerId>> {
 /// and `join`. A `new` one takes the place of an older answer that is still on its way, as it has
 /// another `Accept`. Otherwise the older one is as good.
 pub(super) fn answer(g: &Group<'_>, join: &DeviceJoin, new: bool, wall: u64) -> R<()> {
-    let record = g.facts.record(g.me.peer).ok_or_else(corrupt)?.clone();
-    let record = Fact::Record(record).encode();
-    for (inviter, accepts) in inviters(g) {
+    for (inviter, accepts) in inviters(g, g.facts.accepts(g.me.peer)) {
         let key = new_key(g, inviter)?;
-        if new {
-            cancel_answers(g, key, wall)?;
-        } else if !on_the_way(g, key.conversation)?.is_empty() {
-            continue;
+        if new || on_the_way(g, key.conversation)?.is_empty() {
+            put_answer(g, inviter, &accepts, Some(join), wall)?;
         }
-        let content = Content::GroupAnswer {
-            group: g.id,
-            changes: accepts,
-            record: record.clone(),
-            join: Some(join.encode()),
-        };
-        count_write()?;
-        let (body, now) = (g.id.to_string(), integer(wall)?);
-        enqueue(g.tx, key, inviter, ANSWER_KIND, body, Some(content), now)?;
     }
     Ok(())
 }
-/// The contacts whose invites this person accepted, with those `Accept`s, as far as they are not
-/// known to be over.
-fn inviters(g: &Group<'_>) -> BTreeMap<PeerId, Vec<Vec<u8>>> {
+/// Tells the inviters of a person that never got in that it does not want to any more (design 8.1).
+/// The `Accept` goes along, as they may have never got it.
+pub(super) fn give_up(g: &Group<'_>, wall: u64) -> R<()> {
+    let me = g.me.peer;
+    let counts = |invite: &Change| match invite.body {
+        ChangeBody::Invite { expires_at_ms, .. } => {
+            wall <= expires_at_ms.saturating_add(LATE_ANSWER_MS)
+        }
+        _ => false,
+    };
+    for (inviter, accepts) in inviters(g, g.facts.all_accepts(me).collect()) {
+        let (mut stays, mut changes) = (Vec::new(), Vec::new());
+        for accept in accepts {
+            if let ChangeBody::Accept { invite, .. } = &accept.body
+                && counts(invite)
+            {
+                stays.push(StayId(invite.id().0));
+                changes.push(accept);
+            }
+        }
+        changes.extend(g.facts.leaves(me).filter(|leave| ends_one(leave, &stays)));
+        if !stays.is_empty() {
+            put_answer(g, inviter, &changes, None, wall)?;
+        }
+    }
+    Ok(())
+}
+/// Whether a `Leave` is about one of these stays.
+pub(super) fn ends_one(leave: &Change, of: &[StayId]) -> bool {
+    matches!(&leave.body, ChangeBody::Leave { stays } if of.iter().any(|stay| stays.contains(stay)))
+}
+/// Queues an answer in place of those that are still on their way.
+fn put_answer(
+    g: &Group<'_>,
+    inviter: PeerId,
+    changes: &[&Change],
+    join: Option<&DeviceJoin>,
+    wall: u64,
+) -> R<()> {
+    let key = new_key(g, inviter)?;
+    cancel_answers(g, key, wall)?;
+    let record = g.facts.record(g.me.peer).ok_or_else(corrupt)?.clone();
+    let encoded = |change: &&Change| Fact::Change((*change).clone()).encode();
+    let content = Content::GroupAnswer {
+        group: g.id,
+        changes: changes.iter().map(encoded).collect(),
+        record: Fact::Record(record).encode(),
+        join: join.map(DeviceJoin::encode),
+    };
+    count_write()?;
+    let (body, now) = (g.id.to_string(), integer(wall)?);
+    enqueue(g.tx, key, inviter, ANSWER_KIND, body, Some(content), now)
+}
+/// The contacts whose invites these `Accept`s are for, each with its own.
+fn inviters<'a>(g: &Group<'_>, accepts: Vec<&'a Change>) -> BTreeMap<PeerId, Vec<&'a Change>> {
     let mut inviters: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for accept in g.facts.accepts(g.me.peer) {
+    for accept in accepts {
         if let ChangeBody::Accept { invite, .. } = &accept.body
             && is_contact(g, invite.signer)
         {
-            let accept = Fact::Change(accept.clone()).encode();
             inviters.entry(invite.signer).or_default().push(accept);
         }
     }
@@ -387,7 +422,7 @@ fn cancel_answers(g: &Group<'_>, key: MessageKey, wall: u64) -> R<()> {
 }
 /// Whether another answer could help: there is somebody who has every one of them so far.
 pub(super) fn can_answer(g: &Group<'_>) -> R<bool> {
-    for inviter in inviters(g).keys() {
+    for inviter in inviters(g, g.facts.accepts(g.me.peer)).keys() {
         let conversation = new_key(g, *inviter)?.conversation;
         if on_the_way(g, conversation)?.is_empty() {
             return Ok(true);
@@ -400,6 +435,7 @@ pub(super) fn can_answer(g: &Group<'_>) -> R<bool> {
 pub(in crate::message) struct Answer {
     group: GroupId,
     accepts: Vec<Change>,
+    leaves: Vec<Change>,
     record: Fact,
     join: Option<DeviceJoin>,
 }
@@ -411,12 +447,14 @@ impl Answer {
         record: &[u8],
         join: Option<&[u8]>,
     ) -> R<Self> {
-        let mut accepts = Vec::new();
+        let (mut accepts, mut leaves) = (Vec::new(), Vec::new());
         for change in changes {
             match Fact::decode(change)? {
                 Fact::Change(change) if change.signer == sender && change.group == group => {
-                    if matches!(change.body, ChangeBody::Accept { .. }) {
-                        accepts.push(change);
+                    match change.body {
+                        ChangeBody::Accept { .. } => accepts.push(change),
+                        ChangeBody::Leave { .. } => leaves.push(change),
+                        _ => {}
                     }
                 }
                 _ => return Err(invalid()),
@@ -434,6 +472,7 @@ impl Answer {
         Ok(Self {
             group,
             accepts,
+            leaves,
             record,
             join,
         })
@@ -441,7 +480,8 @@ impl Answer {
 
     /// Puts what the group does not have into its log, to be applied by a `Settle`. An `Accept` of
     /// somebody else's invite does not come in here, nor one by whom the invite was not for, nor one
-    /// that is too late.
+    /// that is too late. A `Leave` counts only with an `Accept` that it ends, and goes first: nobody
+    /// has to see somebody come who is gone already.
     pub fn put(
         self,
         tx: &Transaction<'_>,
@@ -471,7 +511,14 @@ impl Answer {
         if accepts.is_empty() {
             return Ok(Vec::new());
         }
-        let facts = accepts.into_iter().map(Fact::Change).chain([self.record]);
+        let begun = accepts.iter().filter_map(|accept| match &accept.body {
+            ChangeBody::Accept { invite, .. } => Some(StayId(invite.id().0)),
+            _ => None,
+        });
+        let begun: Vec<_> = begun.collect();
+        let leaves = self.leaves.into_iter();
+        let leaves = leaves.filter(|leave| ends_one(leave, &begun));
+        let facts = leaves.chain(accepts).map(Fact::Change).chain([self.record]);
         let entries = facts.map(Entry::Fact).chain(self.join.map(Entry::Join));
         let mut put = Vec::new();
         for entry in entries {

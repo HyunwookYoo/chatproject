@@ -42,6 +42,9 @@ pub(crate) struct Runtime {
     ticket: u64,
     /// `None` until they are read.
     groups: Option<BTreeMap<GroupId, Known>>,
+    /// The groups that are over, each with what this account's other devices are told of it
+    /// (`GroupStatus::named`).
+    over: BTreeMap<GroupId, [u8; 32]>,
     /// Until then the devices that are on may still come (scheduler time).
     linked_by: u64,
     /// One for each session with a device that shares a group.
@@ -89,6 +92,8 @@ struct Known {
     /// The newest Commits of this device's branch. None while it has no state.
     commits: BTreeSet<CommitHash>,
     facts: [u8; 32],
+    /// `GroupStatus::named`.
+    named: Option<[u8; 32]>,
     people: BTreeSet<PeerId>,
     /// The other devices of the members, with or without a leaf.
     members: BTreeSet<DeviceId>,
@@ -99,6 +104,8 @@ struct Known {
     upkeep_at: u64,
     /// This device is in.
     state: bool,
+    /// The person left, and this device passes that on.
+    leaving: bool,
     /// Another branch wins and only a Welcome brings this device there. It asks for one like a device
     /// that is not in.
     lost: bool,
@@ -128,12 +135,14 @@ impl Known {
             epoch: 0,
             commits: BTreeSet::new(),
             facts: [0; 32],
+            named: None,
             people: BTreeSet::new(),
             members: BTreeSet::new(),
             seen: BTreeSet::new(),
             stale: false,
             upkeep_at: 0,
             state: false,
+            leaving: false,
             lost: false,
             look_at: 0,
             missed: Missed::new(status),
@@ -154,7 +163,9 @@ impl Known {
         }
         self.commits = status.tip.commits.iter().map(|commit| commit.1).collect();
         self.facts = status.facts;
+        self.named = status.named;
         self.state = status.state;
+        self.leaving = status.phase == GroupPhase::Leaving;
         self.lost = status.lost;
         self.people = people(&status.roster, status);
         self.members = status.roster.devices().into_iter().collect();
@@ -270,18 +281,19 @@ impl Manager {
             runtime.ticket = request.ticket;
             runtime.linked_by = now.saturating_add(LINK_MS);
             runtime.groups = None;
+            runtime.over.clear();
             runtime.links.clear();
             runtime.ends.clear();
         }
         if runtime.groups.is_some() {
             return Ok(());
         }
-        let GroupDbReply::Groups(ids) = self.groups_db(NO_GROUP, GroupDbOp::List, request).await?
-        else {
+        let reply = self.groups_db(NO_GROUP, GroupDbOp::List, request).await?;
+        let GroupDbReply::Groups(open, over) = reply else {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
         self.messages.group.groups = Some(BTreeMap::new());
-        for id in ids {
+        for id in open.into_iter().chain(over) {
             if let Err(error) = self.refresh_group(id, request).await {
                 self.messages.group.groups = None;
                 return Err(error);
@@ -303,11 +315,23 @@ impl Manager {
         let Some(groups) = &mut runtime.groups else {
             return Ok(());
         };
+        let named = groups.get(&group).map(|known| known.named);
+        let named = named.unwrap_or_else(|| runtime.over.get(&group).copied());
+        if named != status.named {
+            let links = runtime.links.iter_mut();
+            for (_, link) in links.filter(|link| link.0.peer == me.peer) {
+                link.lists = true;
+            }
+        }
+        runtime.over.remove(&group);
         let before;
         if status.phase == GroupPhase::Left {
             before = groups
                 .remove(&group)
                 .map_or_else(BTreeSet::new, |known| known.people);
+            runtime
+                .over
+                .extend(status.named.map(|named| (group, named)));
         } else {
             // A device with a leaf, or one that asked for it, runs this version.
             let proven = status.tip.leaves.iter().chain(status.joins.keys());
@@ -355,7 +379,6 @@ impl Manager {
                         if known.members.contains(device) {
                             link.say(group);
                         }
-                        link.lists = device.peer == me.peer;
                     }
                     known
                 }
@@ -724,6 +747,7 @@ mod tests {
             unproven: false,
             keys_at_ms: 0,
             facts: [0; 32],
+            named: None,
             records: Vec::new(),
         };
         let winner_here = |from: DeviceId, tip: CommitHash, ahead: bool| {

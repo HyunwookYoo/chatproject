@@ -33,6 +33,19 @@ pub struct Roster {
     pub title: String,
 }
 
+/// The stays of one person that a device knows of.
+#[derive(Default)]
+pub struct OwnStays {
+    pub over: BTreeSet<StayId>,
+    pub living: BTreeSet<StayId>,
+}
+impl OwnStays {
+    /// Whether the person was in, or wanted in, and nothing of that is left.
+    pub fn is_out(&self) -> bool {
+        self.living.is_empty() && !self.over.is_empty()
+    }
+}
+
 /// An invite that its invitee accepted, or the founder's first stay.
 struct Stay<'a> {
     owner: PeerId,
@@ -138,20 +151,89 @@ impl ChangeSet {
         removals.map(|removal| removal.id).collect()
     }
 
-    /// The `Accept`s of a person whose stays are not known to have ended.
-    pub fn accepts(&self, person: PeerId) -> Vec<&Change> {
+    /// Which stays of a person are known to have ended. What the person says about leaving counts
+    /// also without the `Found`, as a device that is coming in may get that last.
+    pub fn stays_of(&self, person: PeerId) -> OwnStays {
         let stays = self.stays();
-        let over = |stay| {
+        let (mut all, mut left) = (BTreeSet::new(), BTreeSet::new());
+        for (_, change) in self.changes().filter(|(_, c)| c.signer == person) {
+            match &change.body {
+                ChangeBody::Found { .. } => drop(all.insert(StayId(self.group.0))),
+                ChangeBody::Accept { invite, .. } => drop(all.insert(StayId(invite.id().0))),
+                ChangeBody::Leave { stays } => left.extend(stays),
+                _ => {}
+            }
+        }
+        all.extend(&left);
+        let ended = |stay| {
             stays
                 .as_ref()
                 .is_some_and(|stays| stays.end(stay).is_some())
         };
-        let own = self.changes().filter(|(_, change)| change.signer == person);
-        let accepts = own.filter(|(_, change)| match &change.body {
-            ChangeBody::Accept { invite, .. } => !over(StayId(invite.id().0)),
-            _ => false,
+        let (over, living) = all
+            .into_iter()
+            .partition(|stay| left.contains(stay) || ended(*stay));
+        OwnStays { over, living }
+    }
+
+    /// The `Accept`s of a person whose stays are not known to have ended.
+    pub fn accepts(&self, person: PeerId) -> Vec<&Change> {
+        let living = self.stays_of(person).living;
+        let accepts = self
+            .all_accepts(person)
+            .filter(|change| match &change.body {
+                ChangeBody::Accept { invite, .. } => living.contains(&StayId(invite.id().0)),
+                _ => false,
+            });
+        accepts.collect()
+    }
+    /// Also those whose stays have ended.
+    pub fn all_accepts(&self, person: PeerId) -> impl Iterator<Item = &Change> {
+        self.changes()
+            .map(|(_, change)| change)
+            .filter(move |c| c.signer == person && matches!(c.body, ChangeBody::Accept { .. }))
+    }
+
+    /// The `Leave`s of a person.
+    pub fn leaves(&self, person: PeerId) -> impl Iterator<Item = &Change> {
+        self.changes()
+            .map(|(_, change)| change)
+            .filter(move |c| c.signer == person && matches!(c.body, ChangeBody::Leave { .. }))
+    }
+
+    /// The accepted invites of a person that count, for the `keep` of a `Remove`. Those of people who
+    /// left are among them, as others may have come by an invite of theirs. If there are too many for
+    /// one `Remove`, those come first that the people who are in depend on, one stay of each. So
+    /// nobody can keep the founder from removing them.
+    pub fn invited_by(&self, person: PeerId) -> Vec<StayId> {
+        let Some(stays) = self.stays() else {
+            return Vec::new();
+        };
+        let origin = |id: &StayId| stays.all[id].origin.map(|(by, _)| by);
+        let theirs = |id: &StayId| origin(id).is_some_and(|by| stays.all[&by].owner == person);
+        let mut met = BTreeSet::from([person]);
+        let mut order = Vec::new();
+        for id in stays.begun.iter().filter(|id| stays.living.contains(id)) {
+            let mut at = met.insert(stays.all[id].owner).then_some(*id);
+            while let Some(id) = at {
+                order.extend(theirs(&id).then_some(id));
+                at = origin(&id);
+            }
+        }
+        order.extend(stays.begun.iter().filter(|id| theirs(id)));
+        let mut named = BTreeSet::new();
+        order.retain(|id| named.insert(*id));
+        order
+    }
+
+    /// The number of the founder's next `Rename`.
+    pub fn next_rename(&self) -> Option<u64> {
+        let founder = self.stays()?.founder;
+        let numbers = self.changes().filter_map(|(_, change)| match change.body {
+            ChangeBody::Rename { number, .. } if change.signer == founder => Some(number),
+            _ => None,
         });
-        accepts.map(|(_, change)| change).collect()
+        numbers.max().unwrap_or(0).checked_add(1)
     }
 
     /// The invites that a person accepted, also those whose stays have ended.
@@ -1163,6 +1245,43 @@ mod tests {
             assert_eq!(roster.people.len(), 1);
             c.changes.reverse();
         }
+    }
+
+    /// The founder removes A. Those come first whom A's invites still hold in the group.
+    #[test]
+    fn whom_a_person_invited_is_named_with_the_needed_ones_first() {
+        let mut c = Cast::base();
+        c.join("y", "a", 'Y', 'A', &[]);
+        c.join("x", "a", 'X', 'A', &[]);
+        c.join("z", "x", 'Z', 'X', &[]);
+        c.leave('Y', &["y"]);
+        c.leave('X', &["x"]);
+        // Nobody took this one up.
+        c.invite("m2", "a", 'M', 'A', &[]);
+        let invited = c.set().invited_by(c.peer('A'));
+        let needed: BTreeSet<_> = invited[..2].iter().copied().collect();
+        assert_eq!(needed, c.stays(&["p", "x"]).into_iter().collect());
+        assert_eq!(invited[2..], c.stays(&["y"])[..]);
+        assert!(c.set().invited_by(c.peer('M')).is_empty());
+
+        c.remove("r", 'A', &["p", "x"], 'O');
+        assert_eq!(c.letters(&c.set().roster()), "MOPZ");
+    }
+
+    /// A device that is coming in may have the `Found` last, and must know that its person left.
+    #[test]
+    fn a_person_is_out_by_its_own_word_without_the_found() {
+        let mut c = Cast::base();
+        c.changes.remove(0);
+        let own = |c: &Cast| c.set().stays_of(c.peer('A'));
+        assert!(!own(&c).is_out());
+        c.leave('A', &["a"]);
+        assert!(own(&c).is_out());
+        assert!(c.set().accepts(c.peer('A')).is_empty());
+        c.join("a2", "G", 'A', 'O', &[]);
+        assert!(!own(&c).is_out());
+        assert_eq!(own(&c).over, c.stays(&["a"]).into_iter().collect());
+        assert!(!c.set().stays_of(c.peer('Z')).is_out(), "never was in");
     }
 
     #[test]

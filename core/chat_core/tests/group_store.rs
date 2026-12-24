@@ -1388,6 +1388,7 @@ async fn heads_start_at_the_join_and_stop_at_the_removal() {
         a.group_take(group, a.id, entry, 2_000).await.unwrap();
     }
     let added = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    carry(group, a, &guest, 2_000).await.unwrap();
     let during = a.group_seal(group, "during").await.unwrap();
     let removal = team.person(0).remove(group, person.peer());
     a.group_take(group, a.id, &removal.entry, 2_000)
@@ -3107,9 +3108,10 @@ async fn databases_that_only_pass_entries_reach_one_state() {
             }
         }
         meet(group, &team.phones[0], &team.phones[gone], 20_000).await;
+        let last = team.phones[gone].group_status(group).await.unwrap();
         assert_ne!(
-            tip(&team.phones[gone], group).await,
-            tip(&team.phones[0], group).await
+            last.tip.commits.last(),
+            Some(&tip(&team.phones[0], group).await)
         );
     }
 }

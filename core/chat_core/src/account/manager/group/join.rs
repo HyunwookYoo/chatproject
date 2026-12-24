@@ -46,15 +46,26 @@ impl Manager {
             }
             GroupRequest::Decline(key) => (key.conversation, GroupDbOp::Decline { key, wall }),
             GroupRequest::View(group) => (group, GroupDbOp::View { wall }),
+            GroupRequest::Leave(group) => {
+                self.load_groups(request).await?;
+                let linked = self.is_met(group);
+                (group, GroupDbOp::Leave { linked, wall })
+            }
+            GroupRequest::Remove(group, peer) => (group, GroupDbOp::Remove { peer, wall }),
+            GroupRequest::Rename(group, title) => (group, GroupDbOp::Rename { title, wall }),
         };
         Ok(match self.groups_db(group, op, request).await? {
             GroupDbReply::Created { group, .. } => {
                 self.group_spread(group, Vec::new(), request).await;
                 GroupResponse::Group(group)
             }
-            GroupDbReply::Accepted { group, entries } => {
-                self.group_spread(group, entries, request).await;
+            GroupDbReply::Accepted { group, news } => {
+                self.group_spread(group, news.entries, request).await;
                 GroupResponse::Group(group)
+            }
+            GroupDbReply::Mended(news) => {
+                self.group_spread(group, news.entries, request).await;
+                GroupResponse::Done
             }
             GroupDbReply::Card(card) => GroupResponse::Card(card),
             GroupDbReply::View(view) => GroupResponse::View(*view),
@@ -91,10 +102,12 @@ impl Manager {
     ) -> Result<(), CoreError> {
         for mine in groups {
             let (group, at) = (mine.group, self.group_times());
+            let left = mine.phase != 0;
             let op = GroupDbOp::Learn { mine, at };
             match self.groups_db(group, op, request).await {
-                Ok(GroupDbReply::Mended(entries)) if !entries.is_empty() => {
-                    self.group_spread(group, entries, request).await;
+                // A group that is over has nobody to tell, but this account's other devices.
+                Ok(GroupDbReply::Mended(news)) if left || !news.entries.is_empty() => {
+                    self.group_spread(group, news.entries, request).await;
                 }
                 Ok(_) => {}
                 // It is not for the others to wait for.
@@ -117,14 +130,15 @@ impl Manager {
             if known.has_to_look(at.now) {
                 known.look_at = at.now.saturating_add(ASK_AGAIN_MS);
                 known.stale |= known.lost;
-                due.push((*group, known.is_behind()));
+                due.push((*group, known.leaving, known.is_behind()));
             }
         }
-        for (group, linked) in due {
+        for (group, leaving, behind) in due {
+            let linked = if leaving { self.is_met(group) } else { behind };
             let op = GroupDbOp::AskIn { linked, at };
             match self.groups_db(group, op, request).await? {
-                GroupDbReply::Mended(entries) if !entries.is_empty() => {
-                    self.group_spread(group, entries, request).await;
+                GroupDbReply::Mended(news) if !news.entries.is_empty() => {
+                    self.group_spread(group, news.entries, request).await;
                 }
                 GroupDbReply::Later(at) => {
                     if let Some(known) = self.known_group(group) {
@@ -136,6 +150,17 @@ impl Manager {
             }
         }
         Ok(())
+    }
+
+    /// Whether another person's device is linked that is in the group, as far as this one knows.
+    fn is_met(&self, group: GroupId) -> bool {
+        let own = self.group_me().map(|me| me.peer).ok();
+        let mut there = self.listeners(group).into_iter();
+        let known = self.messages.group.groups.as_ref();
+        let known = known.and_then(|groups| groups.get(&group));
+        there.any(|device| {
+            Some(device.peer) != own && known.is_some_and(|known| known.members.contains(&device))
+        })
     }
 
     /// Reads the groups again after an account record changed here: it may be a member's.
@@ -194,10 +219,10 @@ impl Manager {
             records: newer,
             wall,
         };
-        if let GroupDbReply::Mended(entries) = self.groups_db(group, op, request).await?
-            && !entries.is_empty()
+        if let GroupDbReply::Mended(news) = self.groups_db(group, op, request).await?
+            && !news.entries.is_empty()
         {
-            Box::pin(self.group_spread(group, entries, request)).await;
+            Box::pin(self.group_spread(group, news.entries, request)).await;
         }
         Ok(())
     }

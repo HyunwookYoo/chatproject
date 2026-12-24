@@ -255,7 +255,7 @@ pub(super) fn create(
         Fact::Change(rename),
         Fact::Record(record),
     ] {
-        entries::add_own(&mut g, fact, wall)?;
+        entries::add_own(&mut g, fact, wall, &mut Taken::default())?;
     }
     let (signer, credential) = signer_of(local);
     let ids = g.facts.reflectable();
@@ -626,14 +626,8 @@ pub(super) fn choose(g: &mut Group<'_>, wall: u64, taken: &mut Taken) -> R<()> {
         // new leaf comes with a Welcome, and until then it works on in the state it has.
         Some((_, _, false)) if g.now.allows(g.me) => taken.cannot_follow = true,
         Some((_, _, false)) if g.phase != GroupPhase::Left => {
-            write(
-                g.tx,
-                "UPDATE group_chat SET phase=2,phase_at_ms=?2 WHERE conversation=?1",
-                params![g.id.0.as_slice(), integer(wall)?],
-            )?;
-            g.phase = GroupPhase::Left;
-            g.changed()?;
             taken.removed_me = true;
+            return leave::finish(g, wall);
         }
         _ => {}
     }
