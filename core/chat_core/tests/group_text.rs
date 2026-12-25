@@ -763,13 +763,13 @@ async fn short_sessions_get_to_every_text() {
     for missed in [false, true] {
         let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
         let group = net.found(&[0, 1, 2, 3]).await;
-        let junk = net.junk(group, 1..400).await;
+        let junk = net.junk(group, 1..300).await;
         net.lacking(group, missed).await;
         let mut sessions = 0;
         while net.texts(2, group).await.is_empty() {
             sessions += 1;
-            assert!(sessions < 60, "{missed}");
-            let more = 400 + sessions * 10;
+            assert!(sessions < 40, "{missed}");
+            let more = 300 + sessions * 10;
             net.broken(group, (3, 1, 2), junk, more..more + 10).await;
             net.reread(group, &[2]).await;
             net.link(0, 2).await;
