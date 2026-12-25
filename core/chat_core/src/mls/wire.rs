@@ -2,7 +2,7 @@
 //!
 //! Every inner body is canonical CBOR `[1, op, ...]` and at most 61,434 B, so the complete
 //! account envelope `auth::envelope(17, inner)` stays within the 61,440 B frame limit. Requests
-//! use ops 0-6 and 8, replies ops 8-15 and 18. Op 8 has 2 fields in a request and 3 in a reply,
+//! use ops 0-6 and 8, replies ops 8-15, 18 and 19. Op 8 has 2 fields in a request and 3 in a reply,
 //! so a request can never be read as a reply. Decoding follows `message::wire::decode`: the size
 //! is checked before anything is parsed, byte strings are borrowed (never allocated from a length
 //! claim) until their length is checked, and the result must re-encode to exactly the input bytes.
@@ -41,6 +41,7 @@ const OP_BUSY: u64 = 13;
 const OP_CONTACT_REQUIRED: u64 = 14;
 const OP_INTRODUCED: u64 = 15;
 const OP_GROUPS_SPOKEN: u64 = 18;
+const OP_GROUPS_ONLY: u64 = 19;
 
 /// A request sent to another device.
 #[derive(Clone, PartialEq, Eq)]
@@ -126,6 +127,9 @@ pub enum MlsReply {
     Introduced(IntroResult),
     /// The answer to a [`MlsFrame::GroupsQuery`].
     GroupsSpoken,
+    /// The session is for kind 19 alone, as long as it lasts. The answer to every request that is
+    /// 1:1, whether that came in kind 16 or 17.
+    GroupsOnly,
 }
 
 fn invalid() -> CoreError {
@@ -358,6 +362,7 @@ impl MlsReply {
                 e.u8(*result as u8).unwrap();
             }
             Self::GroupsSpoken => e = start(2, OP_GROUPS_SPOKEN),
+            Self::GroupsOnly => e = start(2, OP_GROUPS_ONLY),
         }
         finish(e)
     }
@@ -407,6 +412,7 @@ impl MlsReply {
             (OP_CONTACT_REQUIRED, 2) => Self::ContactRequired,
             (OP_INTRODUCED, 3) => Self::Introduced(IntroResult::from_code(uint(&mut d)?)?),
             (OP_GROUPS_SPOKEN, 2) => Self::GroupsSpoken,
+            (OP_GROUPS_ONLY, 2) => Self::GroupsOnly,
             _ => return Err(invalid()),
         };
         if d.position() != inner.len() || *reply.inner() != *inner {
@@ -583,6 +589,8 @@ mod tests {
         assert_eq!(*MlsReply::GroupsSpoken.inner(), [0x82, 1, 18]);
         assert!(MlsFrame::decode(&[0x82, 1, 8]).unwrap() == MlsFrame::GroupsQuery);
         assert!(MlsReply::decode(&[0x82, 1, 18]).unwrap() == MlsReply::GroupsSpoken);
+        assert_eq!(*MlsReply::GroupsOnly.inner(), [0x82, 1, 19]);
+        assert!(MlsReply::decode(&[0x82, 1, 19]).unwrap() == MlsReply::GroupsOnly);
         // Op 8 is also an `Ack`, which has a hash.
         let ack = MlsReply::Ack { ct_hash: [7; 32] };
         assert!(MlsReply::decode(&[0x82, 1, 8]).is_err());

@@ -27,6 +27,7 @@ mod commit;
 mod connect;
 mod join;
 mod missed;
+mod refusal;
 mod send;
 pub(super) mod sync;
 use commit::Plan;
@@ -34,6 +35,7 @@ use connect::Dialing;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub use connect::{GroupWant, targets as group_targets};
 use missed::Missed;
+use refusal::Refusals;
 use send::Notices;
 pub(crate) use sync::GroupEvent;
 use sync::{Link, Pull, Want};
@@ -68,6 +70,7 @@ pub(crate) struct Runtime {
     records: [u8; 32],
     notices: Option<Notices>,
     dialing: Dialing,
+    refusals: Refusals,
     /// When there is work again before the next tick.
     pub(super) turn_at: Option<Instant>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]

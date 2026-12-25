@@ -58,6 +58,8 @@ pub(crate) enum MessageDbOp {
     CancelPeer(PeerId, u64),
     Retry(MessageKey, u64),
     ReleasePeer(PeerId, u64),
+    /// What waits for its next try with this person is due (`mls_store::wake`): peer, scheduler time.
+    Wake(PeerId, u64),
     ResetUnlaunched(MessageKey, PrepareToken),
     Receive(TextFrame, [u8; 32], u64, u64),
     Prepare(MessageKey, InstallationId, bool, u64, u64, PrepareTransition),
@@ -138,6 +140,7 @@ impl MessageDbOp {
             Self::CancelPeer(..) => "CancelPeer",
             Self::Retry(..) => "Retry",
             Self::ReleasePeer(..) => "ReleasePeer",
+            Self::Wake(..) => "Wake",
             Self::ResetUnlaunched(..) => "ResetUnlaunched",
             Self::Receive(..) => "Receive",
             Self::Prepare(..) => "Prepare",
@@ -499,6 +502,10 @@ pub(crate) fn execute(
         }
         MessageDbOp::ReleasePeer(peer, _) => {
             release_blocked(c,peer,None,#[cfg(all(feature="test-hooks",debug_assertions))] fault)?;
+            Ok(MessageDbReply::Done)
+        }
+        MessageDbOp::Wake(peer, now) => {
+            super::mls_store::wake(c, conversation_id(identity.peer, peer)?, now, mls_fault!(fault))?;
             Ok(MessageDbReply::Done)
         }
         MessageDbOp::Cancel(key, now) => {

@@ -6,7 +6,7 @@
 include!("support/group_people.rs");
 include!("support/local_relay.rs");
 
-use chat_core::storage_fixture::{MessageFrame, MlsFrame, decode_message};
+use chat_core::storage_fixture::MlsFrame;
 
 use chat_core::account::{GroupWant, InstallationId, group_targets};
 
@@ -410,19 +410,14 @@ async fn a_contact_with_an_unconfirmed_record_has_a_session_for_groups_only() {
         let account = &net.core(1).account;
         opened(&account.group_test_exchange(net.id(0), body).await.unwrap())
     };
-    let (kind, inner) = ask(envelope(16, &[0])).await;
-    assert_eq!(kind, 16);
-    let refused = decode_message(&inner).unwrap();
-    assert!(matches!(
-        refused,
-        MessageFrame::Reject(reason) if format!("{reason:?}") == "StorageUnavailable"
-    ));
     let query = MlsFrame::GroupQuery {
         conversation: direct,
     };
-    let (kind, inner) = ask(query.encode().to_vec()).await;
-    assert_eq!(kind, 17);
-    assert!(matches!(MlsReply::decode(&inner).unwrap(), MlsReply::Busy));
+    for body in [envelope(16, &[0]), query.encode().to_vec()] {
+        let (kind, inner) = ask(body).await;
+        assert_eq!(kind, 17);
+        assert!(MlsReply::decode(&inner).unwrap() == MlsReply::GroupsOnly);
+    }
     net.go_on(60).await;
     for (n, key) in keys.into_iter().enumerate() {
         let state = delivery(net.core(n), key).await;
@@ -445,6 +440,163 @@ async fn a_contact_with_an_unconfirmed_record_has_a_session_for_groups_only() {
         all
     })
     .await;
+}
+
+/// The user of the phone (1) and the PC (2) has everybody else as a contact, and the account record
+/// of these other devices changed. The user confirmed that on the phone, and not on the PC, which has
+/// its sessions for the group alone. Theirs with the PC are older than the ones with the phone.
+async fn confirmed_on_the_phone(contacts: &[usize], direct: bool) -> GroupNet {
+    let people: [&[usize]; 2] = [contacts, &[1, 2]];
+    let net = GroupNet::new(&people).await;
+    let all: Vec<_> = (0..net.cores.len()).collect();
+    net.found(&all).await;
+    net.meet(0, 1).await;
+    for n in contacts {
+        net.link(*n, 2).await;
+    }
+    net.link(1, 2).await;
+    if direct {
+        net.direct(0, 1).await;
+        net.tell(2, 0, 9).await;
+    }
+    let seeds: Vec<_> = contacts.iter().map(|n| net.cores[*n].seed).collect();
+    let changed = record(1, &[&seeds[..], &[150]].concat(), 1);
+    publish(&net.backend, 1, &changed);
+    let person = net.id(0).peer;
+    for n in contacts {
+        net.renew(*n).await;
+    }
+    // Each of them made the record last longer. They all take the newest one.
+    net.until(async || {
+        let shown = net.backend.packets.lock().unwrap()[&person].clone();
+        let shown = Some(chat_core::account::record_hash(&shown));
+        let mut same = true;
+        for n in contacts {
+            let _ = net.core(*n).account.refresh_record(person).await;
+            same &= net.core(*n).view().await.publication.accepted_hash == shown;
+        }
+        same
+    })
+    .await;
+    let changed = net.backend.packets.lock().unwrap()[&person].clone();
+    for n in [1, 2] {
+        let account = &net.core(n).account;
+        assert!(account.refresh_record(person).await.is_err());
+    }
+    for n in contacts {
+        net.core(2).route(net.core(*n)).await;
+    }
+    let account = &net.core(2).account;
+    account.group_test_dials(true).await.unwrap();
+    let linked = BTreeSet::from_iter(contacts.iter().chain([&1]).copied());
+    net.pass_until(async || net.with(2).await == linked).await;
+    let hash = chat_core::account::record_hash(&changed);
+    let account = &net.core(1).account;
+    account.confirm_remote_record(person, hash).await.unwrap();
+    net
+}
+async fn confirm(net: &GroupNet, n: usize, contact: usize) {
+    let person = net.id(contact).peer;
+    let signed = net.backend.packets.lock().unwrap()[&person].clone();
+    let hash = chat_core::account::record_hash(&signed);
+    let account = &net.core(n).account;
+    account.confirm_remote_record(person, hash).await.unwrap();
+}
+fn arrived(state: DeliveryState) -> bool {
+    matches!(state, DeliveryState::Delivered | DeliveryState::Read)
+}
+
+/// The user did not confirm a contact's new record on the PC. Whatever that contact sends goes to the
+/// phone, whether that has a session already, and whether the two have a MLS group.
+#[tokio::test]
+async fn a_text_passes_over_a_device_that_waits_for_confirmation() {
+    for (linked, direct) in [(true, true), (false, true), (true, false)] {
+        let net = confirmed_on_the_phone(&[0], direct).await;
+        if linked {
+            net.link(0, 1).await;
+        }
+        let before = net.passed.get();
+        let key = send(net.core(0), net.core(1), 1, "hi").await.key;
+        net.pass_until(async || arrived(delivery(net.core(0), key).await))
+            .await;
+        let took = net.passed.get() - before;
+        assert!(took <= 20_000, "{took} ms with {linked} and {direct}");
+        assert!(message(net.core(1), key).await.is_some());
+        assert!(net.with(2).await.contains(&0), "the PC has no session");
+    }
+}
+
+/// A receipt is for the device that wrote the text, which is the PC. The phone takes it for that one.
+#[tokio::test]
+async fn a_receipt_passes_over_a_device_that_waits_for_confirmation() {
+    let net = confirmed_on_the_phone(&[0], true).await;
+    net.link(0, 1).await;
+    let conversation = conversation(net.core(0), net.core(1)).await;
+    let key = MessageKey {
+        conversation,
+        sender: net.id(2).peer,
+        installation: net.id(2).installation,
+        id: MessageId([9; 16]),
+    };
+    enable_read_sharing(net.core(0)).await;
+    let messages = net.core(0).account.messages();
+    messages.mark_read(conversation, vec![key]).await.unwrap();
+    net.pass_until(async || {
+        let read = delivery(net.core(2), key).await == DeliveryState::Read;
+        read && receipt_jobs(net.core(0)).await == 0
+    })
+    .await;
+}
+
+/// The PC is the only device that is on. The text goes there soon after the user confirmed.
+#[tokio::test]
+async fn a_text_goes_to_the_only_device_when_that_confirms() {
+    let mut net = confirmed_on_the_phone(&[0], true).await;
+    net.stop(1).await;
+    let key = send(net.core(0), net.core(2), 1, "hi").await.key;
+    net.go_on(100).await;
+    assert!(!arrived(delivery(net.core(0), key).await));
+    assert!(net.with(2).await.contains(&0), "the PC has no session");
+    let before = net.passed.get();
+    confirm(&net, 2, 0).await;
+    net.pass_until(async || arrived(delivery(net.core(0), key).await))
+        .await;
+    let took = net.passed.get() - before;
+    assert!(took <= 10_000, "{took} ms");
+}
+
+/// The contact's mailbox (3) has a text that the contact's first device gave it.
+#[tokio::test]
+async fn a_mailbox_passes_over_a_device_that_waits_for_confirmation() {
+    let mut net = confirmed_on_the_phone(&[0, 3], true).await;
+    net.link(0, 3).await;
+    net.stop(1).await;
+    let mailbox = &net.core(3).account;
+    mailbox.set_mailbox(true).await.unwrap();
+    let store = net.store(0);
+    store
+        .mailbox_mark(net.id(3).installation, true, WALL)
+        .await
+        .unwrap();
+    let person = net.core(2).peer;
+    let messages = net.core(0).account.messages();
+    let text = messages.send_text(person, MessageId([1; 16]), "hi".into());
+    let key = text.await.unwrap().key;
+    let given = net.core(0).account.mailbox_background().await.unwrap();
+    assert_eq!(given, 1);
+    let rows = async |net: &GroupNet| {
+        let state = net.store(3).mailbox_state().await.unwrap();
+        state.handoff_rows.len()
+    };
+    net.pass_until(async || rows(&net).await == 1).await;
+    net.stop(0).await;
+    net.start(1).await;
+    net.link(3, 1).await;
+    let before = net.passed.get();
+    net.pass_until(async || rows(&net).await == 0).await;
+    let took = net.passed.get() - before;
+    assert!(took <= 40_000, "{took} ms");
+    assert!(message(net.core(1), key).await.is_some());
 }
 
 /// The groups have a member's new record. What was proven under the old one ends.

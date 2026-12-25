@@ -12,7 +12,7 @@ use minicbor::{Decoder, Encoder, data::Type};
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering as Atomic}},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -309,12 +309,20 @@ pub(crate) struct Session {
     pub(crate) conn: Connection,
     pub(crate) grant: AuthGrant,
     pub(crate) ready: bool,
-    /// It is proven only by a contact's account record that the user did not confirm yet. It carries
-    /// kind 19 and nothing else, and is never `ready`.
+    /// It carries kind 19 and nothing else, and is not `ready`. It is proven only by a contact's
+    /// account record that the user did not confirm yet, or `refused`.
     pub(crate) group: bool,
+    /// The other device said that it takes nothing 1:1 on it (`MlsReply::GroupsOnly`).
+    pub(crate) refused: Arc<AtomicBool>,
     pub(crate) cached: bool,
 }
 impl Session {
+    pub(crate) fn refuses(&self) -> bool {
+        self.refused.load(Atomic::Acquire)
+    }
+    pub(crate) fn refuse(&self) {
+        self.refused.store(true, Atomic::Release);
+    }
     pub(crate) fn device(&self) -> crate::group::DeviceId {
         crate::group::DeviceId {
             installation: self.grant.installation,

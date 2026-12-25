@@ -319,7 +319,7 @@ pub(super) struct Origin {
 /// How a received kind 17 request reached this device.
 pub(super) enum Via {
     /// Over an authenticated session with the device that sent it; it waits for the answer.
-    Direct(Session),
+    Direct(Box<Session>),
     /// Entry `seq` of own device `holder`'s log (M6 sync): nobody waits for an answer, and
     /// nothing is sent to the original sender.
     Mailbox {
@@ -376,6 +376,9 @@ pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MlsReply,
         let reply = auth::read_frame(&mut recv, 61_440)
             .await
             .map_err(|_| ErrorCode::PeerNotConnected)?;
+        if refused(session, &reply) {
+            return Ok(MlsReply::GroupsOnly);
+        }
         if let Ok(inner) = auth::payload(&reply, 16) {
             return Err(match crate::message::wire::decode(&inner) {
                 Ok(Frame::Reject(RejectReason::UnsupportedVersion)) => {
@@ -390,6 +393,17 @@ pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MlsReply,
     tokio::time::timeout(REQUEST_TIMEOUT, work)
         .await
         .unwrap_or(Err(ErrorCode::NetworkTimeout))
+}
+
+/// Whether the answer to a 1:1 request says that the session is for groups only, which its other
+/// clones know from now on.
+pub(super) fn refused(session: &Session, reply: &[u8]) -> bool {
+    let inner = auth::payload(reply, 17);
+    let refused = inner.is_ok_and(|i| MlsReply::decode(&i) == Ok(MlsReply::GroupsOnly));
+    if refused {
+        session.refuse();
+    }
+    refused
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -1972,7 +1986,8 @@ impl Manager {
     }
 
     /// Spawns the dial of `peer`'s device `installation` under the record this device holds;
-    /// false when an explicit connect is dialing it or there is no record to dial it under.
+    /// false when an explicit connect is dialing it, it refuses 1:1 on the session it has, or there is
+    /// no record to dial it under.
     pub(super) fn start_dial(
         &mut self,
         peer: PeerId,
@@ -1982,7 +1997,8 @@ impl Manager {
         // Background retries (e.g. handoff to a restarted device) keep their own cadence.
         if self.auth.connecting.as_ref().is_some_and(|c| {
             c.ticket == request.ticket && c.peer == peer && c.dialing == Some(installation)
-        }) {
+        }) || self.is_refused_by(installation)
+        {
             return false;
         }
         self.spawn_dial(peer, installation, request, DialFor::Other, None)
@@ -2561,7 +2577,7 @@ impl Manager {
             peer: session.grant.peer,
             installation: session.grant.installation,
         };
-        let via = Via::Direct(session);
+        let via = Via::Direct(Box::new(session));
         let reply = match MlsFrame::decode(inner) {
             Ok(MlsFrame::App {
                 conversation,

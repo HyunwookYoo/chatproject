@@ -3529,7 +3529,9 @@ impl Manager {
         entry.accepted = signed;
         entry.conflict = None;
         self.restrict_peer_grants(peer);
-        self.commit_remote(remote, request).await
+        self.commit_remote(remote, request).await?;
+        self.member_confirmed(peer);
+        Ok(())
     }
     /// Closes every session with `peer`'s devices.
     fn restrict_peer_grants(&self, peer: PeerId) {
@@ -3762,7 +3764,7 @@ impl Manager {
             return;
         };
         while let Some(&installation) = c.devices.get(c.tried) {
-            if self.ready_session(c.peer, installation) {
+            if self.ready_session(c.peer, installation) || self.is_refused_by(installation) {
                 c.tried += 1;
                 continue;
             }
@@ -3935,6 +3937,7 @@ impl Manager {
                 grant: grant.clone(),
                 ready: !group,
                 group,
+                refused: Default::default(),
                 cached: self.auth.cached_lookups.contains(&grant.peer),
             },
         );

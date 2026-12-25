@@ -10,7 +10,6 @@ use crate::account::auth;
 use crate::account::connection::NO_PLACE;
 use crate::account::manager::mls::{DIAL_RETRY_MS, DialFor, LOOKUP_RETRY_MS};
 use crate::group::{GROUP_LINKS, MAX_GROUP_LINKS};
-use crate::message::wire::{Frame, RejectReason};
 use crate::mls::wire::{MlsFrame, MlsReply};
 use iroh::endpoint::Connection;
 use sha2::{Digest, Sha256};
@@ -289,12 +288,16 @@ impl Manager {
         }
         Ok(())
     }
+    /// The user confirmed the record of `peer`, so its sessions ended. Its devices need no rest.
+    pub(in crate::account::manager) fn member_confirmed(&mut self, peer: PeerId) {
+        let dialing = &mut self.messages.group.dialing;
+        dialing.tries.retain(|device, _| device.peer != peer);
+        dialing.at = 0;
+    }
     /// The lookup of an account's record came back.
     pub(in crate::account::manager) fn member_looked_up(&mut self, peer: PeerId) {
         if self.newest_record(peer).is_some() {
-            let dialing = &mut self.messages.group.dialing;
-            dialing.tries.retain(|device, _| device.peer != peer);
-            dialing.at = 0;
+            self.member_confirmed(peer);
         }
     }
     /// A dial for groups came back. The last group with that device may have ended meanwhile, and
@@ -364,7 +367,8 @@ impl Manager {
     pub(in crate::account::manager) fn session_policy(&self, session: &Session) -> (bool, bool) {
         let grant = &session.grant;
         if session.group {
-            return (false, !self.grants_groups_only(grant));
+            let refused = session.refuses() && !self.must_close(grant);
+            return (false, !refused && !self.grants_groups_only(grant));
         }
         let ready = self.grant_authorized(grant);
         let ends = self.must_close(grant) || !ready && self.is_guest(grant.peer);
@@ -379,7 +383,7 @@ impl Manager {
     /// not, also before this user confirms that.
     pub(super) fn serves_groups(&self, session: &Session) -> bool {
         let grant = &session.grant;
-        let full = session.ready && self.grant_authorized(grant);
+        let full = (session.ready || session.refuses()) && self.grant_authorized(grant);
         let lists = |record: SignedRecord| {
             let mut devices = record.record.devices.iter();
             devices.any(|d| {
@@ -390,8 +394,8 @@ impl Manager {
             && (session.group && self.grants_groups_only(grant)
                 || full && self.unconfirmed_record(grant.peer).is_none_or(lists))
     }
-    /// A request on a session that is only for groups. For everything that is 1:1 this device is
-    /// busy, so nothing is lost and it goes when the user confirmed the record.
+    /// A request on a session that is only for groups. The answer to everything that is 1:1 says so,
+    /// and the other device passes this one over until the user confirmed the record.
     pub(in crate::account::manager) async fn receive_for_groups(
         &mut self,
         conn: &Connection,
@@ -405,13 +409,12 @@ impl Manager {
         if let Ok(inner) = auth::payload(body, 17) {
             let reply = match MlsFrame::decode(&inner) {
                 Ok(MlsFrame::GroupsQuery) => MlsReply::GroupsSpoken,
-                _ => MlsReply::Busy,
+                _ => MlsReply::GroupsOnly,
             };
             return Ok(reply.encode().to_vec());
         }
         if auth::payload(body, 16).is_ok() {
-            let busy = Frame::Reject(RejectReason::StorageUnavailable);
-            return Ok(busy.envelope().to_vec());
+            return Ok(MlsReply::GroupsOnly.encode().to_vec());
         }
         let record =
             auth::payload(body, 2).map_err(|_| unavailable(ErrorCode::AccountRestricted))?;

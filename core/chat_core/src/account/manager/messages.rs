@@ -503,6 +503,9 @@ impl NetworkAttempt {
             if !self.authority.permits(&lease) {
                 return Err(ErrorCode::AccountRestricted);
             }
+            if super::mls::refused(&lease.session, &body) {
+                return Ok(AttemptOutcome::Transient(ErrorCode::Busy));
+            }
             if let Some(sent) = sent_hash {
                 return app_outcome(&body, sent);
             }
@@ -1567,6 +1570,7 @@ impl Manager {
         } else {
             false
         };
+        self.passes_over(&result.lease.session);
         if !settled {
             self.messages.pending.insert(result.key, pending);
         } else if let Some(counted) = self.messages.reencrypt_after.remove(&result.key)
@@ -1870,6 +1874,13 @@ impl Manager {
             a.cancel.cancel();
         }
     }
+    /// A device of `peer` came up while others are dialed for its message. That goes to the one that is
+    /// here, as the row is still due.
+    pub(super) fn stop_acquiring(&mut self, peer: PeerId) {
+        for (_, a) in self.messages.acquiring.extract_if(.., |_, a| a.peer == peer) {
+            a.cancel.cancel();
+        }
+    }
     fn acquisition_snapshot_current(&self, a: &Acquisition, local: &LocalAccount) -> bool {
         let now = self.services.clock.unix_seconds();
         acquisition_current(&self.shared, a.ticket)
@@ -2031,6 +2042,8 @@ impl Manager {
                 }
             }};
         }
+        // Sessions that refuse 1:1 (`manager/group/refusal.rs`): before all that would use them.
+        stage!(poll_refusals);
         // Pending invite introductions (`manager/intro.rs`): before group upkeep, which waits
         // for them.
         stage!(poll_intro);
@@ -2392,7 +2405,10 @@ impl Manager {
         if !self.local_authorized() {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
+        let mut remaining = std::mem::take(&mut self.messages.acquiring.get_mut(&key).unwrap().remaining);
+        remaining.retain(|installation| !self.is_refused_by(*installation));
         let a = self.messages.acquiring.get_mut(&key).unwrap();
+        a.remaining = remaining;
         if a.cancel.is_cancelled() {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }

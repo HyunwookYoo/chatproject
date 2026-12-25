@@ -493,6 +493,25 @@ pub(super) fn revive_capped(c: &mut Connection, key: MessageKey, fault: Fault) -
     finish(tx, fault)
 }
 
+/// Everything of a 1:1 conversation that waits for its next try is due now. A frame whose turn is
+/// sooner keeps it, and none loses its count.
+pub(super) fn wake(
+    c: &mut Connection,
+    conversation: ConversationId,
+    now: u64,
+    fault: Fault,
+) -> R<()> {
+    let tx = c.transaction().map_err(sql)?;
+    for table in ["outbox", "receipt_job", "mls_delivery", "push_delivery"] {
+        tx.execute(
+            &format!("UPDATE {table} SET next_retry_at_ms=?2 WHERE conversation=?1 AND next_retry_at_ms>?2"),
+            params![conversation.0.as_slice(), integer(now)?],
+        )
+        .map_err(sql)?;
+    }
+    finish(tx, fault)
+}
+
 pub(super) fn mark_waiting(
     c: &mut Connection,
     identity: Identity,
