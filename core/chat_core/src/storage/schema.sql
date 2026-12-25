@@ -311,6 +311,7 @@ CREATE TABLE queue_local (
 ) STRICT;
 INSERT INTO queue_local VALUES(1,0,0,NULL,NULL);
 -- 이 기기가 받는 큐 (spec 6.2). state 0 Active, 1 Retiring(delete_at_ms까지 가져온 뒤 DELETE)
+-- read_at_ms: 그룹의 큐를 끝까지 읽은 벽시계 시각 (M9 spec 9.1). NULL: 아직 아니거나, 그 뒤에 ACK가 나갔다
 CREATE TABLE queue_own (
     queue_id BLOB PRIMARY KEY NOT NULL CHECK(length(queue_id)=32),
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
@@ -321,6 +322,7 @@ CREATE TABLE queue_own (
     delete_at_ms INTEGER CHECK((delete_at_ms IS NULL) = (state=0) AND (delete_at_ms IS NULL OR delete_at_ms>=0)),
     last_seq INTEGER NOT NULL CHECK(last_seq>=0),
     server_confirmed INTEGER NOT NULL CHECK(server_confirmed IN (0,1))  -- CREATE가 성공했나
+    , read_at_ms INTEGER CHECK(read_at_ms IS NULL OR read_at_ms>=0)
 ) STRICT;
 -- Active는 대화마다 많아야 하나
 CREATE UNIQUE INDEX queue_own_active ON queue_own(conversation) WHERE state=0;

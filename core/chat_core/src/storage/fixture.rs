@@ -847,6 +847,7 @@ DROP TABLE group_budget;
 DROP TABLE group_invite;
 ALTER TABLE message DROP COLUMN kind;
 ALTER TABLE outbox DROP COLUMN payload;
+ALTER TABLE queue_own DROP COLUMN read_at_ms;
 CREATE TABLE conversation_v8 (
     id BLOB PRIMARY KEY NOT NULL CHECK(length(id)=32),
     peer BLOB UNIQUE NOT NULL CHECK(length(peer)=32),
@@ -1077,7 +1078,7 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
     };
     let mut v5_rows = Vec::new();
     for table in tables.iter().filter(|t| t.starts_with("queue_")) {
-        let columns = names(&format!("SELECT name FROM pragma_table_info('{table}') ORDER BY cid"))?.join(",");
+        let columns = names(&format!("SELECT name FROM pragma_table_info('{table}') WHERE name<>'read_at_ms' ORDER BY cid"))?.join(",");
         v5_rows.push((table.clone(), dump_rows(c, &format!("SELECT {columns} FROM {table} ORDER BY {columns}"))?.0));
     }
     let mut v8_rows = Vec::new();

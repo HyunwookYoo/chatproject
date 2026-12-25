@@ -81,6 +81,11 @@ impl GroupNet {
         self.know_queues(group, cores).await;
         group
     }
+    /// The devices that are on read their queues to the end.
+    async fn read_queues(&self) {
+        self.advance(300_000);
+        self.go_on(5).await;
+    }
     async fn text(&self, n: usize, group: GroupId, id: u8, body: &str) -> MessageKey {
         let groups = self.core(n).account.groups();
         let view = groups.send_text(group, MessageId([id; 16]), body.into());
@@ -279,14 +284,15 @@ async fn an_entry_goes_once_per_device() {
     }
 }
 
-/// Nobody else is on, and the phone is only looked at for a moment. While it was off,
+/// Nobody else is on, and the phone is only looked at for a moment, as it was a while ago. While it was off,
 /// somebody went, and that is behind more than one answer of the server holds.
 #[tokio::test]
 async fn a_phone_that_is_open_for_8_s_sends_its_text() {
-    let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let mut net = GroupNet::lasting(&[&[0], &[1], &[2], &[3]], 0, 7_200).await;
     let server = queue_server_with(&net.backend, no_limits());
     let group = net.with_server(&[0, 1, 2, 3]).await;
     let own = net.queue(1, group).await.unwrap();
+    net.read_queues().await;
     net.stop(1).await;
     for n in 0..120 {
         net.text(0, group, n, &"a".repeat(16_000)).await;
@@ -334,6 +340,202 @@ async fn a_phone_that_is_open_for_8_s_sends_its_text() {
             texts.len() == 121 && texts.contains(&"after".into())
         })
         .await;
+    }
+}
+
+/// The queues of the members when core 2 is removed.
+struct Removed {
+    net: GroupNet,
+    group: GroupId,
+    server: Arc<FakeQueueServer>,
+    own: QueueOwnRow,
+    /// Core 2's.
+    out: QueueOwnRow,
+}
+impl Removed {
+    /// Core 0 is on and the others are off. Core 1 has `read` its queue before, when its clock was off by
+    /// this many seconds. Sessions need account records that are good by both clocks, and a device makes a
+    /// new one after 23 hours.
+    async fn before(read: Option<i64>) -> Self {
+        let mut net = GroupNet::lasting(&[&[0], &[1], &[2]], 0, 86_400).await;
+        let server = queue_server_with(&net.backend, no_limits());
+        let group = net.with_server(&[0, 1, 2]).await;
+        if let Some(off) = read {
+            net.clocks(&[1], off);
+            net.read_queues().await;
+        }
+        let own = net.queue(1, group).await.unwrap();
+        let out = net.queue(2, group).await.unwrap();
+        net.stop(1).await;
+        net.stop(2).await;
+        Self {
+            net,
+            group,
+            server,
+            own,
+            out,
+        }
+    }
+    /// Somebody puts this many items into core 1's queue that mean nothing.
+    async fn junk(&self, items: u16) {
+        let (server, own) = (&self.server, &self.own);
+        for n in 0..items {
+            let ct = [n.to_be_bytes(); 20].concat();
+            let said = server.send_as(own.queue_id, &own.sender_secret, &ct);
+            assert_eq!(said.await, ItemResult::Ok);
+        }
+    }
+    /// Core 0 removes core 2, and puts what says so into core 1's queue if there is room.
+    async fn remove(&mut self) {
+        let groups = self.net.core(0).account.groups();
+        let person = self.net.id(2).peer;
+        groups.remove(self.group, person).await.unwrap();
+        let (net, group) = (&self.net, self.group);
+        net.pass_until(async || {
+            net.leaves(0, group).await.len() == 2 && net.look(0, group).await.waiting.is_empty()
+        })
+        .await;
+        net.settle_after(500).await;
+        self.net.stop(0).await;
+    }
+    /// Core 1 starts with its clock off by this many seconds. The server has dropped everything.
+    async fn open_at(&mut self, off: u64) {
+        self.server.sweep(WALL + 2 * DAY).await;
+        assert_eq!(self.server.held(self.own.queue_id), 0);
+        self.net.start_at(1, NOW + off).await;
+        configure(self.net.core(1), QUEUE_URL);
+    }
+    /// Core 1, which is on, writes and meets core 0 only after 5 s.
+    async fn text_waits(&mut self) {
+        let (net, group) = (&mut self.net, self.group);
+        net.text(1, group, 1, "after").await;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            net.advance(100);
+        }
+        assert!(!self.server.fetches(net.core(1)).is_empty());
+        assert!(!kinds(&self.server, &self.out).contains(&APP));
+        net.open_queues(0).await;
+        net.link(0, 1).await;
+        net.settle().await;
+        net.shows(0, group, &["after"]).await;
+        net.settle_after(500).await;
+        assert!(!kinds(&self.server, &self.out).contains(&APP));
+    }
+}
+
+/// The server drops what is older than a day, so the queue is empty although somebody went.
+#[tokio::test]
+async fn a_phone_that_was_off_for_a_day_waits_for_a_member() {
+    let mut all = Removed::before(Some(-2 * 3_600)).await;
+    all.remove().await;
+    all.open_at(22 * 3_600).await;
+    // It reads the queue twice, and the second time says no more than the first.
+    let (net, server) = (&all.net, &all.server);
+    let reads = async |n| {
+        net.until(async || server.fetches(net.core(1)).len() == n)
+            .await;
+        net.settle_after(100).await;
+    };
+    reads(1).await;
+    net.core(1).account.push_messages_deleted().await.unwrap();
+    reads(2).await;
+    all.text_waits().await;
+}
+
+/// Whoever expects to be removed fills the queue before.
+#[tokio::test]
+async fn a_queue_that_was_full_says_nothing_of_who_is_out() {
+    for twice in [false, true] {
+        let mut all = Removed::before(Some(0)).await;
+        all.junk(256).await;
+        all.remove().await;
+        assert_eq!(all.server.held(all.own.queue_id), 256);
+        all.server.hold_acks(twice);
+        all.net.open_queues(1).await;
+        if twice {
+            // The app ends when all that was taken is gone from the server, and before it is asked again.
+            let (net, server) = (&mut all.net, &all.server);
+            net.pass_until(async || !server.sent(net.core(1), CommandName::Ack).is_empty())
+                .await;
+            server.hold_recv(true);
+            server.hold_acks(false);
+            net.pass_until(async || {
+                let asked = server.fetches(net.core(1)).len();
+                asked == 2 && server.held(all.own.queue_id) == 0
+            })
+            .await;
+            net.stop(1).await;
+            server.hold_recv(false);
+            net.open_queues(1).await;
+        }
+        all.text_waits().await;
+    }
+}
+
+/// Core 1 is on alone and has read its queue. Then more comes than one answer holds, and that somebody is
+/// out is in the next one.
+#[tokio::test]
+async fn a_text_waits_while_there_is_more_in_the_queue() {
+    let mut all = Removed::before(Some(0)).await;
+    all.net.open_queues(1).await;
+    all.net.go_on(5).await;
+    all.junk(1).await;
+    all.remove().await;
+    let (net, server) = (&all.net, &all.server);
+    server.put_aside(&all.own, server.held(all.own.queue_id) - 1);
+    let acks = server.sent(net.core(1), CommandName::Ack).len();
+    server.hold_acks(true);
+    net.core(1).account.push_messages_deleted().await.unwrap();
+    net.pass_until(async || server.sent(net.core(1), CommandName::Ack).len() > acks)
+        .await;
+    server.back(&all.own);
+    let sealed = async || {
+        let look = net.store(1).group_look(all.group).await.unwrap();
+        look.newest_text.is_some()
+    };
+    net.text(1, all.group, 1, "after").await;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        net.advance(100);
+    }
+    assert!(!sealed().await);
+    server.hold_acks(false);
+    net.until(sealed).await;
+    net.settle_after(500).await;
+    assert!(!kinds(server, &all.out).contains(&APP));
+}
+
+/// Nothing says that this device was told of everything before it had the queue.
+#[tokio::test]
+async fn a_queue_that_was_never_read_says_nothing_of_who_is_out() {
+    let mut all = Removed::before(None).await;
+    all.remove().await;
+    let of = "DELETE FROM entry WHERE queue_id=?1";
+    all.server.sql(of, &all.own);
+    all.net.open_queues(1).await;
+    all.text_waits().await;
+}
+
+#[tokio::test]
+async fn a_queue_that_is_gone_says_nothing_of_who_is_out() {
+    let mut all = Removed::before(Some(0)).await;
+    all.remove().await;
+    let own = &all.own;
+    let said = all.server.delete_as(own.queue_id, &own.recipient_secret);
+    assert_eq!(said.await, ItemResult::Ok);
+    all.net.open_queues(1).await;
+    all.text_waits().await;
+}
+
+/// The queue was read a day ago. The clock was set back since, or was far ahead then.
+#[tokio::test]
+async fn a_wrong_clock_does_not_make_a_day_shorter() {
+    for (then, now) in [(7_200, 3_600), (22 * 3_600, 7_200)] {
+        let mut all = Removed::before(Some(then)).await;
+        all.remove().await;
+        all.open_at(now).await;
+        all.text_waits().await;
     }
 }
 
@@ -1230,10 +1432,11 @@ impl FakeQueueServer {
     }
 }
 
-/// The queue of the group is full of a member's junk, and comes before that of the 1:1 conversation.
-#[tokio::test]
-async fn a_flooded_group_holds_up_no_one_to_one_text() {
-    const JUNK: usize = 60 * 64;
+const JUNK: usize = 60 * 64;
+/// A group whose queue comes before that of the 1:1 conversation. Core 1 is off, and its queue of the group
+/// is full of a member's junk. Core 1's queue of the 1:1 conversation.
+async fn flooded_beside_one_to_one() -> (GroupNet, ConversationId, Arc<FakeQueueServer>, QueueOwnRow)
+{
     let mut net = GroupNet::new(&[&[0], &[1]]).await;
     let server = queue_server_with(&net.backend, no_limits());
     net.use_queues(&[0, 1]).await;
@@ -1255,16 +1458,35 @@ async fn a_flooded_group_holds_up_no_one_to_one_text() {
     let queue = net.queue(1, group).await.unwrap();
     net.stop(1).await;
     flood(&net, &server, &queue, (0, 60)).await;
-    let mut keys = Vec::new();
-    for n in [1, 2] {
-        let messages = net.core(0).account.messages();
-        let id = MessageId([n; 16]);
-        let sent = messages.send_text(net.id(1).peer, id, "one to one".into());
-        keys.push(sent.await.unwrap().key);
-        let held = server.held(one_to_one.queue_id);
-        net.pass_until(async || server.held(one_to_one.queue_id) > held)
+    (net, direct, server, one_to_one)
+}
+impl GroupNet {
+    /// Core 0 writes these to core 1, and they are in its queue.
+    async fn write_to_queue(
+        &self,
+        server: &FakeQueueServer,
+        queue: &QueueOwnRow,
+        texts: &[(u8, &str)],
+    ) -> Vec<MessageKey> {
+        let held = server.held(queue.queue_id);
+        let mut keys = Vec::new();
+        for (id, body) in texts {
+            let messages = self.core(0).account.messages();
+            let id = MessageId([*id; 16]);
+            let sent = messages.send_text(self.id(1).peer, id, (*body).into());
+            keys.push(sent.await.unwrap().key);
+        }
+        self.pass_until(async || server.held(queue.queue_id) >= held + texts.len())
             .await;
+        keys
     }
+}
+
+#[tokio::test]
+async fn a_flooded_group_holds_up_no_one_to_one_text() {
+    let (mut net, direct, server, one_to_one) = flooded_beside_one_to_one().await;
+    let texts = [(1, "one to one"), (2, "one to one")];
+    let keys = net.write_to_queue(&server, &one_to_one, &texts).await;
     net.settle_after(500).await;
     net.stop(0).await;
     server.put_aside(&one_to_one, 1);
@@ -1290,7 +1512,6 @@ async fn a_flooded_group_holds_up_no_one_to_one_text() {
 /// again. The other group still hears its texts, and the flooded one comes to its own.
 #[tokio::test]
 async fn a_flooded_group_holds_up_no_other_group() {
-    const JUNK: usize = 60 * 64;
     let mut net = GroupNet::new(&[&[0], &[1]]).await;
     let server = queue_server_with(&net.backend, no_limits());
     let other = net.with_server(&[0, 1]).await;

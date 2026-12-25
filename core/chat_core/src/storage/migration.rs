@@ -1121,6 +1121,7 @@ mod tests {
                 "CREATE TABLE storage_meta(singleton,schema_version,db_id,binding,legacy_hash,migration_ready,message_revision);
                  INSERT INTO storage_meta VALUES(1,6,zeroblob(16),x'01',NULL,1,0);
                  CREATE TABLE queue_local(id,mode);
+                 CREATE TABLE queue_own(queue_id);
                  CREATE TABLE conversation(id,peer,lamport_max,local_prev_hash,change_revision,unread);
                  CREATE TABLE message(id);
                  CREATE TABLE outbox(msg_id);
@@ -1178,7 +1179,7 @@ mod tests {
     fn queue_own_has_at_most_one_active_queue_per_conversation() {
         let c = fresh();
         let queue = |id: u8, state: u8, delete_at: &str| {
-            format!("INSERT INTO queue_own VALUES({},zeroblob(32),zeroblob(32),zeroblob(32),0,{state},{delete_at},0,0)", blob(id))
+            format!("INSERT INTO queue_own VALUES({},zeroblob(32),zeroblob(32),zeroblob(32),0,{state},{delete_at},0,0,NULL)", blob(id))
         };
         assert!(ok(&c, &queue(1, 0, "NULL")));
         assert!(!ok(&c, &queue(2, 0, "NULL")));

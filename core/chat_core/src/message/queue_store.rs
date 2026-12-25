@@ -130,6 +130,8 @@ pub(crate) struct Fetchable {
     /// What its entries are sealed with (`QueueEntry`).
     pub sender_secret: Zeroizing<[u8; 32]>,
     pub last_seq: u64,
+    /// When it was read to its end (wall time), if nothing was taken from it since. Only for a group's.
+    pub read_at_ms: Option<u64>,
     /// It is a group's, and takes only what goes between a group's devices.
     pub group: bool,
 }
@@ -189,6 +191,8 @@ pub(crate) enum QueueDbOp {
         gone: Vec<QueueId>,
         wall: u64,
     },
+    /// These queues have nothing more `at` this wall time. `None`: something of them goes at the server.
+    ReadToEnd { queues: Vec<QueueId>, at: Option<u64> },
     /// The `SEND` to the devices of `unreached`: what each still lacks, read before a message
     /// attempt's outcome is stored (an acknowledged text's row goes with it). Nothing with the
     /// mode "never", for a text or receipt no longer waiting, or for a device without a live
@@ -238,6 +242,7 @@ pub(crate) enum QueueDbReply {
     Fetched {
         replaced: u32,
     },
+    ReadToEnd,
     ToSend(Option<ToSend>),
     Sent,
 }
@@ -351,6 +356,19 @@ pub(super) fn queue_op(
             mode: mode(c)?,
             queues: fetchable(c)?,
         },
+        QueueDbOp::ReadToEnd { queues, at } => {
+            let tx = c.transaction().map_err(sql)?;
+            let at = at.map(integer).transpose()?;
+            for id in queues {
+                tx.execute(
+                    "UPDATE queue_own SET read_at_ms=?2 WHERE queue_id=?1",
+                    params![id.as_slice(), at],
+                )
+                .map_err(sql)?;
+            }
+            finish(tx, fault)?;
+            QueueDbReply::ReadToEnd
+        }
         QueueDbOp::Fetched { acked, gone, wall } => {
             // Plain updates and deletes, no seal: one transaction for the whole fetch step.
             let tx = c.transaction().map_err(sql)?;
@@ -665,7 +683,7 @@ fn retire(tx: &Transaction<'_>, id: QueueId, wall: u64) -> R<Option<(Conversatio
 pub(super) fn insert(tx: &Transaction<'_>, queue: &NewQueue, wall: u64) -> R<()> {
     let at = wall.max(floor(tx, queue.conversation)?.saturating_add(1));
     tx.execute(
-        "INSERT INTO queue_own VALUES(?1,?2,?3,?4,?5,0,NULL,0,0)",
+        "INSERT INTO queue_own VALUES(?1,?2,?3,?4,?5,0,NULL,0,0,NULL)",
         params![
             queue.id.as_slice(),
             queue.conversation.0.as_slice(),
@@ -750,7 +768,7 @@ pub(super) fn mode(c: &Connection) -> R<QueueMode> {
 
 /// Every queue a fetch asks, of a conversation this device has, in one query.
 fn fetchable(c: &Connection) -> R<Vec<Fetchable>> {
-    c.prepare("SELECT q.queue_id,q.conversation,q.recipient_secret,q.sender_secret,q.last_seq,v.kind=2 FROM queue_own q JOIN conversation v ON v.id=q.conversation WHERE q.state=1 OR q.server_confirmed=1 ORDER BY q.conversation,q.created_at_ms")
+    c.prepare("SELECT q.queue_id,q.conversation,q.recipient_secret,q.sender_secret,q.last_seq,q.read_at_ms,v.kind=2 FROM queue_own q JOIN conversation v ON v.id=q.conversation WHERE q.state=1 OR q.server_confirmed=1 ORDER BY q.conversation,q.created_at_ms")
         .map_err(sql)?
         .query_map([], |r| {
             Ok(Fetchable {
@@ -759,7 +777,8 @@ fn fetchable(c: &Connection) -> R<Vec<Fetchable>> {
                 recipient_secret: Zeroizing::new(bytes(r, 2)?),
                 sender_secret: Zeroizing::new(bytes(r, 3)?),
                 last_seq: uint(r, 4)?,
-                group: r.get(5)?,
+                read_at_ms: r.get::<_, Option<i64>>(5)?.map(|at| at as u64),
+                group: r.get(6)?,
             })
         })
         .map_err(sql)?

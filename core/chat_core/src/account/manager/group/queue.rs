@@ -192,24 +192,33 @@ impl Manager {
 
     // This device's own queue and card
 
-    /// This device's queue of the group has nothing more in it.
+    /// This device's queue of the group has nothing more in it, and that is all that was put there
+    /// (`whole`). What an earlier end since the start may have missed is not in a later one either.
     pub(in crate::account::manager) async fn group_queue_read(
         &mut self,
         group: GroupId,
+        whole: bool,
         request: Request,
     ) {
         if self.load_groups(request).await.is_ok()
             && let Some(known) = self.known_group(group)
         {
             (known.queue_read, known.card_at) = (true, 0);
+            known.queue_gap |= !whole;
             self.group_soon();
+        }
+    }
+    /// There is more in it.
+    pub(in crate::account::manager) fn group_queue_unread(&mut self, group: GroupId) {
+        if let Some(known) = self.known_group(group) {
+            known.queue_read = false;
         }
     }
     /// The network started again, and there may be more in all of them.
     pub(in crate::account::manager) fn group_queues_unread(&mut self) {
         let groups = self.messages.group.groups.iter_mut();
         for known in groups.flat_map(BTreeMap::values_mut) {
-            known.queue_read = false;
+            (known.queue_read, known.queue_gap) = (false, false);
         }
     }
     /// How this device can be reached may have changed, so its card of this group may be an old one.

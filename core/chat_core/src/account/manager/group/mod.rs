@@ -158,6 +158,8 @@ struct Known {
     card_at: u64,
     /// This device has read its queue of the group to the end since the start, or since it came in.
     queue_read: bool,
+    /// Something may have been missing from it at some end since the start, so it does not say who is in.
+    queue_gap: bool,
     /// Something of the group is another one since the entries that wait (`group_held`) were looked at.
     held: bool,
     /// The devices with a session that said where they stand.
@@ -201,6 +203,7 @@ impl Known {
             queue_at: 0,
             card_at: 0,
             queue_read: false,
+            queue_gap: false,
             held: true,
             stands: BTreeMap::new(),
             pull: None,

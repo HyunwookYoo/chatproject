@@ -41,8 +41,8 @@ use crate::queue::{
 use std::collections::{BTreeSet, VecDeque};
 use crate::{NetworkOp, NetworkReply, NetworkState};
 use queue_wire::{
-    BASE64URL_NOPAD, Entry, MAX_BODY, MAX_ITEMS, QueueId, RETIRE_MS, ROTATE_MS,
-    Signed, public_key, sign, signing_bytes,
+    BASE64URL_NOPAD, ENTRY_TTL_MS, Entry, MAX_BODY, MAX_ITEMS, MAX_UNACKED, QueueId, RETIRE_MS,
+    ROTATE_MS, Signed, TS_SKEW_MS, public_key, sign, signing_bytes,
 };
 use zeroize::Zeroizing;
 
