@@ -313,7 +313,11 @@ pub(super) fn to_queue(
         });
         let at = match begun {
             Some(at) => at,
-            None if parcels.len() == MAX_ITEMS => break,
+            None if parcels.len() == MAX_ITEMS => {
+                // There may be no room for any of these.
+                found.next = Some(now);
+                break;
+            }
             None => {
                 parcels.push(Parcel {
                     queue,

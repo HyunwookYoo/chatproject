@@ -115,10 +115,12 @@ async fn post<T: Serialize>(
 }
 
 fn failure(error: reqwest::Error) -> QueueError {
-    if error.is_timeout() {
+    if error.is_connect() {
+        QueueError::Network
+    } else if error.is_timeout() {
         QueueError::Timeout
     } else {
-        QueueError::Network
+        QueueError::Broken
     }
 }
 
@@ -141,5 +143,21 @@ mod tests {
         for bad in ["ftp://x.example", "https://x.example/?q=1", "nonsense"] {
             assert!(HttpQueueServer::new(bad).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_breaks_is_not_one_that_never_was() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = HttpQueueServer::new(&url).unwrap();
+        let breaks = async {
+            use tokio::io::AsyncReadExt;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_u8().await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(server.recv(Vec::new()), breaks);
+        assert_eq!(answer, Err(QueueError::Broken));
+        drop(listener);
+        assert_eq!(server.recv(Vec::new()).await, Err(QueueError::Network));
     }
 }

@@ -109,7 +109,7 @@ impl Manager {
                     not.extend(rows.into_iter().map(|row| (row, why)));
                 }
             }
-            // Of a request without an answer nobody knows whether the server counted it.
+            // Of a request that went out and has no answer nobody knows whether the server counted it.
             Err(error) if error == QueueError::Network || error.refused() => {
                 back = items.iter().map(|item| item.1).sum();
             }
@@ -182,7 +182,6 @@ impl Manager {
                 {
                     return Err(error);
                 }
-                self.group_soon();
             }
             if let Some(known) = self.known_group(group) {
                 known.held = false;

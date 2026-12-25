@@ -64,6 +64,8 @@ struct FakeQueueServer {
     /// While not 0, every core's request is answered with this HTTP status (a site that does
     /// not route `/q/*` to a queue server answers 404).
     refuse: std::sync::atomic::AtomicU16,
+    /// Each core's `SEND` ends in this. The server takes it all the same if it is `Broken`.
+    fail_sends: Mutex<Option<QueueError>>,
 }
 
 impl FakeQueueServer {
@@ -91,6 +93,7 @@ impl FakeQueueServer {
             hold_acks: tokio::sync::watch::channel(false).0,
             hold_sends: tokio::sync::watch::channel(false).0,
             refuse: Default::default(),
+            fail_sends: Default::default(),
         })
     }
 
@@ -223,6 +226,11 @@ impl FakeQueueServer {
         if refuse != 0 && from.is_some() {
             return Err(QueueError::Status(refuse));
         }
+        let fails = *self.fail_sends.lock().unwrap();
+        let fails = fails.filter(|_| command == CommandName::Send && from.is_some());
+        if fails == Some(QueueError::Network) {
+            return Err(QueueError::Network);
+        }
         let hold = match command {
             CommandName::Recv => Some(&self.hold_recv),
             CommandName::Ack => Some(&self.hold_acks),
@@ -265,6 +273,9 @@ impl FakeQueueServer {
             .await
             .map_err(|_| QueueError::Network)?
             .to_bytes();
+        if let Some(fails) = fails {
+            return Err(fails);
+        }
         if status != 200 {
             return Err(QueueError::Status(status));
         }

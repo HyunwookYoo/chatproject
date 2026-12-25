@@ -627,6 +627,57 @@ async fn a_group_leaves_half_the_budget() {
     server.hold_sends(false);
 }
 
+/// The first 100 of them find no room in the budget. The others have their look too.
+#[tokio::test]
+async fn nothing_waits_behind_what_is_over_the_budget() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let (group, server) = net.with_queues(&[0, 1]).await;
+    let queue = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+    server.hold_sends(true);
+    net.text(0, group, 0, "first").await;
+    net.pass_until(async || sent_to(&server, net.core(0), &queue) == 1)
+        .await;
+    for n in 1..=120 {
+        net.text(0, group, n, &"a".repeat(12_000)).await;
+    }
+    net.pass_until(async || net.look(0, group).await.waiting.len() == 121)
+        .await;
+    let now = NOW * 1000 + net.passed.get();
+    net.store(0).group_set_budget(0, now).await.unwrap();
+    server.hold_sends(false);
+    net.go_on(5).await;
+    assert_eq!(net.look(0, group).await.waiting.len(), 0);
+}
+
+/// The server counts what it got, whether or not this device hears of it.
+#[tokio::test]
+async fn only_bytes_that_never_went_out_come_back() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let (group, server) = net.with_queues(&[0, 1]).await;
+    let queue = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+    let mut left = Vec::new();
+    for (id, error) in [(1, QueueError::Network), (2, QueueError::Broken)] {
+        *server.fail_sends.lock().unwrap() = Some(error);
+        let now = NOW * 1000 + net.passed.get();
+        net.store(0).group_set_budget(1_000_000, now).await.unwrap();
+        let before = sent_to(&server, net.core(0), &queue);
+        net.text(0, group, id, &"a".repeat(12_000)).await;
+        net.pass_until(async || sent_to(&server, net.core(0), &queue) > before)
+            .await;
+        net.settle_after(500).await;
+        left.push(net.look(0, group).await.budget);
+    }
+    assert!(left[0] >= 1_000_000 && left[1] < 1_000_000, "{left:?}");
+    // The same bytes go again, and are there once.
+    *server.fail_sends.lock().unwrap() = None;
+    net.pass_until(async || {
+        net.look(0, group).await.waiting.is_empty() && kinds(&server, &queue) == [APP, APP]
+    })
+    .await;
+}
+
 /// A queue that is full, and one that takes no more for now, stop nothing: the text goes by a session.
 #[tokio::test]
 async fn a_full_or_limited_queue_is_no_failure() {
