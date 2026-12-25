@@ -268,9 +268,11 @@ async fn a_record_without_a_good_successor_is_seldom_looked_up() {
     let lookups = net.lookups(&backend, 1);
     assert!((12..=18).contains(&lookups), "{lookups} lookups");
     // The app goes to the background and comes back. That is no reason for another one.
-    let network = net.core(0).slot.network().unwrap();
-    network.execute(NetworkOp::Stop).await.unwrap();
-    network.execute(NetworkOp::Start).await.unwrap();
+    account.request_suspend();
+    net.until(async || account.lifecycle_status() != 1).await;
+    account.request_resume();
+    net.until(async || account.lifecycle_status() != 1).await;
+    net.starts_anew(0).await;
     net.leap(3_600, 60).await;
     assert_eq!(net.lookups(&backend, 1), lookups);
 
@@ -424,7 +426,7 @@ async fn a_member_is_dialed_by_its_cards_relay_without_a_dht_lookup() {
 
     // Now the card names one that is gone, and the one of the last session still does.
     net.names_relay(group, 1, 2, "https://localhost:1/").await;
-    net.cut(0, 1).await;
+    net.starts_anew(0).await;
     net.pass_until(async || net.with(0).await == BTreeSet::from([1]))
         .await;
 }
@@ -441,19 +443,27 @@ impl GroupNet {
     /// The core starts its network again, with an address lookup that knows nothing useful.
     async fn look_up_addresses(&self, n: usize, of: usize) {
         let network = self.core(n).slot.network().unwrap();
-        let info = async |of: usize| {
-            let network = self.core(of).slot.network().unwrap();
-            let NetworkReply::Info(info) = network.execute(NetworkOp::Info).await.unwrap() else {
-                panic!()
-            };
-            info
-        };
-        let ticket = info(of).await.ticket.unwrap();
+        let ticket = self.info(of).await.ticket.unwrap();
         network.address_lookup_for_test(&ticket).unwrap();
+        self.starts_anew(n).await;
+    }
+    /// The core starts its network again, which remembers no address of anybody.
+    async fn starts_anew(&self, n: usize) {
+        let network = self.core(n).slot.network().unwrap();
         network.execute(NetworkOp::Stop).await.unwrap();
         network.execute(NetworkOp::Start).await.unwrap();
-        self.until(async || info(n).await.state == NetworkState::Online)
+        self.is_online(n).await;
+    }
+    async fn is_online(&self, n: usize) {
+        self.until(async || self.info(n).await.state == NetworkState::Online)
             .await;
+    }
+    async fn info(&self, n: usize) -> chat_core::NetworkInfo {
+        let network = self.core(n).slot.network().unwrap();
+        let NetworkReply::Info(info) = network.execute(NetworkOp::Info).await.unwrap() else {
+            panic!()
+        };
+        info
     }
 }
 
@@ -1008,7 +1018,9 @@ async fn a_changed_record_needs_a_new_proof() {
 /// one that the group has. The user hears of the change.
 #[tokio::test]
 async fn a_change_is_told_also_when_the_group_knows_a_newer_one() {
-    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    // It does not find the change by a lookup.
+    net.apart(0, None).await;
     let group = net.found(&[0, 1]).await;
     net.meet(0, 1).await;
     net.cut(0, 1).await;
