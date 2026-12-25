@@ -1024,9 +1024,6 @@ async fn a_change_is_told_also_when_the_group_knows_a_newer_one() {
     net.meet(0, 1).await;
     // A lookup brings no record, so only the device itself can show the change.
     backend.packets.lock().unwrap().remove(&net.id(1).peer);
-    let next = record(2, &[101, 150], 1);
-    publish(&net.backend, 2, &next);
-    net.renew(1).await;
     let later = net.person(1).published(&record(2, &[101, 150, 151], 100));
     net.change(0, group, &later.entry).await;
     net.reread(group, &[0]).await;
@@ -1036,6 +1033,9 @@ async fn a_change_is_told_also_when_the_group_knows_a_newer_one() {
     };
     assert!(conflict().await.is_none());
 
+    // From here on the device may show the change by itself.
+    publish(&net.backend, 2, &record(2, &[101, 150], 1));
+    net.renew(1).await;
     net.cut(0, 1).await;
     let to = net.id(0);
     let account = &net.core(1).account;
