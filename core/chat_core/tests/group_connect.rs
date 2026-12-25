@@ -175,8 +175,12 @@ impl GroupNet {
     }
     /// Lets the clocks go on, also while a dial is out.
     async fn pass(&self, seconds: usize) {
-        for _ in 0..seconds {
-            self.advance(1_000);
+        self.leap(seconds, 1).await;
+    }
+    /// The same, with this many seconds going by at once.
+    async fn leap(&self, seconds: usize, step: usize) {
+        for _ in 0..seconds / step {
+            self.advance(step as u64 * 1_000);
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
@@ -205,9 +209,16 @@ async fn twenty_devices_reach_each_other_through_eight() {
     })
     .await;
     net.settle().await;
+    // Everybody dials only as long as its group lacks sessions. Somebody without a place left sends a
+    // few of them elsewhere.
+    let mut all = 0;
     for n in &cores {
-        assert!(net.with(*n).await.len() <= 16);
+        let to = cores.iter().filter(|to| *to != n);
+        let dials: usize = to.map(|to| net.dials(*n, 100 + *to as u8)).sum();
+        assert!(dials <= 10, "{n} dialed {dials} times");
+        all += dials;
     }
+    assert!(all <= 8 * cores.len(), "{all} dials");
     // It asked the network about nobody.
     for n in &cores[1..] {
         assert_eq!(net.lookups(&backend, *n), 0);
@@ -229,34 +240,159 @@ async fn twenty_devices_reach_each_other_through_eight() {
     assert!(waiting.is_empty(), "{waiting:?} do not have it");
 }
 
-/// Only the record that is no good any more is looked up, and only once if that helps. If it does not,
-/// the next time is `LOOKUP_RETRY_MS` later.
+/// Only the record that is no good any more is looked up. If there is no better one, the next time is
+/// 10 minutes later, and then each time twice as long up to a day.
 #[tokio::test]
-async fn an_expired_record_is_looked_up_once() {
-    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-    // The group has an older record of the second person than that person's device.
+async fn a_record_without_a_good_successor_is_seldom_looked_up() {
+    let mut net = GroupNet::new(&[&[0], &[1, 3], &[2]]).await;
+    // The group has an older record of the second person than that person's devices.
     let seq = (NOW - 700) * 1_000_000;
     let current = net.records[&2].clone();
-    let expired = packet(2, &[101, 150], 2, NOW - 700, NOW - 100, seq);
+    let expired = packet(2, &[101, 103], 2, NOW - 700, NOW - 100, seq);
     net.records.insert(2, expired);
     let backend = net.apart(0, None).await;
-    net.found(&[0, 1, 2]).await;
+    net.found(&[0, 1, 2, 3]).await;
     backend.packets.lock().unwrap().remove(&net.id(1).peer);
-    for n in 1..3 {
+    for n in 1..4 {
         net.core(0).route(net.core(n)).await;
     }
     let account = &net.core(0).account;
     account.group_test_dials(true).await.unwrap();
     net.pass_until(async || net.with(0).await == BTreeSet::from([2]))
         .await;
-    net.go_on(10).await;
+    net.leap(500, 5).await;
     assert_eq!(net.lookups(&backend, 1), 1);
+    net.leap(3_000, 10).await;
+    assert_eq!(net.lookups(&backend, 1), 3);
+    net.leap(10 * 86_400, 1_800).await;
+    let lookups = net.lookups(&backend, 1);
+    assert!((12..=18).contains(&lookups), "{lookups} lookups");
+    // The app goes to the background and comes back. That is no reason for another one.
+    let network = net.core(0).slot.network().unwrap();
+    network.execute(NetworkOp::Stop).await.unwrap();
+    network.execute(NetworkOp::Start).await.unwrap();
+    net.leap(3_600, 60).await;
+    assert_eq!(net.lookups(&backend, 1), lookups);
+
     publish(&backend, 2, &current);
-    net.pass_until(async || net.with(0).await == BTreeSet::from([1, 2]))
+    net.leap(86_400, 1_800).await;
+    assert_eq!(net.lookups(&backend, 1), lookups + 1);
+    assert_eq!(net.lookups(&backend, 2), 0);
+    for n in 1..4 {
+        net.core(0).route(net.core(n)).await;
+    }
+    net.pass_until(async || net.with(0).await == BTreeSet::from([1, 2, 3]))
         .await;
-    net.go_on(90).await;
-    let looked_up = (net.lookups(&backend, 1), net.lookups(&backend, 2));
-    assert_eq!(looked_up, (2, 0));
+}
+
+/// A device that does not answer rests longer each time, up to 10 minutes. Another network and a good
+/// session put an end to that.
+#[tokio::test]
+async fn a_device_that_does_not_answer_rests_longer() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    net.found(&[0, 1]).await;
+    let dials = || net.dials(0, 101);
+    let account = &net.core(0).account;
+    account.group_test_dials(true).await.unwrap();
+    // After 0, 30 and 90 seconds.
+    net.leap(120, 2).await;
+    assert_eq!(dials(), 3);
+    // After 210, 450 and 930, and then every 600.
+    net.leap(3_600, 10).await;
+    let before = dials();
+    assert!((9..=11).contains(&before), "{before} dials");
+    let network = net.core(0).slot.network().unwrap();
+    network.simulate_address_change();
+    net.leap(120, 2).await;
+    assert!((3..=4).contains(&(dials() - before)));
+
+    net.leap(1_200, 10).await;
+    net.core(0).route(net.core(1)).await;
+    net.pass_until(async || net.linked(0, 1).await).await;
+    let before = dials();
+    net.cut(0, 1).await;
+    net.leap(40, 1).await;
+    assert_eq!(dials(), before + 1);
+}
+
+/// A device with 8 sessions meets the one device that it has none with. That one stays, and the first
+/// that came goes. Ten minutes later it has another turn.
+#[tokio::test]
+async fn a_new_device_replaces_the_first_that_came() {
+    let cores: Vec<usize> = (0..10).collect();
+    let people: Vec<_> = cores.chunks(1).collect();
+    let net = GroupNet::new(&people).await;
+    net.found(&cores).await;
+    for n in 1..10 {
+        net.core(0).route(net.core(n)).await;
+    }
+    for n in 1..9 {
+        net.link(0, n).await;
+    }
+    let account = &net.core(0).account;
+    account.group_test_dials(true).await.unwrap();
+    net.leap(570, 10).await;
+    assert_eq!(net.with(0).await, (1..9).collect());
+    net.leap(60, 5).await;
+    assert_eq!(net.with(0).await, (2..10).collect());
+    net.leap(500, 10).await;
+    assert_eq!(net.with(0).await, (2..10).collect());
+    net.leap(120, 5).await;
+    let left = BTreeSet::from_iter([1].into_iter().chain(3..10));
+    assert_eq!(net.with(0).await, left);
+}
+
+/// Two halves of a group have 9 devices each, and in a half everybody has a session with everybody. So
+/// no device needs another session, and yet the halves find together.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_halves_with_enough_sessions_each_find_together() {
+    let cores: Vec<usize> = (0..18).collect();
+    let people: Vec<_> = cores.chunks(1).collect();
+    let net = GroupNet::new(&people).await;
+    let group = net.found(&cores).await;
+    for half in [0..9, 9..18] {
+        for a in half.clone() {
+            for b in a + 1..half.end {
+                net.link(a, b).await;
+            }
+        }
+    }
+    net.dial_freely(&cores).await;
+    let across = async || {
+        let mut links = 0;
+        for n in 0..9 {
+            links += net.with(n).await.range(9..).count();
+        }
+        links
+    };
+    let dials = || {
+        let all = cores
+            .iter()
+            .flat_map(|a| cores.iter().map(move |b| (*a, *b)));
+        all.map(|(a, b)| net.dials(a, 100 + b as u8)).sum::<usize>()
+    };
+    let before = dials();
+    net.leap(540, 10).await;
+    assert_eq!((across().await, dials()), (0, before));
+    net.leap(120, 5).await;
+    assert!(across().await > 0, "the halves are still apart");
+    // Each device dials one for that, and then those that lost their session by it.
+    let most = before + 3 * cores.len();
+    assert!(dials() <= most, "{} dials", dials() - before);
+    net.go_on(60).await;
+    for n in &cores {
+        let links = net.with(*n).await.len();
+        assert!((8..=16).contains(&links), "{n} has {links} sessions");
+    }
+    net.say(0, group, "for everyone").await;
+    net.pass_until(async || {
+        let mut all = true;
+        for n in &cores {
+            all &= net.texts(*n, group).await == ["for everyone"];
+        }
+        all
+    })
+    .await;
 }
 
 /// The devices have no way to each other but the relay, and no address lookup.
@@ -275,13 +411,7 @@ async fn a_member_is_dialed_by_its_cards_relay_without_a_dht_lookup() {
     assert!(net.with(0).await.is_empty(), "there is another way");
 
     let url = relay.url.as_str();
-    let card = net.store(1).group_card(group, WALL + 1, url).await.unwrap();
-    net.change(0, group, &card).await;
-    let store = net.store(0);
-    store
-        .group_take(group, net.id(1), &card, WALL)
-        .await
-        .unwrap();
+    net.names_relay(group, 1, 1, url).await;
     net.pass_until(async || net.with(0).await == BTreeSet::from([1]))
         .await;
     // The first dial after the next start goes there too, whatever the card says then.
@@ -291,6 +421,72 @@ async fn a_member_is_dialed_by_its_cards_relay_without_a_dht_lookup() {
     // Neither did the one that was dialed look the other one up.
     assert_eq!(net.lookups(&backends[0], 1), 0);
     assert_eq!(net.lookups(&backends[1], 0), 0);
+
+    // Now the card names one that is gone, and the one of the last session still does.
+    net.names_relay(group, 1, 2, "https://localhost:1/").await;
+    net.cut(0, 1).await;
+    net.pass_until(async || net.with(0).await == BTreeSet::from([1]))
+        .await;
+}
+
+impl GroupNet {
+    /// The device of `n` made a card with this relay, and the first core has it.
+    async fn names_relay(&self, group: GroupId, n: usize, step: u64, url: &str) {
+        let (made, store) = (WALL + step, self.store(0));
+        let card = self.store(n).group_card(group, made, url).await.unwrap();
+        let taken = store.group_take(group, self.id(n), &card, made);
+        taken.await.unwrap();
+        self.reread(group, &[0]).await;
+    }
+    /// The core starts its network again, with an address lookup that knows nothing useful.
+    async fn look_up_addresses(&self, n: usize, of: usize) {
+        let network = self.core(n).slot.network().unwrap();
+        let info = async |of: usize| {
+            let network = self.core(of).slot.network().unwrap();
+            let NetworkReply::Info(info) = network.execute(NetworkOp::Info).await.unwrap() else {
+                panic!()
+            };
+            info
+        };
+        let ticket = info(of).await.ticket.unwrap();
+        network.address_lookup_for_test(&ticket).unwrap();
+        network.execute(NetworkOp::Stop).await.unwrap();
+        network.execute(NetworkOp::Start).await.unwrap();
+        self.until(async || info(n).await.state == NetworkState::Online)
+            .await;
+    }
+}
+
+/// The card of a member names a relay. The network's address lookup, the DHT in the app, is asked for
+/// a stranger's address only when nobody answers there.
+#[tokio::test]
+async fn the_first_dial_of_a_stranger_asks_nobody_for_the_address() {
+    let relay = local_relay().await;
+    for contact in [false, true] {
+        let mut net = GroupNet::new(&[&[0], &[1]]).await;
+        net.apart(0, Some(&relay)).await;
+        if contact {
+            net.befriended(0, 1).await;
+        }
+        let group = net.found(&[0, 1]).await;
+        // The device is not at that relay.
+        net.names_relay(group, 1, 1, relay.url.as_str()).await;
+        net.look_up_addresses(0, 1).await;
+        let asked = || {
+            let network = net.core(0).slot.network().unwrap();
+            let to = derive_device(Secret32::from([101; 32])).unwrap();
+            network.address_lookups_for_test(to.transport_public_key())
+        };
+        let account = &net.core(0).account;
+        account.group_test_dials(true).await.unwrap();
+        net.pass_until(async || net.dials(0, 101) == 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(asked() > 0, contact);
+        if !contact {
+            net.pass_until(async || asked() > 0).await;
+            assert_eq!(net.dials(0, 101), 2);
+        }
+    }
 }
 
 /// 16 devices of two groups and 16 of contacts fill the 32 places.
@@ -376,9 +572,15 @@ async fn a_surplus_contact_leaves_its_place_to_who_has_none() {
     assert_eq!(sessions().await.len(), 32);
 
     assert!(net.gets_in(33).await, "the user's own device has no place");
-    assert!(net.gets_in(34).await, "a contact without a session has none");
+    assert!(
+        net.gets_in(34).await,
+        "a contact without a session has none"
+    );
     for n in 13..33 {
-        assert!(net.sees(0, n).await, "a contact without a group lost its place");
+        assert!(
+            net.sees(0, n).await,
+            "a contact without a group lost its place"
+        );
     }
     let before = sessions().await;
     assert_eq!(before.len(), 32);
@@ -401,7 +603,8 @@ async fn a_contact_that_is_needed_or_busy_keeps_its_place() {
         net.link(n, 0).await;
     }
     for group in [1..10, 1..9, 10..18, 18..26, 26..33] {
-        net.found(&Vec::from_iter([0].into_iter().chain(group))).await;
+        net.found(&Vec::from_iter([0].into_iter().chain(group)))
+            .await;
     }
     net.settle().await;
     // This device did not answer the text of 9 yet.
@@ -620,6 +823,50 @@ async fn a_text_passes_over_a_device_that_waits_for_confirmation() {
     }
 }
 
+/// The text waits for the next one of its tries, which are minutes apart by now. That one goes to the
+/// PC, which came back first, and the phone gets it right after that.
+#[tokio::test]
+async fn a_refusal_costs_an_old_text_no_further_wait() {
+    let mut net = confirmed_on_the_phone(&[0], true).await;
+    for n in 0..3 {
+        net.stop(n).await;
+    }
+    // It has no address to try, so each try ends at once.
+    net.start(0).await;
+    let person = net.id(1).peer;
+    let messages = net.core(0).account.messages();
+    let text = messages.send_text(person, MessageId([1; 16]), "hi".into());
+    let key = text.await.unwrap().key;
+    let retry = async |net: &GroupNet| {
+        let due = net.core(0).account.message_test_outbox(key).await.unwrap();
+        let row = net.store(0).message_facts(key).await.unwrap().retry;
+        (due.now_ms, row.unwrap())
+    };
+    net.until(async || {
+        net.advance(5_000);
+        retry(&net).await.1.1 >= 256_000
+    })
+    .await;
+    for n in [2, 1] {
+        net.start(n).await;
+    }
+    net.core(2).route(net.core(0)).await;
+    let account = &net.core(2).account;
+    account.group_test_dials(true).await.unwrap();
+    net.until(async || net.with(2).await.contains(&0)).await;
+    net.link(0, 1).await;
+    let (now, (attempts, _, due)) = retry(&net).await;
+    assert!(due > now + 60_000, "it is due soon anyway");
+    let before = net.passed.get();
+    net.pass_until(async || arrived(delivery(net.core(0), key).await))
+        .await;
+    let took = net.passed.get() - before;
+    assert!(
+        took <= due - now + 5_000,
+        "{took} ms after {attempts} tries"
+    );
+}
+
 /// A receipt is for the device that wrote the text, which is the PC. The phone takes it for that one.
 #[tokio::test]
 async fn a_receipt_passes_over_a_device_that_waits_for_confirmation() {
@@ -648,7 +895,10 @@ async fn a_text_goes_to_the_only_device_when_that_confirms() {
     let mut net = confirmed_on_the_phone(&[0], true).await;
     net.stop(1).await;
     let key = send(net.core(0), net.core(2), 1, "hi").await.key;
+    net.go_on(5).await;
+    let dials = net.dials(0, 102);
     net.go_on(100).await;
+    assert_eq!(net.dials(0, 102), dials, "it dials a device that refuses");
     assert!(!arrived(delivery(net.core(0), key).await));
     assert!(net.with(2).await.contains(&0), "the PC has no session");
     let before = net.passed.get();
@@ -748,10 +998,38 @@ async fn a_changed_record_needs_a_new_proof() {
         net.pass_until(async || net.sees(0, 1).await).await;
         // The revoked device goes on dialing, and its old record raises no doubt again.
         let dials = net.dials(2, 100);
-        net.go_on(40).await;
-        assert!(net.dials(2, 100) > dials);
+        net.pass_until(async || net.dials(2, 100) > dials).await;
+        net.go_on(5).await;
         assert!(net.sees(0, 1).await);
     }
+}
+
+/// A contact's device shows a record that is newer than what the user confirmed, and older than the
+/// one that the group has. The user hears of the change.
+#[tokio::test]
+async fn a_change_is_told_also_when_the_group_knows_a_newer_one() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.meet(0, 1).await;
+    net.cut(0, 1).await;
+    let next = record(2, &[101, 150], 1);
+    publish(&net.backend, 2, &next);
+    net.renew(1).await;
+    let later = net.person(1).published(&record(2, &[101, 150, 151], 100));
+    net.change(0, group, &later.entry).await;
+    net.reread(group, &[0]).await;
+    let conflict = async || {
+        let view = net.core(0).view().await;
+        view.remote_records[0].conflict.clone()
+    };
+    assert!(conflict().await.is_none());
+
+    let to = net.id(0);
+    let account = &net.core(1).account;
+    let dialed = account.mls_test_dial(to.peer, to.installation);
+    assert!(dialed.await.unwrap());
+    net.pass_until(async || conflict().await.is_some()).await;
+    assert_eq!(conflict().await.unwrap().devices.len(), 2);
 }
 
 /// A member says all the time that 16 devices are on which nobody can reach. The honest member that
@@ -874,4 +1152,81 @@ async fn the_first_dial_after_a_start_goes_to_who_was_seen() {
     account.group_test_dials(true).await.unwrap();
     // No clock moves, so there is one round of dials.
     net.until(async || net.with(0).await.contains(&1)).await;
+}
+
+/// 0, a contact of the other two, founded a group with them. The two do not know each other, and every
+/// device dials by itself all the time.
+async fn three_that_dial() -> (GroupNet, GroupId) {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    net.meet(0, 1).await;
+    net.meet(0, 2).await;
+    net.dial_freely(&[0, 1, 2]).await;
+    let group = net.create(0, &[1, 2]).await;
+    for n in [1, 2] {
+        let key = net.invite_at(n, 0).await;
+        net.accept(n, key).await;
+    }
+    net.all_in(group, &[0, 1, 2]).await;
+    (net, group)
+}
+
+#[tokio::test]
+async fn whoever_joins_gets_sessions_with_strangers() {
+    let (mut net, group) = three_that_dial().await;
+    net.pass_until(async || net.with(1).await.contains(&2) && net.with(2).await.contains(&1))
+        .await;
+    net.settle_after(500).await;
+    net.stop(0).await;
+    net.say(1, group, "without the founder").await;
+    net.pass_until(async || net.texts(2, group).await == ["without the founder"])
+        .await;
+}
+
+#[tokio::test]
+async fn whoever_left_is_not_dialed_any_more() {
+    let (net, group) = three_that_dial().await;
+    net.pass_until(async || net.with(1).await.contains(&2))
+        .await;
+    let groups = net.core(2).account.groups();
+    groups.leave(group).await.unwrap();
+    net.pass_until(async || {
+        let left = net.phase(2, group).await == Some(GroupPhase::Left);
+        left && net.leaves(1, group).await.len() == 2
+    })
+    .await;
+    net.pass_until(async || !net.with(1).await.contains(&2) && !net.with(2).await.contains(&1))
+        .await;
+    let dials = || (net.dials(1, 102), net.dials(2, 101));
+    let before = dials();
+    net.leap(1_500, 5).await;
+    assert_eq!(dials(), before);
+    assert!(!net.with(1).await.contains(&2) && !net.with(2).await.contains(&1));
+}
+
+/// A device cannot read the state of its group any more, and nobody has a session with it.
+#[tokio::test]
+async fn whoever_lost_its_keys_comes_back_by_its_own_dials() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    net.store(2).group_lose_keys(group).await.unwrap();
+    let made = net.store(0).group_renew(group, WALL).await.unwrap();
+    net.spread(0, group, &made.unwrap().entries).await;
+    net.settle().await;
+    net.dial_freely(&[0, 1, 2]).await;
+    let tip = async |n: usize| {
+        let status = net.store(n).group_status(group).await.unwrap();
+        *status.tip.commits.last().unwrap()
+    };
+    let lost = tip(2).await;
+    net.pass_until(async || {
+        let now = [tip(0).await, tip(1).await, tip(2).await];
+        now[2] != lost && now.iter().all(|tip| *tip == now[0])
+    })
+    .await;
+    assert!(net.leaves(0, group).await.contains(&net.id(2)));
+    net.say(0, group, "again").await;
+    net.pass_until(async || net.texts(2, group).await == ["again"])
+        .await;
 }

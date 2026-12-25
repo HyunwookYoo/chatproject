@@ -344,7 +344,7 @@ impl Manager {
             runtime.over.clear();
             runtime.links.clear();
             runtime.ends.clear();
-            runtime.dialing = Dialing::default();
+            runtime.dialing.start_over();
         }
         if runtime.groups.is_some() {
             return Ok(());
@@ -624,6 +624,13 @@ impl Manager {
             known.unheard = true;
         }
         Ok(())
+    }
+}
+
+impl Runtime {
+    /// This device's address changed.
+    pub(in crate::account::manager) fn network_changed(&mut self) {
+        self.dialing.network_changed();
     }
 }
 

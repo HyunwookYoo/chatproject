@@ -7,8 +7,8 @@
 //! contact end then (M3), and what is here lets a session for kind 19 go on under the new record.
 use super::*;
 use crate::account::auth;
-use crate::account::connection::NO_PLACE;
-use crate::account::manager::mls::{DIAL_RETRY_MS, DialFor, LOOKUP_RETRY_MS};
+use crate::account::connection::{NO_PLACE, RemoteRecord};
+use crate::account::manager::mls::{CardRelay, DIAL_RETRY_MS, DialFor, LOOKUP_RETRY_MS};
 use crate::group::{GROUP_LINKS, MAX_GROUP_LINKS};
 use crate::mls::wire::{MlsFrame, MlsReply};
 use iroh::endpoint::Connection;
@@ -19,9 +19,18 @@ use std::cmp::Reverse;
 const MAX_SESSIONS: usize = 32;
 /// How often the choice is made again when nothing changes.
 const CHOOSE_MS: u64 = 30_000;
-/// The network takes this many dials at once. The next ones go at the next tick.
-const BURST: usize = 8;
+/// The network has room for 8 requests that wait. Dials for groups leave half of it to the others, and
+/// the next ones go at the next tick.
+const BURST: usize = 4;
 const NEXT_BURST_MS: u64 = 100;
+/// A device that does not answer rests longer each time, from `DIAL_RETRY_MS` up to this.
+const MAX_REST_MS: u64 = 600_000;
+/// So does the lookup of an account's record that brings no good one.
+const LOOKUP_REST_MS: u64 = 600_000;
+const MAX_LOOKUP_REST_MS: u64 = 86_400_000;
+/// How often a group that has enough sessions gets one with yet another device, so that no part of it
+/// stays by itself.
+const MEET_MS: u64 = 600_000;
 /// For this long after a dial that came to nothing a device waits for its turn, whoever says that it
 /// is on. All the devices of a full group have had a turn by then.
 const DOUBT_MS: u64 = 300_000;
@@ -84,6 +93,26 @@ pub fn targets(
     chosen
 }
 
+/// The last try of something, and how often it failed since it went well last.
+#[derive(Clone, Copy, Default)]
+struct Try {
+    at: u64,
+    misses: u32,
+}
+impl Try {
+    /// Tries again. Nobody knows yet whether that is a miss, so it counts as one.
+    fn again(&mut self, now: u64) {
+        self.at = now;
+        self.misses = self.misses.saturating_add(1);
+    }
+    /// Whether the next one waits. The time doubles with each miss after the first one.
+    fn rests(&self, now: u64, first: u64, most: u64) -> bool {
+        let times = 1u64.checked_shl(self.misses.saturating_sub(1));
+        let rest = first.saturating_mul(times.unwrap_or(u64::MAX)).min(most);
+        now < self.at.saturating_add(rest)
+    }
+}
+
 /// What this device knows of the devices it may dial.
 #[derive(Default)]
 pub(super) struct Dialing {
@@ -91,11 +120,14 @@ pub(super) struct Dialing {
     pub(super) at: u64,
     /// The time that the network has been up. What did not work in another one may work now.
     epoch: Option<u64>,
-    /// When a device was dialed, or its account's record looked up for that. One whose session has
-    /// lasted since is not here any more.
-    tries: BTreeMap<DeviceId, u64>,
-    /// Dials that are out.
-    out: BTreeSet<DeviceId>,
+    /// The dials of a device. One whose session has lasted since is not here any more.
+    tries: BTreeMap<DeviceId, Try>,
+    /// The lookups of an account's record that brought no good one yet.
+    lookups: BTreeMap<PeerId, Try>,
+    /// When a group meets another device next.
+    meets: BTreeMap<GroupId, u64>,
+    /// Dials that are out, and for which group if that is to meet the device.
+    out: BTreeMap<DeviceId, Option<GroupId>>,
     /// Devices of contacts that have their session because of a group.
     opened: BTreeSet<DeviceId>,
     /// When a device had a session last, and what of that the database has (wall time).
@@ -111,17 +143,43 @@ impl Dialing {
             }
         }
     }
+    /// The account starts anew in this process. How long lookups and meetings wait does not depend on
+    /// that, or an app that goes to the background often would make many of them.
+    pub(super) fn start_over(&mut self) {
+        *self = Self {
+            lookups: std::mem::take(&mut self.lookups),
+            meets: std::mem::take(&mut self.meets),
+            ..Self::default()
+        };
+    }
     /// It has no place for this device, or gave its place to another one.
     pub(super) fn leave_alone(&mut self, device: DeviceId, now: u64) {
-        self.tries.insert(device, now);
+        self.tries.entry(device).or_default().at = now;
+    }
+    /// A session with this device was good, and broke.
+    pub(super) fn broke(&mut self, device: &DeviceId) {
+        if let Some(tried) = self.tries.get_mut(device) {
+            tried.misses = 0;
+        }
+    }
+    /// What did not answer before may do so from here.
+    pub(super) fn network_changed(&mut self) {
+        for tried in self.tries.values_mut() {
+            tried.misses = 0;
+        }
+        self.at = 0;
     }
     fn rests(&self, device: &DeviceId, now: u64) -> bool {
         let tried = self.tries.get(device);
-        tried.is_some_and(|at| now < at.saturating_add(DIAL_RETRY_MS))
+        tried.is_some_and(|tried| tried.rests(now, DIAL_RETRY_MS, MAX_REST_MS))
+    }
+    /// Whether the last dial of this device was less than so long ago.
+    fn tried_within(&self, device: &DeviceId, time: u64, now: u64) -> bool {
+        let tried = self.tries.get(device);
+        tried.is_some_and(|tried| now < tried.at.saturating_add(time))
     }
     fn is_doubted(&self, device: &DeviceId, now: u64) -> bool {
-        let tried = self.tries.get(device);
-        tried.is_some_and(|at| now < at.saturating_add(DOUBT_MS))
+        self.tried_within(device, DOUBT_MS, now)
     }
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) fn is_quiet(&self) -> bool {
@@ -150,14 +208,76 @@ impl Manager {
         dialing.at = now.saturating_add(CHOOSE_MS);
         let linked: BTreeSet<_> = self.group_sessions().into_keys().collect();
         self.keep_seen(&linked, now, request).await?;
-        let chosen = self.chosen(linked, now, request)?;
+        let mut have = linked.clone();
+        have.extend(self.messages.group.dialing.out.keys());
+        let others = self.messages.mls.dialing.iter();
+        let others = others.filter(|dial| dial.0 == request.ticket);
+        have.extend(others.map(|dial| DeviceId {
+            installation: dial.2,
+            peer: dial.1,
+        }));
+        let resting = self.unknown_people(now);
+        let chosen = self.chosen(&have, &resting, now)?;
         if chosen.len() == BURST {
             self.messages.group.dialing.at = now.saturating_add(NEXT_BURST_MS);
         }
+        have.extend(&chosen);
         for device in chosen {
-            self.dial_member(device, now, request).await?;
+            self.dial_member(device, None, now, request).await?;
+        }
+        if let Some((device, group)) = self.newcomer(&linked, &have, &resting, now) {
+            self.dial_member(device, Some(group), now, request).await?;
         }
         Ok(())
+    }
+    /// The people whose record is not good and was looked up in vain. Their devices are not dialed
+    /// before the next lookup.
+    fn unknown_people(&self, now: u64) -> BTreeSet<PeerId> {
+        let lookups = self.messages.group.dialing.lookups.iter();
+        let resting =
+            lookups.filter(|(_, tried)| tried.rests(now, LOOKUP_REST_MS, MAX_LOOKUP_REST_MS));
+        let people = resting.map(|(peer, _)| *peer);
+        people
+            .filter(|peer| self.newest_record(*peer).is_none())
+            .collect()
+    }
+    /// Whether a member's device may be dialed now.
+    fn is_free(&self, device: &DeviceId, resting: &BTreeSet<PeerId>, now: u64) -> bool {
+        let runtime = &self.messages.group;
+        !matches!(runtime.versions.get(device), Some(Version::Older { .. }))
+            && self.group_me().is_ok_and(|me| me.peer != device.peer)
+            && !resting.contains(&device.peer)
+            && !runtime.dialing.rests(device, now)
+    }
+    /// A random device without a session, for a group that has enough of them and met nobody new for
+    /// a while.
+    fn newcomer(
+        &mut self,
+        linked: &BTreeSet<DeviceId>,
+        have: &BTreeSet<DeviceId>,
+        resting: &BTreeSet<PeerId>,
+        now: u64,
+    ) -> Option<(DeviceId, GroupId)> {
+        let mut meets = self.messages.group.dialing.meets.clone();
+        let groups = self.messages.group.groups.as_ref()?;
+        meets.retain(|group, _| groups.contains_key(group));
+        let mut found = None;
+        for (group, known) in groups {
+            let at = meets.entry(*group).or_insert(now.saturating_add(MEET_MS));
+            let links = known.allowed.intersection(linked).count();
+            if now < *at || links < GROUP_LINKS || found.is_some() {
+                continue;
+            }
+            *at = now.saturating_add(MEET_MS);
+            let free = known.allowed.difference(have);
+            let free: Vec<_> = free.filter(|d| self.is_free(d, resting, now)).collect();
+            if !free.is_empty() {
+                let any = getrandom::u64().unwrap_or(0) % free.len() as u64;
+                found = Some((*free[any as usize], *group));
+            }
+        }
+        self.messages.group.dialing.meets = meets;
+        found
     }
     /// Keeps when members' devices had a session, for the first dials after the next start.
     async fn keep_seen(
@@ -173,7 +293,7 @@ impl Manager {
         let mut due = BTreeSet::new();
         for device in linked {
             dialing.seen.insert(*device, wall);
-            if !dialing.rests(device, now) {
+            if !dialing.tried_within(device, DIAL_RETRY_MS, now) {
                 dialing.tries.remove(device);
             }
             let kept = dialing.kept.get(device);
@@ -199,9 +319,9 @@ impl Manager {
     }
     fn chosen(
         &self,
-        linked: BTreeSet<DeviceId>,
+        have: &BTreeSet<DeviceId>,
+        resting: &BTreeSet<PeerId>,
         now: u64,
-        request: Request,
     ) -> Result<Vec<DeviceId>, CoreError> {
         let me = self.group_me()?;
         let runtime = &self.messages.group;
@@ -209,24 +329,11 @@ impl Manager {
         let sessions = self.auth.registry.0.lock().unwrap().clone();
         let out = dialing.out.len();
         let used = self.guests(&sessions).len() + dialing.opened.len() + out;
-        let mut have = linked;
-        have.extend(&dialing.out);
-        let others = self.messages.mls.dialing.iter();
-        have.extend(
-            others
-                .filter(|dial| dial.0 == request.ticket)
-                .map(|dial| DeviceId {
-                    installation: dial.2,
-                    peer: dial.1,
-                }),
-        );
         let want = runtime.groups.iter().flat_map(BTreeMap::values);
         let mut want: Vec<_> = want
             .map(|known| {
                 let may = |device: &&DeviceId| {
-                    !matches!(runtime.versions.get(device), Some(Version::Older { .. }))
-                        && (have.contains(device)
-                            || device.peer != me.peer && !dialing.rests(device, now))
+                    have.contains(device) || self.is_free(device, resting, now)
                 };
                 let mut members: Vec<_> = known.allowed.iter().filter(may).copied().collect();
                 // Each device has its own order, so they do not all dial the same few.
@@ -234,7 +341,10 @@ impl Manager {
                     let mut order = Sha256::new();
                     order.update(me.installation.0);
                     order.update(device.installation.0);
-                    (dialing.tries.get(device), order.finalize())
+                    (
+                        dialing.tries.get(device).map(|tried| tried.at),
+                        order.finalize(),
+                    )
                 });
                 let online = known.stands.values().flat_map(|stand| &stand.online);
                 let online = online.filter(|device| !dialing.is_doubted(device, now));
@@ -247,7 +357,8 @@ impl Manager {
         let mut seen = dialing.seen.clone();
         seen.retain(|device, _| !dialing.is_doubted(device, now));
         let recent = dialing.tries.keys();
-        let recent = recent.filter(|device| dialing.rests(device, now)).count();
+        let recent = recent.filter(|device| dialing.tried_within(device, DIAL_RETRY_MS, now));
+        let recent = recent.count();
         let mut limit = MAX_GROUP_LINKS.saturating_sub(used);
         limit = limit.min(MAX_SESSIONS.saturating_sub(sessions.len() + out));
         // Without a place left, only a group that has much fewer sessions than another one gets one.
@@ -259,17 +370,23 @@ impl Manager {
             limit = 1;
         }
         limit = limit.min(MAX_GROUP_LINKS.saturating_sub(recent)).min(BURST);
-        Ok(targets(&want, &have, &seen, limit))
+        Ok(targets(&want, have, &seen, limit))
     }
     /// Dials a device, or looks its account's record up if the one here is no good any more.
     async fn dial_member(
         &mut self,
         device: DeviceId,
+        to_meet: Option<GroupId>,
         now: u64,
         request: Request,
     ) -> Result<(), CoreError> {
-        self.messages.group.dialing.tries.insert(device, now);
         if self.newest_record(device.peer).is_none() {
+            // Another device of that person may have been chosen with this one.
+            if self.unknown_people(now).contains(&device.peer) {
+                return Ok(());
+            }
+            let dialing = &mut self.messages.group.dialing;
+            dialing.lookups.entry(device.peer).or_default().again(now);
             let lookups = &mut self.messages.mls.lookups;
             if lookups.get(&device.peer).is_none_or(|at| *at <= now) {
                 lookups.insert(device.peer, now.saturating_add(LOOKUP_RETRY_MS));
@@ -281,10 +398,18 @@ impl Manager {
         let GroupDbReply::Relay(relay) = self.groups_db(NO_GROUP, op, request).await? else {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
+        let contact = self.is_contact(device.peer);
+        let dialing = &mut self.messages.group.dialing;
+        dialing.lookups.remove(&device.peer);
+        let tried = dialing.tries.entry(device).or_default();
+        // The DHT nodes should not see that this device looks for a stranger if the card says enough.
+        let only = tried.misses == 0 && !contact;
+        tried.again(now);
         let relay = relay.and_then(|relay| relay.parse().ok());
+        let relay = relay.map(|url| CardRelay { url, only });
         let (peer, installation) = (device.peer, device.installation);
         if self.spawn_dial(peer, installation, request, DialFor::Group, relay) {
-            self.messages.group.dialing.out.insert(device);
+            self.messages.group.dialing.out.insert(device, to_meet);
         }
         Ok(())
     }
@@ -312,7 +437,7 @@ impl Manager {
     ) {
         let device = DeviceId { installation, peer };
         let runtime = &mut self.messages.group;
-        runtime.dialing.out.remove(&device);
+        let to_meet = runtime.dialing.out.remove(&device).flatten();
         runtime.dialing.at = 0;
         let mut groups = runtime.groups.iter().flat_map(BTreeMap::values);
         let shared = groups.any(|known| known.allowed.contains(&device));
@@ -327,6 +452,11 @@ impl Manager {
         {
             // A contact's user has to look at some of these. The groups do not wait for that.
             let _ = self.observe_remote(peer, *record, request, true).await;
+        }
+        if dialed.is_ok()
+            && let Some(group) = to_meet
+        {
+            self.make_room(group, device);
         }
         if let Ok((conn, grant)) = dialed
             && self.install_grant(conn, grant, None).await.is_ok()
@@ -466,7 +596,7 @@ impl Manager {
         if linked.contains(&device) || linked.len() < MAX_SESSIONS && !full {
             return true;
         }
-        let needs = guest.then(|| self.links_of(device, &sessions));
+        let needs = guest.then(|| self.links_of(device, &linked));
         let mut out = self.gives_way(needs, &sessions);
         if out.is_none() && !guest {
             let mut others = sessions.iter().filter(|s| s.ready);
@@ -480,6 +610,26 @@ impl Manager {
         };
         self.send_away(out);
         true
+    }
+    /// The group meets the device `comes`, so the one goes that came first of those that are here only
+    /// for groups, if all its groups keep enough sessions.
+    fn make_room(&mut self, group: GroupId, comes: DeviceId) {
+        let sessions = self.auth.registry.0.lock().unwrap().clone();
+        let guests = self.guests(&sessions);
+        let mut linked: BTreeSet<_> = sessions.iter().map(Session::device).collect();
+        linked.insert(comes);
+        let mut groups = self.messages.group.groups.iter().flatten();
+        let Some((_, known)) = groups.find(|known| *known.0 == group) else {
+            return;
+        };
+        let surplus = |device: &DeviceId| {
+            guests.contains(device)
+                && known.allowed.contains(device)
+                && self.links_of(*device, &linked) > GROUP_LINKS
+        };
+        if let Some(out) = sessions.iter().map(Session::device).find(surplus) {
+            self.send_away(out);
+        }
     }
     /// Ends the sessions with a device whose place another one gets.
     fn send_away(&mut self, out: DeviceId) {
@@ -505,11 +655,10 @@ impl Manager {
         guests.map(Session::device).collect()
     }
     /// How many sessions the group of `device` has that has the fewest.
-    fn links_of(&self, device: DeviceId, sessions: &[Session]) -> usize {
-        let linked: BTreeSet<_> = sessions.iter().map(Session::device).collect();
+    fn links_of(&self, device: DeviceId, linked: &BTreeSet<DeviceId>) -> usize {
         let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
         let groups = groups.filter(|known| known.allowed.contains(&device));
-        let links = groups.map(|known| known.allowed.intersection(&linked).count());
+        let links = groups.map(|known| known.allowed.intersection(linked).count());
         links.min().unwrap_or(usize::MAX)
     }
     /// Which of the devices that are here only for groups leaves its place: the one that is missed
@@ -522,7 +671,8 @@ impl Manager {
             .iter()
             .map(Session::device)
             .filter(|d| guests.contains(d));
-        let guests = guests.map(|device| (self.links_of(device, sessions), device));
+        let linked = sessions.iter().map(Session::device).collect();
+        let guests = guests.map(|device| (self.links_of(device, &linked), device));
         let (links, device) = guests.max_by_key(|guest| guest.0)?;
         needs
             .is_none_or(|needs| links >= needs.saturating_add(2))
@@ -533,7 +683,8 @@ impl Manager {
     fn surplus(&self, busy: &BTreeSet<DeviceId>, sessions: &[Session]) -> Option<DeviceId> {
         let idle = sessions.iter().map(Session::device);
         let idle = idle.filter(|d| self.is_contact(d.peer) && !busy.contains(d));
-        let links = idle.map(|device| (self.links_of(device, sessions), device));
+        let linked = sessions.iter().map(Session::device).collect();
+        let links = idle.map(|device| (self.links_of(device, &linked), device));
         // No group at all is the most.
         let links = links.filter(|(links, _)| (GROUP_LINKS + 1..usize::MAX).contains(links));
         links.max_by_key(|(links, _)| *links).map(|found| found.1)
@@ -557,17 +708,23 @@ impl Manager {
         let now = self.services.clock.unix_seconds();
         (newest.current(now) && !newest.record.is_expired(now)).then_some(newest)
     }
-    /// Whether a device of a contact who shares a group showed an older account record than the one
-    /// here. A device that lags behind or was revoked does that, and it dials for the group again and
-    /// again. It says nothing new about the account, so it must not raise a conflict or take the
-    /// place of the record that waits for the user.
+    /// Whether a device of a contact who shares a group showed an account record older than what this
+    /// account has of that contact. A device that lags behind or was revoked does that, and it dials
+    /// for the group again and again. It says nothing new, so it must not raise a conflict or take the
+    /// place of the record that waits for the user. What only the group has does not count: the user
+    /// did not hear of that, and has to hear of a change.
     pub(in crate::account::manager) fn is_outdated(
         &self,
         peer: PeerId,
         shown: &SignedRecord,
     ) -> bool {
-        let newest = self.newest_record(peer).filter(|_| self.is_contact(peer));
-        self.group_shared(peer) && newest.is_some_and(|newest| shown.seq < newest.seq)
+        let remote = self.local().ok().map(|local| local.remote.iter());
+        let known = remote.into_iter().flatten().find(|r| r.peer == peer);
+        let newer = |r: &RemoteRecord| {
+            let mut held = r.conflict.iter().chain([&r.accepted]);
+            held.any(|held| shown.seq < held.seq)
+        };
+        self.is_contact(peer) && self.group_shared(peer) && known.is_some_and(newer)
     }
     /// The record that a device of `peer` is dialed under for a group.
     pub(in crate::account::manager) fn member_record(&self, peer: PeerId) -> Option<SignedRecord> {

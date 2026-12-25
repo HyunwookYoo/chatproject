@@ -279,6 +279,12 @@ pub(super) enum Task {
     },
 }
 
+/// The relay that a member's device names in its card.
+pub(super) struct CardRelay {
+    pub(super) url: iroh::RelayUrl,
+    /// Nobody is asked for another address of the device.
+    pub(super) only: bool,
+}
 /// What a dial is for.
 #[derive(Clone, Copy)]
 pub(super) enum DialFor {
@@ -2011,7 +2017,7 @@ impl Manager {
         installation: InstallationId,
         request: Request,
         what: DialFor,
-        relay: Option<iroh::RelayUrl>,
+        relay: Option<CardRelay>,
     ) -> bool {
         if !self.local_authorized() {
             return false;
@@ -2030,6 +2036,11 @@ impl Manager {
         let Some(AccountState::Active(local)) = self.copy_state() else {
             return false;
         };
+        let only = relay.as_ref().is_some_and(|card| card.only);
+        // A dial without a relay gets the one of the last session by itself (`account_target`).
+        let last = relay.is_some().then(|| self.auth.relays.get(&id).cloned());
+        let relays = relay.map(|card| card.url).into_iter().chain(last.flatten());
+        let to = relays.fold(iroh::EndpointAddr::from(id), iroh::EndpointAddr::with_relay_url);
         let shared = self.shared.clone();
         let clock = self.services.clock.clone();
         let cancel = self.auth.cancel.child_token();
@@ -2049,9 +2060,11 @@ impl Manager {
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));
                 }
-                let to = iroh::EndpointAddr::from(id);
-                let to = relay.into_iter().fold(to, iroh::EndpointAddr::with_relay_url);
-                let connected = shared.network.dial_account(to).await?;
+                let connected = if only {
+                    shared.network.dial_by_relay(to).await?
+                } else {
+                    shared.network.dial_account(to).await?
+                };
                 conn = Some(connected.clone());
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));

@@ -441,6 +441,8 @@ impl Manager {
                 gone.insert(*device);
                 if link.is_crowded_out() {
                     runtime.dialing.leave_alone(*device, now);
+                } else {
+                    runtime.dialing.broke(device);
                 }
             }
             stays

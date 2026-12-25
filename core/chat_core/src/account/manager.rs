@@ -1511,6 +1511,7 @@ impl Manager {
                 // Below commands, so a stream of address changes cannot starve them. A new address may reach the record network that the old one did not.
                 // Held while a publication is out, so the attempt it schedules follows that one.
                 _ = network.address_changed(), if self.publishing.is_none() => {
+                    self.messages.group.network_changed();
                     if !self.observed() {
                         self.publish_retry.reset();
                         self.schedule_publish(Duration::ZERO);
