@@ -152,8 +152,9 @@ pub(crate) enum GroupDbOp {
         wall: u64,
     },
     /// The first entry after one place in the log and up to another that this device cannot open, or
-    /// `any` of them.
+    /// `any` of them, whose text `from` is to be asked for.
     Unopened {
+        from: DeviceId,
         after: u64,
         to: u64,
         any: bool,
@@ -635,9 +636,12 @@ pub(super) fn group_op(
             wall,
         } => GroupDbReply::Written(texts::write_text(&load()?, id, body, now, wall)?),
         GroupDbOp::Seal { due, now, wall } => texts::seal(&load()?, due, now, wall)?,
-        GroupDbOp::Unopened { after, to, any } => {
-            GroupDbReply::Missed(texts::next_unopened(&load()?, after, to, any)?)
-        }
+        GroupDbOp::Unopened {
+            from,
+            after,
+            to,
+            any,
+        } => GroupDbReply::Missed(texts::next_unopened(&load()?, from, after, to, any)?),
         GroupDbOp::Read { lamport } => GroupDbReply::Read(texts::read(&load()?, lamport)?),
         GroupDbOp::Handed {
             hashes,

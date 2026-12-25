@@ -1,6 +1,7 @@
 //! The texts that went by while this device was out of a group's branch (M9 design 8.4). It asks its
 //! account's other devices for them, one at a time and only over sessions that are up. If they are
-//! still missing after a while, a line in the conversation says so.
+//! still missing after a while, a line in the conversation says so. Everybody else is asked too, with
+//! what else does not open (`send`), and the line does not wait for them.
 //!
 //! Which ones are missing is in the database (`group_store::missed`), so a new session, also after a
 //! restart, asks for what is left.

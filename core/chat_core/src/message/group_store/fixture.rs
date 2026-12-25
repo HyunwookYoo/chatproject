@@ -1157,6 +1157,7 @@ impl Fixture {
     /// Any of the entries that this device cannot open.
     pub async fn group_any_unopened(&self, group: GroupId) -> R<Option<EntryHash>> {
         let op = GroupDbOp::Unopened {
+            from: self.group_device().await?,
             after: 0,
             to: i64::MAX as u64,
             any: true,

@@ -240,7 +240,7 @@ pub struct Waiting {
     /// When the last read position was sealed (scheduler time), if there is a newer one.
     pub read_after: Option<u64>,
     /// The place in the log of the newest entry with a text that no state here opens, 0 if there is
-    /// none. Those that count as missed are not among them.
+    /// none.
     pub unopened: u64,
 }
 pub(super) fn waiting(g: &Group<'_>) -> R<Waiting> {
@@ -263,15 +263,17 @@ pub(super) fn waiting(g: &Group<'_>) -> R<Waiting> {
     Ok(Waiting {
         text_since: since.flatten(),
         read_after: untold_read(g)?.map(|read| read.1),
-        unopened: newest.unwrap_or(0),
+        unopened: newest.unwrap_or(0).max(missed::newest(g)?),
     })
 }
-/// Entries whose text the others are asked for. One that says it is a read position is not among them:
-/// whoever changed what an entry says made another entry, which its maker does not know.
+/// Entries whose text every member's device is asked for. One that says it is a read position is not
+/// among them: whoever changed what an entry says made another entry, which its maker does not know.
 const UNOPENED: &str = "conversation=?1 AND state=2 AND kind=2 AND tag IS NOT X''";
-/// The first of them after this place and up to that one, or `any`, each as likely as the others.
+/// The first of them after this place and up to that one, or `any`, each as likely as the others. A
+/// device of somebody else is asked for the missed ones here too, and an own one by `missed::next`.
 pub(super) fn next_unopened(
     g: &Group<'_>,
+    from: DeviceId,
     after: u64,
     to: u64,
     any: bool,
@@ -280,9 +282,14 @@ pub(super) fn next_unopened(
     one(
         g.tx,
         &format!(
-            "SELECT seq,hash FROM group_entry WHERE {UNOPENED} AND seq>?2 AND seq<=?3 ORDER BY {order} LIMIT 1"
+            "SELECT seq,hash FROM (SELECT seq,hash FROM group_entry WHERE {UNOPENED} UNION ALL SELECT seq,hash FROM group_entry WHERE ?4 AND conversation=?1 AND state=4) WHERE seq>?2 AND seq<=?3 ORDER BY {order} LIMIT 1"
         ),
-        params![g.id.0.as_slice(), integer(after)?, integer(to)?],
+        params![
+            g.id.0.as_slice(),
+            integer(after)?,
+            integer(to)?,
+            from.peer != g.me.peer
+        ],
         |r| Ok((uint(r, 0)?, EntryHash(bytes(r, 1)?))),
     )
 }

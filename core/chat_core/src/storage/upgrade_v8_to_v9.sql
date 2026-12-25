@@ -93,7 +93,8 @@ CREATE UNIQUE INDEX group_state_current ON group_state(conversation) WHERE snaps
 -- The maker is NULL until it is known: an App names it only once it is opened. msg_id is the text of
 -- that maker that an App carries, so NULL in one that is done means that there is no text in it.
 -- state: 0 waiting, 1 done, 2 could not be opened, 3 dropped, 4 a text sealed while this device was
--- out: another device of this account may have it, 5 opened, but not to be read by this version.
+-- out: another device of this account or the writer's may give it, 5 opened, but not to be read by
+-- this version.
 -- tag: what an App says of itself without being opened (group/mls.rs, Mark). 16 bytes stand for the
 -- text in it, the same each time it is sealed, and none for a read position. NULL: it says nothing.
 -- came and went: the devices that got or lost their leaf by this Commit, 64 bytes each

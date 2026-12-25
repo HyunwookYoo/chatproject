@@ -186,7 +186,12 @@ impl Manager {
             }) = walk.left.pop()
         {
             let any = !std::mem::replace(&mut walk.begun, true);
-            let op = GroupDbOp::Unopened { after, to, any };
+            let op = GroupDbOp::Unopened {
+                from: device,
+                after,
+                to,
+                any,
+            };
             let reply = self.groups_db(group, op, request).await;
             let Ok(GroupDbReply::Missed(next)) = reply else {
                 self.rest(device, []);

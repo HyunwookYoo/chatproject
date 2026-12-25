@@ -117,7 +117,7 @@ pub(super) enum Out {
         /// The place of the entry in this device's log.
         seq: u64,
         hash: EntryHash,
-        /// This device was out when it was sealed (`missed`).
+        /// It is asked for by `next_missed`, so the line waits for the answer.
         missed: bool,
     },
 }

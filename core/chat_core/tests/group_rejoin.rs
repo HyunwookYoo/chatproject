@@ -1051,9 +1051,9 @@ async fn texts_missed_while_out_come_from_my_other_device_or_leave_one_gap_line(
         // The other one's text is unread, and the one from the own device is not.
         let unread = net.store(1).group_look(group).await.unwrap().unread;
         assert_eq!(unread, u64::from(own));
-        // Nobody else is asked for a text that counts as missed.
+        // At most once for each text before the Welcome, and once after it.
         let asked = net.plain(1, 0).await;
-        assert!(asked <= 2, "{asked}");
+        assert!(asked <= 4, "{asked}");
 
         net.say(0, group, "welcome back").await;
         net.settle().await;
@@ -1064,7 +1064,7 @@ async fn texts_missed_while_out_come_from_my_other_device_or_leave_one_gap_line(
     }
 }
 
-/// Before the Welcome they count as not opened, so whoever wrote one is asked for it.
+/// Whoever wrote one is asked for it, before the Welcome and after it.
 #[tokio::test]
 async fn texts_of_that_time_come_from_their_writers_too() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
@@ -1281,6 +1281,7 @@ async fn a_text_that_comes_late_is_asked_for_when_my_other_device_can_have_it() 
     net.comes_back(group).await;
     net.pass(60_000, 10_000).await;
     assert_eq!(net.texts(1, group).await.len(), 2);
+    net.say_nothing(&[3]).await;
     net.link(1, 3).await;
     net.settle().await;
     net.pass(20_000, 5_000).await;

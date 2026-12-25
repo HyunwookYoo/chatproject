@@ -607,9 +607,14 @@ async fn another_device_of_the_writer_gives_its_text() {
 }
 #[tokio::test]
 async fn nobody_else_says_what_a_text_is() {
+    for missed in [false, true] {
+        lies_settle_nothing(missed).await;
+    }
+}
+async fn lies_settle_nothing(missed: bool) {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
     let group = net.found(&[0, 1, 2]).await;
-    net.far_text(group).await;
+    net.lacking(group, missed).await;
     let (maker, liar) = (net.id(0), net.id(1));
     let text = |peer, installation, id| {
         GroupReply::Plain(Some(PlainRecord {
@@ -630,6 +635,7 @@ async fn nobody_else_says_what_a_text_is() {
         text(liar.peer, maker.installation, 1),
         // There is no text in it.
         GroupReply::Ok,
+        GroupReply::Plain(None),
     ];
     for (asked, lie) in (1..).zip(lies) {
         let account = &net.core(1).account;
@@ -637,7 +643,7 @@ async fn nobody_else_says_what_a_text_is() {
         net.link(1, 2).await;
         net.settle().await;
         net.pass(3_000, 1_000).await;
-        assert_eq!(net.plain(2).await, asked);
+        assert_eq!(net.plain(2).await, asked, "{missed}");
         net.all_show(group, &[2], &[]).await;
         assert!(net.lacks(2, group).await > 0, "{asked}");
         net.cut(1, 2).await;
@@ -746,23 +752,30 @@ async fn junk_in_one_group_does_not_hold_up_another() {
     net.pass(5_000, 1_000).await;
     net.all_show(groups[1], &[2], &["from afar"]).await;
 }
-/// 0 and 2 meet for 8 s at a time. That is not enough for all the junk before the text.
+/// 0 and 2 meet for 8 s at a time. That is not enough for all the junk before the text, and more of it
+/// comes each time.
 #[tokio::test]
 async fn short_sessions_get_to_every_text() {
-    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-    let group = net.found(&[0, 1, 2]).await;
-    let (hash, _) = net.far_text(group).await;
-    net.broken(group, (0, 1, 2), hash, 1..600).await;
-    let mut sessions = 0;
-    while net.texts(2, group).await.is_empty() {
-        sessions += 1;
-        assert!(sessions < 100);
-        net.link(0, 2).await;
-        net.settle().await;
-        net.pass(8_000, 1_000).await;
-        net.cut(0, 2).await;
+    for missed in [false, true] {
+        let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+        let group = net.found(&[0, 1, 2, 3]).await;
+        let junk = net.junk(group, 1..400).await;
+        net.lacking(group, missed).await;
+        let mut sessions = 0;
+        while net.texts(2, group).await.is_empty() {
+            sessions += 1;
+            assert!(sessions < 60, "{missed}");
+            let more = 400 + sessions * 10;
+            net.broken(group, (3, 1, 2), junk, more..more + 10).await;
+            net.reread(group, &[2]).await;
+            net.link(0, 2).await;
+            net.settle().await;
+            net.pass(8_000, 1_000).await;
+            net.cut(0, 2).await;
+        }
+        assert_eq!(net.texts(2, group).await, ["from afar"]);
+        assert_eq!(net.alerts(2, group), 1);
     }
-    net.all_show(group, &[2], &["from afar"]).await;
 }
 impl GroupNet {
     /// `to` gets an entry that `from` has, as if `member` passed it on.
@@ -803,6 +816,13 @@ impl GroupNet {
             made.push(self.take(group, (member, to), &broken).await);
         }
         made
+    }
+    /// 2 gets broken copies of a text of 3 from 1. Nobody else has that text, or a copy could be told from
+    /// its mark, and all of them would be done with.
+    async fn junk(&self, group: GroupId, copies: std::ops::Range<u16>) -> EntryHash {
+        let hash = self.write(3, group, "another").await;
+        self.broken(group, (3, 1, 2), hash, copies).await;
+        hash
     }
     /// `to` gets this many Commits that nobody has the one before of, from `member`.
     async fn stray_commits(
@@ -847,12 +867,22 @@ impl GroupNet {
     }
     /// 2 has a text of 0 that it cannot open. Only 1 was linked to the two so far.
     async fn far_text(&self, group: GroupId) -> (EntryHash, MessageKey) {
+        self.lacking(group, false).await
+    }
+    /// The same. If 2 `missed` the text, it was out when that was sealed, and is back.
+    async fn lacking(&self, group: GroupId, missed: bool) -> (EntryHash, MessageKey) {
         let key = self.text(0, group, 1, "from afar").await;
         self.pass(12_000, 1_000).await;
         let hash = self.newest_text(0, group).await;
-        self.commits(group, 1, &[2], 14).await;
+        if missed {
+            self.out_and_back(group).await;
+        } else {
+            self.commits(group, 1, &[2], 14).await;
+        }
         self.give(group, (0, 1, 2), hash).await;
         self.reread(group, &[2]).await;
+        let status = self.store(2).group_status(group).await.unwrap();
+        assert_eq!(status.missed > 0, missed);
         (hash, key)
     }
     /// 2 goes on alone for so long that it has no key left from before that, and comes back to the
@@ -1044,6 +1074,95 @@ async fn a_text_survives_any_number_of_branches() {
     assert_eq!((net.alerts(0, group), net.alerts(2, group)), (1, 1));
 }
 
+/// 1 makes a Commit that only 2 cannot follow, and 0 writes a text after that one.
+#[tokio::test]
+async fn a_text_sealed_while_a_device_was_out_comes_from_its_writer() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.link_all().await;
+    net.settle().await;
+    net.store(2).group_lose_keys(group).await.unwrap();
+    let made = net.store(1).group_renew(group, WALL).await.unwrap();
+    net.spread(1, group, &made.unwrap().entries).await;
+    net.settle().await;
+    net.text(0, group, 1, "are you there").await;
+    net.settle().await;
+    net.all_show(group, &[1], &["are you there"]).await;
+    // It may still open it, so nobody is asked.
+    net.all_show(group, &[2], &[]).await;
+    assert_eq!(net.plain(2).await, 0);
+    net.pass(120_000, 5_000).await;
+    net.together(group, 0, &[1, 2]).await;
+    net.all_show(group, &[0, 1, 2], &["are you there"]).await;
+    assert_eq!((net.alerts(1, group), net.alerts(2, group)), (1, 1));
+    // Each other device once.
+    assert!(net.plain(2).await <= 2);
+}
+/// 0 sealed it in the last state that 2 had before it was out, and was away until long after that.
+#[tokio::test]
+async fn a_text_sealed_before_a_device_was_out_comes_from_its_writer() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.text(0, group, 1, "from afar").await;
+    net.pass(12_000, 1_000).await;
+    net.out_and_back(group).await;
+    net.commits(group, 1, &[2], 8).await;
+    net.link_all().await;
+    net.settle().await;
+    net.pass(60_000, 5_000).await;
+    net.together(group, 0, &[1, 2]).await;
+    net.all_show(group, &[0, 1, 2], &["from afar"]).await;
+    assert_eq!((net.alerts(1, group), net.alerts(2, group)), (1, 1));
+}
+/// 1 is asked for a text of 0 that 2 missed, and only adds to the trouble. The line does not wait for
+/// 1, and the text comes from 0 after it.
+#[tokio::test]
+async fn another_member_does_not_hold_up_the_line() {
+    for trouble in ["no answer", "busy", "junk"] {
+        let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+        let group = net.found(&[0, 1, 2, 3]).await;
+        let key = net.text(0, group, 1, "from afar").await;
+        net.pass(12_000, 1_000).await;
+        let hash = net.newest_text(0, group).await;
+        let junk = net.junk(group, 1..2).await;
+        net.out_and_back(group).await;
+        net.link(1, 2).await;
+        net.settle().await;
+        let (member, me) = (&net.core(1).account, &net.core(2).account);
+        match trouble {
+            "no answer" => me.group_test_slow(Duration::from_secs(600)).await,
+            "busy" => member.group_test_plain(&GroupReply::Busy).await,
+            _ => Ok(()),
+        }
+        .unwrap();
+        net.give(group, (0, 1, 2), hash).await;
+        net.reread(group, &[2]).await;
+        for second in 0..40 {
+            if trouble == "junk" {
+                let copies = 2 + second * 10..12 + second * 10;
+                net.broken(group, (3, 1, 2), junk, copies).await;
+                net.reread(group, &[2]).await;
+            }
+            net.run(1).await;
+            if second < 25 {
+                assert_eq!(net.gaps(2, group).await, 0, "{trouble} {second}");
+            }
+        }
+        assert_eq!(net.gaps(2, group).await, 1, "{trouble}");
+        assert!(net.plain(2).await > 0, "{trouble}");
+        me.group_test_slow(Duration::ZERO).await.unwrap();
+        net.link(0, 2).await;
+        net.until(async || {
+            net.advance(1_000);
+            net.alerts(2, group) > 0
+        })
+        .await;
+        assert_eq!(net.texts(2, group).await, ["from afar"], "{trouble}");
+        assert_eq!(net.lamport(2, key).await, net.lamport(0, key).await);
+        assert_eq!(net.gaps(2, group).await, 1, "{trouble}");
+        assert_eq!(net.alerts(2, group), 1, "{trouble}");
+    }
+}
 /// 1 and 2 are of one person. Of the two groups in which 2 was out, the first one is full of junk.
 #[tokio::test]
 async fn missed_texts_of_two_groups_take_turns() {
@@ -1072,9 +1191,9 @@ async fn missed_texts_of_two_groups_take_turns() {
     assert!(asked < 20, "{asked}");
 }
 
-/// One was missed on a branch that lost, one is of a later version.
+/// One was missed on a branch that lost, two are of a later version.
 #[tokio::test]
-async fn others_are_not_asked_for_what_was_missed_or_cannot_be_read() {
+async fn others_are_asked_for_what_was_missed_and_not_for_what_cannot_be_read() {
     let net = GroupNet::new(&[&[0], &[1]]).await;
     let group = net.found(&[0, 1]).await;
     net.store(0).group_seal_unknown(group).await.unwrap();
@@ -1087,7 +1206,8 @@ async fn others_are_not_asked_for_what_was_missed_or_cannot_be_read() {
     net.settle().await;
     net.pass(90_000, 5_000).await;
     net.together(group, 0, &[1]).await;
-    assert_eq!(net.plain(1).await, 0);
+    net.all_show(group, &[0, 1], &["missed"]).await;
+    assert_eq!(net.plain(1).await, 1);
 }
 
 // Going

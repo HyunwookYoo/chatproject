@@ -1,6 +1,6 @@
 //! The texts that went by while this device was on a branch that lost (design 8.4). It gets their
-//! entries but has no key for them. Another device of this account may hand them over in plain, and
-//! if none does, one line in the conversation says that some are missing.
+//! entries but has no key for them. Another device of this account or one of the writer may hand them
+//! over in plain, and if none does, one line in the conversation says that some are missing.
 use super::super::store::{TEXT_KIND, bytes, find, integer, uint};
 use super::entries::{APP, DONE, MISSED, NOT_OPENED, line, store_text};
 use super::states::State;
