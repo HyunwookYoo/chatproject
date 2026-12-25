@@ -36,7 +36,9 @@
 //!   fresh one; a `Retiring` one is dropped.
 //! * The texts a run stored are notified when it ends, every end, in one event (marked when
 //!   stored, so a run that dies first is notified by the next one, or after a start, as a
-//!   pull's are).
+//!   pull's are). If there are entries of groups left when the 1:1 queues have no more, those of
+//!   1:1 conversations are notified then, in one event, and what a fetch that is asked for
+//!   meanwhile brings in one of its own.
 
 use super::*;
 use std::hash::{BuildHasher, RandomState};
@@ -698,7 +700,7 @@ impl Manager {
     /// The next request of the run, if none is on its way: once no 1:1 entry is left the `ACK` for
     /// what was taken, then a round for the queues with nothing left here. While there are entries of
     /// groups the `ACK` goes when a queue is done with or after some turns, and the person hears of
-    /// the 1:1 texts already.
+    /// the 1:1 texts once those queues have no more.
     async fn queue_fetch_next(&mut self, request: Request) {
         let Some(run) = self.messages.queue.fetch.run.as_mut() else {
             return;
@@ -713,7 +715,9 @@ impl Manager {
         } else {
             grown.next().is_some()
         };
-        if left && std::mem::take(&mut run.told) {
+        let mut one_to_one = run.queues.iter().filter(|q| !q.group);
+        let more = !run.failed && one_to_one.any(|q| run.more.contains(&q.id));
+        if left && !more && std::mem::take(&mut run.told) {
             self.notify_fetched(request).await;
         }
         if ack {

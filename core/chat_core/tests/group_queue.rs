@@ -1508,6 +1508,40 @@ async fn a_flooded_group_holds_up_no_one_to_one_text() {
     assert!(net.taken(1) < JUNK, "{}", net.taken(1));
 }
 
+/// The second one comes only with the next answer of the server, and the person hears of both at once.
+#[tokio::test]
+async fn one_to_one_texts_of_one_fetch_alert_once() {
+    let (mut net, direct, server, one_to_one) = flooded_beside_one_to_one().await;
+    let texts = [(1, "one"), (2, "two")];
+    net.write_to_queue(&server, &one_to_one, &texts).await;
+    net.settle_after(500).await;
+    net.stop(0).await;
+    server.put_aside(&one_to_one, 1);
+    server.hold_acks(true);
+
+    net.open_queues(1).await;
+    net.pass_until(async || !server.sent(net.core(1), CommandName::Ack).is_empty())
+        .await;
+    server.back(&one_to_one);
+    server.hold_acks(false);
+    // Without the clock: each step of it is a turn that comes before what the server said.
+    net.until(async || net.alerts(1, direct) == 2).await;
+    assert!(net.taken(1) < JUNK / 4, "{}", net.taken(1));
+    let alerts = || {
+        let events = net.core(1).events.0.lock().unwrap();
+        let events = events.iter().filter_map(|event| match event {
+            CoreEvent::Notify { items } => Some(items),
+            _ => None,
+        });
+        let told = events.filter(|items| {
+            let mut items = items.iter();
+            items.any(|item| item.conversation == direct && item.new_messages > 0)
+        });
+        told.count()
+    };
+    assert_eq!(alerts(), 1);
+}
+
 /// Each time the phone is open for a few seconds, and each time a member has filled the queue of one group
 /// again. The other group still hears its texts, and the flooded one comes to its own.
 #[tokio::test]
