@@ -855,6 +855,24 @@ impl GroupNet {
         self.reread(group, &[2]).await;
         (hash, key)
     }
+    /// 2 goes on alone for so long that it has no key left from before that, and comes back to the
+    /// branch of 1 with a Welcome.
+    async fn out_and_back(&self, group: GroupId) {
+        self.commits(group, 2, &[], 12).await;
+        self.commits(group, 1, &[], 17).await;
+        let (giver, store, me) = (self.store(1), self.store(2), self.id(2));
+        let join = store.group_ask(group, WALL).await.unwrap();
+        for store in [&store, &giver] {
+            store.group_take(group, me, &join, WALL).await.unwrap();
+        }
+        let (add, remove) = ([join], [me]);
+        let made = giver.group_make(group, None, &add, &remove, &[], WALL);
+        let commit = &made.await.unwrap().entries[..1];
+        carry(group, &giver, &store, WALL).await.unwrap();
+        giver.group_handed(group, commit, me).await.unwrap();
+        self.reread(group, &[1, 2]).await;
+        self.together(group, 1, &[2]).await;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1024,6 +1042,34 @@ async fn a_text_survives_any_number_of_branches() {
     net.together(group, 0, &[1, 2]).await;
     net.all_show(group, &[0, 1, 2], &["still coming"]).await;
     assert_eq!((net.alerts(0, group), net.alerts(2, group)), (1, 1));
+}
+
+/// 1 and 2 are of one person. Of the two groups in which 2 was out, the first one is full of junk.
+#[tokio::test]
+async fn missed_texts_of_two_groups_take_turns() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    let mut groups = [net.found(&[0, 1, 2]).await, net.found(&[0, 1, 2]).await];
+    groups.sort();
+    for (group, junk) in groups.into_iter().zip([150, 0]) {
+        let hash = net.write(0, group, "from afar").await;
+        net.give(group, (0, 1, 1), hash).await;
+        // No copies of that text: they would all be done with once it came.
+        let other = net.write(0, group, "another").await;
+        net.out_and_back(group).await;
+        net.broken(group, (0, 1, 2), other, 1..1 + junk).await;
+        net.reread(group, &[2]).await;
+        let status = net.store(2).group_status(group).await.unwrap();
+        assert!(status.missed > 0);
+    }
+    net.pass(12_000, 1_000).await;
+    let account = &net.core(2).account;
+    let slow = Duration::from_millis(50);
+    account.group_test_slow(slow).await.unwrap();
+    net.link(1, 2).await;
+    net.until(async || !net.texts(2, groups[1]).await.is_empty())
+        .await;
+    let asked = net.plain(2).await;
+    assert!(asked < 20, "{asked}");
 }
 
 /// One was missed on a branch that lost, one is of a later version.

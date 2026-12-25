@@ -61,6 +61,8 @@ pub(super) struct Link {
     /// How far it was asked, as a place in this device's log, for the texts of a group that this
     /// device missed. Only a device of this account is.
     pub(super) missed: BTreeMap<GroupId, u64>,
+    /// The group that it was asked about last for that. The others have their turn before that one.
+    pub(super) missed_in: Option<GroupId>,
     pub(super) asking: Asking,
     /// Which kind of question is next (`next_question`).
     turn: usize,
@@ -81,6 +83,7 @@ impl Link {
             rest: 0,
             lists,
             missed: BTreeMap::new(),
+            missed_in: None,
             asking: Asking::default(),
             turn: 0,
             pulled: None,

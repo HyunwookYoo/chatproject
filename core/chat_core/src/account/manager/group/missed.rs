@@ -4,7 +4,7 @@
 //!
 //! Which ones are missing is in the database (`group_store::missed`), so a new session, also after a
 //! restart, asks for what is left.
-use super::sync::{Out, Question};
+use super::sync::{Out, Question, in_turn};
 use super::*;
 use std::ops::Range;
 
@@ -72,9 +72,11 @@ impl Manager {
         device: DeviceId,
         request: Request,
     ) -> Result<Option<(Out, Question)>, CoreError> {
-        let groups = self.messages.group.groups.iter().flatten();
-        let groups: Vec<_> = groups.map(|group| *group.0).collect();
-        for group in groups {
+        let runtime = &self.messages.group;
+        let (Some(groups), Some(link)) = (&runtime.groups, runtime.links.get(&device)) else {
+            return Ok(None);
+        };
+        for group in in_turn(groups, link.missed_in) {
             let Some(places) = self.may_have(device, group) else {
                 continue;
             };
@@ -94,6 +96,7 @@ impl Manager {
                 continue;
             };
             link.missed.insert(group, seq);
+            link.missed_in = Some(group);
             let frame = GroupFrame::Plain { group, hash };
             let out = Out::Plain {
                 group,
