@@ -59,13 +59,11 @@ pub(super) struct Link {
     /// device missed. Only a device of this account is.
     pub(super) missed: BTreeMap<GroupId, u64>,
     pub(super) asking: Asking,
-    /// When it began (scheduler time).
-    pub(super) since: u64,
     /// Groups whose changes it was given without asking, as it does not know the group yet.
     given: BTreeSet<GroupId>,
 }
 impl Link {
-    fn new(conn: usize, say: BTreeSet<GroupId>, lists: bool, since: u64) -> Self {
+    fn new(conn: usize, say: BTreeSet<GroupId>, lists: bool) -> Self {
         Self {
             conn,
             out: None,
@@ -77,7 +75,6 @@ impl Link {
             lists,
             missed: BTreeMap::new(),
             asking: Asking::default(),
-            since,
             given: BTreeSet::new(),
         }
     }
@@ -102,10 +99,15 @@ pub(super) enum Out {
     Push(Push),
     /// The next step of the group's pull with this number.
     Pull(GroupId, u64),
-    /// The text of an entry that this device missed, and the entry's place in this device's log.
-    Plain(GroupId, u64, EntryHash),
-    /// Whether it made the entry at this place in this device's log and seals its text again.
-    NotOpened(GroupId, u64),
+    /// The text of an entry that did not open.
+    Plain {
+        group: GroupId,
+        /// The place of the entry in this device's log.
+        seq: u64,
+        hash: EntryHash,
+        /// This device was out when it was sealed (`missed`).
+        missed: bool,
+    },
 }
 pub(super) enum Push {
     Put(GroupId, Vec<EntryHash>),
@@ -268,6 +270,11 @@ impl Known {
         self.want(from, Want::All { facts });
     }
 }
+/// The groups in order, but first those after the `last` one.
+pub(super) fn in_turn<T>(groups: &BTreeMap<GroupId, T>, last: Option<GroupId>) -> Vec<GroupId> {
+    let (before, after): (Vec<_>, Vec<_>) = groups.keys().partition(|group| Some(**group) <= last);
+    [after, before].concat()
+}
 /// This account's groups in as many frames as they need, at least one.
 fn in_frames(mine: Vec<MyGroup>) -> Vec<Vec<MyGroup>> {
     let (mut frames, mut room) = (vec![Vec::new()], 0);
@@ -361,10 +368,7 @@ fn answers(frame: &GroupFrame, reply: &GroupReply) -> bool {
         (GroupFrame::Facts { .. }, GroupReply::Facts { .. }) => true,
         (GroupFrame::Heads { .. }, GroupReply::Heads { .. }) => true,
         (GroupFrame::Bodies { .. }, GroupReply::Bodies(_)) => true,
-        (
-            GroupFrame::Put { .. } | GroupFrame::News { .. } | GroupFrame::NotOpened { .. },
-            GroupReply::Ok,
-        ) => true,
+        (GroupFrame::Put { .. } | GroupFrame::News { .. }, GroupReply::Ok) => true,
         (GroupFrame::StateInfo { group }, GroupReply::StateInfo(info)) => info.group == *group,
         (GroupFrame::Plain { group, .. }, GroupReply::Plain(plain)) => plain
             .as_ref()
@@ -407,7 +411,6 @@ impl Manager {
     pub(super) fn link_sessions(&mut self) {
         let sessions = self.group_sessions();
         let Ok(me) = self.group_me() else { return };
-        let now = self.schedule_now();
         let runtime = &mut self.messages.group;
         let Some(groups) = &mut runtime.groups else {
             return;
@@ -430,7 +433,7 @@ impl Manager {
             let has_one = !groups.is_empty() || !runtime.over.is_empty();
             let own = device.peer == me.peer && has_one;
             if (own || !shared.is_empty()) && !runtime.links.contains_key(device) {
-                let link = Link::new(session.conn.stable_id(), shared, own, now);
+                let link = Link::new(session.conn.stable_id(), shared, own);
                 runtime.links.insert(*device, link);
             }
         }
@@ -891,11 +894,6 @@ impl Manager {
                 }
             }
         }
-        if self.asks_late(device)
-            && let Some(next) = self.next_unopened(device, request).await?
-        {
-            return Ok(Some(next));
-        }
         while let Some(push) = self
             .link_of(device)
             .and_then(|link| link.pushes.pop_front())
@@ -1129,9 +1127,6 @@ impl Manager {
         self.group_soon();
         match (event.answer, out) {
             (Answer::Version(reply), _) => self.version_told(device, reply),
-            (Answer::Group(Ok(GroupReply::Busy)), Out::NotOpened(group, seq)) => {
-                self.unopened_again(device, group, seq);
-            }
             (Answer::Group(Err(_) | Ok(GroupReply::Busy)), out) => {
                 let about = match out {
                     Out::Hello(groups) => groups,
@@ -1143,11 +1138,9 @@ impl Manager {
                         Vec::new()
                     }
                     Out::Pull(group, _) => vec![group],
-                    Out::Plain(group, seq, _) => return self.missed_again(device, group, seq),
-                    Out::NotOpened(group, seq) => {
-                        self.unopened_again(device, group, seq);
-                        Vec::new()
-                    }
+                    Out::Plain {
+                        group, seq, missed, ..
+                    } => return self.plain_again(device, group, seq, missed),
                     Out::Version => Vec::new(),
                 };
                 self.rest(device, about);
@@ -1220,17 +1213,30 @@ impl Manager {
                     link.say(group);
                 }
             }
-            (Out::Plain(group, seq, hash), reply) => {
+            (
+                Out::Plain {
+                    group,
+                    seq,
+                    hash,
+                    missed,
+                },
+                reply,
+            ) => {
                 let record = match reply {
-                    GroupReply::Plain(Some(record)) => Some(record),
+                    GroupReply::Plain(Some(record)) => Some(Box::new(record)),
                     GroupReply::Ok => None,
                     // It does not know the text either.
                     _ => return Ok(()),
                 };
                 let wall = self.services.clock.wall_ms();
-                let op = GroupDbOp::TakePlain { hash, record, wall };
+                let op = GroupDbOp::TakePlain {
+                    from: device,
+                    hash,
+                    record,
+                    wall,
+                };
                 if let Err(error) = self.groups_db(group, op, request).await {
-                    self.missed_again(device, group, seq);
+                    self.plain_again(device, group, seq, missed);
                     return Err(error);
                 }
             }
@@ -1419,6 +1425,12 @@ impl Manager {
         if self.group_shared(from.peer) {
             self.messages.group.versions.insert(from, Version::M9);
         }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if let Some(reply) = &self.messages.group.plain
+            && let Ok(GroupFrame::Plain { .. }) = GroupFrame::decode(inner)
+        {
+            return Ok(reply.encode().to_vec());
+        }
         let reply = match GroupFrame::decode(inner) {
             Ok(frame) => match self.group_request(from, frame, request).await {
                 Ok(reply) => reply,
@@ -1533,10 +1545,11 @@ impl Manager {
                     _ => GroupReply::Refused,
                 }
             }
-            // As for `PlainReq` in 1:1, a text in plain is for a current device of this account only.
-            GroupFrame::Plain { group, hash } if from.peer == self.group_me()?.peer => {
-                if self.known_group(group).is_none() {
-                    return Ok(GroupReply::Refused);
+            GroupFrame::Plain { group, hash } => {
+                // Nobody else hears whether the group is here.
+                let known = self.known_group(group);
+                if known.is_none_or(|known| !known.members.contains(&from)) {
+                    return Ok(GroupReply::Plain(None));
                 }
                 let op = GroupDbOp::Plain { to: from, hash };
                 match self.groups_db(group, op, request).await? {
@@ -1546,10 +1559,7 @@ impl Manager {
                     _ => GroupReply::Busy,
                 }
             }
-            GroupFrame::NotOpened { group, hash } => {
-                self.not_opened(from, group, hash, request).await?
-            }
-            GroupFrame::MyGroups(_) | GroupFrame::Plain { .. } => GroupReply::Refused,
+            GroupFrame::MyGroups(_) => GroupReply::Refused,
         })
     }
     /// Pulls from a device that asked something itself, if this one asks it too.

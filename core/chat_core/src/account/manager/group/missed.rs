@@ -95,17 +95,15 @@ impl Manager {
             };
             link.missed.insert(group, seq);
             let frame = GroupFrame::Plain { group, hash };
-            let out = Out::Plain(group, seq, hash);
+            let out = Out::Plain {
+                group,
+                seq,
+                hash,
+                missed: true,
+            };
             return Ok(Some((out, Question::Group(frame))));
         }
         Ok(None)
-    }
-    /// The text at `seq` did not come, or was not stored. It is asked for once more after a while.
-    pub(super) fn missed_again(&mut self, device: DeviceId, group: GroupId, seq: u64) {
-        if let Some(link) = self.link_of(device) {
-            link.missed.insert(group, seq - 1);
-        }
-        self.rest(device, []);
     }
 
     /// Writes the lines that are due. This account's other devices had some time to come, counted from
@@ -121,7 +119,7 @@ impl Manager {
             let link = runtime.links.get(&device);
             let link = link.filter(|link| link.rest_until <= now);
             link.is_some_and(|link| {
-                matches!(&link.out, Some(Out::Plain(of, ..)) if *of == group)
+                matches!(&link.out, Some(Out::Plain { group: of, missed: true, .. }) if *of == group)
                     || runtime.versions.get(&device) == Some(&Version::M9)
                         && self.may_have(device, group).is_some()
             })

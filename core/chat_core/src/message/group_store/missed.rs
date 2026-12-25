@@ -2,10 +2,11 @@
 //! entries but has no key for them. Another device of this account may hand them over in plain, and
 //! if none does, one line in the conversation says that some are missing.
 use super::super::store::{TEXT_KIND, bytes, find, integer, uint};
-use super::entries::{APP, DONE, MISSED, line, store_text};
+use super::entries::{APP, DONE, MISSED, NOT_OPENED, line, store_text};
 use super::states::State;
 use super::*;
 use crate::account::InstallationId;
+use crate::group::mls::Mark;
 use crate::mailbox::wire::PlainRecord;
 use crate::mls::payload::{ChatMessage, Content};
 
@@ -76,18 +77,20 @@ pub(crate) enum Carried {
     NoText,
     Unknown,
 }
-/// The text that an entry carries, for another device of this account and nobody else.
+/// The text that an entry carries. Another device of this account gets any. One of somebody else gets
+/// what this account wrote, if it may have the entry. The answer does not tell why there is none.
 pub(super) fn plain(g: &Group<'_>, to: DeviceId, hash: EntryHash) -> R<Carried> {
-    if to.peer != g.me.peer || !g.now.allows(to) {
+    if !g.now.allows(to) {
         return Ok(Carried::Unknown);
     }
+    let own = to.peer == g.me.peer;
     let without = one(
         g.tx,
         "SELECT msg_id IS NULL FROM group_entry WHERE conversation=?1 AND hash=?2 AND kind=?3 AND state=?4",
         params![g.id.0.as_slice(), hash.0.as_slice(), APP, DONE],
         |r| r.get(0),
     )?;
-    if without == Some(true) {
+    if own && without == Some(true) {
         return Ok(Carried::NoText);
     }
     let text = one(
@@ -108,40 +111,58 @@ pub(super) fn plain(g: &Group<'_>, to: DeviceId, hash: EntryHash) -> R<Carried> 
             })
         },
     )?;
+    let text = text.filter(|text| own || text.sender_peer == g.me.peer);
+    if text.is_some() && !own && serve::shown(g, &[hash], &[to])? != [[hash]] {
+        return Ok(Carried::Unknown);
+    }
     Ok(text.map_or(Carried::Unknown, Carried::Text))
 }
-/// Takes what another device of this account says is the text of an entry, `None` if it has none. A
-/// record that cannot be it changes nothing, and the entry stays missed. Returns the text if it is new.
+/// Takes what `from` says is the text of an entry that did not open, `None` if it has none. Another
+/// device of this account is believed. Somebody else can only give an own text, and only the one that
+/// the entry says it carries. What cannot be it changes nothing. Returns the text if it is new.
 pub(super) fn take(
     g: &Group<'_>,
+    from: DeviceId,
     hash: EntryHash,
     record: Option<PlainRecord>,
     wall: u64,
 ) -> R<Option<MessageKey>> {
-    let seq = one(
+    let entry = one(
         g.tx,
-        "SELECT seq FROM group_entry WHERE conversation=?1 AND hash=?2 AND state=?3",
-        params![g.id.0.as_slice(), hash.0.as_slice(), MISSED],
-        |r| uint(r, 0),
+        "SELECT seq,tag FROM group_entry WHERE conversation=?1 AND hash=?2 AND kind=?3 AND state IN (?4,?5)",
+        params![
+            g.id.0.as_slice(),
+            hash.0.as_slice(),
+            APP,
+            NOT_OPENED,
+            MISSED
+        ],
+        |r| Ok((uint(r, 0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
     )?;
     // Whoever is leaving reads no more.
-    let Some(seq) = seq.filter(|_| g.phase == GroupPhase::Member) else {
+    let may = g.phase == GroupPhase::Member && g.now.allows(from);
+    let Some((seq, tag)) = entry.filter(|_| may) else {
         return Ok(None);
     };
+    let own = from.peer == g.me.peer;
     let Some(record) = record else {
-        write(
-            g.tx,
-            "UPDATE group_entry SET state=?2 WHERE seq=?1",
-            params![integer(seq)?, DONE],
-        )?;
+        if own {
+            write(
+                g.tx,
+                "UPDATE group_entry SET state=?2 WHERE seq=?1",
+                params![integer(seq)?, DONE],
+            )?;
+        }
         return Ok(None);
     };
     let maker = DeviceId {
         installation: record.sender_install,
         peer: record.sender_peer,
     };
+    let mark = Mark::text(maker, record.msg_id);
+    let believed = own || maker.peer == from.peer && tag.as_deref() == Some(mark.tag());
     let fine = record.conversation == g.id && record.kind == TEXT_KIND && maker != g.me;
-    if !fine {
+    if !fine || !believed {
         return Ok(None);
     }
     let key = MessageKey {

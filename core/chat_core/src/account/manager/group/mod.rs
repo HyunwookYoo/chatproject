@@ -77,6 +77,9 @@ pub(crate) struct Runtime {
     /// This core always says that there is more in its log.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     endless: bool,
+    /// What this core answers, true or not, whoever asks it for a text in plain.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    plain: Option<GroupReply>,
     /// What this core says about its state in that group, true or not.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     claim: Option<crate::group::card::StateInfo>,
@@ -614,6 +617,8 @@ pub(crate) enum GroupTest {
     BusyAfter(usize),
     NeverCommit(bool),
     Endless(bool),
+    /// The bytes of a `GroupReply`.
+    Plain(Vec<u8>),
     /// The bytes of a `StateInfo`.
     Claim(Vec<u8>),
     CommitRemovals(GroupId),
@@ -669,6 +674,11 @@ impl AccountHandle {
     /// comes to an end.
     pub async fn group_test_endless(&self, endless: bool) -> Result<(), CoreError> {
         let test = GroupTest::Endless(endless);
+        self.group_test(test).await.map(|_| ())
+    }
+    /// From now on this core gives this answer to whoever asks it for a text in plain.
+    pub async fn group_test_plain(&self, reply: &GroupReply) -> Result<(), CoreError> {
+        let test = GroupTest::Plain(reply.inner().to_vec());
         self.group_test(test).await.map(|_| ())
     }
     /// From now on this core says that it is in this state.
@@ -734,6 +744,10 @@ impl Manager {
             }
             GroupTest::Endless(endless) => {
                 self.messages.group.endless = endless;
+                GroupTestReply::Done
+            }
+            GroupTest::Plain(reply) => {
+                self.messages.group.plain = Some(GroupReply::decode(&reply)?);
                 GroupTestReply::Done
             }
             GroupTest::Claim(info) => {

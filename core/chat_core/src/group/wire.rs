@@ -52,9 +52,8 @@ const OP_HEADS: u64 = 3;
 const OP_BODIES: u64 = 4;
 const OP_PUT: u64 = 5;
 const OP_NEWS: u64 = 6;
-const OP_NOT_OPENED: u64 = 7;
-const OP_STATE_INFO: u64 = 8;
-const OP_PLAIN: u64 = 9;
+const OP_STATE_INFO: u64 = 7;
+const OP_PLAIN: u64 = 8;
 const RE_OK: u64 = 16;
 const RE_HELLO: u64 = 17;
 const RE_MY_GROUPS: u64 = 18;
@@ -340,16 +339,12 @@ pub enum GroupFrame {
         group: GroupId,
         hashes: Vec<EntryHash>,
     },
-    /// Tells the maker of an `App` that this device cannot open it.
-    NotOpened {
-        group: GroupId,
-        hash: EntryHash,
-    },
     StateInfo {
         group: GroupId,
     },
-    /// Asks another device of the account for the text of an `App`. It answers `Plain(None)` if it
-    /// does not know it, and `Ok` if it opened the entry and there is no text in it.
+    /// Asks for the text of an `App`. Another device of the account gives any, and says `Ok` if it
+    /// opened the entry and there is no text in it. A device of somebody else gives only what its own
+    /// account wrote. Otherwise the answer is `Plain(None)`, whatever the reason.
     Plain {
         group: GroupId,
         hash: EntryHash,
@@ -468,10 +463,6 @@ impl GroupFrame {
                 e = of(4, OP_NEWS, group);
                 put_hashes(&mut e, hashes);
             }
-            Self::NotOpened { group, hash } => {
-                e = of(4, OP_NOT_OPENED, group);
-                e.bytes(&hash.0).unwrap();
-            }
             Self::StateInfo { group } => e = of(3, OP_STATE_INFO, group),
             Self::Plain { group, hash } => {
                 e = of(4, OP_PLAIN, group);
@@ -511,10 +502,6 @@ impl GroupFrame {
             (OP_NEWS, 4) => Self::News {
                 group: conversation(d)?,
                 hashes: hashes(d)?,
-            },
-            (OP_NOT_OPENED, 4) => Self::NotOpened {
-                group: conversation(d)?,
-                hash: EntryHash(fixed(d)?),
             },
             (OP_STATE_INFO, 3) => Self::StateInfo {
                 group: conversation(d)?,
@@ -629,7 +616,6 @@ impl fmt::Debug for GroupFrame {
             Self::Bodies { .. } => "Bodies",
             Self::Put { .. } => "Put",
             Self::News { .. } => "News",
-            Self::NotOpened { .. } => "NotOpened",
             Self::StateInfo { .. } => "StateInfo",
             Self::Plain { .. } => "Plain",
         })
@@ -762,7 +748,6 @@ mod tests {
                 group,
                 hashes: hashes(1),
             },
-            GroupFrame::NotOpened { group, hash },
             GroupFrame::StateInfo { group },
             GroupFrame::Plain { group, hash },
         ]

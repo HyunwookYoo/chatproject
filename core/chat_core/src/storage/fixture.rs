@@ -839,7 +839,6 @@ DROP TABLE group_entry;
 DROP TABLE group_cursor;
 DROP TABLE group_card;
 DROP TABLE group_join;
-DROP TABLE group_reseal;
 DROP TABLE group_text;
 DROP TABLE group_read;
 DROP TABLE group_queued;

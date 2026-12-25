@@ -35,7 +35,7 @@ const CARD: u8 = 7;
 /// `group_entry.state`.
 const WAITING: u8 = 0;
 pub(super) const DONE: u8 = 1;
-const NOT_OPENED: u8 = 2;
+pub(super) const NOT_OPENED: u8 = 2;
 pub(super) const DROPPED: u8 = 3;
 /// A text sealed while this device was on a branch that lost (`missed`).
 pub(super) const MISSED: u8 = 4;

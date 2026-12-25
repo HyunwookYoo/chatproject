@@ -1179,12 +1179,17 @@ impl Fixture {
     pub async fn group_take_plain(
         &self,
         group: GroupId,
+        from: DeviceId,
         hash: EntryHash,
         record: PlainRecord,
         wall: u64,
     ) -> R<()> {
-        let record = Some(record);
-        let op = GroupDbOp::TakePlain { hash, record, wall };
+        let op = GroupDbOp::TakePlain {
+            from,
+            hash,
+            record: Some(Box::new(record)),
+            wall,
+        };
         self.group(group, op).await.map(|_| ())
     }
     pub async fn group_look(&self, group: GroupId) -> R<GroupLook> {

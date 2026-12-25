@@ -637,8 +637,7 @@ pub(super) fn choose(g: &mut Group<'_>, wall: u64, taken: &mut Taken) -> R<()> {
 
 /// The own texts that were sealed in a state of the `old` branch that is not on the `new` one. They
 /// are marked as not sealed, so that a restart does not forget them, and so is the last read position.
-/// This has no limit, and does not count for those in `texts::not_opened`: a member who asks for a
-/// text too often must not keep it from the others.
+/// This has no limit: a member who makes branches must not keep a text from the others.
 fn lost_texts(g: &Group<'_>, old: &State, new: &State) -> R<Vec<MessageId>> {
     let lost = old.commits.iter().filter(|(epoch, hash)| {
         match new.commits.binary_search_by_key(epoch, |commit| commit.0) {

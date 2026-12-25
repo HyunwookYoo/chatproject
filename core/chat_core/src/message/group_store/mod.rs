@@ -151,11 +151,6 @@ pub(crate) enum GroupDbOp {
         now: u64,
         wall: u64,
     },
-    /// `by` cannot open this entry of this device.
-    NotOpened {
-        by: DeviceId,
-        hash: EntryHash,
-    },
     /// The first entry after one place in the log and up to another that this device cannot open, or
     /// `any` of them.
     Unopened {
@@ -217,16 +212,17 @@ pub(crate) enum GroupDbOp {
     Missed {
         after: u64,
     },
-    /// The text that an entry carries, for another device of this account.
+    /// The text that an entry carries, if `to` may have it from this device.
     Plain {
         to: DeviceId,
         hash: EntryHash,
     },
-    /// What another device of this account gave as the text of an entry that this one missed, or
-    /// `None` if it says that there is none.
+    /// What `from` gave as the text of an entry that this device cannot open, or `None` if it says that
+    /// there is none.
     TakePlain {
+        from: DeviceId,
         hash: EntryHash,
-        record: Option<PlainRecord>,
+        record: Option<Box<PlainRecord>>,
         wall: u64,
     },
     /// Texts are missing since this device came back, or none are any more: keeps the scheduler's time
@@ -301,8 +297,6 @@ pub(crate) enum GroupDbReply {
     },
     /// After `Seal`: the state still has a leaf that has to go.
     Busy,
-    /// After `NotOpened`: whether the text is sealed again.
-    Again(bool),
     /// The notification that `Read` changed.
     Read(Vec<crate::event::NotifyItem>),
     /// The texts that went from queued to sent, also after `Fetched`.
@@ -641,9 +635,6 @@ pub(super) fn group_op(
             wall,
         } => GroupDbReply::Written(texts::write_text(&load()?, id, body, now, wall)?),
         GroupDbOp::Seal { due, now, wall } => texts::seal(&load()?, due, now, wall)?,
-        GroupDbOp::NotOpened { by, hash } => {
-            GroupDbReply::Again(texts::not_opened(&load()?, by, hash)?)
-        }
         GroupDbOp::Unopened { after, to, any } => {
             GroupDbReply::Missed(texts::next_unopened(&load()?, after, to, any)?)
         }
@@ -676,8 +667,13 @@ pub(super) fn group_op(
         }
         GroupDbOp::Missed { after } => GroupDbReply::Missed(missed::next(&load()?, after)?),
         GroupDbOp::Plain { to, hash } => GroupDbReply::Plain(missed::plain(&load()?, to, hash)?),
-        GroupDbOp::TakePlain { hash, record, wall } => {
-            let stored = missed::take(&load()?, hash, record, wall)?;
+        GroupDbOp::TakePlain {
+            from,
+            hash,
+            record,
+            wall,
+        } => {
+            let stored = missed::take(&load()?, from, hash, record.map(|record| *record), wall)?;
             GroupDbReply::Taken(Taken {
                 stored: Vec::from_iter(stored),
                 ..Taken::default()

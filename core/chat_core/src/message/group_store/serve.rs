@@ -458,7 +458,7 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         roster: g.now.clone(),
         phase: g.phase,
         state: state.is_some(),
-        waiting: texts::waiting(g, lost)?,
+        waiting: texts::waiting(g)?,
         lost,
         missed: if reads { missed::newest(g)? } else { 0 },
         untold: reads && missed::untold(g)?.is_some(),

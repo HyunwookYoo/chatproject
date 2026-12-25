@@ -5,6 +5,7 @@
 //! and nobody who is out reads one (M9 design 7.1, 7.4, 8.5, 9.1, 10).
 include!("support/group_people.rs");
 use chat_core::NotifyItem;
+use chat_core::storage_fixture::PlainRecord;
 
 /// `group_entry.kind`.
 const APP: u8 = 2;
@@ -137,25 +138,18 @@ impl GroupNet {
         sent.filter(|frame| wanted(&GroupFrame::decode(&frame.1).unwrap()))
             .count()
     }
-    async fn say_not_opened(&self, by: usize, to: usize, group: GroupId, hash: EntryHash) -> bool {
-        match self.answer_to_not_opened(by, to, group, hash).await {
-            reply if reply == GroupReply::Ok => true,
-            reply if reply == GroupReply::Refused => false,
-            _ => panic!("no answer"),
-        }
-    }
-    async fn answer_to_not_opened(
-        &self,
-        by: usize,
-        to: usize,
-        group: GroupId,
-        hash: EntryHash,
-    ) -> GroupReply {
-        let frame = GroupFrame::NotOpened { group, hash }.encode();
+    /// What `to` tells `by` when that asks it for the text of an entry.
+    async fn answer(&self, by: usize, to: usize, group: GroupId, hash: EntryHash) -> GroupReply {
+        let frame = GroupFrame::Plain { group, hash }.encode();
         let account = &self.core(by).account;
         let reply = account.group_test_exchange(self.id(to), frame.to_vec());
         let (_, inner) = opened(&reply.await.unwrap());
         GroupReply::decode(&inner).unwrap()
+    }
+    /// How many texts `n` asked others for in plain.
+    async fn plain(&self, n: usize) -> usize {
+        let asked = |frame: &GroupFrame| matches!(frame, GroupFrame::Plain { .. });
+        self.frames(n, asked).await
     }
     /// The entry that carries the newest own text of `n`.
     async fn newest_text(&self, n: usize, group: GroupId) -> EntryHash {
@@ -497,27 +491,24 @@ async fn many_offline_texts_go_out_in_order() {
 
 /// After more epochs than anyone keeps the keys of, the others ask for it.
 #[tokio::test]
-async fn a_text_that_nobody_can_open_is_sealed_again() {
+async fn a_text_older_than_all_keys_comes_in_plain() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
     let group = net.found(&[0, 1, 2]).await;
     let key = net.text(1, group, 1, "old").await;
     net.pass(12_000, 1_000).await;
-    assert_eq!(net.sealed(1, group).await.0, 1);
     net.commits(group, 0, &[2], 14).await;
     net.link_all().await;
     net.settle().await;
     net.pass(12_000, 1_000).await;
     net.all_show(group, &[0, 1, 2], &["old"]).await;
     assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+    assert_eq!(net.sealed(1, group).await.0, 1);
     for n in [0, 2] {
         assert_eq!(net.alerts(n, group), 1, "{n}");
         assert_eq!(net.lacks(n, group).await, 0, "{n}");
-        // Each other device at most once in the 5 s that one may need to catch up.
-        let asked = net.frames(n, |f| matches!(f, GroupFrame::NotOpened { .. }));
-        let asked = asked.await;
-        assert!(asked <= 6, "{n}: {asked}");
+        // Each other device once.
+        assert!(net.plain(n).await <= 2, "{n}");
     }
-    assert_eq!(net.sealed(1, group).await.0, 2);
 }
 
 #[tokio::test]
@@ -548,37 +539,131 @@ async fn a_phone_that_is_open_for_8_s_sends_its_text() {
     assert_eq!(net.sealed(1, group).await.0, 1);
 }
 
-// Asking for a text again
+// A text that does not open
 
+/// 1 opened it and 2 did not. 3 came in later, and 4 never was in.
 #[tokio::test]
-async fn not_opened_is_resealed_three_times_at_most() {
-    let net = GroupNet::new(&[&[0], &[1]]).await;
-    let group = net.found(&[0, 1]).await;
-    for n in 0..2 {
-        net.never_commit(n, true).await;
+async fn a_text_that_does_not_open_comes_from_its_maker() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3], &[4]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let key = net.text(0, group, 1, "from afar").await;
+    net.pass(12_000, 1_000).await;
+    let hash = net.newest_text(0, group).await;
+    net.give(group, (0, 2, 1), hash).await;
+    net.commits(group, 1, &[], 14).await;
+    let had = net.store(2).group_look(group).await.unwrap().entries;
+    let look = net.store(1).group_look(group).await.unwrap();
+    for (hash, kind, _) in look.entries {
+        if kind == COMMIT && had.iter().all(|entry| entry.0 != hash) {
+            net.give(group, (1, 1, 2), hash).await;
+        }
     }
-    net.link(0, 1).await;
+    net.give(group, (0, 1, 2), hash).await;
+    net.reread(group, &[1, 2]).await;
+    net.link(1, 2).await;
     net.settle().await;
-    net.text(0, group, 1, "hi").await;
+    net.pass(5_000, 1_000).await;
+    net.all_show(group, &[1], &["from afar"]).await;
+    net.all_show(group, &[2], &[]).await;
+    assert_eq!(net.plain(2).await, 1);
+    net.link(0, 2).await;
     net.settle().await;
-    let mut hash = net.newest_text(0, group).await;
-    // It would only be sealed in the same state again.
-    assert!(!net.say_not_opened(1, 0, group, hash).await);
-    for time in 1..=4 {
-        net.commits(group, 0, &[1], 1).await;
-        net.settle().await;
-        assert_eq!(net.say_not_opened(1, 0, group, hash).await, time < 4);
-        net.settle().await;
-        assert_eq!(net.sealed(0, group).await.0, 1 + time.min(3));
-        let new = net.newest_text(0, group).await;
-        // An entry that does not carry the text any more is no reason.
-        assert!(!net.say_not_opened(1, 0, group, hash).await);
-        hash = new;
+    net.all_show(group, &[0, 1, 2], &["from afar"]).await;
+    assert_eq!(net.alerts(2, group), 1);
+    assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+    assert_eq!(net.sealed(0, group).await.0, 1);
+
+    let nothing = GroupReply::Plain(None);
+    let given = net.answer(2, 0, group, hash).await;
+    assert!(matches!(given, GroupReply::Plain(Some(text)) if text.body == "from afar"));
+    assert!(net.answer(2, 1, group, hash).await == nothing);
+    assert!(net.answer(2, 0, group, EntryHash([7; 32])).await == nothing);
+    net.admit(group, 0, &[3]).await;
+    net.reread(group, &[0, 3]).await;
+    net.link(0, 3).await;
+    net.meet(0, 4).await;
+    net.settle().await;
+    for (n, group) in [(3, group), (4, group), (4, net.id_of_nothing())] {
+        assert!(net.answer(n, 0, group, hash).await == nothing, "{n}");
     }
-    net.all_show(group, &[0, 1], &["hi"]).await;
-    assert_eq!(net.alerts(1, group), 1);
+    // It still has its leaf.
+    net.never_commit(0, true).await;
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(2).peer).await.unwrap();
+    assert!(net.answer(2, 0, group, hash).await == nothing);
+}
+#[tokio::test]
+async fn another_device_of_the_writer_gives_its_text() {
+    let mut net = GroupNet::new(&[&[0, 3], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    let (hash, _) = net.far_text(group).await;
+    net.give(group, (0, 1, 3), hash).await;
+    net.reread(group, &[3]).await;
+    net.stop(0).await;
+    net.link(3, 2).await;
+    net.settle().await;
+    net.all_show(group, &[2, 3], &["from afar"]).await;
+    assert_eq!((net.alerts(2, group), net.alerts(3, group)), (1, 0));
+}
+#[tokio::test]
+async fn nobody_else_says_what_a_text_is() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.far_text(group).await;
+    let (maker, liar) = (net.id(0), net.id(1));
+    let text = |peer, installation, id| {
+        GroupReply::Plain(Some(PlainRecord {
+            conversation: group,
+            sender_peer: peer,
+            sender_install: installation,
+            msg_id: MessageId([id; 16]),
+            lamport: 1,
+            prev_hash: [0; 32],
+            sent_at_ms: WALL,
+            kind: 1,
+            body: "a lie".into(),
+        }))
+    };
+    let lies = [
+        text(maker.peer, maker.installation, 1),
+        text(liar.peer, liar.installation, 1),
+        text(liar.peer, maker.installation, 1),
+        // There is no text in it.
+        GroupReply::Ok,
+    ];
+    for (asked, lie) in (1..).zip(lies) {
+        let account = &net.core(1).account;
+        account.group_test_plain(&lie).await.unwrap();
+        net.link(1, 2).await;
+        net.settle().await;
+        net.pass(3_000, 1_000).await;
+        assert_eq!(net.plain(2).await, asked);
+        net.all_show(group, &[2], &[]).await;
+        assert!(net.lacks(2, group).await > 0, "{asked}");
+        net.cut(1, 2).await;
+        net.settle().await;
+    }
+    net.link(0, 2).await;
+    net.settle().await;
+    net.all_show(group, &[2], &["from afar"]).await;
+    assert_eq!(net.alerts(2, group), 1);
 }
 
+/// Whichever question 0 does not answer.
+#[tokio::test]
+async fn a_maker_that_is_busy_once_is_asked_again() {
+    for others in 0..6 {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.found(&[0, 1, 2]).await;
+        net.far_text(group).await;
+        let account = &net.core(0).account;
+        account.group_test_busy_after(others).await.unwrap();
+        net.link(0, 2).await;
+        net.settle_after(500).await;
+        net.pass(10_000, 1_000).await;
+        net.all_show(group, &[2], &["from afar"]).await;
+    }
+}
 /// 0 was away for so long that nobody can open its text. Before it is back, 1 gives 2 broken copies
 /// of entries, some of them in another group.
 #[tokio::test]
@@ -623,7 +708,9 @@ async fn junk_in_one_group_does_not_hold_up_another() {
     for (group, junk) in groups.into_iter().zip([400, 0]) {
         let hash = net.newest_text(0, group).await;
         net.commits(group, 1, &[2], 14).await;
-        net.broken(group, (0, 1, 2), hash, 1..1 + junk).await;
+        // No copies of the text of 0: they would all be done with once that came.
+        let other = net.write(1, group, "another").await;
+        net.broken(group, (1, 1, 2), other, 1..1 + junk).await;
         net.give(group, (0, 1, 2), hash).await;
         net.reread(group, &[2]).await;
     }
@@ -632,25 +719,20 @@ async fn junk_in_one_group_does_not_hold_up_another() {
     net.pass(5_000, 1_000).await;
     net.all_show(groups[1], &[2], &["from afar"]).await;
 }
-/// 0 and 2 meet for 2 s at a time. That is not enough for all the junk before the text.
+/// 0 and 2 meet for 8 s at a time. That is not enough for all the junk before the text.
 #[tokio::test]
 async fn short_sessions_get_to_every_text() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
     let group = net.found(&[0, 1, 2]).await;
-    net.text(0, group, 1, "from afar").await;
-    net.pass(12_000, 1_000).await;
-    let hash = net.newest_text(0, group).await;
-    net.commits(group, 1, &[2], 14).await;
-    net.broken(group, (0, 1, 2), hash, 1..160).await;
-    net.give(group, (0, 1, 2), hash).await;
-    net.reread(group, &[2]).await;
+    let (hash, _) = net.far_text(group).await;
+    net.broken(group, (0, 1, 2), hash, 1..600).await;
     let mut sessions = 0;
     while net.texts(2, group).await.is_empty() {
         sessions += 1;
         assert!(sessions < 100);
         net.link(0, 2).await;
         net.settle().await;
-        net.pass(2_000, 1_000).await;
+        net.pass(8_000, 1_000).await;
         net.cut(0, 2).await;
     }
     net.all_show(group, &[2], &["from afar"]).await;
@@ -718,190 +800,6 @@ impl GroupNet {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Giver {
-    Stays,
-    ComesBack,
-    AddsJunk,
-}
-/// 1 always has more to give, to the one who asks or to the one who is asked.
-#[tokio::test]
-async fn a_giver_without_end_stops_no_question() {
-    for held in [2, 0] {
-        for giver in [Giver::Stays, Giver::ComesBack, Giver::AddsJunk] {
-            let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-            let group = net.found(&[0, 1, 2]).await;
-            let (hash, _) = net.far_text(group).await;
-            net.endless(1).await;
-            net.link(1, held).await;
-            net.run(3).await;
-            net.link(0, 2).await;
-            for time in 0..60 {
-                if giver == Giver::ComesBack && time % 3 == 2 {
-                    net.cut(1, held).await;
-                    net.link(1, held).await;
-                }
-                if giver == Giver::AddsJunk {
-                    let copies = 1 + time * 20..21 + time * 20;
-                    let junk = net.broken(group, (0, 2, 1), hash, copies).await;
-                    net.spread(1, group, &junk).await;
-                }
-                net.run(1).await;
-                if !net.texts(2, group).await.is_empty() {
-                    break;
-                }
-            }
-            let texts = net.texts(2, group).await;
-            assert_eq!(texts, ["from afar"], "{held} {giver:?}");
-            assert_eq!(net.gaps(2, group).await, 0);
-        }
-    }
-}
-/// It is the only one who can seal it again, and is asked for its log all the time.
-#[tokio::test]
-async fn a_maker_that_gives_without_end_is_asked_too() {
-    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-    let group = net.found(&[0, 1, 2]).await;
-    net.far_text(group).await;
-    net.endless(0).await;
-    net.link(0, 2).await;
-    net.run(60).await;
-    net.all_show(group, &[2], &["from afar"]).await;
-}
-
-/// 0 seals its text in spite of 1. It may get to another state later, so it does not refuse 2 before.
-#[tokio::test]
-async fn whoever_is_held_up_can_be_asked_again() {
-    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-    let group = net.found(&[0, 1, 2]).await;
-    net.never_commit(0, true).await;
-    net.endless(1).await;
-    net.link(0, 1).await;
-    net.text(0, group, 1, "hi").await;
-    net.run(12).await;
-    let hash = net.newest_text(0, group).await;
-    net.link(0, 2).await;
-    net.run(12).await;
-    let answer = net.answer_to_not_opened(2, 0, group, hash).await;
-    assert!(answer == GroupReply::Busy);
-    net.commits(group, 0, &[2], 1).await;
-    net.run(1).await;
-    assert!(net.say_not_opened(2, 0, group, hash).await);
-}
-
-/// 1 asks as often as it can and withholds what it got from 2, who meets 0 only later.
-#[tokio::test]
-async fn whoever_asks_too_often_uses_up_nobody_elses_questions() {
-    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-    let group = net.found(&[0, 1, 2]).await;
-    for n in 0..3 {
-        net.never_commit(n, true).await;
-    }
-    net.link(0, 1).await;
-    net.settle().await;
-    let key = net.text(0, group, 1, "for both").await;
-    net.settle().await;
-    for asked in [true, true, true, false] {
-        let hash = net.newest_text(0, group).await;
-        net.commits(group, 1, &[0], 1).await;
-        net.settle().await;
-        assert_eq!(net.say_not_opened(1, 0, group, hash).await, asked);
-        net.settle().await;
-    }
-    net.cut(0, 1).await;
-    net.commits(group, 1, &[], 14).await;
-    let had = net.store(2).group_look(group).await.unwrap().entries;
-    let look = net.store(1).group_look(group).await.unwrap();
-    for (hash, kind, _) in look.entries {
-        if kind == COMMIT && had.iter().all(|entry| entry.0 != hash) {
-            net.give(group, (1, 1, 2), hash).await;
-        }
-    }
-    net.reread(group, &[2]).await;
-    net.link(0, 2).await;
-    net.settle().await;
-    net.pass(60_000, 5_000).await;
-    net.together(group, 0, &[2]).await;
-    net.all_show(group, &[0, 1, 2], &["for both"]).await;
-    assert_eq!((net.alerts(1, group), net.alerts(2, group)), (1, 1));
-    assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
-}
-/// 1 and 2 are one person. 0 starts again in between.
-#[tokio::test]
-async fn each_person_may_ask_three_times() {
-    let mut net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
-    let group = net.found(&[0, 1, 2, 3]).await;
-    net.text(0, group, 1, "hi").await;
-    net.pass(12_000, 1_000).await;
-    let asks = [
-        (1, true),
-        (2, true),
-        (1, true),
-        (2, false),
-        (1, false),
-        (3, true),
-        (3, true),
-        (3, true),
-        (3, false),
-    ];
-    for (time, (by, again)) in asks.into_iter().enumerate() {
-        if [0, 3, 7].contains(&time) {
-            if time > 0 {
-                net.stop(0).await;
-                net.start(0).await;
-            }
-            for n in 0..4 {
-                net.never_commit(n, true).await;
-            }
-            for n in 1..4 {
-                net.link(0, n).await;
-            }
-            net.settle().await;
-        }
-        let hash = net.newest_text(0, group).await;
-        net.commits(group, 0, &[1, 2, 3], 1).await;
-        net.settle().await;
-        assert_eq!(net.say_not_opened(by, 0, group, hash).await, again);
-        net.settle().await;
-    }
-    net.all_show(group, &[0, 1, 2, 3], &["hi"]).await;
-}
-
-/// 1 uses up all that it can ask for, each time after a Commit of its own. Then their branch loses.
-#[tokio::test]
-async fn whoever_asks_too_often_does_not_lose_a_text() {
-    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-    let group = net.found(&[0, 1, 2]).await;
-    for n in 0..3 {
-        net.never_commit(n, true).await;
-    }
-    // 0 is not on their branch from the start.
-    net.commits(group, 1, &[2], 1).await;
-    net.link(1, 2).await;
-    net.settle().await;
-    let key = net.text(2, group, 1, "for everyone").await;
-    net.settle().await;
-    for asked in [true, true, true, false] {
-        let hash = net.newest_text(2, group).await;
-        net.commits(group, 1, &[2], 1).await;
-        net.settle().await;
-        assert_eq!(net.say_not_opened(1, 2, group, hash).await, asked);
-        net.settle().await;
-    }
-    net.commits(group, 0, &[], 8).await;
-    for n in 0..3 {
-        net.never_commit(n, false).await;
-    }
-    net.link(0, 1).await;
-    net.link(0, 2).await;
-    net.settle().await;
-    net.pass(120_000, 5_000).await;
-    net.together(group, 0, &[1, 2]).await;
-    net.all_show(group, &[0, 1, 2], &["for everyone"]).await;
-    assert_eq!((net.alerts(0, group), net.alerts(1, group)), (1, 1));
-    assert_eq!(net.state_of(2, key).await, DeliveryState::SentDirect);
-}
-
 /// 0 and 2 each go on alone, and 1 is on the longer of the two branches each time.
 #[tokio::test]
 async fn a_text_survives_any_number_of_branches() {
@@ -928,41 +826,9 @@ async fn a_text_survives_any_number_of_branches() {
     assert_eq!((net.alerts(0, group), net.alerts(2, group)), (1, 1));
 }
 
-/// 3 is a stranger, 2 was removed, and 1 asks about what 0 did not write.
+/// One was missed on a branch that lost, one is of a later version.
 #[tokio::test]
-async fn not_opened_counts_only_from_a_member_about_an_own_text() {
-    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
-    let group = net.found(&[0, 1, 2]).await;
-    net.link(0, 1).await;
-    net.link(0, 2).await;
-    net.meet(0, 3).await;
-    net.settle().await;
-    net.text(0, group, 1, "mine").await;
-    net.text(1, group, 2, "yours").await;
-    net.settle().await;
-    let mine = net.newest_text(0, group).await;
-    let yours = net.newest_text(1, group).await;
-    let groups = net.core(0).account.groups();
-    groups.remove(group, net.id(2).peer).await.unwrap();
-    // The session of somebody who is out goes a while later.
-    net.settle_after(100).await;
-    let before = net.sealed(0, group).await;
-    if net.linked(0, 2).await {
-        assert!(!net.say_not_opened(2, 0, group, mine).await);
-    }
-    assert!(!net.say_not_opened(3, 0, group, mine).await);
-    for hash in [yours, EntryHash([7; 32])] {
-        assert!(!net.say_not_opened(1, 0, group, hash).await);
-    }
-    assert!(!net.say_not_opened(1, 0, net.id_of_nothing(), mine).await);
-    net.settle().await;
-    assert_eq!(net.sealed(0, group).await, before);
-    assert!(net.is_in(0, group).await);
-}
-
-/// One was missed on a branch that lost, one is of a later version. Neither can be had this way.
-#[tokio::test]
-async fn nobody_is_asked_for_what_sealing_again_does_not_help() {
+async fn others_are_not_asked_for_what_was_missed_or_cannot_be_read() {
     let net = GroupNet::new(&[&[0], &[1]]).await;
     let group = net.found(&[0, 1]).await;
     net.store(0).group_seal_unknown(group).await.unwrap();
@@ -975,8 +841,7 @@ async fn nobody_is_asked_for_what_sealing_again_does_not_help() {
     net.settle().await;
     net.pass(90_000, 5_000).await;
     net.together(group, 0, &[1]).await;
-    let asked = net.frames(1, |f| matches!(f, GroupFrame::NotOpened { .. }));
-    assert_eq!(asked.await, 0);
+    assert_eq!(net.plain(1).await, 0);
 }
 
 // Going
@@ -1255,8 +1120,7 @@ async fn a_missed_read_leaves_no_gap() {
     net.together(group, 0, &[1, 2]).await;
     for n in 0..3 {
         assert_eq!(net.gaps(n, group).await, 0, "{n}");
-        let asked = net.frames(n, |f| matches!(f, GroupFrame::NotOpened { .. }));
-        assert_eq!(asked.await, 0, "{n}");
+        assert_eq!(net.plain(n).await, 0, "{n}");
     }
 }
 

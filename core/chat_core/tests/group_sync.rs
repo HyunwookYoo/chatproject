@@ -587,7 +587,6 @@ async fn a_stranger_learns_nothing_of_a_group_by_its_id() {
             put(vec![b"junk".to_vec()]),
             news(vec![]),
             news(vec![hash]),
-            GroupFrame::NotOpened { group, hash },
             GroupFrame::StateInfo { group },
             GroupFrame::Plain { group, hash },
         ]

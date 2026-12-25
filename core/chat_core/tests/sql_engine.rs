@@ -246,7 +246,6 @@ fn schema_enforces_version_one_bounds() {
             "group_join",
             "group_queued",
             "group_read",
-            "group_reseal",
             "group_state",
             "group_text",
             "mailbox_cursor",

@@ -159,16 +159,6 @@ CREATE TABLE group_text (
     PRIMARY KEY(conversation,msg_id)
 ) STRICT;
 CREATE INDEX group_text_hash ON group_text(conversation,hash);
--- How often each person asked for one of these texts with NotOpened and got it sealed again. What a
--- change of branch made necessary is not counted. It goes with the text.
-CREATE TABLE group_reseal (
-    conversation BLOB NOT NULL CHECK(length(conversation)=32),
-    msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
-    person BLOB NOT NULL CHECK(length(person)=32),
-    times INTEGER NOT NULL CHECK(times BETWEEN 1 AND 3),
-    PRIMARY KEY(conversation,msg_id,person),
-    FOREIGN KEY(conversation,msg_id) REFERENCES group_text(conversation,msg_id) ON DELETE CASCADE
-) STRICT;
 -- The highest lamport each person has seen on any of their devices. A person who left and is back has
 -- one more row, for what came after the lamport `since`. An older row ends where they left.
 CREATE TABLE group_read (

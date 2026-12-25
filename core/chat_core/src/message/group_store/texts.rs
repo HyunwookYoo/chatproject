@@ -9,7 +9,6 @@
 //! | is sealed, and only here | `outcome` 0 | `hash` and the state it was sealed in |
 //! | is sent: another device has it (`entries::handed`) | `outcome` 1 | the same |
 //! | its branch lost (`states::lost_texts`) | as it was | `hash` NULL |
-//! | others cannot open it (`not_opened`) | as it was | `hash` NULL, one more for the person who asked in `group_reseal` |
 //! | will not go any more (`cancel`) | `cancel_requested` 1 | no row |
 //!
 //! On the person's other devices it is one sent text, without a `group_text` row. How many have read
@@ -240,11 +239,11 @@ pub struct Waiting {
     pub text_since: Option<u64>,
     /// When the last read position was sealed (scheduler time), if there is a newer one.
     pub read_after: Option<u64>,
-    /// The place in the log of the newest entry that no state here opens, though this device was in
-    /// when it was sealed. 0 if there is none.
+    /// The place in the log of the newest entry with a text that no state here opens, 0 if there is
+    /// none. Those that count as missed are not among them.
     pub unopened: u64,
 }
-pub(super) fn waiting(g: &Group<'_>, lost: bool) -> R<Waiting> {
+pub(super) fn waiting(g: &Group<'_>) -> R<Waiting> {
     if !may_seal(g) || states::current(g)?.is_none() {
         return Ok(Waiting::default());
     }
@@ -264,10 +263,10 @@ pub(super) fn waiting(g: &Group<'_>, lost: bool) -> R<Waiting> {
     Ok(Waiting {
         text_since: since.flatten(),
         read_after: untold_read(g)?.map(|read| read.1),
-        unopened: newest.filter(|_| !lost).unwrap_or(0),
+        unopened: newest.unwrap_or(0),
     })
 }
-/// Entries whose text its maker is asked for. One that says it is a read position is not among them:
+/// Entries whose text the others are asked for. One that says it is a read position is not among them:
 /// whoever changed what an entry says made another entry, which its maker does not know.
 const UNOPENED: &str = "conversation=?1 AND state=2 AND kind=2 AND tag IS NOT X''";
 /// The first of them after this place and up to that one, or `any`, each as likely as the others.
@@ -286,35 +285,6 @@ pub(super) fn next_unopened(
         params![g.id.0.as_slice(), integer(after)?, integer(to)?],
         |r| Ok((uint(r, 0)?, EntryHash(bytes(r, 1)?))),
     )
-}
-
-/// Another device cannot open an entry of this one. If it may have it and the entry carries a text as
-/// that was sealed last, the text is sealed again. That can only help in another state than before. Each
-/// person has three times for a text, so nobody can use up what another one needs.
-pub(super) fn not_opened(g: &Group<'_>, by: DeviceId, hash: EntryHash) -> R<bool> {
-    let member = by != g.me && g.phase == GroupPhase::Member && g.now.allows(by);
-    if !member || serve::shown(g, &[hash], &[by])? != [[hash]] {
-        return Ok(false);
-    }
-    let current = states::current(g)?.ok_or_else(corrupt)?;
-    let counted = write(
-        g.tx,
-        "INSERT INTO group_reseal SELECT conversation,msg_id,?4,1 FROM group_text WHERE conversation=?1 AND hash=?2 AND commit_hash<>?3 ON CONFLICT DO UPDATE SET times=times+1 WHERE times<3",
-        params![
-            g.id.0.as_slice(),
-            hash.0.as_slice(),
-            current.hash.0.as_slice(),
-            by.peer.0.as_slice()
-        ],
-    )?;
-    if counted > 0 {
-        write(
-            g.tx,
-            "UPDATE group_text SET hash=NULL,commit_hash=NULL WHERE conversation=?1 AND hash=?2",
-            params![g.id.0.as_slice(), hash.0.as_slice()],
-        )?;
-    }
-    Ok(counted > 0)
 }
 
 // Reads
