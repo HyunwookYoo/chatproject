@@ -914,3 +914,166 @@ async fn the_server_file_holds_no_group_or_account_bytes() {
         assert!(!named(bytes), "the server's disk holds the {what}");
     }
 }
+
+// A flood
+
+impl GroupNet {
+    /// A group of these devices whose id comes before `other`, so that its queue would have its turn first.
+    async fn found_before(&self, cores: &[usize], other: ConversationId) -> GroupId {
+        loop {
+            let group = self.found(cores).await;
+            if group.0 < other.0 {
+                return group;
+            }
+        }
+    }
+    /// How many entries `n` has taken from its queues since it started.
+    fn taken(&self, n: usize) -> usize {
+        self.core(n).account.queue_test_takes().iter().sum()
+    }
+}
+fn no_limits() -> queue_server::Limits {
+    queue_server::Limits {
+        send_per_minute: 60_000,
+        send_burst: 60_000,
+        ..Default::default()
+    }
+}
+/// Puts this many items into a queue as a member would, each with as many entries as one takes and no two
+/// the same. `begin` tells one flood from the next.
+async fn flood(
+    net: &GroupNet,
+    server: &FakeQueueServer,
+    queue: &QueueOwnRow,
+    (begin, items): (usize, usize),
+) {
+    let (group, person) = (queue.conversation, TestPerson::new(99));
+    let entry = |name| {
+        let founder = net.person(0);
+        let accept = person.accept(group, name, &founder, StayId(group.0), &[]);
+        accept.entry
+    };
+    let junk = [entry("nobody"), entry("no one")];
+    for n in begin..begin + items {
+        let entries = (0..64).map(|bit| junk[n >> bit & 1].clone()).collect();
+        let frame = GroupFrame::Put { group, entries }.encode();
+        let ct = entry_from(net, 0, frame.to_vec(), queue);
+        let said = server.send_as(queue.queue_id, &queue.sender_secret, &ct);
+        assert_eq!(said.await, ItemResult::Ok);
+    }
+}
+
+impl FakeQueueServer {
+    fn sql(&self, sql: &str, queue: &QueueOwnRow) {
+        let disk = rusqlite::Connection::open(&self.db).unwrap();
+        disk.execute(sql, [&queue.queue_id[..]]).unwrap();
+    }
+    /// The last `n` entries of a queue are not there until they are `back`.
+    fn put_aside(&self, queue: &QueueOwnRow, n: usize) {
+        let last = format!("SELECT seq FROM entry WHERE queue_id=?1 ORDER BY seq DESC LIMIT {n}");
+        let of = format!("FROM entry WHERE queue_id=?1 AND seq IN ({last})");
+        self.sql(&format!("CREATE TABLE aside AS SELECT * {of}"), queue);
+        self.sql(&format!("DELETE {of}"), queue);
+    }
+    fn back(&self, queue: &QueueOwnRow) {
+        self.sql(
+            "INSERT INTO entry SELECT * FROM aside WHERE queue_id=?1",
+            queue,
+        );
+    }
+}
+
+/// The queue of the group is full of a member's junk, and comes before that of the 1:1 conversation.
+#[tokio::test]
+async fn a_flooded_group_holds_up_no_one_to_one_text() {
+    const JUNK: usize = 60 * 64;
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let server = queue_server_with(&net.backend, no_limits());
+    net.use_queues(&[0, 1]).await;
+    net.meet(0, 1).await;
+    let direct = net.direct(0, 1).await;
+    let group = net.found_before(&[0, 1], direct).await;
+    net.know_queues(group, &[0, 1]).await;
+    let own = async |net: &GroupNet| {
+        let own = active(net.core(1)).await.into_iter();
+        let mut own = own.filter(|queue| queue.conversation == direct && queue.server_confirmed);
+        own.next()
+    };
+    net.pass_until(async || {
+        let known = tables(net.core(0)).await.peers.into_iter();
+        own(&net).await.is_some() && known.filter(|row| row.queue.is_some()).count() == 1
+    })
+    .await;
+    let one_to_one = own(&net).await.unwrap();
+    let queue = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+    flood(&net, &server, &queue, (0, 60)).await;
+    let mut keys = Vec::new();
+    for n in [1, 2] {
+        let messages = net.core(0).account.messages();
+        let id = MessageId([n; 16]);
+        let sent = messages.send_text(net.id(1).peer, id, "one to one".into());
+        keys.push(sent.await.unwrap().key);
+        let held = server.held(one_to_one.queue_id);
+        net.pass_until(async || server.held(one_to_one.queue_id) > held)
+            .await;
+    }
+    net.settle_after(500).await;
+    net.stop(0).await;
+    server.put_aside(&one_to_one, 1);
+
+    net.open_queues(1).await;
+    net.pass_until(async || message(net.core(1), keys[0]).await.is_some())
+        .await;
+    assert!(net.taken(1) < JUNK / 4, "{}", net.taken(1));
+    // The person hears of it, and its queue is done with, while the group's is not.
+    net.pass_until(async || server.held(one_to_one.queue_id) == 0)
+        .await;
+    assert_eq!(net.alerts(1, direct), 1);
+    assert!(net.taken(1) < JUNK / 4, "{}", net.taken(1));
+    // So it is with one that a push announces meanwhile.
+    server.back(&one_to_one);
+    net.core(1).account.push_messages_deleted().await.unwrap();
+    net.pass_until(async || message(net.core(1), keys[1]).await.is_some())
+        .await;
+    assert!(net.taken(1) < JUNK, "{}", net.taken(1));
+}
+
+/// Each time the phone is open for a few seconds, and each time a member has filled the queue of one group
+/// again. The other group still hears its texts, and the flooded one comes to its own.
+#[tokio::test]
+async fn a_flooded_group_holds_up_no_other_group() {
+    const JUNK: usize = 60 * 64;
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let server = queue_server_with(&net.backend, no_limits());
+    let other = net.with_server(&[0, 1]).await;
+    let flooded = net.found_before(&[0, 1], other).await;
+    net.know_queues(flooded, &[0, 1]).await;
+    let queue = net.queue(1, flooded).await.unwrap();
+    net.stop(1).await;
+    let mut texts = Vec::new();
+    for n in 1..=3u8 {
+        let junk = 60 - server.held(queue.queue_id).min(60);
+        flood(&net, &server, &queue, (n as usize * 100, junk)).await;
+        let body = format!("text {n}");
+        for group in [other, flooded] {
+            let key = net.text(0, group, n, &body).await;
+            net.pass_until(async || net.is_sent(0, key).await).await;
+        }
+        net.settle_after(500).await;
+        texts.push(body);
+        let texts: Vec<_> = texts.iter().map(|text| &text[..]).collect();
+        let held = server.held(queue.queue_id);
+        net.open_queues(1).await;
+        net.shows(1, other, &texts).await;
+        assert!(net.taken(1) < JUNK / 4, "{}", net.taken(1));
+        // What was taken stays taken, though the phone goes before it has all.
+        net.pass_until(async || server.held(queue.queue_id) < held)
+            .await;
+        assert!(net.taken(1) < JUNK, "{}", net.taken(1));
+        net.stop(1).await;
+    }
+    net.open_queues(1).await;
+    let texts: Vec<_> = texts.iter().map(|text| &text[..]).collect();
+    net.shows(1, flooded, &texts).await;
+}

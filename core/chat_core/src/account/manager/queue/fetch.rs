@@ -26,6 +26,10 @@
 //!   entries past what was read, or `limited`, is asked again in the next round; a run ends
 //!   when none did. Entries that hold no frame of the queue's conversation are taken as
 //!   nothing, so they never hold a queue up.
+//! * Groups never hold up a 1:1 conversation. Their queues are asked last, and their entries are
+//!   taken when no 1:1 entry is left, one of each queue in turn. Meanwhile what is done with is
+//!   acknowledged, and the queues with nothing left here are asked again when there may be more
+//!   or a fetch is asked for. Which group comes first is another one in each run.
 //! * `gone`: an `Active` queue goes `Retiring` with no withdrawal and the reconcile makes a
 //!   fresh one; a `Retiring` one is dropped.
 //! * The texts a run stored are notified when it ends, every end, in one event (marked when
@@ -34,6 +38,7 @@
 
 use super::super::group::queue::FromQueue;
 use super::*;
+use std::hash::{BuildHasher, RandomState};
 use crate::group::DeviceId;
 use crate::group::wire::GroupFrame;
 use crate::message::group_store::queue::MAX_PARCEL;
@@ -57,14 +62,16 @@ pub(super) struct Fetch {
     first: Vec<QueueId>,
 }
 
-/// Where a fetch run is: a round is a `RECV`, its entries taken (at most `PAGE_MAX_ENTRIES`
-/// each poll, so other work goes on between), then an `ACK` for what was taken.
+/// The request of a run that is on its way: a round is a `RECV`, its entries taken (at most
+/// `PAGE_MAX_ENTRIES` each poll, so other work goes on between), then an `ACK` for what was taken.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Asking,
-    Taking,
     Acking,
 }
+/// After this many turns with entries of groups, what was taken is acknowledged although there is
+/// more, so an app that is open for seconds gets on.
+const ACK_TURNS: usize = 8;
 
 /// One fetch, from its first `RECV` until it ends.
 struct FetchRun {
@@ -72,13 +79,22 @@ struct FetchRun {
     ticket: u64,
     /// The server it asks, kept for the whole run: its `ACK`s go where its `RECV`s went.
     server: Server,
-    step: Step,
+    /// `None`: it takes entries.
+    step: Option<Step>,
     /// This round's queues, as the store had them when it began.
     queues: Vec<Fetchable>,
     /// What this run read of each queue.
     read: Vec<(QueueId, Read)>,
-    /// Entries of this round not taken yet, in order.
+    /// Entries of 1:1 conversations not taken yet, in order.
     untaken: VecDeque<Untaken>,
+    /// Those of groups, for each queue. The first one has its turn.
+    groups: VecDeque<(QueueId, VecDeque<Entry>)>,
+    /// Turns that took some of them since the last `ACK`.
+    turns: usize,
+    /// Orders the queues of groups.
+    order: RandomState,
+    /// Something of a 1:1 conversation was taken since the last notification.
+    told: bool,
     /// Conversations where a `Commit` or `Welcome` was taken since their held entries were
     /// last tried.
     moved: Vec<ConversationId>,
@@ -103,8 +119,9 @@ struct Untaken {
 struct Read {
     /// The seq read up to: the next round asks after it.
     since: u64,
-    /// The cursor the server took an `ACK` for.
+    /// The cursor the server took an `ACK` for, and the last one it was sent.
     acked: u64,
+    tried: u64,
     /// Each entry read, in seq order, and whether it is held (not taken yet).
     seqs: Vec<(u64, bool)>,
     /// The held entries: tried again once a `Commit` or `Welcome` of their conversation is
@@ -120,6 +137,7 @@ impl Read {
         Self {
             since: last_seq,
             acked: last_seq,
+            tried: last_seq,
             seqs: Vec::new(),
             held: Vec::new(),
             stopped: false,
@@ -145,6 +163,45 @@ impl Read {
     }
 }
 
+impl FetchRun {
+    fn has_untaken(&self) -> bool {
+        !self.untaken.is_empty() || !self.groups.is_empty()
+    }
+    /// Whether entries of this group's queue are left.
+    fn has(&self, queue: &QueueId) -> bool {
+        self.groups.iter().any(|(id, _)| id == queue)
+    }
+    fn next(&mut self) -> Option<Untaken> {
+        if self.untaken.is_empty() {
+            let moved = std::mem::take(&mut self.moved);
+            for (id, read) in &mut self.read {
+                let of = self.queues.iter().find(|q| q.id == *id);
+                if read.stopped || !of.is_some_and(|q| moved.contains(&q.conversation)) {
+                    continue;
+                }
+                self.untaken.extend(read.held.drain(..).map(|entry| Untaken {
+                    queue: *id,
+                    entry,
+                    again: true,
+                }));
+            }
+        }
+        if let Some(next) = self.untaken.pop_front() {
+            return Some(next);
+        }
+        let (queue, mut entries) = self.groups.pop_front()?;
+        let entry = entries.pop_front()?;
+        if !entries.is_empty() {
+            self.groups.push_back((queue, entries));
+        }
+        Some(Untaken {
+            queue,
+            entry,
+            again: false,
+        })
+    }
+}
+
 /// What one entry came to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Took {
@@ -158,6 +215,13 @@ enum Took {
     Held,
     /// It could not be stored now: the run stops reading that queue, and tries again later.
     Failed,
+}
+
+/// Where a queue stands in a round. One answer holds only so much, so groups come last, and each of them
+/// is the first one in some runs.
+fn turn(queue: &Fetchable, limited: &[QueueId], order: &RandomState) -> (bool, bool, Option<u64>) {
+    let order = queue.group.then(|| order.hash_one(queue.id));
+    (queue.group, !limited.contains(&queue.id), order)
 }
 
 /// A `RECV` of `queue` after `since_seq`, signed by its recipient key at `ts`.
@@ -250,9 +314,9 @@ impl Manager {
             fetch.starts = starts;
             fetch.asked = true;
         }
-        match fetch.run.as_ref().map(|run| (run.ticket == request.ticket, run.step)) {
-            Some((true, Step::Taking)) => return self.queue_take_some(request).await,
-            Some((true, _)) => return,
+        match fetch.run.as_ref().map(|run| (run.ticket == request.ticket, run.has_untaken())) {
+            Some((true, true)) => return self.queue_take_some(request).await,
+            Some((true, false)) => return,
             // The account was locked meanwhile: fetched again from the start.
             Some((false, _)) => {
                 fetch.run = None;
@@ -270,10 +334,14 @@ impl Manager {
         fetch.run = Some(FetchRun {
             ticket: request.ticket,
             server,
-            step: Step::Asking,
+            step: None,
             queues: Vec::new(),
             read: Vec::new(),
             untaken: VecDeque::new(),
+            groups: VecDeque::new(),
+            turns: 0,
+            order: RandomState::new(),
+            told: false,
             moved: Vec::new(),
             more: Vec::new(),
             gone: Vec::new(),
@@ -283,8 +351,9 @@ impl Manager {
     }
 
     /// A round of the run: one `RECV` for every queue to ask (after the `first` round only
-    /// those in `more`), `limited` ones first, each after what this run read of it, sent in a
-    /// spawned task. With nothing to ask (no queue, or the mode "never") the run ends with no
+    /// those in `more`, or all if a fetch was asked for meanwhile), but none that has entries left
+    /// here; those of groups last, `limited` ones first, each after what this run read of it, sent
+    /// in a spawned task. With nothing to ask (no queue, or the mode "never") the run ends with no
     /// request. The first round looks whether the network is on first.
     async fn queue_fetch_round(&mut self, first: bool, request: Request) {
         let (mode, queues) = match self.queue_db(QueueDbOp::Fetchable, request).await {
@@ -296,15 +365,21 @@ impl Manager {
         let Some(run) = fetch.run.as_mut() else {
             return;
         };
+        let all = first || run.has_untaken() && std::mem::take(&mut fetch.asked);
         let mut ask: Vec<&Fetchable> = queues
             .iter()
-            .filter(|q| first || run.more.contains(&q.id))
+            .filter(|q| (all || run.more.contains(&q.id)) && !run.has(&q.id))
             .collect();
-        run.more.clear();
-        if mode == QueueMode::Never || ask.is_empty() {
+        let mut more = std::mem::take(&mut run.more);
+        more.retain(|id| run.has(id));
+        run.more = more;
+        if mode == QueueMode::Never || ask.is_empty() && !run.has_untaken() {
             return self.queue_fetch_end(false, request).await;
         }
-        ask.sort_by_key(|q| !fetch.first.contains(&q.id));
+        if ask.is_empty() {
+            return;
+        }
+        ask.sort_by_key(|q| turn(q, &fetch.first, &run.order));
         let items: Vec<(QueueId, RecvItem)> = ask
             .iter()
             .map(|q| {
@@ -317,7 +392,7 @@ impl Manager {
             })
             .collect();
         run.queues = queues;
-        run.step = Step::Asking;
+        run.step = Some(Step::Asking);
         let server = run.server.clone();
         let network = first.then(|| self.shared.network.clone());
         let mailbox = self.auth.send.clone();
@@ -372,7 +447,7 @@ impl Manager {
         if !fetch
             .run
             .as_ref()
-            .is_some_and(|run| run.ticket == ticket && run.step == step)
+            .is_some_and(|run| run.ticket == ticket && run.step == Some(step))
         {
             return None;
         }
@@ -427,6 +502,11 @@ impl Manager {
                         read_any = true;
                         run.more.push(id);
                     }
+                    if queue.group {
+                        let new: VecDeque<_> = new.collect();
+                        run.groups.extend((!new.is_empty()).then_some((id, new)));
+                        continue;
+                    }
                     run.untaken.extend(new.map(|entry| Untaken {
                         queue: id,
                         entry,
@@ -445,20 +525,20 @@ impl Manager {
         // A round that read nothing new asks nothing more (`limited` for every queue it asked
         // is no answer the server gives: the first item of a request always has room).
         if !read_any {
-            run.more.clear();
+            run.more.retain(|id| !answered.contains(id));
         }
-        run.step = Step::Taking;
+        run.step = None;
         fetch.first.retain(|id| !answered.contains(id));
         fetch.first.extend(limited);
         self.queue_take_some(request).await;
     }
 
-    /// Takes at most `PAGE_MAX_ENTRIES` entries of the round, one transaction each, so the
-    /// actor does other work between (the next ones at the next poll). Once none is left the
-    /// held entries of a conversation a `Commit` or `Welcome` was taken in are tried again;
-    /// then the round's `ACK` goes.
+    /// Takes at most `PAGE_MAX_ENTRIES` entries, one transaction each, so the actor does other work
+    /// between (the next ones at the next poll): those of 1:1 conversations, then the held ones of a
+    /// conversation a `Commit` or `Welcome` was taken in, then those of groups. Then it goes on with
+    /// a request, if one is due.
     async fn queue_take_some(&mut self, request: Request) {
-        let mut taken = 0;
+        let (mut taken, mut groups) = (0, false);
         while taken < PAGE_MAX_ENTRIES {
             let Some(run) = self.messages.queue.fetch.run.as_mut() else {
                 return;
@@ -467,7 +547,7 @@ impl Manager {
                 queue: id,
                 entry,
                 again,
-            }) = run.untaken.pop_front()
+            }) = run.next()
             else {
                 break;
             };
@@ -485,6 +565,8 @@ impl Manager {
             if read.stopped || (!again && entry.seq <= read.since) {
                 continue;
             }
+            groups |= group;
+            run.told |= !group;
             taken += 1;
             let took = if group {
                 let (took, more) = self
@@ -527,23 +609,43 @@ impl Manager {
         let Some(run) = self.messages.queue.fetch.run.as_mut() else {
             return;
         };
-        if !run.untaken.is_empty() {
+        run.turns += usize::from(groups);
+        self.queue_fetch_next(request).await;
+    }
+
+    /// The next request of the run, if none is on its way: once no 1:1 entry is left the `ACK` for
+    /// what was taken, then a round for the queues with nothing left here. While there are entries of
+    /// groups the `ACK` goes when a queue is done with or after some turns, and the person hears of
+    /// the 1:1 texts already.
+    async fn queue_fetch_next(&mut self, request: Request) {
+        let Some(run) = self.messages.queue.fetch.run.as_mut() else {
+            return;
+        };
+        if run.step.is_some() || !run.untaken.is_empty() {
             return;
         }
-        let moved = std::mem::take(&mut run.moved);
-        for (id, read) in &mut run.read {
-            let conversation = run.queues.iter().find(|q| q.id == *id).map(|q| q.conversation);
-            if read.stopped || !conversation.is_some_and(|c| moved.contains(&c)) {
-                continue;
-            }
-            run.untaken.extend(read.held.drain(..).map(|entry| Untaken {
-                queue: *id,
-                entry,
-                again: true,
-            }));
+        let left = run.has_untaken();
+        let mut grown = run.read.iter().filter(|(_, read)| read.upto() > read.tried);
+        let ack = if left && run.turns < ACK_TURNS {
+            grown.any(|(id, _)| !run.has(id))
+        } else {
+            grown.next().is_some()
+        };
+        if left && std::mem::take(&mut run.told) {
+            self.notify_fetched(request).await;
         }
-        if run.untaken.is_empty() {
-            self.queue_fetch_ack(request).await;
+        if ack {
+            return self.queue_fetch_ack(request);
+        }
+        self.queue_fetch_settle(Vec::new(), request).await;
+        let Some(run) = self.messages.queue.fetch.run.as_ref() else {
+            return;
+        };
+        let more = run.more.iter().any(|id| !run.has(id)) || left && self.messages.queue.fetch.asked;
+        if !run.failed && more {
+            self.queue_fetch_round(false, request).await;
+        } else if !left {
+            self.queue_fetch_end(run.failed, request).await;
         }
     }
 
@@ -663,25 +765,25 @@ impl Manager {
         (took, more)
     }
 
-    /// The round's `ACK`, in a spawned task, for each queue whose taken prefix grew.
-    async fn queue_fetch_ack(&mut self, request: Request) {
+    /// An `ACK`, in a spawned task, for each queue whose taken prefix grew.
+    fn queue_fetch_ack(&mut self, request: Request) {
         let wall = self.services.clock.wall_ms();
         let Some(run) = self.messages.queue.fetch.run.as_mut() else {
             return;
         };
         let items: Vec<(QueueId, AckItem)> = run
             .read
-            .iter()
+            .iter_mut()
             .filter_map(|(id, read)| {
                 let upto = read.upto();
                 let queue = run.queues.iter().find(|q| q.id == *id)?;
-                (upto > read.acked).then(|| (*id, ack_item(queue, upto, wall)))
+                let grown = upto > read.tried;
+                read.tried = upto;
+                grown.then(|| (*id, ack_item(queue, upto, wall)))
             })
             .collect();
-        if items.is_empty() {
-            return self.queue_fetch_settle(Vec::new(), request).await;
-        }
-        run.step = Step::Acking;
+        run.turns = 0;
+        run.step = Some(Step::Acking);
         let server = run.server.clone();
         let mailbox = self.auth.send.clone();
         let ticket = request.ticket;
@@ -713,12 +815,13 @@ impl Manager {
             return;
         };
         run.failed |= failed;
+        run.step = None;
         let mut acked = Vec::new();
         for (id, result) in answers {
             let read = run.read.iter_mut().find(|(q, _)| *q == id);
             match (result, read) {
                 (ItemResult::Ok, Some((_, read))) => {
-                    read.acked = read.upto();
+                    read.acked = read.tried;
                     acked.push((id, read.acked));
                 }
                 (ItemResult::Gone, _) => run.gone.push(id),
@@ -727,10 +830,10 @@ impl Manager {
             }
         }
         self.queue_fetch_settle(acked, request).await;
+        self.queue_fetch_next(request).await;
     }
 
-    /// Stores what a round's answers said (the cursors the server took, the queues it lost),
-    /// then goes on with the next round, or ends the run.
+    /// Stores what the answers said: the cursors the server took, the queues it lost.
     async fn queue_fetch_settle(&mut self, acked: Vec<(QueueId, u64)>, request: Request) {
         let Some(run) = self.messages.queue.fetch.run.as_mut() else {
             return;
@@ -758,11 +861,6 @@ impl Manager {
             return;
         };
         run.failed |= !stored;
-        if run.failed || run.more.is_empty() {
-            let failed = run.failed;
-            return self.queue_fetch_end(failed, request).await;
-        }
-        self.queue_fetch_round(false, request).await;
     }
 
     /// The run is over: the next one in `FETCH_EVERY_MS`, or after the back-off when it
@@ -825,6 +923,30 @@ mod tests {
             &signing_bytes(&signed, &queue.id, T),
             &sig(&ack.sig)
         ));
+    }
+
+    #[test]
+    fn each_group_is_asked_first_in_some_runs_and_never_before_a_one_to_one_conversation() {
+        let queue = |n: u8, group| Fetchable {
+            id: [n; 32],
+            conversation: conv(n),
+            recipient_secret: Zeroizing::new([5; 32]),
+            sender_secret: Zeroizing::new([2; 32]),
+            last_seq: 0,
+            group,
+        };
+        let mut queues = [queue(1, true), queue(2, true), queue(3, true), queue(9, false)];
+        let mut firsts = BTreeSet::new();
+        for _ in 0..200 {
+            let order = RandomState::new();
+            queues.sort_by_key(|q| turn(q, &[], &order));
+            assert_eq!(queues[0].id, [9; 32]);
+            firsts.insert(queues[1].id);
+            // One that the last answer had no room for is before the others of its kind.
+            queues.sort_by_key(|q| turn(q, &[[2; 32]], &order));
+            assert_eq!((queues[0].id, queues[1].id), ([9; 32], [2; 32]));
+        }
+        assert_eq!(firsts.len(), 3);
     }
 
     /// An entry holds a kind 17 frame of the queue's conversation, as its sender writes it to a
