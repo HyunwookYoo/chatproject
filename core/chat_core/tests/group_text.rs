@@ -865,21 +865,12 @@ enum Trouble {
     HeldAsker,
     HeldMaker,
     EndlessMaker,
-    /// 1 holds up 0, which is 30 Commits behind and seals another text there.
-    MakerFarBehind,
 }
 /// The maker and the one who lacks its text are linked for 8 s only.
 #[tokio::test]
 async fn a_text_comes_in_8_s_whatever_a_member_does() {
     use Trouble::*;
-    let all = [
-        StrayCommits,
-        HeldAsker,
-        HeldMaker,
-        EndlessMaker,
-        MakerFarBehind,
-    ];
-    for trouble in all {
+    for trouble in [StrayCommits, HeldAsker, HeldMaker, EndlessMaker] {
         let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
         let group = net.found(&[0, 1, 2]).await;
         net.far_text(group).await;
@@ -890,7 +881,7 @@ async fn a_text_comes_in_8_s_whatever_a_member_does() {
                 net.link(1, 2).await;
                 net.run(3).await;
             }
-            HeldMaker | MakerFarBehind => {
+            HeldMaker => {
                 net.endless(1).await;
                 net.never_commit(0, true).await;
                 net.link(1, 0).await;
@@ -898,27 +889,44 @@ async fn a_text_comes_in_8_s_whatever_a_member_does() {
             }
             EndlessMaker => net.endless(0).await,
         }
-        let mut texts = vec!["from afar"];
-        if matches!(trouble, MakerFarBehind) {
-            net.commits(group, 1, &[2], 16).await;
-            net.text(0, group, 2, "behind").await;
-            net.run(12).await;
-            texts.push("behind");
-        }
         net.link(0, 2).await;
         for _ in 0..8 {
             net.advance(1_000);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // The clocks stand still now.
-        net.until(async || net.texts(2, group).await.len() == texts.len())
+        net.until(async || !net.texts(2, group).await.is_empty())
             .await;
-        assert_eq!(net.texts(2, group).await, texts, "{trouble:?}");
+        assert_eq!(net.texts(2, group).await, ["from afar"], "{trouble:?}");
         assert_eq!(net.gaps(2, group).await, 0, "{trouble:?}");
         // While entries still come in, a notification waits for a while.
         net.run(6).await;
-        assert_eq!(net.alerts(2, group) as usize, texts.len(), "{trouble:?}");
+        assert_eq!(net.alerts(2, group), 1, "{trouble:?}");
     }
+}
+/// 0 gets no Commit and is 30 of them behind 2, which can open nothing that is sealed there.
+#[tokio::test]
+async fn a_text_comes_from_a_maker_that_is_far_behind() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.never_commit(0, true).await;
+    net.far_text(group).await;
+    net.commits(group, 1, &[2], 16).await;
+    for n in [1, 2] {
+        net.endless(n).await;
+    }
+    net.link(1, 0).await;
+    net.run(3).await;
+    net.link(0, 2).await;
+    net.run(8).await;
+    net.until(async || !net.texts(2, group).await.is_empty())
+        .await;
+    net.run(6).await;
+    net.all_show(group, &[2], &["from afar"]).await;
+    assert_eq!(net.alerts(2, group), 1);
+    let epochs = (net.epoch(0, group).await, net.epoch(2, group).await);
+    assert_eq!(epochs, (1, 31));
+    assert_eq!(net.sealed(0, group).await.0, 1);
 }
 /// 0 takes more than 1 s for each answer, and 2 has 1,500 questions.
 #[tokio::test]
