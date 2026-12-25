@@ -37,6 +37,8 @@ ALTER TABLE outbox ADD COLUMN payload BLOB CHECK(payload IS NULL OR length(paylo
 -- state this device sealed that in (NULL: another own device did), read_at_ms when (scheduler time).
 -- ahead_from to ahead_to: the person read these on another device before they came here. Texts after
 -- the first lamport and up to the second one come in read.
+-- queue_out: 1 while somebody who is out knows this device's queue of the group. queue_out_ms is when
+-- it gave one up for that last (scheduler time), 0 if it never did.
 CREATE TABLE group_chat (
     conversation BLOB PRIMARY KEY NOT NULL CHECK(length(conversation)=32),
     tip BLOB NOT NULL CHECK(length(tip)=32),
@@ -61,6 +63,8 @@ CREATE TABLE group_chat (
     read_at_ms INTEGER NOT NULL CHECK(read_at_ms>=0),
     ahead_from INTEGER NOT NULL CHECK(ahead_from>=0),
     ahead_to INTEGER NOT NULL CHECK(ahead_to>=ahead_from),
+    queue_out INTEGER NOT NULL CHECK(queue_out IN (0,1)),
+    queue_out_ms INTEGER NOT NULL CHECK(queue_out_ms>=0),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
 ) STRICT;
 -- kind: 1 signed change, 2 account record. person is who signed it.

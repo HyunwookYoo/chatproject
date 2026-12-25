@@ -9,7 +9,7 @@ use super::sync::{Fault, in_turn};
 use super::*;
 use crate::account::invite::relay_hint;
 use crate::mailbox::verdict::{QueueMode, wants_queue};
-use crate::message::group_store::queue::{NotTaken, Reach};
+use crate::message::group_store::queue::{NotTaken, OwnQueue, Reach};
 use crate::queue::{ItemResult, QueueError};
 
 /// How often this device looks whether its cards still say how to reach it.
@@ -191,8 +191,28 @@ impl Manager {
         Ok(())
     }
 
-    // This device's cards
+    // This device's own queue and card
 
+    /// This device's queue of the group has nothing more in it.
+    pub(in crate::account::manager) async fn group_queue_read(
+        &mut self,
+        group: GroupId,
+        request: Request,
+    ) {
+        if self.load_groups(request).await.is_ok()
+            && let Some(known) = self.known_group(group)
+        {
+            (known.queue_read, known.card_at) = (true, 0);
+            self.group_soon();
+        }
+    }
+    /// The network started again, and there may be more in all of them.
+    pub(in crate::account::manager) fn group_queues_unread(&mut self) {
+        let groups = self.messages.group.groups.iter_mut();
+        for known in groups.flat_map(BTreeMap::values_mut) {
+            known.queue_read = false;
+        }
+    }
     /// How this device can be reached may have changed, so its card of this group may be an old one.
     #[allow(dead_code)] // The push handles ask for it.
     pub(super) fn group_card_soon(&mut self, group: GroupId) {
@@ -231,15 +251,32 @@ impl Manager {
         let due: Vec<_> = due
             .map(|(group, known)| {
                 known.card_at = now.saturating_add(CARDS_MS);
-                *group
+                (*group, known.queue_read)
             })
             .collect();
-        for group in due {
+        for (group, read) in due {
             let reach = self.group_reach();
-            let op = GroupDbOp::OwnCard { reach, wall };
+            let op = GroupDbOp::OwnCard {
+                reach,
+                read,
+                now,
+                wall,
+            };
             match self.groups_db(group, op, request).await {
-                Ok(GroupDbReply::Mended(news)) if !news.entries.is_empty() => {
-                    self.group_spread(group, news.entries, request).await;
+                Ok(GroupDbReply::OwnCard(news, queue)) => {
+                    match queue {
+                        OwnQueue::Stays => {}
+                        OwnQueue::Goes => self.queue_changed(),
+                        OwnQueue::Unread => self.queue_fetch_soon(),
+                        OwnQueue::Later(at) => {
+                            if let Some(known) = self.known_group(group) {
+                                known.card_at = known.card_at.min(at);
+                            }
+                        }
+                    }
+                    if !news.entries.is_empty() {
+                        self.group_spread(group, news.entries, request).await;
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => {

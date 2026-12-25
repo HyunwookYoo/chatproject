@@ -657,9 +657,9 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
     }
     let before = std::mem::replace(&mut g.now, g.facts.roster());
     let gone = |device: &DeviceId| !g.now.allows(*device);
-    // Whoever is not in yet, or is leaving, still waits for something in the queue it has.
-    if g.phase == GroupPhase::Member && g.now.allows(g.me) && before.devices().iter().any(gone) {
-        queue::give_up_queues(g.tx, g.id)?;
+    // What a device that is not in yet has to know of that is in the changes (`queue::came_in`).
+    if g.phase == GroupPhase::Member && before.devices().iter().any(gone) {
+        queue::somebody_is_out(g)?;
     }
     let in_now = |roster: &Roster| roster.people.contains_key(&g.me.peer);
     if in_now(&g.now) && !in_now(&before) {

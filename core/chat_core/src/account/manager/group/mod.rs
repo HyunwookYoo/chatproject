@@ -156,6 +156,8 @@ struct Known {
     /// time).
     queue_at: u64,
     card_at: u64,
+    /// This device has read its queue of the group to the end since the start, or since it came in.
+    queue_read: bool,
     /// Something of the group is another one since the entries that wait (`group_held`) were looked at.
     held: bool,
     /// The devices with a session that said where they stand.
@@ -198,6 +200,7 @@ impl Known {
             seal_after: 0,
             queue_at: 0,
             card_at: 0,
+            queue_read: false,
             held: true,
             stands: BTreeMap::new(),
             pull: None,
@@ -221,6 +224,7 @@ impl Known {
         self.named = status.named;
         if status.state && !self.state {
             self.card_at = 0;
+            self.queue_read = false;
         }
         self.state = status.state;
         self.leaving = status.phase == GroupPhase::Leaving;
@@ -410,7 +414,7 @@ impl Manager {
         // The members or their records may be other ones.
         runtime.dialing.at = 0;
         let before;
-        // Its queue goes with the group, comes with it, and is another one when somebody is out.
+        // Its queue goes with the group and comes with it.
         let queues_change;
         if status.phase == GroupPhase::Left {
             let known = groups.remove(&group);
@@ -432,7 +436,11 @@ impl Manager {
                     let (members, allowed) = (known.members.clone(), known.allowed.clone());
                     let (stood, lost) = ((known.tip, known.facts), known.lost);
                     known.read(&status, me);
-                    queues_change = !allowed.is_subset(&known.allowed);
+                    queues_change = false;
+                    // Its queue may be one that somebody knows who is out.
+                    if !allowed.is_subset(&known.allowed) {
+                        known.card_at = 0;
+                    }
                     // Whoever said so may have been wrong, and another branch may still win.
                     if lost && !known.lost {
                         known

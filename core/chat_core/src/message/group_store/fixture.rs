@@ -98,6 +98,8 @@ pub(crate) enum GroupTestOp {
     Claim(Vec<(u64, CommitHash)>),
     Look,
     Queues,
+    /// Makes a queue of this device.
+    NewQueue,
     /// What is left of what groups may put into queues, and when that was so (scheduler time).
     Budget(u64, u64),
     Phase(u8),
@@ -342,6 +344,16 @@ pub(super) fn test_op(
                 budget: one(tx, "SELECT tokens FROM group_budget", [], |r| uint(r, 0))?
                     .ok_or_else(corrupt)?,
             })
+        }
+        GroupTestOp::NewQueue => {
+            let reach = Reach {
+                server: Some("https://queue".into()),
+                wanted: true,
+                ..Reach::default()
+            };
+            let made = queue::for_request(&Group::load(tx, group, local, me)?, &reach, 0)?;
+            assert!(made.is_some());
+            GroupTestReply::Known
         }
         GroupTestOp::Budget(tokens, at) => {
             write(
@@ -1258,6 +1270,20 @@ impl Fixture {
     }
     pub async fn group_queues(&self, group: GroupId) -> R<QueueLook> {
         answer!(self.group_test(group, GroupTestOp::Queues).await?, GroupTestReply::Queues(look) => look)
+    }
+    /// Makes a queue of this device for the group, if it has none.
+    pub async fn group_new_queue(&self, group: GroupId) -> R<()> {
+        answer!(self.group_test(group, GroupTestOp::NewQueue).await?, GroupTestReply::Known => ())
+    }
+    /// What becomes of that queue now.
+    pub async fn group_own_queue(&self, group: GroupId, read: bool, now: u64) -> R<OwnQueue> {
+        let op = GroupDbOp::OwnCard {
+            reach: Reach::default(),
+            read,
+            now,
+            wall: now,
+        };
+        answer!(self.group(group, op).await?, GroupDbReply::OwnCard(_, queue) => queue)
     }
     /// Sets the budget as it was at `at`, in the scheduler's time.
     pub async fn group_set_budget(&self, tokens: u64, at: u64) -> R<()> {

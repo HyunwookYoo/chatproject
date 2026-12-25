@@ -129,6 +129,21 @@ impl ChangeSet {
         self.facts.contains_key(&id)
     }
 
+    /// Whether somebody may have been in the group after `since`, in milliseconds, who is not in it `now`,
+    /// or a device. When somebody went is not known, nor which devices a newer record leaves out.
+    pub fn may_have_lost_some(&self, now: &Roster, since: u64) -> bool {
+        self.facts.values().any(|fact| match fact {
+            Fact::Change(change) => !now.people.contains_key(&change.signer),
+            Fact::Record(record) => {
+                let person = now.people.get(&signer(record));
+                person.is_some_and(|person| {
+                    record.record.issued_at > since / 1_000
+                        || !devices(record).is_subset(&person.devices)
+                })
+            }
+        })
+    }
+
     /// The person's newest record.
     pub fn record(&self, person: PeerId) -> Option<&SignedRecord> {
         self.records().remove(&person)
@@ -1393,6 +1408,32 @@ mod tests {
         for (who, d) in [('A', 2), ('M', 5), ('Z', 7), ('O', 1)] {
             assert!(!roster.allows(device(&c, who, d)), "{who}{d}");
         }
+    }
+
+    /// What a device that comes in knows of who knew its queue, which it made at second 900.
+    #[test]
+    fn whoever_may_have_gone_leaves_a_trace() {
+        let base = Cast::base();
+        let lost = |c: &Cast, records: &[Fact]| {
+            let mut set = c.set();
+            for record in records {
+                set.insert(record.clone()).unwrap();
+            }
+            set.may_have_lost_some(&set.roster(), 900_500)
+        };
+        let old = record(&base, 'A', 1, 800, 1, &[1, 2]);
+        assert!(!lost(&base, &[]));
+        assert!(!lost(&base, std::slice::from_ref(&old)));
+        // A person, and what is known of somebody who never was one.
+        let mut smaller = base.clone();
+        smaller.remove("rm", 'M', &[], 'O');
+        assert!(lost(&smaller, &[]));
+        assert!(!lost(&base, &[record(&base, 'Z', 1, 901, 1, &[7])]));
+        // A device, whether the record that had it is here or not.
+        let less = record(&base, 'A', 1, 850, 2, &[1]);
+        assert!(lost(&base, &[old, less.clone()]));
+        assert!(!lost(&base, &[less]));
+        assert!(lost(&base, &[record(&base, 'A', 1, 901, 2, &[1])]));
     }
 
     #[test]

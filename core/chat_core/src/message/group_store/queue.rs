@@ -40,6 +40,9 @@ const HOUR_MS: u64 = 3_600_000;
 const LIMITED_TRIES: u32 = 8;
 /// The same for a queue that the server does not know. It may be about to be made.
 const GONE_TRIES: u32 = 3;
+/// How long this device keeps its queue at least after it changed it because somebody was out. Without that a
+/// member that adds and removes devices would use up how many queues the server lets the others make.
+const CHANGE_MS: u64 = 600_000;
 /// How many entries one item carries. Each is a transaction where it is taken.
 pub(crate) const MAX_PARCEL: usize = 64;
 const PAUSE_MS: u64 = 1_000;
@@ -88,6 +91,18 @@ pub(crate) enum NotTaken {
     Gone,
     /// Trying again would change nothing.
     Refused,
+}
+
+/// What happens to this device's queue of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnQueue {
+    Stays,
+    /// It was given up, so the server has to hear of it.
+    Goes,
+    /// Somebody knows it who is out. It goes once this device has read it.
+    Unread,
+    /// The same, but not before this (scheduler time).
+    Later(u64),
 }
 
 /// The cards of the other devices that are allowed.
@@ -419,9 +434,62 @@ pub(super) fn queued(
 
 // This device's own queue and card
 
-/// Somebody is out who knows this device's queues of the group, or the group is over: the next look at the
-/// queues deletes them at the server and makes a new one if one is needed. What was on its way in the old
-/// ones comes over a session.
+/// Somebody is out who knows this device's queue of the group. `leave_known` does the rest.
+pub(super) fn somebody_is_out(g: &Group<'_>) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_chat SET queue_out=1 WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+    )?;
+    Ok(())
+}
+/// The same for a device that is in now. Its request named its queue to all who were in then, and the
+/// changes that say who that was came in any order.
+pub(super) fn came_in(g: &Group<'_>) -> R<()> {
+    let made = one(
+        g.tx,
+        "SELECT created_at_ms FROM queue_own WHERE conversation=?1 AND state=0",
+        params![g.id.0.as_slice()],
+        |r| uint(r, 0),
+    )?;
+    if made.is_some_and(|made| g.facts.may_have_lost_some(&g.now, made)) {
+        somebody_is_out(g)?;
+    }
+    Ok(())
+}
+/// Gives up this device's queue if somebody knows it who is out. While this device has to come in again, its
+/// Welcome may be there, and while it leaves, what ends that.
+pub(super) fn leave_known(g: &Group<'_>, read: bool, now: u64) -> R<OwnQueue> {
+    let last = one(
+        g.tx,
+        "SELECT queue_out_ms FROM group_chat WHERE conversation=?1 AND queue_out=1",
+        params![g.id.0.as_slice()],
+        |r| uint(r, 0),
+    )?;
+    let Some(last) = last else {
+        return Ok(OwnQueue::Stays);
+    };
+    if !g.now.allows(g.me) || states::lost(g)?.is_some() {
+        return Ok(OwnQueue::Stays);
+    }
+    let has = active(g, "")?.is_some();
+    // A time ahead of now comes from a clock that was wrong.
+    if has && now.abs_diff(last) < CHANGE_MS {
+        return Ok(OwnQueue::Later(last + CHANGE_MS));
+    }
+    if has && !read {
+        return Ok(OwnQueue::Unread);
+    }
+    give_up_queues(g.tx, g.id)?;
+    write(
+        g.tx,
+        "UPDATE group_chat SET queue_out=0,queue_out_ms=iif(?2,?3,queue_out_ms) WHERE conversation=?1",
+        params![g.id.0.as_slice(), has, integer(now)?],
+    )?;
+    Ok(if has { OwnQueue::Goes } else { OwnQueue::Stays })
+}
+/// The next look at the queues deletes this device's queues of the group at the server and makes a new one if
+/// one is needed. What was on its way in the old ones comes over a session.
 pub(super) fn give_up_queues(tx: &Transaction<'_>, group: GroupId) -> R<()> {
     write(
         tx,

@@ -223,7 +223,7 @@ pub(super) fn begin(
     let joined = (phase == GroupPhase::Member).then_some(wall);
     write(
         tx,
-        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,0,0,0)",
+        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,0,0,0,0,0)",
         params![
             group.0.as_slice(),
             wall,
@@ -460,6 +460,9 @@ pub(super) fn join(
         "UPDATE group_chat SET joined_at_ms=?2,rejoin_count=iif(?3,0,rejoin_count),rejoin_after_ms=iif(?3,0,rejoin_after_ms) WHERE conversation=?1",
         params![g.id.0.as_slice(), integer(wall)?, first],
     )?;
+    if first {
+        queue::came_in(g)?;
+    }
     Ok(Joined::Yes { leaves, reseal })
 }
 

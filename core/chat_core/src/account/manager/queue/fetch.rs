@@ -100,6 +100,8 @@ struct FetchRun {
     /// Asked again next round: it gave entries past what was read (there may be more), or
     /// `limited`.
     more: Vec<QueueId>,
+    /// The last answer had nothing new.
+    ended: Vec<QueueId>,
     /// Unknown at the server.
     gone: Vec<QueueId>,
     /// A request failed, or an entry or the cursors could not be stored: no next round, and
@@ -305,14 +307,15 @@ impl Manager {
     /// the network started again, or it is time.
     pub(super) async fn queue_fetch_poll(&mut self, request: Request) {
         let starts = self.shared.network.starts();
+        if self.messages.queue.fetch.starts != starts {
+            self.messages.queue.fetch.starts = starts;
+            self.messages.queue.fetch.asked = true;
+            self.group_queues_unread();
+        }
         let now = self.schedule_now();
         let quiet = self.queue_quiet();
         let queue = &mut self.messages.queue;
         let fetch = &mut queue.fetch;
-        if fetch.starts != starts {
-            fetch.starts = starts;
-            fetch.asked = true;
-        }
         match fetch.run.as_ref().map(|run| (run.ticket == request.ticket, run.has_untaken())) {
             Some((true, true)) => return self.queue_take_some(request).await,
             Some((true, false)) => return,
@@ -343,6 +346,7 @@ impl Manager {
             told: false,
             moved: Vec::new(),
             more: Vec::new(),
+            ended: Vec::new(),
             gone: Vec::new(),
             failed: false,
         });
@@ -481,6 +485,7 @@ impl Manager {
         let answered: Vec<QueueId> = answers.iter().map(|(id, _)| *id).collect();
         let mut limited = Vec::new();
         let mut read_any = false;
+        run.ended.retain(|id| !answered.contains(id));
         for (id, result) in answers {
             match result {
                 ItemResult::Entries { entries } => {
@@ -500,6 +505,8 @@ impl Manager {
                     if new.peek().is_some() {
                         read_any = true;
                         run.more.push(id);
+                    } else {
+                        run.ended.push(id);
                     }
                     if queue.group {
                         let new: VecDeque<_> = new.collect();
@@ -516,7 +523,10 @@ impl Manager {
                     limited.push(id);
                     run.more.push(id);
                 }
-                ItemResult::Gone => run.gone.push(id),
+                ItemResult::Gone => {
+                    run.ended.push(id);
+                    run.gone.push(id);
+                }
                 // `bad`: asked again at the next fetch.
                 _ => {}
             }
@@ -529,6 +539,13 @@ impl Manager {
         run.step = None;
         fetch.first.retain(|id| !answered.contains(id));
         fetch.first.extend(limited);
+        // A group can have an old queue and a new one.
+        let of = |group| run.queues.iter().filter(move |q| q.conversation == group);
+        let asked = run.queues.iter().filter(|q| q.group && answered.contains(&q.id));
+        let read = asked.filter(|q| of(q.conversation).all(|q| run.ended.contains(&q.id)));
+        for group in read.map(|q| q.conversation).collect::<Vec<_>>() {
+            self.group_queue_read(group, request).await;
+        }
         self.queue_take_some(request).await;
     }
 

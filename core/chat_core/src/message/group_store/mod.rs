@@ -40,7 +40,7 @@ use crate::{CoreError, ErrorCode};
 use join::Times;
 pub(crate) use missed::Carried;
 use openmls_traits::OpenMlsProvider as _;
-use queue::{NotTaken, Reach, ToQueue};
+use queue::{NotTaken, OwnQueue, Reach, ToQueue};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
 pub use states::Judged;
 use std::collections::BTreeMap;
@@ -256,9 +256,13 @@ pub(crate) enum GroupDbOp {
     WaitForMissed {
         now: u64,
     },
-    /// Makes a new card of this device if the last one does not say any more how to reach it.
+    /// Gives up this device's queue if somebody knows it who is out, and makes a new card if the last one
+    /// does not say any more how to reach it. `read`: this device has read that queue. `now` is the
+    /// scheduler's.
     OwnCard {
         reach: Reach,
+        read: bool,
+        now: u64,
         wall: u64,
     },
     /// The cards of the other devices of members.
@@ -325,8 +329,9 @@ pub(crate) enum GroupDbReply {
     },
     View(Box<GroupView>),
     Mine(Vec<MyGroup>),
-    /// After `Learn`, `Records`, `AskIn` and `OwnCard`, and what this person changed.
+    /// After `Learn`, `Records` and `AskIn`, and what this person changed.
     Mended(News),
+    OwnCard(News, OwnQueue),
     /// After `AskIn`: it is too early, and then (scheduler time) it is not.
     Later(u64),
     /// After `AskIn`: nobody let this person in, and no answer counts any more. After `Prune`: this
@@ -763,8 +768,15 @@ pub(super) fn group_op(
             missed::wait(&load()?, now)?;
             GroupDbReply::Done
         }
-        GroupDbOp::OwnCard { reach, wall } => {
-            GroupDbReply::Mended(queue::renew_card(&mut load()?, reach, wall)?)
+        GroupDbOp::OwnCard {
+            reach,
+            read,
+            now,
+            wall,
+        } => {
+            let mut g = load()?;
+            let queue = queue::leave_known(&g, read, now)?;
+            GroupDbReply::OwnCard(queue::renew_card(&mut g, reach, wall)?, queue)
         }
         GroupDbOp::Cards => GroupDbReply::Cards(queue::cards(&load()?)?),
         GroupDbOp::ToQueue {

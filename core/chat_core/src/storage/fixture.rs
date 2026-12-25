@@ -3,7 +3,7 @@ pub use crate::account::storage::migration_fixtures::{
     MlsAccount, assert_account_preserved, migration_states, mls_account, with_contacts,
 };
 pub use crate::message::group_store::{
-    GroupStatus, Judged, MadeCommit, Taken,
+    GroupStatus, Judged, MadeCommit, Taken, queue::OwnQueue,
     fixture::{
         CardLook, GroupLook, QueueLook, QueueSaid, QueuedLook, Rogue, StateLook, TestChange, TestPerson, TestQueue, carry, change_bytes, entry_hash, fact_id, is_found, reflected_by,
         reflected_entry, with_commits, with_ids, with_join_at, with_parent,
@@ -1760,7 +1760,7 @@ impl Fixture {
                 "BEGIN;
                  UPDATE storage_meta SET message_revision=message_revision+1;
                  INSERT INTO conversation SELECT {group},NULL,5,{group},message_revision,1,2 FROM storage_meta;
-                 INSERT INTO group_chat VALUES({group},{group},0,0,10,11,12,0,0,'hiking',4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,0,0,0);
+                 INSERT INTO group_chat VALUES({group},{group},0,0,10,11,12,0,0,'hiking',4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,0,0,0,0,0);
                  INSERT INTO push_tag VALUES({group},{id},NULL,NULL,1,0);
                  INSERT INTO message VALUES({group},{person},{install},{id},4,{group},{group},20,20,'9 am?',0,0,20,NULL,0,0,NULL,NULL,x'',1);
                  INSERT INTO message VALUES({group},{own},{install},{id},5,{group},{group},21,21,'9 am',1,0,NULL,NULL,1,0,NULL,NULL,x'',1);

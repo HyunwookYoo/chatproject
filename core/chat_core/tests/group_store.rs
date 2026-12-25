@@ -13,9 +13,9 @@ use chat_core::group_fixture::{
 };
 use chat_core::queue::QueueEntry;
 use chat_core::storage_fixture::{
-    CommitFault, Fixture, GroupPhase, MadeCommit, MessageId, QueueSaid, QueuedLook, Rogue, Taken,
-    TestChange, TestPerson, TestQueue, carry, entry_hash, reflected_by, reflected_entry,
-    with_commits, with_ids, with_parent,
+    CommitFault, Fixture, GroupPhase, MadeCommit, MessageId, OwnQueue, QueueSaid, QueuedLook,
+    Rogue, Taken, TestChange, TestPerson, TestQueue, carry, entry_hash, reflected_by,
+    reflected_entry, with_commits, with_ids, with_parent,
 };
 use chat_core::{CoreError, DeliveryState, ErrorCode, MessageKind};
 
@@ -1619,6 +1619,56 @@ async fn a_stranger_gets_nothing() {
     let take = a.group_take(group, stranger, &rename.entry, 2_000).await;
     assert_eq!(refused(take), ErrorCode::AccountRestricted);
     assert_eq!(a.group_look(group).await.unwrap(), before);
+}
+
+/// Somebody is out who knows this device's queue.
+#[tokio::test]
+async fn a_queue_that_somebody_knows_goes_when_it_may() {
+    let mut team = team(6).await;
+    let group = team.group;
+    let mut out = team.phones.split_off(2).into_iter();
+    let (founder, a) = (team.person(0), team.phones[0].id);
+    let person = |n: usize| team.peer(n);
+    let b = &team.phones[1];
+    let remove = async |n: usize| {
+        let change = founder.remove(group, person(n));
+        b.group_take(group, a, &change.entry, 2_000).await.unwrap();
+    };
+    let queue = async |read, now| b.group_own_queue(group, read, now).await.unwrap();
+    let ms = 600_000;
+    let first = 1_000 * ms;
+    // It has none, and then one that nobody knows who is out.
+    remove(5).await;
+    assert_eq!(queue(true, first).await, OwnQueue::Stays);
+    b.group_new_queue(group).await.unwrap();
+    assert_eq!(queue(true, first).await, OwnQueue::Stays);
+
+    remove(4).await;
+    assert_eq!(queue(false, first).await, OwnQueue::Unread);
+    // Another branch wins as far as this device knows, and only a Welcome brings it there.
+    let c = out.next().unwrap();
+    let commits = (69..=100).map(|epoch| (epoch, CommitHash([epoch as u8; 32])));
+    let claim = c.group_claim(group, commits.collect()).await.unwrap();
+    b.group_judge(group, c.id, &claim, first).await.unwrap();
+    assert!(b.group_status(group).await.unwrap().lost);
+    assert_eq!(queue(true, first).await, OwnQueue::Stays);
+    // The one who said that is out too.
+    remove(2).await;
+    assert_eq!(queue(true, first).await, OwnQueue::Goes);
+    assert_eq!(queue(true, first).await, OwnQueue::Stays);
+
+    b.group_new_queue(group).await.unwrap();
+    remove(3).await;
+    let later = OwnQueue::Later(first + ms);
+    assert_eq!(queue(true, first + ms - 1).await, later);
+    // A clock that was set back a little, or much.
+    assert_eq!(queue(true, first - ms + 1).await, later);
+    assert_eq!(queue(true, first - ms).await, OwnQueue::Goes);
+
+    // It is out itself.
+    b.group_new_queue(group).await.unwrap();
+    remove(1).await;
+    assert_eq!(queue(true, 2 * first).await, OwnQueue::Stays);
 }
 
 /// A device that nobody here knows yet put 65 entries into this device's queue. One more than wait.

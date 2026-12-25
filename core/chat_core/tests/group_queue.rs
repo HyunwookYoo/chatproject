@@ -321,7 +321,8 @@ async fn a_newcomer_can_queue_for_an_offline_member() {
 
 /// Three people. The guest is off when it is let in, and the member whose changes it needs is off too.
 /// Then the one who let it in goes. What is left is in the guest's queue.
-async fn let_in_while_off() -> (GroupNet, GroupId, Arc<FakeQueueServer>, QueueOwnRow) {
+/// `smaller`: the member is out by then.
+async fn let_in_while_off(smaller: bool) -> (GroupNet, GroupId, Arc<FakeQueueServer>, QueueOwnRow) {
     let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
     let server = queue_server(&net.backend);
     net.use_queues(&[0, 1, 2]).await;
@@ -352,20 +353,25 @@ async fn let_in_while_off() -> (GroupNet, GroupId, Arc<FakeQueueServer>, QueueOw
     assert!(!net.is_in(2, group).await);
     let queue = net.queue(2, group).await.unwrap();
     net.stop(2).await;
+    if smaller {
+        groups.remove(group, net.id(1).peer).await.unwrap();
+    }
     let before = server.sends(net.core(0)).len();
     net.never_commit(0, false).await;
     net.pass_until(async || kinds(&server, &queue).contains(&REFLECTED))
         .await;
     net.settle_after(500).await;
-    // What the others said goes in one item, and nothing from before is there.
-    let held = items(&server, &queue);
-    let held: Vec<_> = held.iter().map(|entries| entries.len()).collect();
-    assert!(held[0] > 1 && held[1..] == [1, 1, 1], "{held:?}");
-    let kinds = kinds(&server, &queue);
-    let (facts, rest) = kinds.split_at(held[0]);
-    assert!(facts.iter().all(|kind| *kind == FACT));
-    assert_eq!(rest, [COMMIT, WELCOME, REFLECTED]);
-    assert!(server.sends(net.core(0)).len() - before <= 2);
+    if !smaller {
+        // What the others said goes in one item, and nothing from before is there.
+        let held = items(&server, &queue);
+        let held: Vec<_> = held.iter().map(|entries| entries.len()).collect();
+        assert!(held[0] > 1 && held[1..] == [1, 1, 1], "{held:?}");
+        let kinds = kinds(&server, &queue);
+        let (facts, rest) = kinds.split_at(held[0]);
+        assert!(facts.iter().all(|kind| *kind == FACT));
+        assert_eq!(rest, [COMMIT, WELCOME, REFLECTED]);
+        assert!(server.sends(net.core(0)).len() - before <= 2);
+    }
     let key = net.text(0, group, 2, "welcome").await;
     net.pass_until(async || net.is_sent(0, key).await).await;
     net.settle_after(500).await;
@@ -375,7 +381,7 @@ async fn let_in_while_off() -> (GroupNet, GroupId, Arc<FakeQueueServer>, QueueOw
 
 #[tokio::test]
 async fn the_offline_joiner_finds_its_welcome_in_the_queue() {
-    let (mut net, group, server, queue) = let_in_while_off().await;
+    let (mut net, group, server, queue) = let_in_while_off(false).await;
     // In any order: what the others said is behind what needs it.
     let disk = rusqlite::Connection::open(&server.db).unwrap();
     let ends = "SELECT min(seq),max(seq) FROM entry WHERE queue_id=?1";
@@ -397,7 +403,7 @@ async fn the_offline_joiner_finds_its_welcome_in_the_queue() {
 #[tokio::test]
 async fn a_joiner_gets_what_its_queue_lacks_over_a_session() {
     for lost in 0..4 {
-        let (mut net, group, server, queue) = let_in_while_off().await;
+        let (mut net, group, server, queue) = let_in_while_off(false).await;
         let disk = rusqlite::Connection::open(&server.db).unwrap();
         let seqs = "SELECT seq FROM entry WHERE queue_id=?1 ORDER BY seq LIMIT 1 OFFSET ?2";
         let sql = format!("DELETE FROM entry WHERE queue_id=?1 AND seq=({seqs})");
@@ -691,6 +697,113 @@ async fn the_old_queue_is_read_to_its_end_first() {
         .await;
     net.go_on(5).await;
     assert_eq!(net.texts(2, group).await, texts);
+}
+
+/// A guest's request names its queue to everyone in the group, and one of them is out before the guest is
+/// in. The guest was off meanwhile.
+#[tokio::test]
+async fn a_joiner_leaves_the_queue_that_somebody_knows_who_is_out() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let server = queue_server(&net.backend);
+    net.use_queues(&[0, 1, 2]).await;
+    net.meet(0, 1).await;
+    net.meet(0, 2).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.all_in(group, &[1]).await;
+    net.never_commit(0, true).await;
+    net.never_commit(1, true).await;
+    let groups = net.core(0).account.groups();
+    let invite = vec![net.id(2).peer];
+    groups.invite(group, invite).await.unwrap();
+    let key = net.invite_at(2, 0).await;
+    net.accept(2, key).await;
+    net.pass_until(async || {
+        net.asks(1, group, 2).await.is_some() && net.queue(2, group).await.is_some()
+    })
+    .await;
+    let queue = net.queue(2, group).await.unwrap();
+    let old = queue.queue_id;
+    groups.remove(group, net.id(1).peer).await.unwrap();
+    net.pass_until(async || {
+        let status = net.store(2).group_status(group).await.unwrap();
+        !status.roster.people.contains_key(&net.id(1).peer)
+    })
+    .await;
+    net.settle_after(500).await;
+    net.stop(2).await;
+    net.open_queues(2).await;
+    net.link(0, 2).await;
+    net.go_on(5).await;
+    // Its Welcome may come there.
+    assert_eq!(net.queue(2, group).await.unwrap().queue_id, old);
+    strangers(&server, &queue, &[0; 40], 1).await;
+    let read = || {
+        let calls = server.fetches(net.core(2)).into_iter();
+        let mut got = calls.flat_map(|call| call.got);
+        got.any(|got| got != Got::Entries(Vec::new()))
+    };
+    net.go_on(5).await;
+    assert!(!read());
+    net.never_commit(0, false).await;
+    net.all_in(group, &[2]).await;
+    net.go_on(5).await;
+    let new = net.queue(2, group).await.unwrap().queue_id;
+    assert_ne!(new, old);
+    assert_eq!(net.card_queue(0, group, 2).await, Some(new));
+    assert!(read() && !server.queues().contains(&old));
+}
+/// The same when it hears of that from the queue itself. It has what is behind that before the queue goes.
+#[tokio::test]
+async fn a_joiner_reads_its_queue_before_it_leaves_it() {
+    let (mut net, group, server, queue) = let_in_while_off(true).await;
+    net.open_queues(2).await;
+    net.pass_until(async || !server.queues().contains(&queue.queue_id))
+        .await;
+    assert_eq!(net.texts(2, group).await, ["welcome"]);
+    net.pass_until(async || net.queue(2, group).await.is_some())
+        .await;
+}
+
+/// A member could add and remove devices all the time, and each other device has to make a queue then.
+#[tokio::test]
+async fn a_queue_changes_once_in_ten_minutes() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3], &[4]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2, 3, 4]).await;
+    let own = async |net: &GroupNet| net.queue(1, group).await.map(|queue| queue.queue_id);
+    let remove = async |net: &mut GroupNet, n: usize| {
+        net.stop(n).await;
+        net.go_on(5).await;
+        let groups = net.core(0).account.groups();
+        groups.remove(group, net.id(n).peer).await.unwrap();
+        net.pass_until(async || !net.leaves(1, group).await.contains(&net.id(n)))
+            .await;
+        net.go_on(5).await;
+    };
+    let first = own(&net).await.unwrap();
+    remove(&mut net, 4).await;
+    let second = own(&net).await.unwrap();
+    assert_ne!(second, first);
+    remove(&mut net, 3).await;
+    remove(&mut net, 2).await;
+    assert_eq!(own(&net).await, Some(second));
+    net.stop(1).await;
+    net.open_queues(1).await;
+    net.link(0, 1).await;
+    net.advance(500_000);
+    net.go_on(5).await;
+    assert_eq!(own(&net).await, Some(second));
+    net.advance(100_000);
+    net.go_on(5).await;
+    let third = own(&net).await.unwrap();
+    assert_ne!(third, second);
+    assert_eq!(net.card_queue(0, group, 1).await, Some(third));
+    assert!(!server.queues().contains(&second));
+    // Both of those were one reason.
+    net.advance(600_000);
+    net.go_on(5).await;
+    assert_eq!(own(&net).await, Some(third));
 }
 
 /// Cards are the word of other people's devices.
@@ -1151,9 +1264,9 @@ async fn a_text_that_comes_before_its_writer_is_kept() {
     assert_eq!(given(&server, &queue, 1_000), 1);
 }
 
-/// Puts entries into a queue that look like texts, each from a device that nobody knows.
-async fn strangers(server: &FakeQueueServer, queue: &QueueOwnRow, text: &[u8]) {
-    for n in 0..200u8 {
+/// Puts `count` entries into a queue that look like texts, each from a device that nobody knows.
+async fn strangers(server: &FakeQueueServer, queue: &QueueOwnRow, text: &[u8], count: u8) {
+    for n in 0..count {
         let mut text = text.to_vec();
         *text.last_mut().unwrap() ^= n;
         let (group, entries) = (queue.conversation, vec![text]);
@@ -1198,7 +1311,7 @@ async fn junk_from_strangers_keeps_no_queue_full() {
     net.stop(2).await;
     let text = [net.newest_text(0, group).await];
     let text = net.store(0).group_bodies(group, net.id(1), &text).await;
-    strangers(&server, &queue, &text.unwrap()[0]).await;
+    strangers(&server, &queue, &text.unwrap()[0], 200).await;
 
     // It is on, and nobody else.
     net.stop(1).await;
