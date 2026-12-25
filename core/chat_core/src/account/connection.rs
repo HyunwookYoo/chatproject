@@ -296,6 +296,12 @@ impl Connecting {
         }
     }
 }
+/// Closes a connection. If it is closed already, `close_reason` goes on saying how.
+fn close_once(conn: &Connection, reason: &[u8]) {
+    if conn.close_reason().is_none() {
+        conn.close(0u32.into(), reason);
+    }
+}
 #[derive(Clone)]
 pub(crate) struct Session {
     pub(crate) conn: Connection,
@@ -418,7 +424,7 @@ impl Registry {
                     } else {
                         close_name(&session.conn)
                     });
-                session.conn.close(0u32.into(), b"account restricted");
+                close_once(&session.conn, b"account restricted");
                 false
             } else {
                 true
@@ -580,7 +586,7 @@ pub(crate) fn reader(
                 Err(_) => break "timeout",
             }
         };
-        conn.close(0u32.into(), b"account stream ended");
+        close_once(&conn, b"account stream ended");
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             let mut trace = trace.lock().unwrap();
