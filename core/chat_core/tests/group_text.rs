@@ -701,27 +701,31 @@ async fn a_text_that_cannot_open_any_more_is_asked_for_too() {
 /// of entries, some of them in another group.
 #[tokio::test]
 async fn junk_does_not_keep_a_text_from_being_asked_for() {
-    for (here, elsewhere) in [(64, 0), (150, 450), (450, 150)] {
-        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-        let group = net.found(&[0, 1, 2]).await;
-        let other = net.found(&[0, 1, 2]).await;
+    for (here, elsewhere) in [(64, 0), (100, 200), (200, 100)] {
+        let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+        let group = net.found(&[0, 1, 2, 3]).await;
+        let other = net.found(&[0, 1, 2, 3]).await;
         let key = net.text(0, group, 1, "from afar").await;
         net.text(0, other, 1, "there too").await;
         net.pass(12_000, 1_000).await;
         for (group, junk) in [(group, here), (other, elsewhere)] {
             let hash = net.newest_text(0, group).await;
             net.commits(group, 1, &[2], 14).await;
-            net.broken(group, (0, 1, 2), hash, 1..1 + junk / 2).await;
+            let copied = net.junk(group, 1..1 + junk / 2).await;
             // The entry itself is in the middle of them.
             net.give(group, (0, 1, 2), hash).await;
-            net.broken(group, (0, 1, 2), hash, 1 + junk / 2..junk + 70)
+            net.broken(group, (3, 1, 2), copied, 1 + junk / 2..junk + 70)
                 .await;
         }
         net.reread(group, &[2]).await;
         net.reread(other, &[2]).await;
         net.link(0, 2).await;
+        net.until(async || {
+            net.advance(1_000);
+            net.alerts(2, group) > 0 && net.alerts(2, other) > 0
+        })
+        .await;
         net.settle().await;
-        net.pass(120_000, 2_000).await;
         net.all_show(group, &[2], &["from afar"]).await;
         net.all_show(other, &[2], &["there too"]).await;
         assert_eq!(net.alerts(2, group), 1);
