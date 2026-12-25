@@ -1323,6 +1323,19 @@ async fn a_flooded_group_holds_up_no_other_group() {
     net.open_queues(1).await;
     let texts: Vec<_> = texts.iter().map(|text| &text[..]).collect();
     net.shows(1, flooded, &texts).await;
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+    net.stop(1).await;
+
+    // One answer of the server holds all of these, and still what was taken stays taken.
+    flood(&net, &server, &queue, (400, 16)).await;
+    net.open_queues(1).await;
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+    let answer = server.fetches(net.core(1)).swap_remove(0).got;
+    let all = |got: &Got| matches!(got, Got::Entries(seqs) if seqs.len() == 16);
+    assert!(answer.iter().any(all));
+    assert_eq!(server.sent(net.core(1), CommandName::Ack).len(), 2);
 }
 
 // What this device cannot judge yet
