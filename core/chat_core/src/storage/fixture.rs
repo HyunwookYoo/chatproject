@@ -842,6 +842,7 @@ DROP TABLE group_join;
 DROP TABLE group_text;
 DROP TABLE group_read;
 DROP TABLE group_queued;
+DROP TABLE group_held;
 DROP TABLE group_budget;
 DROP TABLE group_invite;
 ALTER TABLE message DROP COLUMN kind;

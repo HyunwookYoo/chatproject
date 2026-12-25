@@ -56,8 +56,10 @@ const MAX_WAYS: usize = 256;
 /// A text that says it is further ahead of the last known lamport than this is only this far ahead.
 pub(super) const LAMPORT_LEAD: u64 = 1_000_000;
 
+/// The detail of the error of an entry that is not its giver's to give.
+pub(super) const REFUSED: &str = "group_entry_refused";
 fn refused() -> CoreError {
-    CoreError::new(ErrorCode::AccountRestricted, "group_entry_refused")
+    CoreError::new(ErrorCode::AccountRestricted, REFUSED)
 }
 
 /// What the log says of an entry besides its bytes.
@@ -208,6 +210,10 @@ pub(super) fn keep(
     insert(g, &head, body, state, wall)
 }
 
+/// Whether an entry is one that `from` may give.
+pub(super) fn may_take(g: &Group<'_>, from: DeviceId, body: &[u8]) -> R<bool> {
+    may_give(g, from, head(g.id, &Entry::decode(g.id, body)?)?.kind)
+}
 pub(super) fn take(
     g: &mut Group<'_>,
     from: DeviceId,
@@ -1481,6 +1487,7 @@ pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply>
     let g = &*g;
     let oldest = wall.saturating_sub(KEEP_MS);
     queue::prune(g, oldest)?;
+    held::prune(g, wall)?;
     let lost = states::lost(g)?;
     // What this device came in with. A Welcome of a branch that wins later may need its keys for a
     // while (design 8.3), and one of a branch that wins now may be on its way.

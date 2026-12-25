@@ -126,6 +126,8 @@ pub struct QueueLook {
     pub cards: Vec<CardLook>,
     /// For whom and which entry, and whether it goes with others.
     pub waiting: Vec<(DeviceId, EntryHash, bool)>,
+    /// How many entries wait for this device to know who gave them.
+    pub held: usize,
     pub budget: u64,
 }
 pub struct QueuedLook {
@@ -330,6 +332,13 @@ pub(super) fn test_op(
                     id,
                     |r| Ok((entries::device(r)?, EntryHash(bytes(r, 2)?), r.get(3)?)),
                 )?,
+                held: rows(
+                    tx,
+                    "SELECT 1 FROM group_held WHERE conversation=?1",
+                    id,
+                    |_| Ok(()),
+                )?
+                .len(),
                 budget: one(tx, "SELECT tokens FROM group_budget", [], |r| uint(r, 0))?
                     .ok_or_else(corrupt)?,
             })
@@ -988,6 +997,22 @@ impl Fixture {
             wall,
         };
         answer!(self.group(group, op).await?, GroupDbReply::Taken(taken) => taken)
+    }
+    /// Takes an entry that came by a queue, put in under the name of `from`.
+    pub async fn group_take_queued(
+        &self,
+        group: GroupId,
+        from: DeviceId,
+        entry: &[u8],
+        wall: u64,
+    ) -> R<Taken> {
+        let entry = entry.to_vec();
+        let op = GroupDbOp::TakeQueued { from, entry, wall };
+        answer!(self.group(group, op).await?, GroupDbReply::Taken(taken) => taken)
+    }
+    /// The entries that had to wait and can be taken now, with those names.
+    pub async fn group_held(&self, group: GroupId) -> R<Vec<(DeviceId, Vec<u8>)>> {
+        answer!(self.group(group, GroupDbOp::Held).await?, GroupDbReply::Held(held) => held)
     }
     /// Accepts an invite at any time, while the clock of the device stays right.
     pub async fn group_accept(&self, key: MessageKey, name: &str, now: u64, wall: u64) -> R<()> {

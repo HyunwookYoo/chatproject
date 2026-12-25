@@ -156,6 +156,8 @@ struct Known {
     /// time).
     queue_at: u64,
     card_at: u64,
+    /// Something of the group is another one since the entries that wait (`group_held`) were looked at.
+    held: bool,
     /// The devices with a session that said where they stand.
     stands: BTreeMap<DeviceId, Stand>,
     /// Entries come from one device at a time, or two would give the same ones.
@@ -196,6 +198,7 @@ impl Known {
             seal_after: 0,
             queue_at: 0,
             card_at: 0,
+            held: true,
             stands: BTreeMap::new(),
             pull: None,
             due: VecDeque::new(),
@@ -446,6 +449,7 @@ impl Manager {
                     }
                     if (stood, lost) != ((known.tip, known.facts), known.lost) {
                         known.seal_after = 0;
+                        known.held = true;
                         for device in std::mem::take(&mut known.refused) {
                             known.want(device, Want::All { facts: true });
                         }
@@ -599,6 +603,7 @@ impl Manager {
         self.take_entries(request).await?;
         self.start_pulls(request).await?;
         self.refresh_stale(request).await?;
+        self.take_held(request).await?;
         self.seal_texts(request).await;
         self.notify_group(request).await?;
         self.tell_apart();

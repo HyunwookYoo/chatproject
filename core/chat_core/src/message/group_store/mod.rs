@@ -10,6 +10,7 @@
 pub(crate) mod entries;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) mod fixture;
+mod held;
 pub(super) mod invite;
 pub(crate) mod join;
 mod leave;
@@ -134,6 +135,15 @@ pub(crate) enum GroupDbOp {
         entry: Vec<u8>,
         wall: u64,
     },
+    /// Takes one that came by this device's queue. `from` is who put it in, as it says. If that device may
+    /// not give it as far as this one knows, it waits.
+    TakeQueued {
+        from: DeviceId,
+        entry: Vec<u8>,
+        wall: u64,
+    },
+    /// Which of those that wait can be taken now.
+    Held,
     /// Looks at the waiting entries again: at the start, and when what they wait for may be here.
     Settle {
         wall: u64,
@@ -293,7 +303,7 @@ impl GroupDbOp {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
             Self::Card { .. } | Self::View { .. } | Self::Mine { .. } | Self::Relay { .. } => false,
-            Self::Missed { .. } | Self::Plain { .. } | Self::Cards => false,
+            Self::Missed { .. } | Self::Plain { .. } | Self::Cards | Self::Held => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -325,8 +335,9 @@ pub(crate) enum GroupDbReply {
     /// After `Prune`: this device has waited for long enough to be out, and this was not the `last`
     /// look.
     Unheard,
-    /// `Take` and `Settle`.
+    /// `Take`, `TakeQueued` and `Settle`.
     Taken(Taken),
+    Held(Vec<(DeviceId, Vec<u8>)>),
     /// `None`: there is no work, or this device may not do it now.
     Committed(Option<MadeCommit>),
     Written(MessageView),
@@ -677,6 +688,10 @@ pub(super) fn group_op(
             entry,
             wall,
         } => GroupDbReply::Taken(entries::take(&mut load()?, from, seq, &entry, wall)?),
+        GroupDbOp::TakeQueued { from, entry, wall } => {
+            GroupDbReply::Taken(held::take(&mut load()?, from, &entry, wall)?)
+        }
+        GroupDbOp::Held => GroupDbReply::Held(held::ready(&load()?)?),
         GroupDbOp::Settle { wall } => {
             GroupDbReply::Taken(entries::settle(&mut load()?, None, wall)?)
         }

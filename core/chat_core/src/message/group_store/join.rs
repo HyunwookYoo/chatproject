@@ -245,6 +245,7 @@ fn drop_rows(tx: &Transaction<'_>, group: GroupId, me: Option<(DeviceId, &LocalA
         "group_join",
         "group_text",
         "group_queued",
+        "group_held",
         "group_chat",
     ] {
         write(

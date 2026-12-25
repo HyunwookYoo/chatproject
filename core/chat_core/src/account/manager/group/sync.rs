@@ -678,16 +678,27 @@ impl Manager {
         entry: Vec<u8>,
         request: Request,
     ) -> Result<bool, Fault> {
-        let hash = Entry::hash(&entry);
-        let me = self.group_me().map_err(Fault::Mine)?;
-        #[cfg(all(feature = "test-hooks", debug_assertions))]
-        self.messages.group.trace.taken.push(hash);
+        let (hash, wall) = (Entry::hash(&entry), self.services.clock.wall_ms());
         let op = GroupDbOp::Take {
             from,
             seq,
             entry,
-            wall: self.services.clock.wall_ms(),
+            wall,
         };
+        self.take_with(group, (from, now), hash, op, request).await
+    }
+    /// The same with the operation that takes it.
+    pub(super) async fn take_with(
+        &mut self,
+        group: GroupId,
+        (from, now): (DeviceId, Instant),
+        hash: EntryHash,
+        op: GroupDbOp,
+        request: Request,
+    ) -> Result<bool, Fault> {
+        let me = self.group_me().map_err(Fault::Mine)?;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        self.messages.group.trace.taken.push(hash);
         let reply = self.groups_db(group, op, request).await.map_err(fault)?;
         let GroupDbReply::Taken(taken) = reply else {
             return Err(Fault::Mine(unavailable(ErrorCode::InvalidMessage)));

@@ -34,18 +34,6 @@ impl Queues {
         self.next = Backoff::default();
     }
 }
-/// What became of an entry that came by a queue.
-pub(in crate::account::manager) enum FromQueue {
-    /// Nothing more to do with it.
-    Done,
-    /// It is new here, so others that wait may go on.
-    Fresh,
-    /// This device does not know yet whose it is to give.
-    Waits,
-    /// This device could not store it.
-    Failed,
-}
-
 impl Manager {
     /// Puts what is due into queues.
     pub(super) async fn fill_queues(&mut self, request: Request) {
@@ -144,37 +132,63 @@ impl Manager {
         }
     }
 
-    /// An entry of a group came by this device's queue there, and names `from` as who put it in. Nothing
-    /// proves that, so it is taken like one that `from` gives, and the others hear of it like of any
-    /// other, `from` too.
+    /// An entry of a group came by this device's queue there, and names `from` as who put it in. Returns
+    /// whether this device is done with it: it may have failed to store it.
     pub(in crate::account::manager) async fn group_from_queue(
         &mut self,
         group: GroupId,
         from: DeviceId,
         entry: Vec<u8>,
         request: Request,
-    ) -> FromQueue {
+    ) -> bool {
         if self.load_groups(request).await.is_err() {
-            return FromQueue::Failed;
+            return false;
         }
-        let Some(known) = self.known_group(group) else {
-            return FromQueue::Done;
-        };
-        let out = !known.state;
-        let hash = Entry::hash(&entry);
-        let taken = self.take_entry(group, (from, Instant::now()), None, entry, request);
-        let taken = taken.await;
+        if self.known_group(group).is_none() {
+            return true;
+        }
         self.group_soon();
+        let taken = self.take_queued(group, from, entry, request).await;
+        !matches!(taken, Err(Fault::Mine(_)))
+    }
+    /// Nothing proves who `from` is, so the entry is taken like one that `from` gives, and the others hear
+    /// of it like of any other, `from` too.
+    async fn take_queued(
+        &mut self,
+        group: GroupId,
+        from: DeviceId,
+        entry: Vec<u8>,
+        request: Request,
+    ) -> Result<(), Fault> {
+        let (hash, wall) = (Entry::hash(&entry), self.services.clock.wall_ms());
+        let op = GroupDbOp::TakeQueued { from, entry, wall };
+        let by = (from, Instant::now());
+        self.take_with(group, by, hash, op, request).await?;
         let heard = self.known_group(group).and_then(|k| k.news.get_mut(&hash));
-        let fresh = heard.is_some_and(|heard| heard.by.remove(&from));
-        match taken {
-            Ok(_) if fresh => FromQueue::Fresh,
-            Ok(_) | Err(Fault::Unreadable) => FromQueue::Done,
-            // The changes that say who it is may be behind it.
-            Err(Fault::Refused) if out => FromQueue::Waits,
-            Err(Fault::Refused) => FromQueue::Done,
-            Err(Fault::Mine(_)) => FromQueue::Failed,
+        heard.map(|heard| heard.by.remove(&from));
+        Ok(())
+    }
+    /// The groups changed since entries from their queues had to wait, or the app started.
+    pub(super) async fn take_held(&mut self, request: Request) -> Result<(), CoreError> {
+        let groups = self.messages.group.groups.iter().flatten();
+        let due: Vec<_> = groups.filter(|g| g.1.held).map(|g| *g.0).collect();
+        for group in due {
+            let reply = self.groups_db(group, GroupDbOp::Held, request).await?;
+            let GroupDbReply::Held(held) = reply else {
+                return Err(unavailable(ErrorCode::InvalidMessage));
+            };
+            for (from, entry) in held {
+                if let Err(Fault::Mine(error)) = self.take_queued(group, from, entry, request).await
+                {
+                    return Err(error);
+                }
+                self.group_soon();
+            }
+            if let Some(known) = self.known_group(group) {
+                known.held = false;
+            }
         }
+        Ok(())
     }
 
     // This device's cards

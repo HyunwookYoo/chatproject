@@ -242,6 +242,7 @@ fn schema_enforces_version_one_bounds() {
             "group_chat",
             "group_cursor",
             "group_entry",
+            "group_held",
             "group_invite",
             "group_join",
             "group_queued",

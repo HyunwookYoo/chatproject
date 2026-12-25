@@ -531,6 +531,18 @@ CREATE TABLE group_queued (
     made_at_ms INTEGER NOT NULL CHECK(made_at_ms>=0),
     UNIQUE(conversation,peer,installation,hash)
 ) STRICT;
+-- Entries that came by this device's queue from a device that it cannot tell about yet, oldest first. They
+-- wait here for a change of the group, a limited number for each group.
+CREATE TABLE group_held (
+    n INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    peer BLOB NOT NULL CHECK(length(peer)=32),
+    installation BLOB NOT NULL CHECK(length(installation)=32),
+    hash BLOB NOT NULL CHECK(length(hash)=32),
+    body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
+    made_at_ms INTEGER NOT NULL CHECK(made_at_ms>=0),
+    UNIQUE(conversation,peer,installation,hash)
+) STRICT;
 -- Bytes all groups together may still put into queues, at at_ms (scheduler time). Starts full, at 16 MiB.
 CREATE TABLE group_budget (
     id INTEGER PRIMARY KEY CHECK(id = 1),

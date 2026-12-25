@@ -1077,3 +1077,150 @@ async fn a_flooded_group_holds_up_no_other_group() {
     let texts: Vec<_> = texts.iter().map(|text| &text[..]).collect();
     net.shows(1, flooded, &texts).await;
 }
+
+// What this device cannot judge yet
+
+/// How often the server gave one of these entries of a queue to somebody.
+fn given(server: &FakeQueueServer, queue: &QueueOwnRow, seq: u64) -> usize {
+    let calls = server.calls().into_iter();
+    let asked = calls.filter(|call| call.command == CommandName::Recv);
+    let got = asked.flat_map(|call| call.queues.into_iter().zip(call.got));
+    got.filter(|(id, got)| {
+        *id == queue.queue_id && matches!(got, Got::Entries(seqs) if seqs.contains(&seq))
+    })
+    .count()
+}
+/// Core 1 is off, and core 2 comes in and writes. Both of its friends are off then. The text is the last
+/// item in core 1's queue.
+async fn newcomer_writes() -> (GroupNet, GroupId, Arc<FakeQueueServer>, QueueOwnRow) {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let server = queue_server_with(&net.backend, no_limits());
+    net.use_queues(&[0, 1, 2]).await;
+    net.meet(0, 1).await;
+    net.meet(0, 2).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.all_in(group, &[1]).await;
+    net.know_queues(group, &[0, 1]).await;
+    let queue = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+    let groups = net.core(0).account.groups();
+    let invite = vec![net.id(2).peer];
+    groups.invite(group, invite).await.unwrap();
+    let key = net.invite_at(2, 0).await;
+    net.accept(2, key).await;
+    net.all_in(group, &[2]).await;
+    net.pass_until(async || net.card_queue(2, group, 1).await == Some(queue.queue_id))
+        .await;
+    net.settle_after(500).await;
+    net.stop(0).await;
+    let key = net.text(2, group, 1, "hello").await;
+    net.pass_until(async || net.is_sent(2, key).await).await;
+    net.settle_after(500).await;
+    net.stop(2).await;
+    assert_eq!(kinds(&server, &queue).last(), Some(&APP));
+    (net, group, server, queue)
+}
+
+/// The text comes first, and what says who wrote it only after the phone was off again.
+#[tokio::test]
+async fn a_text_that_comes_before_its_writer_is_kept() {
+    let (mut net, group, server, queue) = newcomer_writes().await;
+    let all = server.held(queue.queue_id);
+    // The text stays and the others are aside.
+    server.sql("UPDATE entry SET seq=seq+1000 WHERE queue_id=?1", &queue);
+    let first = "SELECT max(seq) FROM entry WHERE queue_id=?1";
+    let first = format!("UPDATE entry SET seq=1000 WHERE queue_id=?1 AND seq=({first})");
+    server.sql(&first, &queue);
+    server.put_aside(&queue, all - 1);
+
+    net.open_queues(1).await;
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+    net.go_on(5).await;
+    assert!(net.texts(1, group).await.is_empty());
+    assert_eq!(given(&server, &queue, 1_000), 1);
+    net.stop(1).await;
+    server.back(&queue);
+    net.open_queues(1).await;
+    net.shows(1, group, &["hello"]).await;
+    assert_eq!(net.members(1, group).await.len(), 3);
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+    assert_eq!(given(&server, &queue, 1_000), 1);
+}
+
+/// Puts entries into a queue that look like texts, each from a device that nobody knows.
+async fn strangers(server: &FakeQueueServer, queue: &QueueOwnRow, text: &[u8]) {
+    for n in 0..200u8 {
+        let mut text = text.to_vec();
+        *text.last_mut().unwrap() ^= n;
+        let (group, entries) = (queue.conversation, vec![text]);
+        let entry = QueueEntry {
+            sender_peer: PeerId([n; 32]),
+            sender_install: chat_core::account::InstallationId([n; 32]),
+            frame: GroupFrame::Put { group, entries }.encode().to_vec(),
+        };
+        let ct = entry.seal(&queue.sender_secret);
+        let said = server.send_as(queue.queue_id, &queue.sender_secret, &ct);
+        assert_eq!(said.await, ItemResult::Ok);
+    }
+}
+
+/// A member fills the queue of a guest that is not in yet. There is room for the Welcome when it comes.
+#[tokio::test]
+async fn junk_from_strangers_keeps_no_queue_full() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let server = queue_server_with(&net.backend, no_limits());
+    net.use_queues(&[0, 1, 2]).await;
+    net.meet(0, 1).await;
+    net.meet(0, 2).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.all_in(group, &[1]).await;
+    net.text(0, group, 1, "from before").await;
+    net.shows(1, group, &["from before"]).await;
+    net.never_commit(0, true).await;
+    net.never_commit(1, true).await;
+    let groups = net.core(0).account.groups();
+    let invite = vec![net.id(2).peer];
+    groups.invite(group, invite).await.unwrap();
+    let key = net.invite_at(2, 0).await;
+    net.accept(2, key).await;
+    net.pass_until(async || {
+        net.asks(0, group, 2).await.is_some() && net.queue(2, group).await.is_some()
+    })
+    .await;
+    net.settle_after(500).await;
+    let queue = net.queue(2, group).await.unwrap();
+    net.stop(2).await;
+    let text = [net.newest_text(0, group).await];
+    let text = net.store(0).group_bodies(group, net.id(1), &text).await;
+    strangers(&server, &queue, &text.unwrap()[0]).await;
+
+    // It is on, and nobody else.
+    net.stop(1).await;
+    net.stop(0).await;
+    net.open_queues(2).await;
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+    net.go_on(5).await;
+    assert!(!net.is_in(2, group).await);
+    let held = net.look(2, group).await.held;
+    assert!((1..=64).contains(&held), "{held}");
+    // Nothing of that comes again after a start.
+    net.stop(2).await;
+    net.open_queues(2).await;
+    net.pass_until(async || !server.fetches(net.core(2)).is_empty())
+        .await;
+    net.go_on(5).await;
+    for call in server.fetches(net.core(2)) {
+        assert!(call.got.iter().all(|got| *got == Got::Entries(vec![])));
+    }
+    // It comes in, and what nobody can vouch for goes with time.
+    net.open_queues(0).await;
+    net.link(0, 2).await;
+    net.all_in(group, &[2]).await;
+}

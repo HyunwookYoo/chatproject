@@ -1621,6 +1621,37 @@ async fn a_stranger_gets_nothing() {
     assert_eq!(a.group_look(group).await.unwrap(), before);
 }
 
+/// A device that nobody here knows yet put 65 entries into this device's queue. One more than wait.
+#[tokio::test]
+async fn what_waits_for_its_giver_has_a_limit_and_an_end() {
+    let team = team(2).await;
+    let (group, a, founder) = (team.group, &team.phones[0], team.person(0));
+    let (guest, phone, entries, _) = team.guest(10).await;
+    let mut put = Vec::new();
+    for n in 0..65 {
+        let change = guest.accept(group, &format!("{n}"), founder, StayId(group.0), &[]);
+        let taken = a.group_take_queued(group, phone.id, &change.entry, 2_000 + n);
+        assert!(!taken.await.unwrap().fresh);
+        put.push((phone.id, change.entry));
+    }
+    // The same one again takes no place.
+    let again = a.group_take_queued(group, phone.id, &put[64].1, 2_100);
+    again.await.unwrap();
+    assert!(a.group_held(group).await.unwrap().is_empty());
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 2_200).await.unwrap();
+    }
+    assert_eq!(a.group_held(group).await.unwrap(), put[1..]);
+
+    // One that is taken, by whatever way, waits no longer.
+    let taken = a.group_take_queued(group, phone.id, &put[1].1, 2_300);
+    assert!(taken.await.unwrap().fresh);
+    assert_eq!(a.group_held(group).await.unwrap(), put[2..]);
+    // The others for as long as in the queue.
+    a.group_prune(group, 2_010 + DAY).await.unwrap();
+    assert_eq!(a.group_held(group).await.unwrap(), put[10..]);
+}
+
 /// Gives `entry` to `phone` again and again, each time with the next write of the transaction
 /// failing, until none is left to fail. Then once more with each fault at the commit itself.
 async fn dying(phone: &Phone, group: GroupId, from: DeviceId, entry: &[u8]) -> u32 {

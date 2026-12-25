@@ -36,7 +36,6 @@
 //!   stored, so a run that dies first is notified by the next one, or after a start, as a
 //!   pull's are).
 
-use super::super::group::queue::FromQueue;
 use super::*;
 use std::hash::{BuildHasher, RandomState};
 use crate::group::DeviceId;
@@ -753,16 +752,13 @@ impl Manager {
         if from.installation == local.device.installation_id() {
             return (Took::Taken, 0);
         }
-        let (mut took, more) = (Took::Taken, entries.len().saturating_sub(1));
+        let more = entries.len().saturating_sub(1);
         for entry in entries {
-            took = match self.group_from_queue(group, from, entry, request).await {
-                FromQueue::Failed => return (Took::Failed, more),
-                FromQueue::Waits => Took::Held,
-                FromQueue::Fresh if took == Took::Taken => Took::Moved,
-                FromQueue::Fresh | FromQueue::Done => took,
-            };
+            if !self.group_from_queue(group, from, entry, request).await {
+                return (Took::Failed, more);
+            }
         }
-        (took, more)
+        (Took::Taken, more)
     }
 
     /// An `ACK`, in a spawned task, for each queue whose taken prefix grew.
