@@ -788,11 +788,11 @@ async fn a_group_leaves_half_the_budget() {
     // More than what comes back in the seconds until it is sealed.
     net.text(0, group, 1, &"a".repeat(12_000)).await;
     let one_to_one_goes = async |net: &GroupNet, n: u8| {
+        let before = sent_to(&server, net.core(0), &one_to_one);
         let messages = net.core(0).account.messages();
         let id = MessageId([n; 16]);
         let sent = messages.send_text(net.id(1).peer, id, "one to one".into());
         sent.await.unwrap();
-        let before = sent_to(&server, net.core(0), &one_to_one);
         net.pass_until(async || sent_to(&server, net.core(0), &one_to_one) > before)
             .await;
     };
