@@ -33,15 +33,17 @@ fn session_relay(paths: impl IntoIterator<Item = TransportAddr>) -> Option<Relay
     crate::account::invite::relay_hint(relay)?.parse().ok()
 }
 
-/// The transport keys of the devices `state` keeps (`relay_store::kept`).
-fn kept(state: Option<&AccountState>) -> BTreeSet<[u8; 32]> {
-    match state {
-        Some(AccountState::Active(local)) => relay_store::kept(local).collect(),
-        _ => BTreeSet::new(),
-    }
-}
-
 impl Manager {
+    /// The transport keys of the devices `state` keeps (`relay_store::kept`).
+    fn relays_kept(&self, state: Option<&AccountState>) -> BTreeSet<[u8; 32]> {
+        match state {
+            Some(AccountState::Active(local)) => {
+                relay_store::kept(local, |peer| self.may_share_group(peer)).collect()
+            }
+            _ => BTreeSet::new(),
+        }
+    }
+
     /// Reads the stored relays back, after a lifecycle that loaded the account.
     pub(super) fn relays_load(&mut self) {
         let (Ok(request), Ok(repo)) = (self.ready(), self.message_repo()) else {
@@ -74,7 +76,8 @@ impl Manager {
         let (Ok(_), Ok(local), Ok(repo)) = (self.ready(), self.local(), self.message_repo()) else {
             return;
         };
-        if !relay_store::kept(local).any(|key| key == *id.as_bytes()) {
+        let shares = |peer| self.may_share_group(peer);
+        if !relay_store::kept(local, shares).any(|key| key == *id.as_bytes()) {
             return;
         }
         self.auth.relays.insert(id, relay.clone());
@@ -112,7 +115,7 @@ impl Manager {
                     .collect();
                 // A relay learned since this read went out is newer than the row it read.
                 relays.append(&mut self.auth.relays);
-                let keep = kept(self.state.as_ref());
+                let keep = self.relays_kept(self.state.as_ref());
                 relays.retain(|id, _| keep.contains(id.as_bytes()));
                 self.auth.relays = relays;
                 self.relays_publish();
@@ -131,7 +134,7 @@ impl Manager {
     /// `state` was committed: the relays of devices it no longer keeps are gone with that commit
     /// (`relay_store::prune`), and go here too.
     pub(super) fn relays_committed(&mut self, state: &AccountState) {
-        let keep = kept(Some(state));
+        let keep = self.relays_kept(Some(state));
         let before = self.auth.relays.len();
         self.auth.relays.retain(|id, _| keep.contains(id.as_bytes()));
         if self.auth.relays.len() != before {

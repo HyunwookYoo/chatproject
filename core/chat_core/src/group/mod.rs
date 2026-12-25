@@ -78,6 +78,10 @@ pub(crate) const ALONE_MS: u64 = 10_000;
 pub(crate) const READ_EVERY_MS: u64 = 5_000;
 /// How long after a start the devices that are on may take to be linked.
 pub(crate) const LINK_MS: u64 = 5_000;
+/// How many members' devices each group gets a session with, and how many sessions a device has at
+/// most only because of groups.
+pub(crate) const GROUP_LINKS: usize = 8;
+pub(crate) const MAX_GROUP_LINKS: usize = 16;
 /// How long another device's word that its branch wins counts, unless it says so again.
 pub(crate) const LOST_MS: u64 = 86_400_000;
 /// A state that says it is further ahead than this is not believed.

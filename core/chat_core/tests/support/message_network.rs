@@ -33,6 +33,8 @@ struct Backend {
     publishes: Mutex<Vec<SignedPacket>>,
     lookup_holds: Mutex<BTreeMap<PeerId,Arc<tokio::sync::Notify>>>,
     lookup_starts: Mutex<Vec<PeerId>>,
+    /// Every account that was looked up.
+    looked_up: Mutex<Vec<PeerId>>,
     /// The push proxy every core started on this backend reaches (M7 `push_network.rs`).
     push: Mutex<Option<Arc<dyn chat_core::push::PushProxy>>>,
     /// The queue server every core started on this backend reaches, as the core with this
@@ -104,6 +106,7 @@ impl chat_core::push::PushProxy for BackendPush {
 impl RecordBackend for Backend {
     fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
         Box::pin(async move {
+            self.looked_up.lock().unwrap().push(peer);
             let hold=self.lookup_holds.lock().unwrap().get(&peer).cloned();
             if let Some(hold)=hold {
                 self.lookup_starts.lock().unwrap().push(peer);

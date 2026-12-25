@@ -2478,6 +2478,7 @@ impl Manager {
                     &*clock,
                     &mut evidence,
                     Some(&mut gate),
+                    false,
                 )
                 .await
             };

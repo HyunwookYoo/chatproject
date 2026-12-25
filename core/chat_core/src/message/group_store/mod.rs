@@ -194,6 +194,15 @@ pub(crate) enum GroupDbOp {
     Cursor {
         from: DeviceId,
     },
+    /// This device has a session with these.
+    Saw {
+        devices: Vec<DeviceId>,
+        wall: u64,
+    },
+    /// The home relay that a device names on its card, in any group. The operation's id is zero.
+    Relay {
+        of: DeviceId,
+    },
     /// Which of these are not here. The cursor for `from` moves up to the first of them.
     Missing {
         from: DeviceId,
@@ -253,7 +262,7 @@ impl GroupDbOp {
         match self {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
-            Self::Card { .. } | Self::View { .. } | Self::Mine { .. } => false,
+            Self::Card { .. } | Self::View { .. } | Self::Mine { .. } | Self::Relay { .. } => false,
             Self::Missed { .. } | Self::Plain { .. } => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
@@ -316,6 +325,7 @@ pub(crate) enum GroupDbReply {
     /// The second ones are over, and the person's other devices are told so.
     Groups(Vec<GroupId>, Vec<GroupId>),
     Cursor(u64),
+    Relay(Option<String>),
     Missing(Vec<EntryHash>),
     /// For each device in the order asked.
     Shown(Vec<Vec<EntryHash>>),
@@ -417,6 +427,8 @@ pub struct GroupStatus {
     pub facts: [u8; 32],
     /// Stands for what the person's other devices are told of the group. `None` if that is nothing.
     pub named: Option<[u8; 32]>,
+    /// When this device had a session with another one last, as far as `Saw` kept it.
+    pub seen: Vec<(DeviceId, u64)>,
     /// The newest account record of each member.
     pub(crate) records: Vec<SignedRecord>,
 }
@@ -660,6 +672,11 @@ pub(super) fn group_op(
             GroupDbReply::Groups(open, over)
         }
         GroupDbOp::Cursor { from } => GroupDbReply::Cursor(entries::cursor(&tx, group, from)?),
+        GroupDbOp::Saw { devices, wall } => {
+            entries::saw(&tx, group, &devices, wall)?;
+            GroupDbReply::Done
+        }
+        GroupDbOp::Relay { of } => GroupDbReply::Relay(entries::relay(&tx, of)?),
         GroupDbOp::Missing { from, heads } => {
             GroupDbReply::Missing(entries::not_here(&load()?, from, &heads)?)
         }

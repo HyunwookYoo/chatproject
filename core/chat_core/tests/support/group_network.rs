@@ -40,6 +40,8 @@ impl GroupNet {
     }
     /// The account records are good from this many seconds before `NOW` to this many after it.
     async fn lasting(devices: &[&[usize]], before: u64, after: u64) -> Self {
+        // The tests say who has a session with whom.
+        chat_core::account::group_dials_from_start(false);
         let mut net = Self {
             cores: Vec::new(),
             backend: Arc::new(Backend::default()),

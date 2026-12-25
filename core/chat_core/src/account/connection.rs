@@ -302,12 +302,25 @@ fn close_once(conn: &Connection, reason: &[u8]) {
         conn.close(0u32.into(), reason);
     }
 }
+/// Why a connection ends that this device has no place for.
+pub(crate) const NO_PLACE: &[u8] = b"account capacity";
 #[derive(Clone)]
 pub(crate) struct Session {
     pub(crate) conn: Connection,
     pub(crate) grant: AuthGrant,
     pub(crate) ready: bool,
+    /// It is proven only by a contact's account record that the user did not confirm yet. It carries
+    /// kind 19 and nothing else, and is never `ready`.
+    pub(crate) group: bool,
     pub(crate) cached: bool,
+}
+impl Session {
+    pub(crate) fn device(&self) -> crate::group::DeviceId {
+        crate::group::DeviceId {
+            installation: self.grant.installation,
+            peer: self.grant.peer,
+        }
+    }
 }
 #[derive(Clone, Default)]
 pub(crate) struct Registry(
@@ -402,12 +415,12 @@ impl Registry {
     }
     pub(crate) fn apply(
         &self,
-        mut policy: impl FnMut(&AuthGrant) -> (bool, bool),
+        mut policy: impl FnMut(&Session) -> (bool, bool),
         #[cfg(all(feature = "test-hooks", debug_assertions))] own: Option<PeerId>,
     ) -> Vec<AuthGrant> {
         let mut removed = vec![];
         self.0.lock().unwrap().retain_mut(|session| {
-            let (ready, close) = policy(&session.grant);
+            let (ready, close) = policy(session);
             if session.ready && (!ready || close || session.conn.close_reason().is_some()) {
                 removed.push(session.grant.clone());
             }

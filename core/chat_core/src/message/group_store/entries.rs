@@ -245,7 +245,7 @@ pub(super) fn cursor(c: &Connection, group: GroupId, from: DeviceId) -> R<u64> {
 fn pass(g: &Group<'_>, from: DeviceId, seq: u64) -> R<()> {
     write(
         g.tx,
-        "INSERT INTO group_cursor VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET after_seq=max(after_seq,excluded.after_seq)",
+        "INSERT INTO group_cursor VALUES(?1,?2,?3,?4,0) ON CONFLICT DO UPDATE SET after_seq=max(after_seq,excluded.after_seq)",
         params![
             g.id.0.as_slice(),
             from.peer.0.as_slice(),
@@ -254,6 +254,46 @@ fn pass(g: &Group<'_>, from: DeviceId, seq: u64) -> R<()> {
         ],
     )?;
     Ok(())
+}
+/// This device has a session with these at `wall`.
+pub(super) fn saw(tx: &Transaction<'_>, group: GroupId, devices: &[DeviceId], wall: u64) -> R<()> {
+    for device in devices {
+        write(
+            tx,
+            "INSERT INTO group_cursor VALUES(?1,?2,?3,0,?4) ON CONFLICT DO UPDATE SET seen_at_ms=excluded.seen_at_ms",
+            params![
+                group.0.as_slice(),
+                device.peer.0.as_slice(),
+                device.installation.0.as_slice(),
+                integer(wall)?
+            ],
+        )?;
+    }
+    Ok(())
+}
+/// When this device had a session with others last.
+pub(super) fn seen(g: &Group<'_>) -> R<Vec<(DeviceId, u64)>> {
+    rows(
+        g.tx,
+        "SELECT peer,installation,seen_at_ms FROM group_cursor WHERE conversation=?1 AND seen_at_ms>0",
+        params![g.id.0.as_slice()],
+        |r| Ok((device(r)?, uint(r, 2)?)),
+    )
+}
+/// The relay in the newest card that a device gave to any group.
+pub(super) fn relay(c: &Connection, of: DeviceId) -> R<Option<String>> {
+    let cards = rows(
+        c,
+        "SELECT conversation,body FROM group_card WHERE peer=?1 AND installation=?2 ORDER BY serial DESC",
+        params![of.peer.0.as_slice(), of.installation.0.as_slice()],
+        |r| Ok((ConversationId(bytes(r, 0)?), r.get::<_, Vec<u8>>(1)?)),
+    )?;
+    Ok(cards
+        .into_iter()
+        .find_map(|(group, card)| match Entry::decode(group, &card).ok()? {
+            Entry::Card(card) => card.relay,
+            _ => None,
+        }))
 }
 /// The entries of a page of `from` that are not here, in its order. What is here before the first of
 /// them is done with, so the cursor passes it. An entry that is refused or cannot be read stays in

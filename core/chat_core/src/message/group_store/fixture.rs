@@ -50,6 +50,11 @@ pub(crate) enum GroupTestOp {
     Ask {
         wall: u64,
     },
+    /// A new card of this device with this home relay.
+    Card {
+        serial: u64,
+        relay: String,
+    },
     Seal {
         content: Content,
     },
@@ -142,6 +147,11 @@ pub(super) fn test_op(
 ) -> R<GroupDbReply> {
     let id = params![group.0.as_slice()];
     Ok(GroupDbReply::Test(match op {
+        GroupTestOp::Card { serial, relay } => {
+            let signer = super::super::mls_group::signer_of(local).0;
+            let card = DeviceCard::sign(group, me, serial, None, None, Some(relay), &signer)?;
+            GroupTestReply::Entry(Entry::Card(card).encode())
+        }
         GroupTestOp::Ask { wall } => {
             let old = one(
                 tx,
@@ -1097,6 +1107,12 @@ impl Fixture {
     /// A `DeviceJoin` entry with a newer `join_at` than any before.
     pub async fn group_ask(&self, group: GroupId, wall: u64) -> R<Vec<u8>> {
         answer!(self.group_test(group, GroupTestOp::Ask { wall }).await?, GroupTestReply::Entry(entry) => entry)
+    }
+    /// A `Card` entry of this device that names its home relay.
+    pub async fn group_card(&self, group: GroupId, serial: u64, relay: &str) -> R<Vec<u8>> {
+        let relay = relay.into();
+        let op = GroupTestOp::Card { serial, relay };
+        answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry)
     }
     /// Commits what it is told, valid or not. `add` holds `DeviceJoin` entries.
     pub async fn group_make(

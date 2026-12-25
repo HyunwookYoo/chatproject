@@ -44,11 +44,11 @@ const JOIN_WAIT_MS: u64 = 10_000;
 /// Pause before asking again when no device could help.
 const RETRY_MS: u64 = 2_000;
 /// Pause between two lookups of one account for the holds waiting on it.
-const LOOKUP_RETRY_MS: u64 = 30_000;
+pub(super) const LOOKUP_RETRY_MS: u64 = 30_000;
 /// Pause before planning again while the own Commit is unacknowledged.
 const SYNC_RETRY_MS: u64 = 1_000;
 /// A recipient of a queued Commit/Welcome without a session is dialed at most this often.
-const DIAL_RETRY_MS: u64 = 30_000;
+pub(super) const DIAL_RETRY_MS: u64 = 30_000;
 /// Limit for one such dial and its handshake.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The queued deliveries are looked through for recipients to dial at most this often.
@@ -150,7 +150,7 @@ pub(crate) struct Runtime {
     /// the group it joins or creates next.
     rejoins: BTreeMap<ConversationId, (u32, u64)>,
     /// Earliest next lookup per account with holds.
-    lookups: BTreeMap<PeerId, u64>,
+    pub(super) lookups: BTreeMap<PeerId, u64>,
     /// Accounts whose lookup is running in a spawned task.
     looking: BTreeSet<PeerId>,
     /// `mls_hold` was found empty at this (scheduler) time; checked again after
@@ -266,10 +266,10 @@ pub(super) enum Task {
     Lookup {
         peer: PeerId,
     },
-    /// A spawned dial of `installation` (`spawn_dial`), for the connect that is out or not.
+    /// A spawned dial of `installation` (`spawn_dial`).
     Dial {
         installation: InstallationId,
-        connect: bool,
+        what: DialFor,
     },
     /// The pending introduction to `peer`'s inviting installation (`manager/intro.rs`), with
     /// its nonce: the answer is for that introduction only.
@@ -277,6 +277,16 @@ pub(super) enum Task {
         peer: PeerId,
         nonce: [u8; 16],
     },
+}
+
+/// What a dial is for.
+#[derive(Clone, Copy)]
+pub(super) enum DialFor {
+    /// The connect that is out, whose answer goes back to it (`connect_dialed`).
+    Connect,
+    /// A session that groups want (`manager/group/connect.rs`).
+    Group,
+    Other,
 }
 
 /// A dial of another device that authenticated, ready to be installed.
@@ -1975,22 +1985,24 @@ impl Manager {
         }) {
             return false;
         }
-        self.spawn_dial(peer, installation, request, false)
+        self.spawn_dial(peer, installation, request, DialFor::Other, None)
     }
 
-    /// `start_dial`, or with `connect` the dial of the connect that is out, whose answer goes
-    /// back to it (`connect_dialed`).
+    /// `start_dial`, whatever the dial is for, and by `relay` if there is one.
     pub(super) fn spawn_dial(
         &mut self,
         peer: PeerId,
         installation: InstallationId,
         request: Request,
-        connect: bool,
+        what: DialFor,
+        relay: Option<iroh::RelayUrl>,
     ) -> bool {
         if !self.local_authorized() {
             return false;
         }
-        let Some(record) = self.held_record(peer) else {
+        let follow = matches!(what, DialFor::Group);
+        let record = if follow { self.member_record(peer) } else { self.held_record(peer) };
+        let Some(record) = record else {
             return false;
         };
         let Some(id) = self
@@ -2021,10 +2033,9 @@ impl Manager {
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));
                 }
-                let connected = shared
-                    .network
-                    .dial_account(iroh::EndpointAddr::from(id))
-                    .await?;
+                let to = iroh::EndpointAddr::from(id);
+                let to = relay.into_iter().fold(to, iroh::EndpointAddr::with_relay_url);
+                let connected = shared.network.dial_account(to).await?;
                 conn = Some(connected.clone());
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));
@@ -2043,6 +2054,7 @@ impl Manager {
                     &*clock,
                     &mut evidence,
                     None,
+                    follow,
                 )
                 .await?;
                 let renewal = evidence
@@ -2066,10 +2078,7 @@ impl Manager {
                     ticket,
                     peer,
                     installation: None,
-                    task: Task::Dial {
-                        installation,
-                        connect,
-                    },
+                    task: Task::Dial { installation, what },
                     answer: Answer::Dial(evidence.map(Box::new), result),
                 }))
                 .await;
@@ -2402,18 +2411,24 @@ impl Manager {
                     .remove(&(conversation, installation));
             }
             Task::Intro { peer, nonce } => self.intro_sent(peer, nonce),
-            Task::Dial { installation, connect } => {
+            Task::Dial { installation, what } => {
                 let dialing = &mut self.messages.mls.dialing;
                 if let Some(at) = dialing.iter().position(|d| *d == (ticket, answered, installation)) {
                     dialing.swap_remove(at);
                 }
                 let Answer::Dial(evidence, dialed) = answer else { return };
                 // An explicit dial must answer its caller even if the account changed.
-                if connect {
+                if let DialFor::Connect = what {
                     return self.connect_dialed(ticket, answered, installation, evidence, dialed).await;
                 }
-                if self.ready().is_ok_and(|r| r.ticket == ticket) {
-                    self.dialed(answered, dialed).await;
+                if let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) {
+                    if let DialFor::Group = what {
+                        let dialed = dialed.map(|(conn, grant, _)| (conn, grant));
+                        self.member_dialed(answered, installation, evidence, dialed, request)
+                            .await;
+                    } else {
+                        self.dialed(answered, dialed).await;
+                    }
                 }
                 // A connect waiting on this dial rechecks readiness and authorization before
                 // trying the device itself. A lifecycle change cancels the connect separately.
@@ -2434,6 +2449,7 @@ impl Manager {
             (Task::Lookup { peer }, Answer::Lookup(lookup)) => {
                 let found = matches!(lookup, Ok(Lookup::Found(_)));
                 self.looked_up(peer, lookup, request).await;
+                self.member_looked_up(peer);
                 self.intro_looked_up(peer, found, request).await;
             }
             (task, Answer::Reply(result)) => {

@@ -3373,7 +3373,7 @@ impl Manager {
     fn restrict_grants(&self) {
         self.restrict_message_acquisitions(self.local().ok());
         for grant in self.auth.registry.apply(
-            |grant| (self.grant_authorized(grant), self.must_close(grant)),
+            |session| self.session_policy(session),
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             self.local().ok().map(|local| local.keys.peer_id()),
         ) {
@@ -3535,7 +3535,7 @@ impl Manager {
     fn restrict_peer_grants(&self, peer: PeerId) {
         self.cancel_message_proofs(peer);
         for grant in self.auth.registry.apply(
-            |grant| (grant.peer != peer, grant.peer == peer),
+            |session| (session.grant.peer != peer, session.grant.peer == peer),
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             self.local().ok().map(|local| local.keys.peer_id()),
         ) {
@@ -3774,7 +3774,7 @@ impl Manager {
             c.tried += 1;
             let under = self.held_record(c.peer).map(|r| r.hash);
             if let Ok(request) = self.ready()
-                && self.spawn_dial(c.peer, installation, request, true)
+                && self.spawn_dial(c.peer, installation, request, mls::DialFor::Connect, None)
             {
                 c.dialing = Some(installation);
                 c.under = under.unwrap_or_default();
@@ -3829,6 +3829,9 @@ impl Manager {
             conn.close(0u32.into(), b"stale message proof");
             return Err(error);
         }
+        if self.grants_groups_only(&grant) {
+            return self.install_session(conn, grant, true);
+        }
         if !self.grant_authorized(&grant) {
             conn.close(0u32.into(), b"account restricted");
             return Err(unavailable(ErrorCode::AccountRestricted));
@@ -3858,6 +3861,15 @@ impl Manager {
             conn.close(0u32.into(), b"account restricted");
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
+        self.install_session(conn, grant, false)
+    }
+    /// Puts an authenticated connection among the sessions. `group`: see `Session::group`.
+    fn install_session(
+        &mut self,
+        conn: iroh::endpoint::Connection,
+        grant: super::auth::AuthGrant,
+        group: bool,
+    ) -> Result<(), CoreError> {
         // Two devices that dialed each other at once each get both connections (Ruling 21):
         // the one dialed by the device with the smaller installation id wins on both sides,
         // and the other device closes its own dial, the loser. The smaller device cannot tell
@@ -3874,7 +3886,7 @@ impl Manager {
         let wins = |s: &super::connection::Session| {
             let other = s.conn.side().is_client();
             same(s)
-                && s.ready
+                && (s.ready || s.group)
                 && s.conn.close_reason().is_none()
                 && other != dialed
                 && other == smaller
@@ -3909,26 +3921,31 @@ impl Manager {
                 true
             }
         });
-        if sessions.len() >= 32 {
-            conn.close(0u32.into(), b"account capacity");
+        drop(sessions);
+        if !self.make_place(&grant, group) {
+            conn.close(0u32.into(), super::connection::NO_PLACE);
             return Err(unavailable(ErrorCode::Busy));
         }
+        let mut sessions = self.auth.registry.0.lock().unwrap();
         let at = sessions.iter().position(same).unwrap_or(sessions.len());
         sessions.insert(
             at,
             super::connection::Session {
                 conn: conn.clone(),
                 grant: grant.clone(),
-                ready: true,
+                ready: !group,
+                group,
                 cached: self.auth.cached_lookups.contains(&grant.peer),
             },
         );
         drop(sessions);
-        self.bus.publish(crate::CoreEvent::AccountAuthChanged {
-            peer_id: grant.peer.to_string(),
-            installation_id: grant.installation.to_string(),
-            ready: true,
-        });
+        if !group {
+            self.bus.publish(crate::CoreEvent::AccountAuthChanged {
+                peer_id: grant.peer.to_string(),
+                installation_id: grant.installation.to_string(),
+                ready: true,
+            });
+        }
         if dialed {
             self.relay_seen(&conn);
         }
@@ -3941,9 +3958,11 @@ impl Manager {
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             own,
         );
-        // Either side of a session with another own device pulls the other's log (M6).
-        self.mailbox_session_ready(&grant);
-        self.intro_session_up(grant.peer, grant.installation);
+        if !group {
+            // Either side of a session with another own device pulls the other's log (M6).
+            self.mailbox_session_ready(&grant);
+            self.intro_session_up(grant.peer, grant.installation);
+        }
         self.group_soon();
         Ok(())
     }
@@ -3979,7 +3998,8 @@ impl Manager {
             } => {
                 let result = self.receive_control(&connection, &body).await;
                 let result=result.and_then(|body| {
-                    let gate=if super::auth::payload(&body,16).is_ok() || super::auth::payload(&body,17).is_ok() {Some(self.message_response_gate(&connection, #[cfg(all(feature="test-hooks",debug_assertions))] &body)?)} else {None};
+                    let direct=super::auth::payload(&body,16).is_ok() || super::auth::payload(&body,17).is_ok();
+                    let gate=if direct && !self.is_for_groups_only(&connection) {Some(self.message_response_gate(&connection, #[cfg(all(feature="test-hooks",debug_assertions))] &body)?)} else {None};
                     Ok(super::connection::Response {body,gate})
                 });
                 let _ = reply.send(result);
@@ -4055,6 +4075,7 @@ impl Manager {
             deadline: tokio::time::Instant::now() + INCOMING_LIMIT,
         };
         let backend = self.services.backend();
+        let members = self.recorded_members();
         let cancel = self.auth.cancel.child_token();
         let input = self.auth.send.clone();
         tokio::spawn(async move {
@@ -4062,8 +4083,8 @@ impl Manager {
                 let preface = super::auth::receive_preface(&handshake.conn).await?;
                 let peer = preface.hello.peer;
                 // The lookup of the peer's record, which `incoming_lookup` stores. This account's
-                // own record is the one it holds.
-                let lookup = if peer == own {
+                // own record is the one it holds, and so is a member's that groups gave.
+                let lookup = if peer == own || members.contains(&peer) {
                     None
                 } else {
                     let backend = backend?;
@@ -4116,11 +4137,20 @@ impl Manager {
                 return Err(unavailable(ErrorCode::AccountRestricted));
             }
             let record = match lookup {
-                None => self.local()?.records.accepted.clone().unwrap(),
+                None if peer == self.local()?.keys.peer_id() => {
+                    self.local()?.records.accepted.clone().unwrap()
+                }
+                None => self
+                    .held_record(peer)
+                    .ok_or_else(|| unavailable(ErrorCode::AccountRestricted))?,
                 Some(lookup) => {
                     let durable = self.known(peer);
-                    self.finish_remote_record(peer, lookup, request, durable)
-                        .await?
+                    let found = self.finish_remote_record(peer, lookup, request, durable);
+                    match found.await {
+                        // The user did not confirm that contact's record. Groups go on under it.
+                        Err(error) => self.unconfirmed_record(peer).ok_or(error)?,
+                        Ok(record) => record,
+                    }
                 }
             };
             let Some(AccountState::Active(local)) = self.copy_state() else {
@@ -4134,6 +4164,7 @@ impl Manager {
             Err(error) => return self.incoming_ended(&handshake.conn, Err(error)),
         };
         let hello = (preface.hello.peer, preface.hello.cert.installation_id);
+        let follow = hello.0 != local.keys.peer_id() && self.group_shared(hello.0);
         let clock = self.services.clock.clone();
         let cancel = self.auth.cancel.child_token();
         let input = self.auth.send.clone();
@@ -4146,6 +4177,7 @@ impl Manager {
                 &*clock,
                 preface,
                 &mut evidence,
+                follow,
             );
             let result = tokio::select! {biased;
                 _ = cancel.cancelled() => Err(unavailable(ErrorCode::StorageLocked)),
@@ -4176,13 +4208,16 @@ impl Manager {
             if request.ticket != handshake.ticket {
                 return Err(unavailable(ErrorCode::StorageLocked));
             }
-            if let Some(signed) = evidence {
+            if let Some(signed) = evidence.filter(|signed| !self.is_outdated(peer, signed)) {
                 let local = self.local()?;
                 if local.keys.peer_id() == peer && local.records.is_stale_renewal(&signed) {
                     stale_own = Some(request);
                 }
                 let durable = self.known(peer);
-                self.observe_auth_record(peer, signed, request, durable).await?;
+                let observed = self.observe_auth_record(peer, signed, request, durable).await;
+                if self.unconfirmed_record(peer).is_none() {
+                    observed?;
+                }
             }
             self.install_grant(handshake.conn.clone(), grant?, None)
                 .await
@@ -4257,7 +4292,7 @@ impl Manager {
         body: &[u8],
     ) -> Result<Vec<u8>, CoreError> {
         let request = self.ready()?;
-        let (grant, ready) = self
+        let (grant, ready, group) = self
             .auth
             .registry
             .0
@@ -4265,8 +4300,11 @@ impl Manager {
             .unwrap()
             .iter()
             .find(|s| s.conn.stable_id() == conn.stable_id())
-            .map(|s| (s.grant.clone(), s.ready))
+            .map(|s| (s.grant.clone(), s.ready, s.group))
             .ok_or_else(|| unavailable(ErrorCode::AuthFailed))?;
+        if group {
+            return self.receive_for_groups(conn, grant.peer, body, request).await;
+        }
         if let Ok(bytes) = super::auth::payload(body, 2) {
             if self.must_close(&grant) {
                 return Err(unavailable(ErrorCode::AccountRestricted));
@@ -5102,7 +5140,7 @@ pub(super) mod mls;
 pub use mls::GroupState;
 pub(super) mod group;
 #[cfg(all(feature="test-hooks",debug_assertions))]
-pub use group::GroupTrace;
+pub use group::{GroupTrace,GroupWant,group_dials_from_start,group_targets};
 mod intro;
 mod publish_retry;
 pub(super) mod mailbox;

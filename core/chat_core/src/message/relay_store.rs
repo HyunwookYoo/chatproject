@@ -1,31 +1,47 @@
 //! The relay each device this account keeps was last reached through (`device_relay`, schema
 //! v6), so that after a restart the first dial to it goes there at once instead of waiting on
-//! the address lookup. The devices kept are this account's other devices and its contacts'
-//! (`kept`); a row is written only for one of them, and every account commit deletes, in its own
-//! transaction, the rows of devices it no longer keeps (`prune`): a deleted contact's, a device
-//! its account's record dropped, and any of an account that is not known.
+//! the address lookup. The devices kept are this account's other devices, its contacts' and those of
+//! people in a group with this account (`kept`); a row is written only for one of them, and every
+//! account commit deletes, in its own transaction, the rows of devices it no longer keeps
+//! (`prune`): a deleted contact's, a device its account's record dropped, and any of an account that
+//! is not known.
 use rusqlite::{Connection, Transaction, params};
 use std::collections::BTreeSet;
 
 use super::store::{DeviceRelays, bytes, sql_error};
 use crate::CoreError;
+use crate::account::PeerId;
 use crate::account::storage::schema::LocalAccount;
 
 type R<T> = Result<T, CoreError>;
 
 /// The transport keys of the devices `local` keeps: those its accepted record lists, but this
-/// device, and those its contacts' accepted records list.
-pub(crate) fn kept(local: &LocalAccount) -> impl Iterator<Item = [u8; 32]> + '_ {
+/// device, and those that the accepted records of its contacts and of people who share a group list.
+pub(crate) fn kept<'a>(
+    local: &'a LocalAccount,
+    shares: impl Fn(PeerId) -> bool + 'a,
+) -> impl Iterator<Item = [u8; 32]> + 'a {
     let own = local.records.accepted.iter().flat_map(|r| &r.record.devices);
-    let contacts = local
+    let contact = |peer| local.contacts.binary_search_by_key(&peer, |c| c.peer).is_ok();
+    let others = local
         .remote
         .iter()
-        .filter(|r| local.contacts.binary_search_by_key(&r.peer, |c| c.peer).is_ok())
+        .filter(move |r| contact(r.peer) || shares(r.peer))
         .flat_map(|r| &r.accepted.record.devices);
     let this = local.device.transport_public_key();
-    own.chain(contacts)
+    own.chain(others)
         .map(|d| d.transport_public_key)
         .filter(move |key| *key != this)
+}
+
+/// Whose account records the groups have that this account is in, comes into or leaves.
+fn members(c: &Connection) -> R<BTreeSet<PeerId>> {
+    c.prepare("SELECT DISTINCT person FROM group_change JOIN group_chat USING(conversation) WHERE kind=2 AND phase<2")
+        .and_then(|mut q| {
+            q.query_map([], |r| bytes(r, 0).map(PeerId))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(sql_error)
 }
 
 /// Every stored relay, by transport key.
@@ -40,7 +56,8 @@ pub(super) fn load(c: &Connection) -> R<DeviceRelays> {
 
 /// Stores `relay` for the device `transport` if `local` keeps it; `false` when it does not.
 pub(super) fn store(c: &Connection, local: &LocalAccount, transport: [u8; 32], relay: &str) -> R<bool> {
-    if !kept(local).any(|key| key == transport) {
+    let members = members(c)?;
+    if !kept(local, |peer| members.contains(&peer)).any(|key| key == transport) {
         return Ok(false);
     }
     c.execute(
@@ -54,6 +71,8 @@ pub(super) fn store(c: &Connection, local: &LocalAccount, transport: [u8; 32], r
 /// Deletes the rows of devices `local` does not keep (all of them without an established
 /// account), in the transaction that commits `local`.
 pub(crate) fn prune(tx: &Transaction<'_>, local: Option<&LocalAccount>) -> R<()> {
+    let members = members(tx)?;
+    let kept = |local| kept(local, |peer| members.contains(&peer));
     let keep: BTreeSet<[u8; 32]> = local.into_iter().flat_map(kept).collect();
     for (transport, _) in load(tx)? {
         if !keep.contains(&transport) {
@@ -121,6 +140,25 @@ mod tests {
         commit(&mut c, Some(&this));
         assert_eq!(stored(&c), BTreeSet::from([transport(12)]));
         let contacts = std::mem::take(&mut this.contacts);
+        commit(&mut c, Some(&this));
+        assert!(stored(&c).is_empty());
+
+        // Account 2 is in a group with this one, then the group is over.
+        c.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO group_chat(conversation,tip,epoch,phase,phase_at_ms,join_at,rejoin_count,rejoin_after_ms,title,members,read_to,read_at_ms,ahead_from,ahead_to)
+             VALUES(zeroblob(32),zeroblob(32),0,0,0,0,0,0,'',2,0,0,0,0)",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO group_change VALUES(zeroblob(32),zeroblob(32),2,?1,x'00')",
+            [this.remote[0].peer.0.as_slice()],
+        )
+        .unwrap();
+        assert!(store(&c, &this, transport(12), relay).unwrap());
+        commit(&mut c, Some(&this));
+        assert_eq!(stored(&c), BTreeSet::from([transport(12)]));
+        c.execute("UPDATE group_chat SET phase=2", []).unwrap();
         commit(&mut c, Some(&this));
         assert!(stored(&c).is_empty());
 

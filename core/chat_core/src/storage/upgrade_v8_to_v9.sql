@@ -125,12 +125,14 @@ CREATE INDEX group_entry_waiting ON group_entry(conversation) WHERE state=0;
 CREATE INDEX group_entry_missed ON group_entry(conversation) WHERE state=4;
 CREATE INDEX group_entry_unopened ON group_entry(conversation) WHERE state=2;
 CREATE INDEX group_entry_tag ON group_entry(conversation,tag) WHERE length(tag)=16;
--- How far this device has taken each other device's entries, by that device's seq.
+-- How far this device has taken each other device's entries, by that device's seq, and about when it
+-- had a session with that device last (0: never).
 CREATE TABLE group_cursor (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     peer BLOB NOT NULL CHECK(length(peer)=32),
     installation BLOB NOT NULL CHECK(length(installation)=32),
     after_seq INTEGER NOT NULL CHECK(after_seq>=0),
+    seen_at_ms INTEGER NOT NULL CHECK(seen_at_ms>=0),
     PRIMARY KEY(conversation,peer,installation)
 ) STRICT;
 CREATE TABLE group_card (

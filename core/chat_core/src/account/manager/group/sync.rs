@@ -15,11 +15,13 @@
 use super::send::Asking;
 use super::*;
 use crate::account::auth;
+use crate::account::connection::NO_PLACE;
 use crate::account::manager::mls;
 use crate::group::card::StateInfo;
 use crate::group::wire::MyGroup;
 use crate::message::group_store::{Carried, Judged};
 use crate::mls::wire::{MlsFrame, MlsReply};
+use iroh::endpoint::{Connection, ConnectionError};
 
 /// Entries that one turn of the actor takes, and that one `Put` carries.
 pub(super) const TURN_ENTRIES: usize = 16;
@@ -44,6 +46,7 @@ const MAX_FRAME: usize = 61_440;
 /// starts again with the `Hello` of the next one.
 pub(super) struct Link {
     conn: usize,
+    connection: Connection,
     /// What is asked now. One question at a time, or a slow device would fill its streams.
     pub(super) out: Option<Out>,
     /// New entries for it, oldest first.
@@ -72,9 +75,10 @@ pub(super) struct Link {
     given: BTreeSet<GroupId>,
 }
 impl Link {
-    fn new(conn: usize, say: BTreeSet<GroupId>, lists: bool) -> Self {
+    fn new(connection: Connection, say: BTreeSet<GroupId>, lists: bool) -> Self {
         Self {
-            conn,
+            conn: connection.stable_id(),
+            connection,
             out: None,
             pushes: VecDeque::new(),
             say,
@@ -97,6 +101,13 @@ impl Link {
     }
     pub(super) fn say(&mut self, group: GroupId) {
         self.say.insert(group);
+    }
+    /// It ended the session because it needed the place.
+    fn is_crowded_out(&self) -> bool {
+        matches!(
+            self.connection.close_reason(),
+            Some(ConnectionError::ApplicationClosed(close)) if close.reason == NO_PLACE
+        )
     }
     /// It knows the group now, or did not take what it was given.
     pub(super) fn tell_again(&mut self, group: GroupId) {
@@ -394,22 +405,15 @@ fn answers(frame: &GroupFrame, reply: &GroupReply) -> bool {
 
 impl Manager {
     /// The sessions with other devices, one each. Two people may have one installation id.
-    fn group_sessions(&self) -> BTreeMap<DeviceId, Session> {
+    pub(super) fn group_sessions(&self) -> BTreeMap<DeviceId, Session> {
         let Ok(me) = self.group_me() else {
             return BTreeMap::new();
         };
         let sessions = self.auth.registry.0.lock().unwrap().clone();
         let mut found = BTreeMap::new();
         for session in sessions {
-            let device = DeviceId {
-                installation: session.grant.installation,
-                peer: session.grant.peer,
-            };
-            if device != me
-                && session.ready
-                && session.conn.close_reason().is_none()
-                && self.grant_authorized(&session.grant)
-            {
+            let device = session.device();
+            if device != me && self.serves_groups(&session) {
                 found.entry(device).or_insert(session);
             }
         }
@@ -421,7 +425,7 @@ impl Manager {
 
     /// Follows the sessions that came and went since the last turn.
     pub(super) fn link_sessions(&mut self) {
-        let sessions = self.group_sessions();
+        let (sessions, now) = (self.group_sessions(), self.schedule_now());
         let Ok(me) = self.group_me() else { return };
         let runtime = &mut self.messages.group;
         let Some(groups) = &mut runtime.groups else {
@@ -435,9 +439,13 @@ impl Manager {
             let stays = up(device, link.conn);
             if !stays {
                 gone.insert(*device);
+                if link.is_crowded_out() {
+                    runtime.dialing.leave_alone(*device, now);
+                }
             }
             stays
         });
+        let mut changed = !gone.is_empty();
         for (device, session) in &sessions {
             let shared = groups.iter().filter(|g| g.1.members.contains(device));
             let shared: BTreeSet<_> = shared.map(|g| *g.0).collect();
@@ -445,9 +453,13 @@ impl Manager {
             let has_one = !groups.is_empty() || !runtime.over.is_empty();
             let own = device.peer == me.peer && has_one;
             if (own || !shared.is_empty()) && !runtime.links.contains_key(device) {
-                let link = Link::new(session.conn.stable_id(), shared, own);
+                let link = Link::new(session.conn.clone(), shared, own);
                 runtime.links.insert(*device, link);
+                changed = true;
             }
+        }
+        if changed {
+            runtime.dialing.at = 0;
         }
         for known in groups.values_mut() {
             if known.pull.as_ref().is_some_and(|p| gone.contains(&p.from)) {
@@ -1340,8 +1352,10 @@ impl Manager {
             let tip = (hello.epoch > 0).then_some(hello.tip);
             let stand = known.stands.entry(device).or_default();
             (stand.tip, stand.strayed) = (tip, false);
+            stand.online.clone_from(&hello.online);
             let facts = known.facts != hello.facts;
             known.want(device, Want::All { facts });
+            self.messages.group.dialing.at = 0;
         }
     }
     async fn pulled(
@@ -1431,6 +1445,7 @@ impl Manager {
                 || runtime.links.get(device).is_some_and(|l| l.conn == conn)
         });
         linked
+            && runtime.dialing.is_quiet()
             && !self.is_sending()
             && runtime.links.iter().all(quiet)
             && runtime
@@ -1449,11 +1464,11 @@ impl Manager {
     /// session stays.
     pub(in crate::account::manager) async fn receive_group(
         &mut self,
-        conn: &iroh::endpoint::Connection,
+        conn: &Connection,
         inner: &[u8],
         request: Request,
     ) -> Result<Vec<u8>, CoreError> {
-        let session = self.message_session(conn, request)?;
+        let from = self.group_peer(conn, request)?;
         // A released M8 app takes kind 19 for no account frame it knows, which ends the session.
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         if self.messages.group.m8 || self.messages.mls.m4_peer {
@@ -1466,10 +1481,6 @@ impl Manager {
                 return Ok(GroupReply::Busy.encode().to_vec());
             }
         }
-        let from = DeviceId {
-            installation: session.grant.installation,
-            peer: session.grant.peer,
-        };
         if self.group_shared(from.peer) {
             self.messages.group.versions.insert(from, Version::M9);
         }
@@ -1487,8 +1498,20 @@ impl Manager {
             },
             Err(_) => GroupReply::Refused,
         };
-        self.message_session(conn, request)?;
+        self.group_peer(conn, request)?;
         Ok(reply.encode().to_vec())
+    }
+    /// Who asks on this connection.
+    fn group_peer(&self, conn: &Connection, request: Request) -> Result<DeviceId, CoreError> {
+        self.ensure_ready(request)?;
+        let sessions = self.auth.registry.0.lock().unwrap().clone();
+        let mut sessions = sessions.iter();
+        let session = sessions.find(|s| s.conn.stable_id() == conn.stable_id());
+        let session = session.ok_or_else(|| unavailable(ErrorCode::AuthFailed))?;
+        if !self.serves_groups(session) {
+            return Err(unavailable(ErrorCode::AccountRestricted));
+        }
+        Ok(session.device())
     }
     async fn group_request(
         &mut self,

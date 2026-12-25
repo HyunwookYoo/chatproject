@@ -79,7 +79,8 @@ mod tests {
 
     /// Ruling R35: a renewal of my own record (same generation and devices, another seq) is the
     /// same authority, on the newer packet; an equal seq with another packet, another
-    /// generation, other devices, and another account's differing record are refused.
+    /// generation, other devices, and another account's differing record are refused,
+    /// but for a newer one of an account that is followed.
     #[test]
     fn grant_record_takes_only_a_renewal_of_my_own_record() {
         use crate::account::{
@@ -111,7 +112,7 @@ mod tests {
         let held = sign(&local.keys, &record(1, &[7, 8], 1000), 1_000_000);
         let newer = sign(&local.keys, &record(1, &[7, 8], 1001), 1_000_001);
         let older = sign(&local.keys, &record(1, &[7, 8], 999), 999_999);
-        let pick = |exchanged: &SignedRecord| grant_record(&local, me, &held, exchanged).map(|r| r.hash);
+        let pick = |exchanged: &SignedRecord| grant_record(&local, me, &held, exchanged, false).map(|r| r.hash);
         assert_eq!(pick(&held).unwrap(), held.hash);
         assert_eq!(pick(&newer).unwrap(), newer.hash);
         assert_eq!(pick(&older).unwrap(), held.hash);
@@ -128,7 +129,12 @@ mod tests {
         let theirs = sign(&other, &record(1, &[7, 8], 1000), 1_000_000);
         let theirs_newer = sign(&other, &record(1, &[7, 8], 1001), 1_000_001);
         assert!(refused(
-            grant_record(&local, other.peer_id(), &theirs, &theirs_newer).map(|r| r.hash)
+            grant_record(&local, other.peer_id(), &theirs, &theirs_newer, false).map(|r| r.hash)
+        ));
+        let followed = grant_record(&local, other.peer_id(), &theirs, &theirs_newer, true);
+        assert_eq!(followed.unwrap().hash, theirs_newer.hash);
+        assert!(refused(
+            grant_record(&local, other.peer_id(), &theirs_newer, &theirs, true).map(|r| r.hash)
         ));
     }
 }
@@ -364,6 +370,7 @@ pub(crate) async fn authenticate(
     clock: &dyn Clock,
     evidence: &mut Option<SignedRecord>,
     gate: Option<&mut super::manager::messages::ProofGate>,
+    follow: bool,
 ) -> Result<AuthGrant, CoreError> {
     check_gate(gate.as_deref())?;
     let own = hello(local)?;
@@ -391,6 +398,7 @@ pub(crate) async fn authenticate(
             hello: remote,
         },
         gate,
+        follow,
     )
     .await
 }
@@ -401,6 +409,7 @@ pub(crate) async fn authenticate_incoming(
     clock: &dyn Clock,
     mut preface: Preface,
     evidence: &mut Option<SignedRecord>,
+    follow: bool,
 ) -> Result<AuthGrant, CoreError> {
     let own = hello(local)?;
     write_frame(&mut preface.send, &envelope(0, &own.encode())).await?;
@@ -414,6 +423,7 @@ pub(crate) async fn authenticate_incoming(
         own,
         preface,
         None,
+        follow,
     )
     .await
 }
@@ -428,6 +438,7 @@ async fn finish(
     own: AuthHello,
     preface: Preface,
     mut gate: Option<&mut super::manager::messages::ProofGate>,
+    follow: bool,
 ) -> Result<AuthGrant, CoreError> {
     let Preface {
         mut send,
@@ -454,7 +465,7 @@ async fn finish(
     // Identity-signature/canonical evidence survives a denied installation proof.
     *evidence = Some(exchanged.clone());
     super::parse_record(&exchanged.packet, expected, clock.unix_seconds())?;
-    let record = grant_record(local, expected, record, &exchanged)?;
+    let record = grant_record(local, expected, record, &exchanged, follow)?;
     if remote.generation != record.record.generation {
         return Err(AuthCheck::Record.refuse());
     }
@@ -515,13 +526,19 @@ async fn finish(
 /// my own account, a record of the same shape (`RecordState::same_shape`) at another seq is the
 /// same authority: the newer of the two, which the caller takes from the evidence (or keeps)
 /// right after. An equal seq with another packet is a same-seq conflict (M3 5.2), refused; so is
-/// any other difference, and any difference for another account.
+/// any other difference, and any difference for another account. With `follow` the account shares a
+/// group, and any newer record of it that the peer shows is taken, as the groups do: only the
+/// account's own key signs one.
 fn grant_record<'a>(
     local: &LocalIdentity,
     expected: PeerId,
     record: &'a SignedRecord,
     exchanged: &'a SignedRecord,
+    follow: bool,
 ) -> Result<&'a SignedRecord, CoreError> {
+    if follow && exchanged.seq > record.seq {
+        return Ok(exchanged);
+    }
     if exchanged.hash == record.hash {
         return Ok(record);
     }

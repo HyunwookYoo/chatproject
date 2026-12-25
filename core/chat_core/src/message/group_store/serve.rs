@@ -469,6 +469,7 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         keys_at_ms: state.map_or(0, |state| state.keys_at),
         leaves,
         facts: facts.finalize().into(),
+        seen: super::entries::seen(g)?,
         records: g
             .facts
             .records()

@@ -6,6 +6,8 @@
 //! What this keeps is only about sessions that are up. How far a pull came is in the database, so a
 //! link that drops, a group that ends or a peer that restarts loses nothing by forgetting it here.
 use super::*;
+use crate::account::InstallationId;
+use crate::account::auth::AuthGrant;
 use crate::account::connection::{Input, Session};
 use crate::account::publication::SignedRecord;
 use crate::group::roster::Roster;
@@ -22,11 +24,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio::time::Instant;
 
 mod commit;
+mod connect;
 mod join;
 mod missed;
 mod send;
 pub(super) mod sync;
 use commit::Plan;
+use connect::Dialing;
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub use connect::{GroupWant, targets as group_targets};
 use missed::Missed;
 use send::Notices;
 pub(crate) use sync::GroupEvent;
@@ -61,6 +67,7 @@ pub(crate) struct Runtime {
     /// Stands for the account records that the groups were read with.
     records: [u8; 32],
     notices: Option<Notices>,
+    dialing: Dialing,
     /// When there is work again before the next tick.
     pub(super) turn_at: Option<Instant>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -86,6 +93,9 @@ pub(crate) struct Runtime {
     /// What this core says about its state in that group, true or not.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     claim: Option<crate::group::card::StateInfo>,
+    /// This core dials members' devices by itself.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    dials: Dials,
 }
 
 /// What a device's app understands.
@@ -110,6 +120,10 @@ struct Known {
     people: BTreeSet<PeerId>,
     /// The other devices of the members, with or without a leaf.
     members: BTreeSet<DeviceId>,
+    /// Those of them that belong to a member now.
+    allowed: BTreeSet<DeviceId>,
+    /// The members' account records as the group has them.
+    records: BTreeMap<PeerId, SignedRecord>,
     /// Who was in `members` since the start. The database decides what one of them still gets.
     seen: BTreeSet<DeviceId>,
     /// An entry came since this was read.
@@ -157,6 +171,8 @@ impl Known {
             named: None,
             people: BTreeSet::new(),
             members: BTreeSet::new(),
+            allowed: BTreeSet::new(),
+            records: BTreeMap::new(),
             seen: BTreeSet::new(),
             stale: false,
             upkeep_at: 0,
@@ -191,9 +207,13 @@ impl Known {
         self.leaving = status.phase == GroupPhase::Leaving;
         self.lost = status.lost;
         self.people = people(&status.roster, status);
-        self.members = status.roster.devices().into_iter().collect();
+        self.allowed = status.roster.devices().into_iter().collect();
+        self.allowed.remove(&me);
+        self.members = self.allowed.clone();
         self.members.extend(status.tip.leaves.iter().copied());
         self.members.remove(&me);
+        let records = status.records.iter();
+        self.records = records.map(|r| (signer(r), r.clone())).collect();
         self.seen.extend(self.members.iter().copied());
         self.missed.read(status);
         self.plan = Plan::read(status, me, self.winner_here(), self.plan.take());
@@ -237,6 +257,8 @@ struct Stand {
     ahead: bool,
     /// This device took everything it gives, once on this session.
     gave: bool,
+    /// Which devices it says are on.
+    online: Vec<DeviceId>,
 }
 struct Heard {
     /// Not earlier, so that its maker can give it to everyone first. What came together has the
@@ -244,6 +266,9 @@ struct Heard {
     tell_at: Instant,
     /// Who has it already.
     by: BTreeSet<DeviceId>,
+}
+fn signer(record: &SignedRecord) -> PeerId {
+    PeerId(record.packet.public_key().to_bytes())
 }
 /// The members, and whoever still has a leaf.
 fn people(roster: &Roster, status: &GroupStatus) -> BTreeSet<PeerId> {
@@ -316,6 +341,7 @@ impl Manager {
             runtime.over.clear();
             runtime.links.clear();
             runtime.ends.clear();
+            runtime.dialing = Dialing::default();
         }
         if runtime.groups.is_some() {
             return Ok(());
@@ -360,6 +386,9 @@ impl Manager {
             }
         }
         runtime.over.remove(&group);
+        runtime.dialing.read(&status.seen);
+        // The members or their records may be other ones.
+        runtime.dialing.at = 0;
         let before;
         if status.phase == GroupPhase::Left {
             before = groups
@@ -461,7 +490,7 @@ impl Manager {
         let mut remote = self.local()?.remote.clone();
         let (mut met, mut changed) = (Vec::new(), false);
         for record in records {
-            let peer = PeerId(record.packet.public_key().to_bytes());
+            let peer = signer(&record);
             if peer == self.local()?.keys.peer_id() || !self.follows_group_record(peer) {
                 continue;
             }
@@ -543,6 +572,7 @@ impl Manager {
         self.keep_up(request).await?;
         self.follow_records()?;
         self.link_sessions();
+        self.choose(request).await?;
         self.take_entries(request).await?;
         self.start_pulls(request).await?;
         self.refresh_stale(request).await?;
@@ -594,6 +624,23 @@ impl Manager {
     }
 }
 
+/// What `group_test_dials` says at the start.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+static DIALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Cores that start from now on dial members' devices by themselves, as the app does, or not.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub fn group_dials_from_start(dials: bool) {
+    DIALS.store(dials, std::sync::atomic::Ordering::SeqCst);
+}
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+struct Dials(bool);
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+impl Default for Dials {
+    fn default() -> Self {
+        Self(DIALS.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
 /// What the group work of a core did (`group_test_trace`).
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 #[derive(Clone, Default)]
@@ -626,6 +673,8 @@ pub(crate) enum GroupTest {
     /// The bytes of a `StateInfo`.
     Claim(Vec<u8>),
     CommitRemovals(GroupId),
+    Dials(bool),
+    Linked,
     Keep(Vec<pkarr::SignedPacket>),
     /// Sends an account envelope of any kind.
     Exchange(DeviceId, Vec<u8>),
@@ -637,6 +686,7 @@ pub(crate) enum GroupTestReply {
     Trace(GroupTrace),
     Answer(Vec<u8>),
     Idle(bool),
+    Linked(Vec<DeviceId>),
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 impl AccountHandle {
@@ -692,6 +742,17 @@ impl AccountHandle {
     /// From now on this core says that it is in this state.
     pub async fn group_test_claim(&self, info: Vec<u8>) -> Result<(), CoreError> {
         self.group_test(GroupTest::Claim(info)).await.map(|_| ())
+    }
+    /// From now on this core dials members' devices by itself, or it does not any more.
+    pub async fn group_test_dials(&self, dials: bool) -> Result<(), CoreError> {
+        self.group_test(GroupTest::Dials(dials)).await.map(|_| ())
+    }
+    /// The devices with a session that takes kind 19.
+    pub async fn group_test_linked(&self) -> Result<Vec<DeviceId>, CoreError> {
+        match self.group_test(GroupTest::Linked).await? {
+            GroupTestReply::Linked(devices) => Ok(devices),
+            _ => unreachable!(),
+        }
     }
     /// What comes before a text is sealed.
     pub async fn group_test_commit_removals(&self, group: GroupId) -> Result<(), CoreError> {
@@ -771,6 +832,14 @@ impl Manager {
                 self.group_commit_removals(group, request).await?;
                 GroupTestReply::Done
             }
+            GroupTest::Dials(dials) => {
+                self.messages.group.dials = Dials(dials);
+                self.messages.group.dialing.at = 0;
+                GroupTestReply::Done
+            }
+            GroupTest::Linked => {
+                GroupTestReply::Linked(self.group_sessions().into_keys().collect())
+            }
             GroupTest::Keep(records) => {
                 let mut remote = self.local()?.remote.clone();
                 for packet in records {
@@ -836,6 +905,7 @@ mod tests {
             keys_at_ms: 0,
             facts: [0; 32],
             named: None,
+            seen: Vec::new(),
             records: Vec::new(),
         };
         let winner_here = |from: DeviceId, tip: CommitHash, ahead: bool| {
