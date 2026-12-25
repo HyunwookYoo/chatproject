@@ -31,6 +31,9 @@ const PULL_TURN_MS: u64 = 5_000;
 const REST_MS: u64 = 5_000;
 const REST_MAX_MS: u64 = 300_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many kinds of questions there are. After one of a kind the others have their turn first, so
+/// none keeps another from going, however much there is of it and however slow the answers are.
+const KINDS: usize = 6;
 /// What one `MyGroups` carries: each group's `Accept`, with this much for the rest of it.
 const MINE_BYTES: usize = 55_000;
 const MINE_HEAD: usize = 48;
@@ -59,6 +62,10 @@ pub(super) struct Link {
     /// device missed. Only a device of this account is.
     pub(super) missed: BTreeMap<GroupId, u64>,
     pub(super) asking: Asking,
+    /// Which kind of question is next (`next_question`).
+    turn: usize,
+    /// The group whose pull asked last. The others have their turn before that one.
+    pulled: Option<GroupId>,
     /// Groups whose changes it was given without asking, as it does not know the group yet.
     given: BTreeSet<GroupId>,
 }
@@ -75,6 +82,8 @@ impl Link {
             lists,
             missed: BTreeMap::new(),
             asking: Asking::default(),
+            turn: 0,
+            pulled: None,
             given: BTreeSet::new(),
         }
     }
@@ -894,10 +903,43 @@ impl Manager {
                 }
             }
         }
-        while let Some(push) = self
-            .link_of(device)
-            .and_then(|link| link.pushes.pop_front())
-        {
+        for n in 0..KINDS {
+            let Some(link) = self.link_of(device) else {
+                return Ok(None);
+            };
+            if matches!(link.pushes.front(), Some(Push::Mine(_))) {
+                link.turn = 0;
+            }
+            let kind = (link.turn + n) % KINDS;
+            let next = match kind {
+                0 => self.next_push(device, false, request).await?,
+                1 => self.next_hello(device),
+                2 => self.next_pull(device, request).await?,
+                3 => self.next_push(device, true, request).await?,
+                4 => self.next_missed(device, request).await?,
+                _ => self.next_unopened(device, request).await?,
+            };
+            if next.is_some() {
+                if let Some(link) = self.link_of(device) {
+                    link.turn = kind + 1;
+                }
+                return Ok(next);
+            }
+        }
+        Ok(None)
+    }
+    /// The oldest of the pushes that are `news`, or of the others.
+    async fn next_push(
+        &mut self,
+        device: DeviceId,
+        news: bool,
+        request: Request,
+    ) -> Result<Option<(Out, Question)>, CoreError> {
+        while let Some(push) = self.link_of(device).and_then(|link| {
+            let mut pushes = link.pushes.iter();
+            let at = pushes.position(|push| matches!(push, Push::News(..)) == news)?;
+            link.pushes.remove(at)
+        }) {
             let (group, frame) = match &push {
                 Push::Mine(mine) => (NO_GROUP, GroupFrame::MyGroups(mine.clone())),
                 Push::News(group, hashes) => (
@@ -941,17 +983,7 @@ impl Manager {
             };
             return Ok(Some((Out::Push(push), Question::Group(frame))));
         }
-        if let Some((groups, hellos)) = self.hellos(device) {
-            let frame = GroupFrame::Hello(hellos);
-            return Ok(Some((Out::Hello(groups), Question::Group(frame))));
-        }
-        if let Some(next) = self.next_pull(device, request).await? {
-            return Ok(Some(next));
-        }
-        if let Some(next) = self.next_missed(device, request).await? {
-            return Ok(Some(next));
-        }
-        self.next_unopened(device, request).await
+        Ok(None)
     }
     pub(super) fn link_of(&mut self, device: DeviceId) -> Option<&mut Link> {
         self.messages.group.links.get_mut(&device)
@@ -965,9 +997,14 @@ impl Manager {
         let Some(link) = runtime.links.get(&device) else {
             return Ok(None);
         };
+        let Some(groups) = &mut runtime.groups else {
+            return Ok(None);
+        };
         let mut at_cursor = None;
-        for (group, known) in runtime.groups.iter_mut().flatten() {
-            let group = *group;
+        for group in in_turn(groups, link.pulled) {
+            let Some(known) = groups.get_mut(&group) else {
+                continue;
+            };
             let apart = known.is_apart(device);
             let Some(pull) = known.pull.as_mut().filter(|pull| pull.from == device) else {
                 continue;
@@ -1032,8 +1069,8 @@ impl Manager {
         self.remote_entry(peer).map(|entry| entry.accepted.hash)
     }
 
-    /// The groups to name to `device` and how this device stands in them.
-    fn hellos(&mut self, device: DeviceId) -> Option<(Vec<GroupId>, Vec<GroupHello>)> {
+    /// Names groups to `device`, and how this device stands in them.
+    fn next_hello(&mut self, device: DeviceId) -> Option<(Out, Question)> {
         let mut say = std::mem::take(&mut self.link_of(device)?.say);
         let mut hellos = Vec::new();
         while hellos.len() < MAX_HELLOS
@@ -1046,7 +1083,8 @@ impl Manager {
         }
         self.link_of(device)?.say = say;
         let groups: Vec<_> = hellos.iter().map(|hello| hello.group).collect();
-        (!groups.is_empty()).then_some((groups, hellos))
+        let question = Question::Group(GroupFrame::Hello(hellos));
+        (!groups.is_empty()).then_some((Out::Hello(groups), question))
     }
     /// `device` hears where this one stands.
     fn told(&mut self, group: GroupId, device: DeviceId) {
@@ -1086,6 +1124,9 @@ impl Manager {
         let Some(link) = self.link_of(device).filter(|link| link.conn == conn) else {
             return;
         };
+        if let Out::Pull(group, _) = &out {
+            link.pulled = Some(*group);
+        }
         link.out = Some(out);
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         match &question {
@@ -1096,7 +1137,11 @@ impl Manager {
             }
         }
         let (mailbox, ticket) = (self.auth.send.clone(), request.ticket);
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let slow = self.messages.group.slow;
         tokio::spawn(async move {
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            tokio::time::sleep(slow).await;
             let answer = match question {
                 Question::Version => {
                     let body = MlsFrame::GroupsQuery.encode();

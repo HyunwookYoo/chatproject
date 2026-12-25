@@ -80,6 +80,9 @@ pub(crate) struct Runtime {
     /// What this core answers, true or not, whoever asks it for a text in plain.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     plain: Option<GroupReply>,
+    /// The answers to this core's questions take this long.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    slow: std::time::Duration,
     /// What this core says about its state in that group, true or not.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     claim: Option<crate::group::card::StateInfo>,
@@ -619,6 +622,7 @@ pub(crate) enum GroupTest {
     Endless(bool),
     /// The bytes of a `GroupReply`.
     Plain(Vec<u8>),
+    Slow(std::time::Duration),
     /// The bytes of a `StateInfo`.
     Claim(Vec<u8>),
     CommitRemovals(GroupId),
@@ -680,6 +684,10 @@ impl AccountHandle {
     pub async fn group_test_plain(&self, reply: &GroupReply) -> Result<(), CoreError> {
         let test = GroupTest::Plain(reply.inner().to_vec());
         self.group_test(test).await.map(|_| ())
+    }
+    /// From now on the answers to this core take this long.
+    pub async fn group_test_slow(&self, slow: std::time::Duration) -> Result<(), CoreError> {
+        self.group_test(GroupTest::Slow(slow)).await.map(|_| ())
     }
     /// From now on this core says that it is in this state.
     pub async fn group_test_claim(&self, info: Vec<u8>) -> Result<(), CoreError> {
@@ -748,6 +756,10 @@ impl Manager {
             }
             GroupTest::Plain(reply) => {
                 self.messages.group.plain = Some(GroupReply::decode(&reply)?);
+                GroupTestReply::Done
+            }
+            GroupTest::Slow(slow) => {
+                self.messages.group.slow = slow;
                 GroupTestReply::Done
             }
             GroupTest::Claim(info) => {

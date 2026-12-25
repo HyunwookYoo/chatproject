@@ -664,6 +664,33 @@ async fn a_maker_that_is_busy_once_is_asked_again() {
         net.all_show(group, &[2], &["from afar"]).await;
     }
 }
+/// 0 gives nothing but answers. Its text waits for a state that 2 does not get, and 2 asked for a later
+/// entry before it went on to another one.
+#[tokio::test]
+async fn a_text_that_cannot_open_any_more_is_asked_for_too() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    for n in [0, 2] {
+        net.never_commit(n, true).await;
+    }
+    net.commits(group, 0, &[], 1).await;
+    net.text(0, group, 1, "ahead").await;
+    net.pass(12_000, 1_000).await;
+    let hash = net.newest_text(0, group).await;
+    net.give(group, (0, 1, 2), hash).await;
+    let junk = net.write(1, group, "junk").await;
+    net.broken(group, (1, 1, 2), junk, 1..2).await;
+    net.reread(group, &[2]).await;
+    net.endless(0).await;
+    net.link(0, 2).await;
+    net.run(5).await;
+    assert_eq!(net.plain(2).await, 1);
+    net.commits(group, 1, &[2], 3).await;
+    net.run(5).await;
+    net.until(async || net.texts(2, group).await.contains(&"ahead".into()))
+        .await;
+}
+
 /// 0 was away for so long that nobody can open its text. Before it is back, 1 gives 2 broken copies
 /// of entries, some of them in another group.
 #[tokio::test]
@@ -777,6 +804,36 @@ impl GroupNet {
         }
         made
     }
+    /// `to` gets this many Commits that nobody has the one before of, from `member`.
+    async fn stray_commits(
+        &self,
+        group: GroupId,
+        (from, member, to): (usize, usize, usize),
+        copies: u16,
+    ) {
+        let giver = self.store(from);
+        let tip = giver.group_status(group).await.unwrap().tip.commits;
+        let [.., (_, parent), _] = &tip[..] else {
+            panic!()
+        };
+        let log = giver.group_heads(group, self.id(member)).await.unwrap();
+        let hashes: Vec<_> = log.into_iter().map(|head| head.1).collect();
+        let mut body = Vec::new();
+        for hash in hashes {
+            let bodies = giver.group_bodies(group, self.id(member), &[hash]).await;
+            for entry in bodies.unwrap() {
+                if entry[2] == COMMIT && entry.windows(32).any(|part| part == parent.0) {
+                    body = entry;
+                }
+            }
+        }
+        let at = body.windows(32).position(|part| part == parent.0).unwrap();
+        for copy in 1..=copies {
+            body[at..at + 2].copy_from_slice(&copy.to_be_bytes());
+            self.take(group, (member, to), &body).await;
+        }
+        self.reread(group, &[to]).await;
+    }
     async fn endless(&self, n: usize) {
         let account = &self.core(n).account;
         account.group_test_endless(true).await.unwrap();
@@ -797,6 +854,141 @@ impl GroupNet {
         self.give(group, (0, 1, 2), hash).await;
         self.reread(group, &[2]).await;
         (hash, key)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Trouble {
+    /// 0 passes on Commits that no Commit here leads to.
+    StrayCommits,
+    /// 1 always has more to give.
+    HeldAsker,
+    HeldMaker,
+    EndlessMaker,
+    /// 1 holds up 0, which is 30 Commits behind and seals another text there.
+    MakerFarBehind,
+}
+/// The maker and the one who lacks its text are linked for 8 s only.
+#[tokio::test]
+async fn a_text_comes_in_8_s_whatever_a_member_does() {
+    use Trouble::*;
+    let all = [
+        StrayCommits,
+        HeldAsker,
+        HeldMaker,
+        EndlessMaker,
+        MakerFarBehind,
+    ];
+    for trouble in all {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.found(&[0, 1, 2]).await;
+        net.far_text(group).await;
+        match trouble {
+            StrayCommits => net.stray_commits(group, (1, 1, 0), 605).await,
+            HeldAsker => {
+                net.endless(1).await;
+                net.link(1, 2).await;
+                net.run(3).await;
+            }
+            HeldMaker | MakerFarBehind => {
+                net.endless(1).await;
+                net.never_commit(0, true).await;
+                net.link(1, 0).await;
+                net.run(3).await;
+            }
+            EndlessMaker => net.endless(0).await,
+        }
+        let mut texts = vec!["from afar"];
+        if matches!(trouble, MakerFarBehind) {
+            net.commits(group, 1, &[2], 16).await;
+            net.text(0, group, 2, "behind").await;
+            net.run(12).await;
+            texts.push("behind");
+        }
+        net.link(0, 2).await;
+        for _ in 0..8 {
+            net.advance(1_000);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The clocks stand still now.
+        net.until(async || net.texts(2, group).await.len() == texts.len())
+            .await;
+        assert_eq!(net.texts(2, group).await, texts, "{trouble:?}");
+        assert_eq!(net.gaps(2, group).await, 0, "{trouble:?}");
+        // While entries still come in, a notification waits for a while.
+        net.run(6).await;
+        assert_eq!(net.alerts(2, group) as usize, texts.len(), "{trouble:?}");
+    }
+}
+/// 0 takes more than 1 s for each answer, and 2 has 1,500 questions.
+#[tokio::test]
+async fn questions_and_texts_take_turns_on_a_slow_link() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.commits(group, 1, &[2], 14).await;
+    let junk = net.write(1, group, "junk").await;
+    net.broken(group, (1, 1, 2), junk, 1..1_500).await;
+    net.reread(group, &[2]).await;
+    net.link(0, 2).await;
+    net.settle().await;
+    let account = &net.core(2).account;
+    let slow = Duration::from_millis(1_100);
+    account.group_test_slow(slow).await.unwrap();
+    net.run(5).await;
+    let before = net.asked(2, 0).await.len();
+    net.text(2, group, 2, "new").await;
+    for time in 0.. {
+        assert!(time < 60, "the text did not go out");
+        net.advance(1_000);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if net.texts(0, group).await.contains(&"new".into()) {
+            break;
+        }
+    }
+    assert!(net.asked(2, 0).await.len() - before <= 3);
+    let asked = net.plain(2).await;
+    for _ in 0..15 {
+        net.advance(1_000);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(net.plain(2).await > asked);
+}
+/// 1 gives 0 junk all the time, and 0 names it to 2. That is where the Commits are that 0 lacks.
+#[tokio::test]
+async fn news_without_end_stops_no_hello_and_no_pull() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    let (hash, _) = net.far_text(group).await;
+    net.endless(1).await;
+    net.link(0, 1).await;
+    net.run(1).await;
+    let account = &net.core(0).account;
+    let slow = Duration::from_millis(300);
+    account.group_test_slow(slow).await.unwrap();
+    net.link(0, 2).await;
+    for time in 0..200 {
+        let copies = 1 + time * 5..6 + time * 5;
+        let junk = net.broken(group, (0, 2, 1), hash, copies).await;
+        net.spread(1, group, &junk).await;
+        net.advance(100);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if net.epoch(0, group).await == 15 {
+            return;
+        }
+    }
+    panic!("0 is behind");
+}
+#[tokio::test]
+async fn a_pull_without_end_does_not_stop_one_of_another_group() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let groups = [net.found(&[0, 1]).await, net.found(&[0, 1]).await];
+    net.endless(1).await;
+    net.link(0, 1).await;
+    net.run(10).await;
+    for wanted in groups {
+        let asks =
+            |f: &GroupFrame| matches!(f, GroupFrame::Heads { group, .. } if *group == wanted);
+        assert!(net.frames(0, asks).await > 3);
     }
 }
 
