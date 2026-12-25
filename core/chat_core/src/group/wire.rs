@@ -5,7 +5,7 @@
 //! one frame together with that frame's head.
 //!
 //! A frame's inner body is `[1, op, ...]`, decoded by the rules of `mailbox::wire` and within the
-//! same limit. Requests use ops 0-9 and replies ops 16-25, so a request can never be read as a
+//! same limit. Requests use ops 0-8 and replies ops 16-25, so a request can never be read as a
 //! reply. A frame carries entries as bytes: a bad one does not spoil the others.
 use std::fmt;
 
@@ -880,7 +880,7 @@ mod tests {
             assert!(decode(&long).is_none(), "long array head of {kind}");
             let endless = [&[0x9f], &bytes[1..], &[0xff]].concat();
             assert!(decode(&endless).is_none(), "endless array of {kind}");
-            for unknown in [10, 15] {
+            for unknown in [9, 10, 15] {
                 let other = [&bytes[..2], &[unknown], &bytes[3..]].concat();
                 assert!(decode(&other).is_none(), "unknown kind {unknown}");
             }
