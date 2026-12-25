@@ -1123,6 +1123,7 @@ mod tests {
                  CREATE TABLE queue_local(id,mode);
                  CREATE TABLE conversation(id,peer,lamport_max,local_prev_hash,change_revision,unread);
                  CREATE TABLE message(id);
+                 CREATE TABLE outbox(msg_id);
                  PRAGMA user_version=6;",
             )
             .unwrap();
