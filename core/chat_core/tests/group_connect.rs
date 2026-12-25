@@ -287,6 +287,63 @@ async fn a_record_without_a_good_successor_is_seldom_looked_up() {
         .await;
 }
 
+/// The record of another person (1) is no good any more. A lookup that fails says nothing about it,
+/// so the next one is not later for that. Another network starts the waits over.
+#[tokio::test]
+async fn a_lookup_that_fails_does_not_make_the_next_one_later() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let seq = (NOW - 700) * 1_000_000;
+    let expired = packet(2, &[101], 2, NOW - 700, NOW - 100, seq);
+    net.records.insert(2, expired);
+    let backend = net.apart(0, None).await;
+    net.found(&[0, 1]).await;
+    backend.packets.lock().unwrap().remove(&net.id(1).peer);
+    backend.offline.store(true, Ordering::SeqCst);
+    let account = &net.core(0).account;
+    account.group_test_dials(true).await.unwrap();
+    // Every 10 minutes.
+    net.leap(3_500, 10).await;
+    assert_eq!(net.lookups(&backend, 1), 6);
+
+    // The network answers now. The waits are 10, 20, 40 and 80 minutes.
+    backend.offline.store(false, Ordering::SeqCst);
+    net.leap(600 + 600 + 1_200 + 2_400, 10).await;
+    assert_eq!(net.lookups(&backend, 1), 10);
+    let network = net.core(0).slot.network().unwrap();
+    network.simulate_address_change();
+    net.leap(700, 10).await;
+    assert_eq!(net.lookups(&backend, 1), 11);
+}
+
+/// A lookup brings no new record. The devices of that person rest as long as before.
+#[tokio::test]
+async fn a_lookup_without_a_new_record_ends_no_rest() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    net.found(&[0, 1]).await;
+    let person = net.id(1).peer;
+    let account = &net.core(0).account;
+    account.group_test_dials(true).await.unwrap();
+    // After 0, 30, 90, 210, 450 and 930 seconds.
+    net.leap(1_050, 10).await;
+    let dials = net.dials(0, 101);
+    let look_up = async || {
+        let looked_up = || net.backend.looked_up.lock().unwrap().len();
+        let before = looked_up();
+        account.group_test_look_up(person).await.unwrap();
+        net.until(async || looked_up() > before).await;
+        net.leap(120, 5).await;
+    };
+    net.backend.offline.store(true, Ordering::SeqCst);
+    look_up().await;
+    net.backend.offline.store(false, Ordering::SeqCst);
+    look_up().await;
+    assert_eq!(net.dials(0, 101), dials);
+    let newer = packet(2, &[101], 2, NOW + 1, NOW + 9_000, (NOW + 1) * 1_000_000);
+    publish(&net.backend, 2, &newer);
+    look_up().await;
+    assert!(net.dials(0, 101) > dials);
+}
+
 /// A device that does not answer rests longer each time, up to 10 minutes. Another network and a good
 /// session put an end to that.
 #[tokio::test]
@@ -917,6 +974,28 @@ async fn a_text_goes_to_the_only_device_when_that_confirms() {
         .await;
     let took = net.passed.get() - before;
     assert!(took <= 10_000, "{took} ms");
+}
+
+/// The PC refuses 1:1, and then one of the two gives its place to another device. That is no reason to
+/// dial at once.
+#[tokio::test]
+async fn a_refusing_device_that_gives_up_its_place_rests() {
+    for (from, to) in [(0, 2), (2, 0)] {
+        let mut net = confirmed_on_the_phone(&[0], true).await;
+        net.stop(1).await;
+        let account = &net.core(2).account;
+        account.group_test_dials(false).await.unwrap();
+        send(net.core(0), net.core(2), 1, "hi").await;
+        net.go_on(40).await;
+        let dials = net.dials(0, 102);
+        let account = &net.core(from).account;
+        account.group_test_send_away(net.id(to)).await.unwrap();
+        // The next tick sees that the session is over.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        net.go_on(3).await;
+        assert_eq!(net.dials(0, 102), dials, "sent away by {from}");
+        assert!(!net.with(0).await.contains(&2));
+    }
 }
 
 /// The contact's mailbox (3) has a text that the contact's first device gave it.

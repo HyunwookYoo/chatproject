@@ -686,6 +686,8 @@ pub(crate) enum GroupTest {
     Dials(bool),
     Linked,
     Keep(Vec<pkarr::SignedPacket>),
+    SendAway(DeviceId),
+    LookUp(PeerId),
     /// Sends an account envelope of any kind.
     Exchange(DeviceId, Vec<u8>),
     Idle,
@@ -777,6 +779,15 @@ impl AccountHandle {
         let test = GroupTest::Keep(records);
         self.group_test(test).await.map(|_| ())
     }
+    /// Gives the place of this device to another one.
+    pub async fn group_test_send_away(&self, device: DeviceId) -> Result<(), CoreError> {
+        let test = GroupTest::SendAway(device);
+        self.group_test(test).await.map(|_| ())
+    }
+    /// Looks an account's record up, as 1:1 does for its own reasons.
+    pub async fn group_test_look_up(&self, peer: PeerId) -> Result<(), CoreError> {
+        self.group_test(GroupTest::LookUp(peer)).await.map(|_| ())
+    }
     /// The answer to any account envelope, as it came.
     pub async fn group_test_exchange(
         &self,
@@ -859,6 +870,14 @@ impl Manager {
                 }
                 remote.sort_by_key(|record| record.peer);
                 self.commit_remote(remote, request).await?;
+                GroupTestReply::Done
+            }
+            GroupTest::SendAway(device) => {
+                self.send_away(device);
+                GroupTestReply::Done
+            }
+            GroupTest::LookUp(peer) => {
+                self.start_lookup(peer, request);
                 GroupTestReply::Done
             }
             GroupTest::Exchange(device, body) => {

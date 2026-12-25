@@ -5,6 +5,7 @@
 //! a full one. So the session goes on for groups here and is not `ready` any more. Everything 1:1 then
 //! goes to another device of that person, and to this one again when the session is over.
 use super::*;
+use iroh::endpoint::Connection;
 
 /// Nobody can make this device go through its 1:1 work for them more often than this. It is also how
 /// long that waits for a new session when the one that refused is over.
@@ -13,7 +14,7 @@ const WAKE_GAP_MS: u64 = 5_000;
 #[derive(Default)]
 pub(super) struct Refusals {
     /// The sessions that refuse, by connection.
-    open: BTreeMap<usize, DeviceId>,
+    open: BTreeMap<usize, (DeviceId, Connection)>,
     /// People whose 1:1 work goes on as soon as they have a session, and then at the latest
     /// (scheduler time).
     due: BTreeMap<PeerId, u64>,
@@ -32,7 +33,8 @@ impl Manager {
             if !session.refuses() || session.conn.close_reason().is_some() {
                 continue;
             }
-            open.insert(session.conn.stable_id(), session.device());
+            let conn = session.conn.clone();
+            open.insert(conn.stable_id(), (session.device(), conn));
             if std::mem::take(&mut session.ready) {
                 session.group = true;
                 refused.push(session.device());
@@ -53,12 +55,16 @@ impl Manager {
         refusals.woken.retain(|_, at| recent(at));
         let mut ended = std::mem::replace(&mut refusals.open, open);
         ended.retain(|conn, _| !refusals.open.contains_key(conn));
-        for device in ended.into_values() {
+        for (device, conn) in ended.into_values() {
+            if sync::is_crowded_out(&conn) {
+                self.messages.group.dialing.leave_alone(device, now);
+            }
+            let rests = self.messages.group.dialing.is_left_alone(&device, now);
             let refusals = &mut self.messages.group.refusals;
             let at = now.saturating_add(WAKE_GAP_MS);
             refusals.due.entry(device.peer).or_insert(at);
             // It may have the user's confirmation now, while others of that person are off.
-            if !refusals.woken.contains_key(&device.peer) {
+            if !rests && !refusals.woken.contains_key(&device.peer) {
                 self.start_dial(device.peer, device.installation, request);
             }
         }

@@ -2477,8 +2477,9 @@ impl Manager {
         match (task, answer) {
             (Task::Lookup { peer }, Answer::Lookup(lookup)) => {
                 let found = matches!(lookup, Ok(Lookup::Found(_)));
+                let (answered, before) = (lookup.is_ok(), self.good_record(peer));
                 self.looked_up(peer, lookup, request).await;
-                self.member_looked_up(peer);
+                self.member_looked_up(peer, answered, before);
                 self.intro_looked_up(peer, found, request).await;
             }
             (task, Answer::Reply(result)) => {

@@ -102,18 +102,18 @@ impl Link {
     pub(super) fn say(&mut self, group: GroupId) {
         self.say.insert(group);
     }
-    /// It ended the session because it needed the place.
-    fn is_crowded_out(&self) -> bool {
-        matches!(
-            self.connection.close_reason(),
-            Some(ConnectionError::ApplicationClosed(close)) if close.reason == NO_PLACE
-        )
-    }
     /// It knows the group now, or did not take what it was given.
     pub(super) fn tell_again(&mut self, group: GroupId) {
         self.given.remove(&group);
         self.say(group);
     }
+}
+/// The other device ended the session because it needed the place.
+pub(super) fn is_crowded_out(conn: &Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(ConnectionError::ApplicationClosed(close)) if close.reason == NO_PLACE
+    )
 }
 pub(super) enum Out {
     /// Whether it knows frame kind 19.
@@ -439,7 +439,7 @@ impl Manager {
             let stays = up(device, link.conn);
             if !stays {
                 gone.insert(*device);
-                if link.is_crowded_out() {
+                if is_crowded_out(&link.connection) {
                     runtime.dialing.leave_alone(*device, now);
                 } else {
                     runtime.dialing.broke(device);

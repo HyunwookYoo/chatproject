@@ -98,12 +98,15 @@ pub fn targets(
 struct Try {
     at: u64,
     misses: u32,
+    /// The other device or this one had no place for a session since then.
+    left: bool,
 }
 impl Try {
     /// Tries again. Nobody knows yet whether that is a miss, so it counts as one.
     fn again(&mut self, now: u64) {
         self.at = now;
         self.misses = self.misses.saturating_add(1);
+        self.left = false;
     }
     /// Whether the next one waits. The time doubles with each miss after the first one.
     fn rests(&self, now: u64, first: u64, most: u64) -> bool {
@@ -154,7 +157,12 @@ impl Dialing {
     }
     /// It has no place for this device, or gave its place to another one.
     pub(super) fn leave_alone(&mut self, device: DeviceId, now: u64) {
-        self.tries.entry(device).or_default().at = now;
+        let tried = self.tries.entry(device).or_default();
+        (tried.at, tried.left) = (now, true);
+    }
+    /// Whether that was not long ago.
+    pub(super) fn is_left_alone(&self, device: &DeviceId, now: u64) -> bool {
+        self.rests(device, now) && self.tries[device].left
     }
     /// A session with this device was good, and broke.
     pub(super) fn broke(&mut self, device: &DeviceId) {
@@ -164,7 +172,8 @@ impl Dialing {
     }
     /// What did not answer before may do so from here.
     pub(super) fn network_changed(&mut self) {
-        for tried in self.tries.values_mut() {
+        let tries = self.tries.values_mut();
+        for tried in tries.chain(self.lookups.values_mut()) {
             tried.misses = 0;
         }
         self.at = 0;
@@ -413,16 +422,31 @@ impl Manager {
         }
         Ok(())
     }
-    /// The user confirmed the record of `peer`, so its sessions ended. Its devices need no rest.
+    /// The user confirmed the record of `peer`, so its sessions ended, or there is a new one. Its
+    /// devices need no rest.
     pub(in crate::account::manager) fn member_confirmed(&mut self, peer: PeerId) {
         let dialing = &mut self.messages.group.dialing;
         dialing.tries.retain(|device, _| device.peer != peer);
         dialing.at = 0;
     }
-    /// The lookup of an account's record came back.
-    pub(in crate::account::manager) fn member_looked_up(&mut self, peer: PeerId) {
-        if self.newest_record(peer).is_some() {
+    pub(in crate::account::manager) fn good_record(&self, peer: PeerId) -> Option<[u8; 32]> {
+        self.newest_record(peer).map(|record| record.hash)
+    }
+    /// The lookup of an account's record came back. `before` was the good one until then. Without an
+    /// answer nobody knows more than before, so the next one is not later for that.
+    pub(in crate::account::manager) fn member_looked_up(
+        &mut self,
+        peer: PeerId,
+        answered: bool,
+        before: Option<[u8; 32]>,
+    ) {
+        let good = self.good_record(peer);
+        if good.is_some() && good != before {
             self.member_confirmed(peer);
+        }
+        let lookups = &mut self.messages.group.dialing.lookups;
+        if let Some(tried) = lookups.get_mut(&peer).filter(|_| !answered) {
+            tried.misses = tried.misses.saturating_sub(1);
         }
     }
     /// A dial for groups came back. The last group with that device may have ended meanwhile, and
@@ -632,7 +656,7 @@ impl Manager {
         }
     }
     /// Ends the sessions with a device whose place another one gets.
-    fn send_away(&mut self, out: DeviceId) {
+    pub(super) fn send_away(&mut self, out: DeviceId) {
         let now = self.schedule_now();
         self.messages.group.dialing.leave_alone(out, now);
         let mut sessions = self.auth.registry.0.lock().unwrap();
