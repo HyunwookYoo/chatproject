@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chat_core::account::PeerId;
 use chat_core::group_fixture::{
-    ChangeId, CommitHash, DeviceId, GroupFrame, GroupId, StayId, TIP_COMMITS, compare, work,
+    ChangeId, CommitHash, DeviceId, EntryHash, GroupFrame, GroupId, StayId, TIP_COMMITS, compare,
+    work,
 };
 use chat_core::queue::QueueEntry;
 use chat_core::storage_fixture::{
@@ -3595,6 +3596,108 @@ async fn the_budget_counts_what_the_server_keeps() {
     assert!(look(hour).await.0.is_empty());
     let look = founder.group_queues(group).await.unwrap();
     assert_eq!((look.waiting.len(), look.budget), (0, size - 1));
+}
+
+/// `whom` has a queue, and these others know that.
+async fn has_queue(group: GroupId, whom: &Phone, others: &[&Phone]) {
+    let card = whom.group_queue_card(group, 5_000, queue(9)).await.unwrap();
+    for other in others {
+        let taken = other.group_take(group, whom.id, &card, 2_000).await;
+        assert!(taken.unwrap().fresh);
+    }
+}
+
+/// The text was sealed before this device heard of the removal, so the removed one may have it over a
+/// session. Its queue gets nothing any more.
+#[tokio::test]
+async fn what_waits_for_a_queue_goes_when_its_device_is_out() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    has_queue(group, b, &[a]).await;
+    a.group_write(group, 1, "hi").await.unwrap();
+    let hash = a.group_seal_next(group).await.unwrap().unwrap();
+    let waiting = async || a.group_queues(group).await.unwrap().waiting;
+    assert_eq!(waiting().await, [(b.id, hash, false)]);
+    let removal = team.person(0).remove(group, team.peer(1));
+    let taken = a.group_take(group, a.id, &removal.entry, 2_000).await;
+    taken.unwrap();
+    let old = waiting().await;
+    assert!(old.contains(&(b.id, hash, false)));
+    assert!(all_queued(a, group).await.0.is_empty());
+    assert!(waiting().await.is_empty());
+    assert_eq!(
+        a.group_shown(group, &[hash], &[b.id]).await.unwrap(),
+        [[hash]]
+    );
+}
+
+/// The yes is for an entry that nobody may be able to open any more.
+#[tokio::test]
+async fn a_late_yes_says_nothing_of_a_text_that_was_sealed_again() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    has_queue(group, c, &[a, b]).await;
+    let (one, two) = (step(a, group).await, step(b, group).await);
+    let (loser, won) = if one.0 > two.0 { (a, two) } else { (b, one) };
+    let key = loser.group_write(group, 1, "hi").await.unwrap();
+    let old = loser.group_seal_next(group).await.unwrap().unwrap();
+    let next = async || {
+        let found = loser.group_to_queue(group, &[], SERVER, (1_000, false));
+        found.await.unwrap().0
+    };
+    let first = next().await;
+    let hashes = |items: &[QueuedLook]| -> Vec<EntryHash> {
+        let entries = items.iter().flat_map(entries_in);
+        entries.map(|entry| entry_hash(&entry)).collect()
+    };
+    assert!(hashes(&first).contains(&old));
+    let taken = loser.group_take(group, c.id, &won.1, 2_000).await.unwrap();
+    assert!(taken.moved);
+    let new = loser.group_seal_next(group).await.unwrap().unwrap();
+    assert_ne!(new, old);
+    let said = async |items: &[QueuedLook]| {
+        let rows: Vec<_> = items.iter().flat_map(|item| item.rows.clone()).collect();
+        let said = loser.group_queue_said(group, &rows, QueueSaid::Ok, 0, 1_000);
+        said.await.unwrap()
+    };
+    assert!(said(&first).await.is_empty());
+    let second = next().await;
+    assert_eq!(hashes(&second), [new]);
+    assert_eq!(said(&second).await, [key]);
+}
+
+/// The server takes no request with a longer body.
+#[tokio::test]
+async fn one_request_holds_what_the_server_takes() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    has_queue(group, b, &[a]).await;
+    let mut sealed = Vec::new();
+    for n in 0..100 {
+        a.group_write(group, n, &"a".repeat(12_000)).await.unwrap();
+        sealed.extend(a.group_seal_next(group).await.unwrap());
+    }
+    let (mut sent, mut requests) = (Vec::new(), 0);
+    while sent.len() < sealed.len() {
+        let found = a.group_to_queue(group, &[], SERVER, (1_000, false)).await;
+        let items = found.unwrap().0;
+        assert!(!items.is_empty());
+        // In base64. The server takes 1 MiB with what is around it.
+        let body: usize = items.iter().map(|item| item.ct.len().div_ceil(3) * 4).sum();
+        assert!(body < 1 << 20, "{body}");
+        for item in &items {
+            let said = a.group_queue_said(group, &item.rows, QueueSaid::Ok, 0, 1_000);
+            said.await.unwrap();
+            sent.extend(entries_in(item).iter().map(|entry| entry_hash(entry)));
+        }
+        requests += 1;
+    }
+    assert!(sent == sealed && requests <= 3, "{requests}");
 }
 
 /// How long the database works on one entry for all others of a full group, none of whom is on:

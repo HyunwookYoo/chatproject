@@ -773,6 +773,31 @@ async fn a_smaller_group_changes_queue_and_card_at_once() {
     assert_eq!(server.queues().len(), 2);
 }
 
+/// The app ends after the device gave up its queue and before the server heard of it.
+#[tokio::test]
+async fn an_old_queue_goes_at_the_server_after_a_start_too() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2]).await;
+    let old = net.queue(1, group).await.unwrap().queue_id;
+    // It has read the queue.
+    net.advance(300_000);
+    net.go_on(5).await;
+    server.refuse(500);
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(2).peer).await.unwrap();
+    net.pass_until(async || {
+        let own = active(net.core(1)).await.into_iter();
+        !own.into_iter().any(|queue| queue.queue_id == old)
+    })
+    .await;
+    net.stop(1).await;
+    assert!(server.queues().contains(&old));
+    server.refuse(0);
+    net.open_queues(1).await;
+    net.pass_until(async || !server.queues().contains(&old))
+        .await;
+}
+
 /// The first thing that a device finds in its queue is that somebody is out, so that queue has to go. There
 /// is more in it than one answer of the server holds.
 #[tokio::test]

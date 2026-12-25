@@ -1189,6 +1189,27 @@ impl Fixture {
         let content = Content::Text { body: body.into() };
         self.group_seal_content(group, content).await
     }
+    /// The person writes this, and it waits to be sealed.
+    pub async fn group_write(&self, group: GroupId, id: u8, body: &str) -> R<MessageKey> {
+        let (id, body) = (MessageId([id; 16]), body.into());
+        let (now, wall) = (2_000, 2_000);
+        let op = GroupDbOp::Write {
+            id,
+            body,
+            now,
+            wall,
+        };
+        answer!(self.group(group, op).await?, GroupDbReply::Written(view) => view.key)
+    }
+    /// Seals the first text that waits.
+    pub async fn group_seal_next(&self, group: GroupId) -> R<Option<EntryHash>> {
+        let op = GroupDbOp::Seal {
+            due: super::texts::Due::Text,
+            now: 2_000,
+            wall: 2_000,
+        };
+        answer!(self.group(group, op).await?, GroupDbReply::Sealed { entry, .. } => entry)
+    }
     /// Seals that everything up to `lamport` was read here.
     pub async fn group_seal_read(&self, group: GroupId, lamport: u64) -> R<EntryHash> {
         let content = Content::GroupRead { lamport };
