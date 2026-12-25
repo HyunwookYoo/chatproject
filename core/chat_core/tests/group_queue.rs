@@ -279,6 +279,64 @@ async fn an_entry_goes_once_per_device() {
     }
 }
 
+/// Nobody else is on, and the phone is only looked at for a moment. While it was off,
+/// somebody went, and that is behind more than one answer of the server holds.
+#[tokio::test]
+async fn a_phone_that_is_open_for_8_s_sends_its_text() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let server = queue_server_with(&net.backend, no_limits());
+    let group = net.with_server(&[0, 1, 2, 3]).await;
+    let own = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+    for n in 0..120 {
+        net.text(0, group, n, &"a".repeat(16_000)).await;
+    }
+    net.settle_after(500).await;
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(3).peer).await.unwrap();
+    net.pass_until(async || kinds(&server, &own).contains(&COMMIT))
+        .await;
+    net.know_queues(group, &[0, 2]).await;
+    let queues = [
+        net.queue(0, group).await.unwrap(),
+        net.queue(2, group).await.unwrap(),
+    ];
+    for n in [0, 2, 3] {
+        net.stop(n).await;
+    }
+
+    server.hold_recv(true);
+    net.open_queues(1).await;
+    net.text(1, group, 1, "after").await;
+    server.hold_recv(false);
+    let sent = || {
+        let mut queues = queues.iter();
+        queues.all(|queue| kinds(&server, queue).contains(&APP))
+    };
+    for _ in 0..80 {
+        if !sent() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            net.advance(100);
+        }
+    }
+    assert!(sent());
+    // Whoever went is no reader of it.
+    let look = net.store(1).group_look(group).await.unwrap();
+    let text = look.newest_text.unwrap();
+    let text = look.entries.iter().position(|entry| entry.0 == text);
+    let mut behind = look.entries[text.unwrap()..].iter();
+    assert!(behind.all(|entry| entry.1 != COMMIT));
+    net.stop(1).await;
+    for n in [0, 2] {
+        net.open_queues(n).await;
+        net.pass_until(async || {
+            let texts = net.texts(n, group).await;
+            texts.len() == 121 && texts.contains(&"after".into())
+        })
+        .await;
+    }
+}
+
 // Coming in
 
 #[tokio::test]

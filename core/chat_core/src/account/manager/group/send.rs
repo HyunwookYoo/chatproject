@@ -60,8 +60,9 @@ pub(super) struct Notices {
 }
 
 impl Known {
-    /// What to seal now. A text waits until one member's device gave everything it has, so that it is
-    /// sealed in the state the others are in, or until it is clear that nobody is there.
+    /// What to seal now. A text waits until one member's device gave everything it has, or this device's
+    /// queue did, so that it is sealed in the state the others are in; or until it is clear that nobody is
+    /// there, which holds also while somebody fills the queue faster than it can be read.
     pub(super) fn to_seal(&self, now: u64, linked_by: u64) -> Option<Due> {
         if self.seal_after > now {
             return None;
@@ -70,6 +71,7 @@ impl Known {
         let passed = |since: u64, ms| now.checked_sub(since).is_none_or(|passed| passed >= ms);
         let mut stands = self.stands.iter();
         let met = stands.any(|(device, stand)| stand.gave && self.members.contains(device));
+        let met = met || self.queue_read;
         let alone = linked_by <= now;
         let texts = self.waiting.text_since;
         if texts.is_some_and(|since| met || alone && passed(since, ALONE_MS)) {
