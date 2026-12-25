@@ -317,6 +317,11 @@ pub(crate) struct Session {
     pub(crate) cached: bool,
 }
 impl Session {
+    /// Whether nothing is under way on the session in the registry that this is. A request that is
+    /// out and an answer that is being written each hold a clone of it.
+    pub(crate) fn is_idle(&self) -> bool {
+        Arc::strong_count(&self.refused) == 1
+    }
     pub(crate) fn refuses(&self) -> bool {
         self.refused.load(Atomic::Acquire)
     }

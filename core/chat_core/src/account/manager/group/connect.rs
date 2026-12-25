@@ -442,7 +442,8 @@ impl Manager {
     }
 
     /// Whether there is a place for a session with this device, which may take one from a device that
-    /// is here only for groups (`gives_way`).
+    /// is here only for groups (`gives_way`). An own device, or a contact who has no session, also
+    /// takes that of a contact who can go without (`surplus`).
     pub(in crate::account::manager) fn make_place(
         &mut self,
         grant: &AuthGrant,
@@ -452,15 +453,29 @@ impl Manager {
             installation: grant.installation,
             peer: grant.peer,
         };
-        let sessions = self.auth.registry.0.lock().unwrap().clone();
+        let (sessions, busy) = {
+            let sessions = self.auth.registry.0.lock().unwrap();
+            let busy = sessions.iter().filter(|session| !session.is_idle());
+            let busy: BTreeSet<_> = busy.map(Session::device).collect();
+            (sessions.clone(), busy)
+        };
         let guest = group || self.is_guest(grant.peer);
-        let guests = self.guests(&sessions);
-        let full = guest && !guests.contains(&device) && guests.len() >= MAX_GROUP_LINKS;
-        if sessions.len() < MAX_SESSIONS && !full {
+        let linked: BTreeSet<_> = sessions.iter().map(Session::device).collect();
+        let full = guest && self.guests(&sessions).len() >= MAX_GROUP_LINKS;
+        // When both dial, a device has two sessions for a moment. They have one place.
+        if linked.contains(&device) || linked.len() < MAX_SESSIONS && !full {
             return true;
         }
         let needs = guest.then(|| self.links_of(device, &sessions));
-        let Some(out) = self.gives_way(needs, &sessions) else {
+        let mut out = self.gives_way(needs, &sessions);
+        if out.is_none() && !guest {
+            let mut others = sessions.iter().filter(|s| s.ready);
+            let own = self.group_me().is_ok_and(|me| me.peer == grant.peer);
+            if own || !others.any(|s| s.grant.peer == grant.peer) {
+                out = self.surplus(&busy, &sessions);
+            }
+        }
+        let Some(out) = out else {
             return false;
         };
         self.send_away(out);
@@ -512,6 +527,16 @@ impl Manager {
         needs
             .is_none_or(|needs| links >= needs.saturating_add(2))
             .then_some(device)
+    }
+    /// The contact's device that is missed least. Nothing is under way with it, and each group that it
+    /// is in has enough sessions without it.
+    fn surplus(&self, busy: &BTreeSet<DeviceId>, sessions: &[Session]) -> Option<DeviceId> {
+        let idle = sessions.iter().map(Session::device);
+        let idle = idle.filter(|d| self.is_contact(d.peer) && !busy.contains(d));
+        let links = idle.map(|device| (self.links_of(device, sessions), device));
+        // No group at all is the most.
+        let links = links.filter(|(links, _)| (GROUP_LINKS + 1..usize::MAX).contains(links));
+        links.max_by_key(|(links, _)| *links).map(|found| found.1)
     }
     /// Whether `peer`'s sessions are only for groups, so that they leave their place to an own
     /// device or a contact.

@@ -336,6 +336,100 @@ async fn a_contacts_session_is_never_pushed_out_by_a_group() {
         .await;
 }
 
+impl GroupNet {
+    /// Dials the first core. Whether both have a session some seconds later.
+    async fn gets_in(&self, n: usize) -> bool {
+        link(self.core(n), self.core(0)).await;
+        let (to, account) = (self.id(0), &self.core(n).account);
+        let dialed = account.mls_test_dial(to.peer, to.installation);
+        assert!(dialed.await.unwrap());
+        self.go_on(5).await;
+        self.linked(n, 0).await
+    }
+}
+
+/// The devices of 32 contacts fill the 32 places of a device of the user, who has another one (33).
+/// 12 of them are in one group. There is one more contact (34), and the first one has a second device
+/// (35).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_surplus_contact_leaves_its_place_to_who_has_none() {
+    let mut people: Vec<Vec<usize>> = (0..33).map(|n| vec![n]).collect();
+    people[0].push(33);
+    people[1].push(35);
+    people.push(vec![34]);
+    let people: Vec<_> = people.iter().map(Vec::as_slice).collect();
+    let net = GroupNet::new(&people).await;
+    let contacts = 1..33;
+    for n in contacts.clone().chain([34]) {
+        net.befriended(0, n).await;
+        net.befriended(n, 0).await;
+    }
+    net.befriended(35, 0).await;
+    net.crowded(1..13).await;
+    for n in 13..33 {
+        net.link(n, 0).await;
+    }
+    let sessions = async || {
+        let (_, sessions) = net.core(0).account.mls_test_sessions().await.unwrap();
+        sessions
+    };
+    assert_eq!(sessions().await.len(), 32);
+
+    assert!(net.gets_in(33).await, "the user's own device has no place");
+    assert!(net.gets_in(34).await, "a contact without a session has none");
+    for n in 13..33 {
+        assert!(net.sees(0, n).await, "a contact without a group lost its place");
+    }
+    let before = sessions().await;
+    assert_eq!(before.len(), 32);
+    assert!(net.sees(0, 1).await);
+    assert!(!net.gets_in(35).await, "a contact took a second place");
+    assert_eq!(sessions().await, before);
+}
+
+/// One contact's device (9) is in a group that has 9 sessions. The others are each in one that has no
+/// more than 8.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_that_is_needed_or_busy_keeps_its_place() {
+    let mut people: Vec<Vec<usize>> = (0..33).map(|n| vec![n]).collect();
+    people[0].push(33);
+    let people: Vec<_> = people.iter().map(Vec::as_slice).collect();
+    let net = GroupNet::new(&people).await;
+    for n in 1..33 {
+        net.befriended(0, n).await;
+        net.befriended(n, 0).await;
+        net.link(n, 0).await;
+    }
+    for group in [1..10, 1..9, 10..18, 18..26, 26..33] {
+        net.found(&Vec::from_iter([0].into_iter().chain(group))).await;
+    }
+    net.settle().await;
+    // This device did not answer the text of 9 yet.
+    let account = &net.core(0).account;
+    let point = chat_core::account::MessagePoint::Response;
+    let mut pause = account.message_test_pause(point).await.unwrap();
+    send(net.core(9), net.core(0), 1, "hi").await;
+    {
+        let mut entered = std::pin::pin!(pause.wait_entered());
+        net.until(async || {
+            net.advance(100);
+            let entered = tokio::time::timeout(Duration::from_millis(30), &mut entered);
+            entered.await.is_ok()
+        })
+        .await;
+    }
+    assert!(!net.gets_in(33).await, "somebody lost a place");
+    pause.release();
+    net.settle().await;
+    let (to, account) = (net.id(0), &net.core(33).account);
+    let dialed = account.mls_test_dial(to.peer, to.installation);
+    assert!(dialed.await.unwrap());
+    net.until(async || net.linked(33, 0).await).await;
+    let left = net.with(0).await;
+    let gone: Vec<_> = (1..34).filter(|n| !left.contains(n)).collect();
+    assert_eq!(gone, [9]);
+}
+
 /// A group without a session gets one also when others have all the places for groups.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_group_gets_a_place_from_one_with_many() {
