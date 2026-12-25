@@ -9,11 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chat_core::account::PeerId;
 use chat_core::group_fixture::{
-    ChangeId, CommitHash, DeviceId, GroupId, StayId, TIP_COMMITS, compare, work,
+    ChangeId, CommitHash, DeviceId, GroupFrame, GroupId, StayId, TIP_COMMITS, compare, work,
 };
+use chat_core::queue::QueueEntry;
 use chat_core::storage_fixture::{
-    CommitFault, Fixture, GroupPhase, MadeCommit, MessageId, Rogue, Taken, TestChange, TestPerson,
-    carry, entry_hash, reflected_by, reflected_entry, with_commits, with_ids, with_parent,
+    CommitFault, Fixture, GroupPhase, MadeCommit, MessageId, QueueSaid, QueuedLook, Rogue, Taken,
+    TestChange, TestPerson, TestQueue, carry, entry_hash, reflected_by, reflected_entry,
+    with_commits, with_ids, with_parent,
 };
 use chat_core::{CoreError, DeliveryState, ErrorCode, MessageKind};
 
@@ -3323,4 +3325,237 @@ async fn a_group_that_ended_is_not_listed() {
     a.group_commit(group, false, 2_000).await.unwrap().unwrap();
     carry(group, a, b, 2_000).await.unwrap();
     assert_eq!(listed().await, BTreeSet::from([other]));
+}
+
+// What goes into other devices' queues
+
+const SERVER: &str = "https://queue.test";
+/// What groups may put into queues at once, and in an hour.
+const BUDGET: u64 = 16 << 20;
+const HOURLY: u64 = 2 << 20;
+const HOUR: u64 = 3_600_000;
+
+/// The queue of a device that has the sender's key `n`. Nothing here asks a server for it.
+fn queue(n: u8) -> TestQueue {
+    (SERVER.into(), [n; 32], [n; 32])
+}
+/// Everything that this device puts into queues, and in how many requests. The server takes it all.
+async fn all_queued(phone: &Phone, group: GroupId) -> (Vec<QueuedLook>, usize) {
+    let (mut all, mut requests) = (Vec::new(), 0);
+    loop {
+        let found = phone.group_to_queue(group, &[], SERVER, (1_000, false));
+        let items = found.await.unwrap().0;
+        if items.is_empty() {
+            return (all, requests);
+        }
+        requests += 1;
+        for item in items {
+            let said = phone.group_queue_said(group, &item.rows, QueueSaid::Ok, 0, 1_000);
+            said.await.unwrap();
+            all.push(item);
+        }
+    }
+}
+/// The entries in an item for a queue of `queue`.
+fn entries_in(item: &QueuedLook) -> Vec<Vec<u8>> {
+    let entry = QueueEntry::open(&item.ct, &item.queue).unwrap();
+    let mut d = minicbor::Decoder::new(&entry.frame);
+    d.array().unwrap();
+    assert_eq!((d.u8().unwrap(), d.u8().unwrap()), (1, 19));
+    match GroupFrame::decode(d.bytes().unwrap()).unwrap() {
+        GroupFrame::Put { entries, .. } => entries,
+        _ => panic!("not a put"),
+    }
+}
+
+/// The founder lets one more in, who is off, as everybody else but the founder is.
+#[tokio::test]
+async fn a_guest_of_a_large_group_costs_few_requests() {
+    let team = team(1).await;
+    let (group, founder) = (team.group, &team.phones[0]);
+    let mut changes = Vec::new();
+    for n in 2..=49 {
+        let person = TestPerson::new(n);
+        let name = "a name as long as people have".to_owned();
+        let accept = person.accept(group, &name, team.person(0), StayId(group.0), &[]);
+        changes.extend([accept.entry, person.record(&[n + 100], 10).entry]);
+    }
+    founder.group_know(group, &changes).await.unwrap();
+    let person = TestPerson::new(50);
+    let guest = phone(&person, 150, &[150]).await;
+    let accept = person.accept(group, "guest", team.person(0), StayId(group.0), &[]);
+    let join = guest.group_ask_with(group, 1_000, queue(9)).await.unwrap();
+    for entry in [&accept.entry, &person.record(&[150], 10).entry, &join] {
+        let taken = founder.group_take(group, founder.id, entry, 1_000).await;
+        taken.unwrap();
+    }
+    let commit = founder.group_commit(group, false, 1_000).await.unwrap();
+    let commit = commit.unwrap();
+    let (items, requests) = all_queued(founder, group).await;
+    // The server takes 20 at once for a queue.
+    assert!(items.len() <= 6, "{} items", items.len());
+    assert_eq!(requests, 1);
+    let kinds = items.iter().map(entries_in);
+    let kinds: Vec<Vec<u8>> = kinds
+        .map(|entries| entries.iter().map(|entry| entry[2]).collect())
+        .collect();
+    let (facts, rest) = kinds.split_at(kinds.len() - 3);
+    assert_eq!(rest, [[COMMIT], [WELCOME], [REFLECTED]]);
+    assert!(facts.iter().flatten().all(|kind| *kind == FACT));
+    // The founder's `Create` and record, and two of everybody else.
+    assert_eq!(facts.iter().flatten().count(), 100);
+
+    // Any order will do. What is refused while the guest does not know who gives it is tried again, and
+    // what is missing comes with a session.
+    let mut left = Vec::new();
+    for item in items[1..].iter().chain(&items[..1]) {
+        left.extend(entries_in(item));
+        let mut refused = Vec::new();
+        for entry in left {
+            let taken = guest.group_take(group, founder.id, &entry, 2_000).await;
+            if taken.is_err() {
+                refused.push(entry);
+            }
+        }
+        left = refused;
+    }
+    for entry in &left {
+        let taken = guest.group_take(group, founder.id, entry, 2_000).await;
+        taken.unwrap();
+    }
+    assert_eq!(tip(&guest, group).await, (1, commit.commit));
+    assert_eq!(members(&guest, group).await.len(), 2);
+}
+
+/// The clock of the scheduler comes from the device's clock at each start.
+#[tokio::test]
+async fn no_clock_opens_or_locks_the_budget() {
+    let team = team(1).await;
+    let (group, founder) = (team.group, &team.phones[0]);
+    let left = async |at: u64, first: bool| {
+        let looked = founder.group_to_queue(group, &[], SERVER, (at, first));
+        assert!(looked.await.unwrap().0.is_empty());
+        founder.group_queues(group).await.unwrap().budget
+    };
+    let now = 1_000 * DAY;
+    assert_eq!(left(now, true).await, BUDGET);
+    // The device was off for a long time, or its clock went ahead: an hour's worth.
+    founder.group_set_budget(0, 5).await.unwrap();
+    assert_eq!(left(now, true).await, HOURLY);
+    // It went back: nothing yet, and from now on as ever.
+    founder.group_set_budget(7, now + 900 * DAY).await.unwrap();
+    assert_eq!(left(now, true).await, 7);
+    assert_eq!(left(now + HOUR, true).await, HOURLY + 7);
+    // It never holds more than it began with.
+    founder.group_set_budget(BUDGET - 1, now).await.unwrap();
+    assert_eq!(left(now + HOUR, true).await, BUDGET);
+}
+
+/// What the server did not keep comes back to the budget. What finds no room in it goes into no queue.
+#[tokio::test]
+async fn the_budget_counts_what_the_server_keeps() {
+    let team = team(1).await;
+    let (group, founder) = (team.group, &team.phones[0]);
+    let person = TestPerson::new(21);
+    let other = phone(&person, 121, &[121]).await;
+    let accept = person.accept(group, "other", team.person(0), StayId(group.0), &[]);
+    let record = person.record(&[121], 10);
+    let join = other.group_ask_with(group, 1_000, queue(9)).await.unwrap();
+    for entry in [&accept.entry, &record.entry, &join] {
+        let taken = founder.group_take(group, founder.id, entry, 1_000).await;
+        taken.unwrap();
+    }
+    founder.group_commit(group, false, 1_000).await.unwrap();
+    all_queued(founder, group).await;
+    let budget = async || founder.group_queues(group).await.unwrap().budget;
+    let look = async |now| {
+        let found = founder.group_to_queue(group, &[], SERVER, (now, false));
+        found.await.unwrap()
+    };
+    let hour = 10 * HOUR;
+    founder.group_rename(group, "one", 2_000).await.unwrap();
+    founder.group_set_budget(50_000, hour).await.unwrap();
+    let (items, _) = look(hour).await;
+    let size = items[0].ct.len() as u64;
+    assert_eq!((items.len(), budget().await), (1, 50_000 - size));
+    // Not kept: it comes back, and the item goes again after a while.
+    let (rows, ct) = (&items[0].rows, &items[0].ct);
+    let said = founder.group_queue_said(group, rows, QueueSaid::Limited, size, hour);
+    said.await.unwrap();
+    assert_eq!(budget().await, 50_000);
+    let (none, next) = look(hour + 999).await;
+    assert_eq!((none.len(), next), (0, Some(hour + 1_000)));
+    let (items, _) = look(hour + 1_000).await;
+    // The app may have ended before it stored that the server took it. The same bytes go again, and the
+    // server keeps them once.
+    assert_eq!((&items[0].rows, &items[0].ct), (rows, ct));
+    founder
+        .group_queue_said(group, rows, QueueSaid::Ok, 0, hour)
+        .await
+        .unwrap();
+    // The device gets it over a session while it is on its way to the queue.
+    founder
+        .group_rename(group, "by a session", 2_000)
+        .await
+        .unwrap();
+    let (items, _) = look(hour).await;
+    let mut entries = entries_in(&items[0]);
+    let hash = entry_hash(&entries.remove(0));
+    founder
+        .group_handed(group, &[hash], other.id)
+        .await
+        .unwrap();
+    assert!(look(hour).await.0.is_empty());
+    let said = founder.group_queue_said(group, &items[0].rows, QueueSaid::Ok, 0, hour);
+    assert!(said.await.unwrap().is_empty());
+    // No room.
+    founder.group_rename(group, "two", 2_000).await.unwrap();
+    founder.group_set_budget(size - 1, hour).await.unwrap();
+    assert!(look(hour).await.0.is_empty());
+    let look = founder.group_queues(group).await.unwrap();
+    assert_eq!((look.waiting.len(), look.budget), (0, size - 1));
+}
+
+/// How long the database works on one entry for all others of a full group, none of whom is on:
+/// `cargo test --locked -p chat_core --features test-hooks --test group_store one_entry_for_119 --
+/// --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "measurement"]
+async fn one_entry_for_119_queues() {
+    let team = team(1).await;
+    let (group, founder) = (team.group, &team.phones[0]);
+    let mut seeds = 102..=220u8;
+    for n in 2..=41 {
+        let person = TestPerson::new(n);
+        let devices: Vec<u8> = seeds.by_ref().take(3).collect();
+        let accept = person.accept(group, "somebody", team.person(0), StayId(group.0), &[]);
+        let mut entries = vec![accept.entry, person.record(&devices, 10).entry];
+        for seed in devices {
+            let device = person.rogue(group, seed, person.device(seed).installation, seed);
+            entries.push(device.ask_queue(1_000, queue(seed)));
+        }
+        for entry in &entries {
+            let taken = founder.group_take(group, founder.id, entry, 1_000).await;
+            taken.unwrap();
+        }
+    }
+    while members(founder, group).await.len() < 120 {
+        let made = founder.group_commit(group, false, 1_000).await.unwrap();
+        let commit = &made.expect("somebody to let in").entries[..1];
+        let other = TestPerson::new(2).device(102);
+        founder.group_handed(group, commit, other).await.unwrap();
+    }
+    founder.group_set_budget(BUDGET, 1_000).await.unwrap();
+    all_queued(founder, group).await;
+    founder.group_set_budget(BUDGET, 1_000).await.unwrap();
+    let begun = std::time::Instant::now();
+    founder.group_rename(group, "new", 1_000).await.unwrap();
+    let made = begun.elapsed();
+    let begun = std::time::Instant::now();
+    let first = founder.group_to_queue(group, &[], SERVER, (1_000, false));
+    let first = first.await.unwrap().0.len();
+    let read = begun.elapsed();
+    println!("made in {made:?}, the first {first} items in {read:?}");
+    let (items, requests) = all_queued(founder, group).await;
+    assert_eq!((items.len(), requests), (119, 2));
 }

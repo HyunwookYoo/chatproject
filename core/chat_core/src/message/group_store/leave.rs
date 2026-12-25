@@ -35,7 +35,7 @@ pub(super) fn leave(g: &mut Group<'_>, linked: bool, wall: u64) -> R<News> {
     for stays in stays.chunks(MAX_NAMED_STAYS) {
         let stays = stays.to_vec();
         let leave = own(g, ChangeBody::Leave { stays })?;
-        entries::take_own(g, &leave, wall, &mut news)?;
+        entries::make(g, &leave, wall, &mut news)?;
     }
     if !linked {
         tell_inviters(g, wall)?;
@@ -92,7 +92,7 @@ pub(super) fn remove(g: &mut Group<'_>, target: PeerId, wall: u64) -> R<News> {
         },
     )?;
     let mut news = News::default();
-    entries::take_own(g, &removal, wall, &mut news)?;
+    entries::make(g, &removal, wall, &mut news)?;
     Ok(news)
 }
 pub(super) fn rename(g: &mut Group<'_>, title: String, wall: u64) -> R<News> {
@@ -100,7 +100,7 @@ pub(super) fn rename(g: &mut Group<'_>, title: String, wall: u64) -> R<News> {
     let number = g.facts.next_rename().ok_or_else(corrupt)?;
     let rename = own(g, ChangeBody::Rename { number, title })?;
     let mut news = News::default();
-    entries::take_own(g, &rename, wall, &mut news)?;
+    entries::make(g, &rename, wall, &mut news)?;
     Ok(news)
 }
 

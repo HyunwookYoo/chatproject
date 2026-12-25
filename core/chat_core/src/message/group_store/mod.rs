@@ -4,7 +4,8 @@
 //! `entries` takes entries, `serve` gives them to others, `states` follows the group's MLS states.
 //! `missed` keeps track of the texts that went by while this device was out of the group's branch.
 //! `invite` has the invites and answers, which go from person to person, and `join` brings this
-//! device into a group and `leave` out of it. `texts` has what the people write and have read.
+//! device into a group and `leave` out of it. `texts` has what the people write and have read, `queue`
+//! what goes into other devices' queues.
 //! The rules they apply are in `crate::group`.
 pub(crate) mod entries;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -13,6 +14,7 @@ pub(super) mod invite;
 pub(crate) mod join;
 mod leave;
 mod missed;
+pub(crate) mod queue;
 mod serve;
 mod states;
 pub(crate) mod texts;
@@ -23,7 +25,7 @@ use super::store::{Identity, MessageDbReply, bump, integer, sql_error};
 use super::types::{ConversationId, GroupPhase, MessageId, MessageKey, MessageView};
 use crate::account::storage::schema::LocalAccount;
 use crate::account::{PeerId, SignedRecord};
-use crate::group::card::StateInfo;
+use crate::group::card::{DeviceCard, StateInfo};
 use crate::group::change::Fact;
 use crate::group::choose::Tip;
 use crate::group::mls::Leaf;
@@ -37,6 +39,7 @@ use crate::{CoreError, ErrorCode};
 use join::Times;
 pub(crate) use missed::Carried;
 use openmls_traits::OpenMlsProvider as _;
+use queue::{NotTaken, Reach, ToQueue};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
 pub use states::Judged;
 use std::collections::BTreeMap;
@@ -69,6 +72,7 @@ pub(crate) enum GroupDbOp {
         key: MessageKey,
         name: String,
         at: Times,
+        reach: Reach,
     },
     Decline {
         key: MessageKey,
@@ -98,6 +102,7 @@ pub(crate) enum GroupDbOp {
     Learn {
         mine: MyGroup,
         at: Times,
+        reach: Reach,
     },
     /// Newer account records of members, which name other devices.
     Records {
@@ -109,6 +114,7 @@ pub(crate) enum GroupDbOp {
     AskIn {
         linked: bool,
         at: Times,
+        reach: Reach,
     },
     /// What this device says about its state to one that cannot follow it there.
     Info {
@@ -240,6 +246,30 @@ pub(crate) enum GroupDbOp {
     WaitForMissed {
         now: u64,
     },
+    /// Makes a new card of this device if the last one does not say any more how to reach it.
+    OwnCard {
+        reach: Reach,
+        wall: u64,
+    },
+    /// The cards of the other devices of members.
+    #[allow(dead_code)] // The push for a text asks for them.
+    Cards,
+    /// What goes into queues now. The devices that are `near` have a session. `now` is the scheduler's,
+    /// and `first` says that this is the first look since the app started.
+    ToQueue {
+        near: Vec<DeviceId>,
+        server: String,
+        now: u64,
+        first: bool,
+    },
+    /// What the queue server said to that, by the rows that the items stood for. `back`: the bytes that
+    /// it did not keep.
+    Queued {
+        taken: Vec<u64>,
+        not: Vec<(u64, NotTaken)>,
+        back: u64,
+        now: u64,
+    },
     /// Nobody has the missed texts, so a line says that they are missing.
     TellMissed {
         wall: u64,
@@ -263,7 +293,7 @@ impl GroupDbOp {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
             Self::Card { .. } | Self::View { .. } | Self::Mine { .. } | Self::Relay { .. } => false,
-            Self::Missed { .. } | Self::Plain { .. } => false,
+            Self::Missed { .. } | Self::Plain { .. } | Self::Cards => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -285,7 +315,7 @@ pub(crate) enum GroupDbReply {
     },
     View(Box<GroupView>),
     Mine(Vec<MyGroup>),
-    /// After `Learn`, `Records` and `AskIn`, and what this person changed.
+    /// After `Learn`, `Records`, `AskIn` and `OwnCard`, and what this person changed.
     Mended(News),
     /// After `AskIn`: it is too early, and then (scheduler time) it is not.
     Later(u64),
@@ -309,7 +339,9 @@ pub(crate) enum GroupDbReply {
     Busy,
     /// The notification that `Read` changed.
     Read(Vec<crate::event::NotifyItem>),
-    /// The texts that went from queued to sent, also after `Fetched`.
+    Cards(Vec<DeviceCard>),
+    ToQueue(ToQueue),
+    /// The texts that went from queued to sent, also after `Fetched` and `Queued`.
     Handed(Vec<MessageKey>),
     Status(Box<GroupStatus>),
     Facts {
@@ -592,8 +624,13 @@ pub(super) fn group_op(
             GroupDbReply::Invited(invite::send(&load()?, &peers, wall)?)
         }
         GroupDbOp::Card { key, wall } => GroupDbReply::Card(invite::card(&tx, key, wall)?),
-        GroupDbOp::Accept { key, name, at } => {
-            let (group, news) = join::accept(&tx, local, me, key, name, at)?;
+        GroupDbOp::Accept {
+            key,
+            name,
+            at,
+            reach,
+        } => {
+            let (group, news) = join::accept(&tx, local, me, key, name, at, &reach)?;
             GroupDbReply::Accepted { group, news }
         }
         GroupDbOp::Decline { key, wall } => {
@@ -611,18 +648,25 @@ pub(super) fn group_op(
             GroupDbReply::Mended(leave::rename(&mut load()?, title, wall)?)
         }
         GroupDbOp::Mine { wall } => GroupDbReply::Mine(join::mine(&tx, local, me, wall)?),
-        GroupDbOp::Learn { mine, at } => {
-            GroupDbReply::Mended(join::learn(&tx, local, me, mine, at)?)
+        GroupDbOp::Learn { mine, at, reach } => {
+            GroupDbReply::Mended(join::learn(&tx, local, me, mine, at, &reach)?)
         }
         GroupDbOp::Records { records, wall } => {
             let (mut g, mut news) = (load()?, News::default());
             for record in records {
-                let entry = Entry::Fact(Fact::Record(record));
-                entries::take_own(&mut g, &entry, wall, &mut news)?;
+                let fact = Fact::Record(record);
+                // What a person's devices are is for that person's devices to say.
+                let own = entries::person(&fact) == me.peer;
+                let entry = Entry::Fact(fact);
+                if own {
+                    entries::make(&mut g, &entry, wall, &mut news)?;
+                } else {
+                    entries::take_own(&mut g, &entry, wall, &mut news)?;
+                }
             }
             GroupDbReply::Mended(news)
         }
-        GroupDbOp::AskIn { linked, at } => join::ask_in(&mut load()?, linked, at)?,
+        GroupDbOp::AskIn { linked, at, reach } => join::ask_in(&mut load()?, linked, at, &reach)?,
         GroupDbOp::Info { to } => GroupDbReply::Info(states::info(&load()?, to)?.map(Box::new)),
         GroupDbOp::Judge { from, info, now } => {
             GroupDbReply::Judged(states::judge(&load()?, from, &info, now)?)
@@ -704,6 +748,22 @@ pub(super) fn group_op(
             missed::wait(&load()?, now)?;
             GroupDbReply::Done
         }
+        GroupDbOp::OwnCard { reach, wall } => {
+            GroupDbReply::Mended(queue::renew_card(&mut load()?, reach, wall)?)
+        }
+        GroupDbOp::Cards => GroupDbReply::Cards(queue::cards(&load()?)?),
+        GroupDbOp::ToQueue {
+            near,
+            server,
+            now,
+            first,
+        } => GroupDbReply::ToQueue(queue::to_queue(&load()?, &near, &server, (now, first))?),
+        GroupDbOp::Queued {
+            taken,
+            not,
+            back,
+            now,
+        } => GroupDbReply::Handed(queue::queued(&load()?, &taken, &not, back, now)?),
         GroupDbOp::TellMissed { wall } => {
             missed::tell(&load()?, wall)?;
             GroupDbReply::Done

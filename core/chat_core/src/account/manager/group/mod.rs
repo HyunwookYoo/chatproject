@@ -27,6 +27,7 @@ mod commit;
 mod connect;
 mod join;
 mod missed;
+pub(super) mod queue;
 mod refusal;
 mod send;
 pub(super) mod sync;
@@ -35,6 +36,7 @@ use connect::Dialing;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub use connect::{GroupWant, targets as group_targets};
 use missed::Missed;
+use queue::Queues;
 use refusal::Refusals;
 use send::Notices;
 pub(crate) use sync::GroupEvent;
@@ -71,6 +73,7 @@ pub(crate) struct Runtime {
     notices: Option<Notices>,
     dialing: Dialing,
     refusals: Refusals,
+    queues: Queues,
     /// When there is work again before the next tick.
     pub(super) turn_at: Option<Instant>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -149,6 +152,10 @@ struct Known {
     waiting: Waiting,
     /// Nothing is sealed before (scheduler time).
     seal_after: u64,
+    /// When to look for what goes into queues, and whether this device's card is still right (scheduler
+    /// time).
+    queue_at: u64,
+    card_at: u64,
     /// The devices with a session that said where they stand.
     stands: BTreeMap<DeviceId, Stand>,
     /// Entries come from one device at a time, or two would give the same ones.
@@ -187,6 +194,8 @@ impl Known {
             missed: Missed::new(status),
             waiting: Waiting::default(),
             seal_after: 0,
+            queue_at: 0,
+            card_at: 0,
             stands: BTreeMap::new(),
             pull: None,
             due: VecDeque::new(),
@@ -200,12 +209,16 @@ impl Known {
     }
     fn read(&mut self, status: &GroupStatus, me: DeviceId) {
         self.waiting = status.waiting.clone();
+        self.queue_at = 0;
         if let Some((epoch, tip)) = status.tip.commits.last() {
             (self.epoch, self.tip) = (*epoch, *tip);
         }
         self.commits = status.tip.commits.iter().map(|commit| commit.1).collect();
         self.facts = status.facts;
         self.named = status.named;
+        if status.state && !self.state {
+            self.card_at = 0;
+        }
         self.state = status.state;
         self.leaving = status.phase == GroupPhase::Leaving;
         self.lost = status.lost;
@@ -345,6 +358,7 @@ impl Manager {
             runtime.links.clear();
             runtime.ends.clear();
             runtime.dialing.start_over();
+            runtime.queues = Queues::default();
         }
         if runtime.groups.is_some() {
             return Ok(());
@@ -393,10 +407,12 @@ impl Manager {
         // The members or their records may be other ones.
         runtime.dialing.at = 0;
         let before;
+        // Its queue goes with the group, comes with it, and is another one when somebody is out.
+        let queues_change;
         if status.phase == GroupPhase::Left {
-            before = groups
-                .remove(&group)
-                .map_or_else(BTreeSet::new, |known| known.people);
+            let known = groups.remove(&group);
+            queues_change = known.is_some();
+            before = known.map_or_else(BTreeSet::new, |known| known.people);
             runtime
                 .over
                 .extend(status.named.map(|named| (group, named)));
@@ -410,9 +426,10 @@ impl Manager {
                 std::collections::btree_map::Entry::Occupied(known) => {
                     let known = known.into_mut();
                     before = std::mem::take(&mut known.people);
-                    let members = known.members.clone();
+                    let (members, allowed) = (known.members.clone(), known.allowed.clone());
                     let (stood, lost) = ((known.tip, known.facts), known.lost);
                     known.read(&status, me);
+                    queues_change = !allowed.is_subset(&known.allowed);
                     // Whoever said so may have been wrong, and another branch may still win.
                     if lost && !known.lost {
                         known
@@ -441,7 +458,7 @@ impl Manager {
                     known
                 }
                 std::collections::btree_map::Entry::Vacant(place) => {
-                    before = BTreeSet::new();
+                    (before, queues_change) = (BTreeSet::new(), true);
                     let known = place.insert(Known::new(group, &status, me));
                     known.look_at = runtime.linked_by;
                     for (device, link) in &mut runtime.links {
@@ -458,6 +475,9 @@ impl Manager {
         }
         for person in before {
             self.end_later(person);
+        }
+        if queues_change {
+            self.queue_changed();
         }
         let mut kept = self.mend_records(group, &status.records, request).await;
         if kept.is_ok() {
@@ -585,6 +605,8 @@ impl Manager {
         self.ask_to_get_in(request).await?;
         self.tell_missed(request).await?;
         self.take_turns(request).await?;
+        self.make_cards(request).await;
+        self.fill_queues(request).await;
         self.spread_news(request).await?;
         self.ask(request).await
     }
@@ -631,6 +653,7 @@ impl Runtime {
     /// This device's address changed.
     pub(in crate::account::manager) fn network_changed(&mut self) {
         self.dialing.network_changed();
+        self.queues.network_changed();
     }
 }
 

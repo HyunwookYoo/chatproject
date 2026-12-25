@@ -41,8 +41,13 @@ impl Manager {
             GroupRequest::Invite(group, peers) => (group, GroupDbOp::Invite { peers, wall }),
             GroupRequest::Card(key) => (key.conversation, GroupDbOp::Card { key, wall }),
             GroupRequest::Join(key, name) => {
-                let at = self.group_times();
-                (key.conversation, GroupDbOp::Accept { key, name, at })
+                let op = GroupDbOp::Accept {
+                    key,
+                    name,
+                    at: self.group_times(),
+                    reach: self.group_reach(),
+                };
+                (key.conversation, op)
             }
             GroupRequest::Decline(key) => (key.conversation, GroupDbOp::Decline { key, wall }),
             GroupRequest::View(group) => (group, GroupDbOp::View { wall }),
@@ -71,6 +76,7 @@ impl Manager {
                 GroupResponse::Group(group)
             }
             GroupDbReply::Accepted { group, news } => {
+                self.queue_changed();
                 self.group_spread(group, news.entries, request).await;
                 GroupResponse::Group(group)
             }
@@ -123,10 +129,12 @@ impl Manager {
         for mine in groups {
             let (group, at) = (mine.group, self.group_times());
             let left = mine.phase != 0;
-            let op = GroupDbOp::Learn { mine, at };
+            let reach = self.group_reach();
+            let op = GroupDbOp::Learn { mine, at, reach };
             match self.groups_db(group, op, request).await {
                 // A group that is over has nobody to tell, but this account's other devices.
                 Ok(GroupDbReply::Mended(news)) if left || !news.entries.is_empty() => {
+                    self.queue_changed();
                     self.group_spread(group, news.entries, request).await;
                 }
                 Ok(_) => {}
@@ -155,9 +163,11 @@ impl Manager {
         }
         for (group, leaving, behind) in due {
             let linked = if leaving { self.is_met(group) } else { behind };
-            let op = GroupDbOp::AskIn { linked, at };
+            let reach = self.group_reach();
+            let op = GroupDbOp::AskIn { linked, at, reach };
             match self.groups_db(group, op, request).await? {
                 GroupDbReply::Mended(news) if !news.entries.is_empty() => {
+                    self.queue_changed();
                     self.group_spread(group, news.entries, request).await;
                 }
                 GroupDbReply::Later(at) => {

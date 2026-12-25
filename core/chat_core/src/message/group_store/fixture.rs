@@ -1,6 +1,6 @@
 //! Test hooks of the group store: what a member device can do that no operation of the app does,
 //! and a look at the rows.
-use super::super::store::{MessageDbReply, integer, uint};
+use super::super::store::{MessageDbReply, bytes, integer, uint};
 use super::super::types::{ConversationId, MessageId, MessageKey};
 use super::*;
 use crate::ErrorCode;
@@ -17,7 +17,7 @@ use crate::group::wire::Entry;
 use crate::group::{CONTEXT_EXTENSION, LEAF_EXTENSION, StayId, mls};
 use crate::mls::identity::{MlsCredential, binding_message, mls_signer};
 use crate::mls::kv::KvStore;
-use crate::mls::payload::{ChatMessage, Content};
+use crate::mls::payload::{ChatMessage, Content, QueueRefBody};
 use crate::storage_fixture::Fixture;
 use ed25519_dalek::{Signer, SigningKey};
 use openmls::prelude::{Capabilities, ExtensionType, KeyPackage, KeyPackageBuilder, Lifetime};
@@ -45,15 +45,26 @@ pub(super) fn count_write() -> R<()> {
     }
 }
 
+/// A queue as a card names it: the server, the id and the sender's key.
+pub type TestQueue = (String, [u8; 32], [u8; 32]);
+fn named((server_url, queue_id, key): TestQueue) -> QueueRefBody {
+    QueueRefBody {
+        server_url,
+        queue_id,
+        sender_secret: key.into(),
+    }
+}
 pub(crate) enum GroupTestOp {
     /// Asks for a leaf with a new KeyPackage, in a group this device may not have yet.
     Ask {
         wall: u64,
+        queue: Option<TestQueue>,
     },
     /// A new card of this device with this home relay.
     Card {
         serial: u64,
-        relay: String,
+        relay: Option<String>,
+        queue: Option<TestQueue>,
     },
     Seal {
         content: Content,
@@ -86,6 +97,9 @@ pub(crate) enum GroupTestOp {
     /// What this device would say if its state were at the end of these Commits.
     Claim(Vec<(u64, CommitHash)>),
     Look,
+    Queues,
+    /// What is left of what groups may put into queues, and when that was so (scheduler time).
+    Budget(u64, u64),
     Phase(u8),
     /// This device does not ask again before this.
     WaitUntil(u64),
@@ -100,12 +114,37 @@ pub(crate) enum GroupTestReply {
     Entry(Vec<u8>),
     Made(MadeCommit),
     Look(Box<GroupLook>),
+    Queues(QueueLook),
     Known,
     /// Writes that were left before the failure, if it has not happened.
     Left(Option<u32>),
     Keys([u8; 32]),
 }
 
+/// The cards of the devices in a group, this one's too, and what this one still has to put into queues.
+pub struct QueueLook {
+    pub cards: Vec<CardLook>,
+    /// For whom and which entry, and whether it goes with others.
+    pub waiting: Vec<(DeviceId, EntryHash, bool)>,
+    pub budget: u64,
+}
+pub struct QueuedLook {
+    pub rows: Vec<u64>,
+    pub queue: [u8; 32],
+    pub ct: Vec<u8>,
+}
+#[derive(Clone, Copy)]
+pub enum QueueSaid {
+    Ok,
+    Limited,
+    Gone,
+    Full,
+}
+pub struct CardLook {
+    pub device: DeviceId,
+    pub serial: u64,
+    pub queue: Option<[u8; 32]>,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateLook {
     pub hash: CommitHash,
@@ -147,12 +186,17 @@ pub(super) fn test_op(
 ) -> R<GroupDbReply> {
     let id = params![group.0.as_slice()];
     Ok(GroupDbReply::Test(match op {
-        GroupTestOp::Card { serial, relay } => {
+        GroupTestOp::Card {
+            serial,
+            relay,
+            queue,
+        } => {
             let signer = super::super::mls_group::signer_of(local).0;
-            let card = DeviceCard::sign(group, me, serial, None, None, Some(relay), &signer)?;
+            let queue = queue.map(named);
+            let card = DeviceCard::sign(group, me, serial, queue, None, relay, &signer)?;
             GroupTestReply::Entry(Entry::Card(card).encode())
         }
-        GroupTestOp::Ask { wall } => {
+        GroupTestOp::Ask { wall, queue } => {
             let old = one(
                 tx,
                 "SELECT join_at FROM group_chat WHERE conversation=?1",
@@ -172,7 +216,8 @@ pub(super) fn test_op(
             let provider = MlsProvider::new(KvStore::load(tx, GLOBAL)?);
             let key_package = mls::key_package(&provider, &signer, &credential, join_at)?;
             provider.storage().flush(tx, GLOBAL)?;
-            let card = DeviceCard::sign(group, me, join_at, None, None, None, &signer)?;
+            let queue = queue.map(named);
+            let card = DeviceCard::sign(group, me, join_at, queue, None, None, &signer)?;
             let join = DeviceJoin::sign(key_package, join_at, card, &signer)?;
             GroupTestReply::Entry(Entry::Join(join).encode())
         }
@@ -267,6 +312,36 @@ pub(super) fn test_op(
             GroupTestReply::Known
         }
         GroupTestOp::Look => GroupTestReply::Look(Box::new(look(tx, group, me)?)),
+        GroupTestOp::Queues => {
+            let g = Group::load(tx, group, local, me)?;
+            let own = queue::own_card(&g)?;
+            let cards = queue::cards(&g)?.into_iter().chain(own);
+            GroupTestReply::Queues(QueueLook {
+                cards: cards
+                    .map(|card| CardLook {
+                        device: card.device,
+                        serial: card.serial,
+                        queue: card.queue.map(|queue| queue.queue_id),
+                    })
+                    .collect(),
+                waiting: rows(
+                    tx,
+                    "SELECT peer,installation,hash,packed FROM group_queued WHERE conversation=?1 ORDER BY n",
+                    id,
+                    |r| Ok((entries::device(r)?, EntryHash(bytes(r, 2)?), r.get(3)?)),
+                )?,
+                budget: one(tx, "SELECT tokens FROM group_budget", [], |r| uint(r, 0))?
+                    .ok_or_else(corrupt)?,
+            })
+        }
+        GroupTestOp::Budget(tokens, at) => {
+            write(
+                tx,
+                "UPDATE group_budget SET tokens=?1,at_ms=?2",
+                params![integer(tokens)?, integer(at)?],
+            )?;
+            GroupTestReply::Known
+        }
         GroupTestOp::Phase(phase) => {
             write(
                 tx,
@@ -689,6 +764,10 @@ impl Rogue {
         let lifetime = Lifetime::init(now - 60, now + seconds);
         self.ask_with(join_at, honest().key_package_lifetime(lifetime))
     }
+    /// One that has this queue.
+    pub fn ask_queue(&self, join_at: u64, queue: TestQueue) -> Vec<u8> {
+        self.ask_by(join_at, honest(), Some(named(queue)))
+    }
     /// One whose leaf names this many extensions that nobody knows, at 2 B each. They are in every
     /// Welcome from then on.
     pub fn ask_wide(&self, join_at: u64, unknown: u16) -> Vec<u8> {
@@ -711,11 +790,19 @@ impl Rogue {
         self.ask_with(join_at, KeyPackage::builder().leaf_node_capabilities(few))
     }
     fn ask_with(&self, join_at: u64, builder: KeyPackageBuilder) -> Vec<u8> {
+        self.ask_by(join_at, builder, None)
+    }
+    fn ask_by(
+        &self,
+        join_at: u64,
+        builder: KeyPackageBuilder,
+        queue: Option<QueueRefBody>,
+    ) -> Vec<u8> {
         let (signer, me) = (&self.signer, &self.credential);
         let key_package =
             mls::key_package_from(builder, &self.provider, signer, me, join_at).unwrap();
         let card =
-            DeviceCard::sign(self.group, self.id(), join_at, None, None, None, signer).unwrap();
+            DeviceCard::sign(self.group, self.id(), join_at, queue, None, None, signer).unwrap();
         Entry::Join(DeviceJoin::sign(key_package, join_at, card, signer).unwrap()).encode()
     }
     /// A `Card` entry. Two with one `serial` differ in `push`.
@@ -906,7 +993,13 @@ impl Fixture {
     pub async fn group_accept(&self, key: MessageKey, name: &str, now: u64, wall: u64) -> R<()> {
         let at = super::join::Times { now, wall };
         let name = name.into();
-        let op = GroupDbOp::Accept { key, name, at };
+        let reach = Reach::default();
+        let op = GroupDbOp::Accept {
+            key,
+            name,
+            at,
+            reach,
+        };
         self.group(key.conversation, op).await.map(|_| ())
     }
     pub async fn group_settle(&self, group: GroupId, wall: u64) -> R<Taken> {
@@ -1106,13 +1199,103 @@ impl Fixture {
     }
     /// A `DeviceJoin` entry with a newer `join_at` than any before.
     pub async fn group_ask(&self, group: GroupId, wall: u64) -> R<Vec<u8>> {
-        answer!(self.group_test(group, GroupTestOp::Ask { wall }).await?, GroupTestReply::Entry(entry) => entry)
+        let op = GroupTestOp::Ask { wall, queue: None };
+        answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry)
+    }
+    /// The same by a device that has this queue.
+    pub async fn group_ask_with(&self, group: GroupId, wall: u64, queue: TestQueue) -> R<Vec<u8>> {
+        let queue = Some(queue);
+        let op = GroupTestOp::Ask { wall, queue };
+        answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry)
     }
     /// A `Card` entry of this device that names its home relay.
     pub async fn group_card(&self, group: GroupId, serial: u64, relay: &str) -> R<Vec<u8>> {
-        let relay = relay.into();
-        let op = GroupTestOp::Card { serial, relay };
+        let op = GroupTestOp::Card {
+            serial,
+            relay: Some(relay.into()),
+            queue: None,
+        };
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry)
+    }
+    /// The same with this queue.
+    pub async fn group_queue_card(
+        &self,
+        group: GroupId,
+        serial: u64,
+        queue: TestQueue,
+    ) -> R<Vec<u8>> {
+        let op = GroupTestOp::Card {
+            serial,
+            relay: None,
+            queue: Some(queue),
+        };
+        answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry)
+    }
+    pub async fn group_queues(&self, group: GroupId) -> R<QueueLook> {
+        answer!(self.group_test(group, GroupTestOp::Queues).await?, GroupTestReply::Queues(look) => look)
+    }
+    /// Sets the budget as it was at `at`, in the scheduler's time.
+    pub async fn group_set_budget(&self, tokens: u64, at: u64) -> R<()> {
+        let op = GroupTestOp::Budget(tokens, at);
+        answer!(self.group_test(ConversationId(GLOBAL), op).await?, GroupTestReply::Known => ())
+    }
+    /// The next items for a queue server: how many entries each stands for, its bytes and its queue; and
+    /// when to look for more.
+    pub async fn group_to_queue(
+        &self,
+        group: GroupId,
+        near: &[DeviceId],
+        server: &str,
+        (now, first): (u64, bool),
+    ) -> R<(Vec<QueuedLook>, Option<u64>)> {
+        let op = GroupDbOp::ToQueue {
+            near: near.to_vec(),
+            server: server.into(),
+            now,
+            first,
+        };
+        let found = answer!(self.group(group, op).await?, GroupDbReply::ToQueue(found) => found)?;
+        let items = found.items.into_iter().map(|item| QueuedLook {
+            rows: item.rows,
+            queue: item.queue_id,
+            ct: item.ct,
+        });
+        Ok((items.collect(), found.next))
+    }
+    pub async fn group_rename(&self, group: GroupId, title: &str, wall: u64) -> R<()> {
+        let title = title.into();
+        self.group(group, GroupDbOp::Rename { title, wall }).await?;
+        Ok(())
+    }
+    /// The queue server took these rows of `group_to_queue`, or its queues were `limited`, `gone` or full.
+    pub async fn group_queue_said(
+        &self,
+        group: GroupId,
+        rows: &[u64],
+        said: QueueSaid,
+        back: u64,
+        now: u64,
+    ) -> R<Vec<MessageKey>> {
+        let why = match said {
+            QueueSaid::Ok => None,
+            QueueSaid::Limited => Some(NotTaken::Limited),
+            QueueSaid::Gone => Some(NotTaken::Gone),
+            QueueSaid::Full => Some(NotTaken::Refused),
+        };
+        let not = why
+            .into_iter()
+            .flat_map(|why| rows.iter().map(move |n| (*n, why)));
+        let op = GroupDbOp::Queued {
+            taken: if why.is_none() {
+                rows.to_vec()
+            } else {
+                Vec::new()
+            },
+            not: not.collect(),
+            back,
+            now,
+        };
+        answer!(self.group(group, op).await?, GroupDbReply::Handed(sent) => sent)
     }
     /// Commits what it is told, valid or not. `add` holds `DeviceJoin` entries.
     pub async fn group_make(
@@ -1160,7 +1343,11 @@ impl Fixture {
     /// The requests that it made.
     pub async fn group_ask_in(&self, group: GroupId, now: u64, wall: u64) -> R<Vec<EntryHash>> {
         let at = super::join::Times { now, wall };
-        let op = GroupDbOp::AskIn { linked: true, at };
+        let op = GroupDbOp::AskIn {
+            linked: true,
+            at,
+            reach: Reach::default(),
+        };
         match self.group(group, op).await? {
             GroupDbReply::Mended(news) => Ok(news.entries),
             GroupDbReply::Later(_) => Ok(Vec::new()),

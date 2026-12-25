@@ -33,7 +33,7 @@ pub(super) const REFLECTED: u8 = 5;
 pub(super) const JOIN: u8 = 6;
 const CARD: u8 = 7;
 /// `group_entry.state`.
-const WAITING: u8 = 0;
+pub(super) const WAITING: u8 = 0;
 pub(super) const DONE: u8 = 1;
 pub(super) const NOT_OPENED: u8 = 2;
 pub(super) const DROPPED: u8 = 3;
@@ -130,6 +130,12 @@ pub(super) fn take_own(g: &mut Group<'_>, entry: &Entry, wall: u64, news: &mut N
     news.entries.extend(taken.made);
     news.cards.extend(taken.cards);
     Ok(())
+}
+/// The same for one that this device just made: it goes into the others' queues too.
+pub(super) fn make(g: &mut Group<'_>, entry: &Entry, wall: u64, news: &mut News) -> R<()> {
+    let before = news.entries.len();
+    take_own(g, entry, wall, news)?;
+    queue::add(g, &news.entries[before..], &queue::with_queue(g)?, wall)
 }
 /// Notes that this device itself made a change, and did not get it from another own one.
 pub(super) fn make_own(
@@ -644,6 +650,11 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
         taken.cards.extend(invite::accepted(g, accepted)?);
     }
     let before = std::mem::replace(&mut g.now, g.facts.roster());
+    let gone = |device: &DeviceId| !g.now.allows(*device);
+    // Whoever is not in yet, or is leaving, still waits for something in the queue it has.
+    if g.phase == GroupPhase::Member && g.now.allows(g.me) && before.devices().iter().any(gone) {
+        queue::give_up_queues(g.tx, g.id)?;
+    }
     let in_now = |roster: &Roster| roster.people.contains_key(&g.me.peer);
     if in_now(&g.now) && !in_now(&before) {
         taken.cards.extend(invite::came_in(g)?);
@@ -663,8 +674,10 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
 /// A change of a group that this device is just making.
 pub(super) fn add_own(g: &mut Group<'_>, fact: Fact, wall: u64, taken: &mut Taken) -> R<()> {
     let body = Entry::Fact(fact.clone()).encode();
-    taken.made.push(keep(g, &body, DONE, Some(g.me), wall)?);
-    add(g, fact, &body, wall, taken)
+    let hash = keep(g, &body, DONE, Some(g.me), wall)?;
+    taken.made.push(hash);
+    add(g, fact, &body, wall, taken)?;
+    queue::add(g, &[hash], &queue::with_queue(g)?, wall)
 }
 
 /// Writes who came or went and what the group is called now into the conversation. The line is the
@@ -1405,46 +1418,48 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
         return Ok(sent);
     }
     for hash in hashes {
-        let row = params![g.id.0.as_slice(), hash.0.as_slice()];
+        queue::given(g, *hash, by)?;
         let commit = one(
             g.tx,
             "SELECT commit_hash FROM group_entry WHERE conversation=?1 AND hash=?2 AND kind=3",
-            row,
+            params![g.id.0.as_slice(), hash.0.as_slice()],
             |r| hash_or_null(r, 0),
         )?;
         if let Some(Some(commit)) = commit {
             states::prove(g, commit)?;
         }
-        let text = one(
-            g.tx,
-            "SELECT msg_id FROM group_text WHERE conversation=?1 AND hash=?2",
-            row,
-            |r| bytes(r, 0).map(MessageId),
-        )?;
-        let Some(id) = text else { continue };
-        let changed = write(
-            g.tx,
-            "UPDATE message SET outcome=1 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND outcome=0",
-            params![
-                g.id.0.as_slice(),
-                g.me.peer.0.as_slice(),
-                g.me.installation.0.as_slice(),
-                id.0.as_slice()
-            ],
-        )?;
-        if changed > 0 {
-            sent.push(MessageKey {
-                conversation: g.id,
-                sender: g.me.peer,
-                installation: g.me.installation,
-                id,
-            });
-        }
+        sent.extend(self::sent(g, *hash)?);
     }
     if !sent.is_empty() {
         g.changed()?;
     }
     Ok(sent)
+}
+/// Something else than this device has the entry. If it carries a queued text, that is sent now.
+pub(super) fn sent(g: &Group<'_>, hash: EntryHash) -> R<Option<MessageKey>> {
+    let text = one(
+        g.tx,
+        "SELECT msg_id FROM group_text WHERE conversation=?1 AND hash=?2",
+        params![g.id.0.as_slice(), hash.0.as_slice()],
+        |r| bytes(r, 0).map(MessageId),
+    )?;
+    let Some(id) = text else { return Ok(None) };
+    let changed = write(
+        g.tx,
+        "UPDATE message SET outcome=1 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND outcome=0",
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice(),
+            id.0.as_slice()
+        ],
+    )?;
+    Ok((changed > 0).then_some(MessageKey {
+        conversation: g.id,
+        sender: g.me.peer,
+        installation: g.me.installation,
+        id,
+    }))
 }
 
 /// Forgets the group if this device has waited to be out for `KEEP_MS`, or only says so (`Unheard`) if
@@ -1465,6 +1480,7 @@ pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply>
     }
     let g = &*g;
     let oldest = wall.saturating_sub(KEEP_MS);
+    queue::prune(g, oldest)?;
     let lost = states::lost(g)?;
     // What this device came in with. A Welcome of a branch that wins later may need its keys for a
     // while (design 8.3), and one of a branch that wins now may be on its way.

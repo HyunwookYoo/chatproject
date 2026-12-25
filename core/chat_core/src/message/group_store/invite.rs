@@ -552,6 +552,7 @@ impl Answer {
         for entry in entries {
             put.extend(entries::put(&g, &entry, wall)?);
         }
+        queue::add(&g, &put, &queue::with_queue(&g)?, wall)?;
         Ok(put)
     }
 }

@@ -64,6 +64,7 @@ pub(super) fn accept(
     key: MessageKey,
     name: String,
     at: Times,
+    reach: &Reach,
 ) -> R<(GroupId, News)> {
     let (invite, state) = invite::answerable(tx, me.peer, key, at.wall)?;
     let group = invite.group;
@@ -74,7 +75,10 @@ pub(super) fn accept(
     let accept = Change::sign(group, &local.keys, ChangeBody::Accept { invite, name })?;
     let entry = Entry::Fact(Fact::Change(accept.clone())).encode();
     let phase = view::phase(tx, group)?;
-    let news = come_in(tx, local, me, group, Some(accept), at)?;
+    let news = come_in(tx, (local, me), group, Some(accept), at, reach)?;
+    // Who is in already asks nobody, and the others hear of it like of any change.
+    let g = Group::load(tx, group, local, me)?;
+    queue::add(&g, &[Entry::hash(&entry)], &queue::with_queue(&g)?, at.wall)?;
     // Whoever knew of the leave comes back with this, so the leave does not end it (`leave::end_rest`).
     if !matches!(phase, Some(GroupPhase::Leaving | GroupPhase::Left)) {
         entries::make_own(tx, group, me, Entry::hash(&entry))?;
@@ -108,6 +112,7 @@ pub(super) fn learn(
     me: DeviceId,
     mine: MyGroup,
     at: Times,
+    reach: &Reach,
 ) -> R<News> {
     let change = match mine.accept.as_slice() {
         [] => None,
@@ -141,18 +146,18 @@ pub(super) fn learn(
             return Ok(News::default());
         }
     }
-    come_in(tx, local, me, mine.group, change, at)
+    come_in(tx, (local, me), mine.group, change, at, reach)
 }
 
 /// The person is in the group by `accept`, or founded it: this device takes that as a change. If it
 /// has no state it asks for a leaf, and a second invite is then a second person to ask.
 fn come_in(
     tx: &Transaction<'_>,
-    local: &LocalAccount,
-    me: DeviceId,
+    (local, me): (&LocalAccount, DeviceId),
     group: GroupId,
     accept: Option<Change>,
     at: Times,
+    reach: &Reach,
 ) -> R<News> {
     if !can_be_group(tx, local, group)? {
         return Err(invalid());
@@ -195,7 +200,7 @@ fn come_in(
     }
     let asks = !news.entries.is_empty() && g.phase == GroupPhase::Joining;
     if asks && states::current(&g)?.is_none() {
-        ask(&mut g, true, at.wall, &mut news)?;
+        ask(&mut g, true, reach, at.wall, &mut news)?;
     }
     Ok(news)
 }
@@ -230,6 +235,7 @@ pub(in crate::message) fn drop_false(tx: &Transaction<'_>, id: ConversationId) -
 }
 fn drop_rows(tx: &Transaction<'_>, group: GroupId, me: Option<(DeviceId, &LocalAccount)>) -> R<()> {
     forget_keys(tx, &asked(tx, group, me)?)?;
+    queue::give_up_queues(tx, group)?;
     for table in [
         "group_change",
         "group_state",
@@ -252,14 +258,19 @@ fn drop_rows(tx: &Transaction<'_>, group: GroupId, me: Option<(DeviceId, &LocalA
 
 /// Asks for a leaf with a new KeyPackage. The keys of the one before stay: its Welcome may be on
 /// its way. `new`: after a new `Accept`.
-fn ask(g: &mut Group<'_>, new: bool, wall: u64, news: &mut News) -> R<()> {
+fn ask(g: &mut Group<'_>, new: bool, reach: &Reach, wall: u64, news: &mut News) -> R<()> {
     let join_at = wall.max(g.join_at.saturating_add(1));
     let (signer, credential) = signer_of(g.local);
     let provider = MlsProvider::new(KvStore::load(g.tx, GLOBAL)?);
     let key_package = mls::key_package(&provider, &signer, &credential, join_at)?;
     count_write()?;
     provider.storage().flush(g.tx, GLOBAL)?;
-    let card = DeviceCard::sign(g.id, g.me, join_at, None, None, None, &signer)?;
+    let queue = queue::for_request(g, reach, wall)?;
+    let last = queue::own_card(g)?;
+    let serial = last.map_or(0, |card| card.serial.saturating_add(1));
+    let serial = serial.max(join_at);
+    let (push, relay) = (reach.push.clone(), reach.relay.clone());
+    let card = DeviceCard::sign(g.id, g.me, serial, queue, push, relay, &signer)?;
     let join = DeviceJoin::sign(key_package, join_at, card, &signer)?;
     write(
         g.tx,
@@ -267,7 +278,7 @@ fn ask(g: &mut Group<'_>, new: bool, wall: u64, news: &mut News) -> R<()> {
         params![g.id.0.as_slice(), integer(join_at)?],
     )?;
     g.join_at = join_at;
-    entries::take_own(g, &Entry::Join(join.clone()), wall, news)?;
+    entries::make(g, &Entry::Join(join.clone()), wall, news)?;
     // The inviters are asked only by someone who is not in yet.
     if states::current(g)?.is_none() && !is_over(g, wall) {
         invite::answer(g, &join, new, wall)?;
@@ -310,7 +321,7 @@ fn stop(g: &mut Group<'_>, wall: u64) -> R<GroupDbReply> {
 /// and while its own branch has lost. It gives them a while to do without that (`waits_since`). A person
 /// who gave up before getting in is told of here too, if nobody was there for that (`linked`: a
 /// member is).
-pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbReply> {
+pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times, reach: &Reach) -> R<GroupDbReply> {
     let nothing = || Ok(GroupDbReply::Mended(News::default()));
     match (g.phase, states::lost(g)?) {
         (GroupPhase::Joining, _) if states::current(g)?.is_none() => {}
@@ -367,7 +378,7 @@ pub(super) fn ask_in(g: &mut Group<'_>, linked: bool, at: Times) -> R<GroupDbRep
         return nothing();
     }
     let mut news = News::default();
-    ask(g, false, at.wall, &mut news)?;
+    ask(g, false, reach, at.wall, &mut news)?;
     Ok(GroupDbReply::Mended(news))
 }
 

@@ -28,10 +28,10 @@ use crate::mailbox::wire::{
 use crate::mls::wire::MAX_INNER;
 
 /// Longest head of the byte string that holds an entry in a frame.
-const ENTRY_HEAD: usize = 3;
+pub(crate) const ENTRY_HEAD: usize = 3;
 /// What is left for entries in a `Put`, `[1, op, group, [entry, ...]]`. A `Bodies` answer has
 /// more room.
-const ROOM: usize = MAX_INNER - (3 + 34 + 3);
+pub(crate) const ROOM: usize = MAX_INNER - (3 + 34 + 3);
 /// Longest entry.
 pub(crate) const MAX_ENTRY: usize = ROOM - ENTRY_HEAD;
 /// `MyGroup.phase`: 0 a member, 1 leaving, 2 left.

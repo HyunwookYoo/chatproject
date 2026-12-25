@@ -320,7 +320,7 @@ fn waits(taken: &Taken) -> bool {
     taken.parent.is_some() || !taken.changes.is_empty() || taken.ahead
 }
 /// What went wrong with an entry that was not taken.
-enum Fault {
+pub(super) enum Fault {
     /// It is not the giver's to give.
     Refused,
     /// The entry itself.
@@ -462,6 +462,10 @@ impl Manager {
         }
         if changed {
             runtime.dialing.at = 0;
+        }
+        if !gone.is_empty() {
+            // What waits for them goes into their queues now.
+            groups.values_mut().for_each(|known| known.queue_at = 0);
         }
         for known in groups.values_mut() {
             if known.pull.as_ref().is_some_and(|p| gone.contains(&p.from)) {
@@ -666,7 +670,7 @@ impl Manager {
         }
     }
     /// Takes an entry that came from a device at a time. Whether it is new and waits for something.
-    async fn take_entry(
+    pub(super) async fn take_entry(
         &mut self,
         group: GroupId,
         (from, now): (DeviceId, Instant),
@@ -1449,6 +1453,7 @@ impl Manager {
         linked
             && runtime.dialing.is_quiet()
             && !self.is_sending()
+            && self.queues_are_quiet()
             && runtime.links.iter().all(quiet)
             && runtime
                 .groups

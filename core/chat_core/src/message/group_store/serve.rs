@@ -1,7 +1,8 @@
 //! What another device may have of the group, and what this one says about itself.
 use super::super::store::{bytes, integer, uint};
 use super::entries::{
-    APP, COMMIT, DROPPED, FACT, JOIN, REFLECTED, asking, device, handed, leaves, own_request,
+    APP, COMMIT, DROPPED, FACT, JOIN, REFLECTED, WAITING, asking, device, handed, leaves,
+    own_request,
 };
 use super::states::{self, hash_or_null};
 use super::*;
@@ -30,46 +31,72 @@ enum Standing {
         later: Option<Vec<CommitHash>>,
     },
 }
+/// A Commit of the log: its hash and parent, its epoch, whose leaves it added and removed as far as that
+/// is known, and whether this device has its state.
+type Logged = (
+    (Option<CommitHash>, Option<CommitHash>),
+    u64,
+    (Option<Vec<u8>>, Option<Vec<u8>>),
+    bool,
+);
+/// What a `Standing` is judged by, read once for any number of devices.
+struct Branch {
+    /// The epoch and the hash of the current state.
+    state: Option<(u64, CommitHash)>,
+    leaves: Vec<Leaf>,
+    log: Vec<Logged>,
+}
+impl Branch {
+    fn read(g: &Group<'_>) -> R<Self> {
+        let state = states::current(g)?.map(|state| (state.epoch, state.hash));
+        let log = rows(
+            g.tx,
+            "SELECT commit_hash,parent,epoch,came,went,state=1 FROM group_entry WHERE conversation=?1 AND kind=3 AND state IN (1,2) ORDER BY epoch DESC",
+            params![g.id.0.as_slice()],
+            |r| {
+                Ok((
+                    (hash_or_null(r, 0)?, hash_or_null(r, 1)?),
+                    uint(r, 2)?,
+                    (r.get(3)?, r.get(4)?),
+                    r.get(5)?,
+                ))
+            },
+        )?;
+        Ok(Self {
+            state,
+            leaves: leaves(g)?,
+            log,
+        })
+    }
+}
 fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
+    Ok(stands(g, &Branch::read(g)?, device))
+}
+fn stands(g: &Group<'_>, on: &Branch, device: DeviceId) -> Standing {
     let allowed = g.now.allows(device);
-    let Some(state) = states::current(g)? else {
-        return Ok(if allowed {
+    let Some((epoch, tip)) = on.state else {
+        return if allowed {
             Standing::Waiting
         } else {
             Standing::Stranger
-        });
+        };
     };
-    let has_leaf = leaves(g)?.iter().any(|leaf| leaf.device == device);
+    let has_leaf = on.leaves.iter().any(|leaf| leaf.device == device);
     let id = [device.installation.0, device.peer.0].concat();
-    let log = rows(
-        g.tx,
-        "SELECT commit_hash,parent,epoch,came,went,state=1,came IS NOT NULL,went IS NOT NULL FROM group_entry WHERE conversation=?1 AND kind=3 AND state IN (1,2) ORDER BY epoch DESC",
-        params![g.id.0.as_slice()],
-        |r| {
-            let has = |n| {
-                let devices: Option<Vec<u8>> = r.get(n)?;
-                Ok::<_, rusqlite::Error>(
-                    devices.is_some_and(|all| all.chunks(64).any(|one| one == id)),
-                )
-            };
-            Ok((
-                (hash_or_null(r, 0)?, hash_or_null(r, 1)?),
-                (uint(r, 2)?, has(3)?, has(4)?),
-                (
-                    r.get::<_, bool>(5)?,
-                    r.get::<_, bool>(6)?,
-                    r.get::<_, bool>(7)?,
-                ),
-            ))
-        },
-    )?;
+    let has = |devices: &Option<Vec<u8>>| {
+        let devices = devices.as_ref();
+        devices.is_some_and(|all| all.chunks(64).any(|one| one == id))
+    };
     // The way back ends at the first state, where everything here is from the device's time, or where
     // a Commit is not here. What is older than that may be from before its time.
-    let (mut at, mut from, mut until) = (state.epoch, state.epoch, None);
+    let (mut at, mut from, mut until) = (epoch, epoch, None);
     // Of several entries of one Commit each may lack what the others know, so all of them count.
-    let mut branch = BTreeSet::from([Some(state.hash)]);
+    let mut branch = BTreeSet::from([Some(tip)]);
     let mut later = BTreeMap::new();
-    for ((commit, parent), (epoch, came, went), (done, leaves_known, followed)) in log {
+    let current = epoch;
+    for &((commit, parent), epoch, (ref came, ref went), done) in &on.log {
+        let (leaves_known, followed) = (came.is_some(), went.is_some());
+        let (came, went) = (has(came), has(went));
         if epoch + 1 < at {
             break;
         }
@@ -97,11 +124,11 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
             break;
         }
     }
-    Ok(match (has_leaf, until) {
+    match (has_leaf, until) {
         (true, _) if allowed => Standing::Leaf { from },
         (true, _) => Standing::Leaving {
             from,
-            until: state.epoch,
+            until: current,
         },
         (false, _) if allowed => Standing::Waiting,
         (false, Some((until, by))) => {
@@ -115,7 +142,7 @@ fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
             }
         }
         (false, None) => Standing::Stranger,
-    })
+    }
 }
 
 pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
@@ -350,6 +377,66 @@ pub(super) fn bodies(g: &Group<'_>, to: DeviceId, hashes: &[EntryHash]) -> R<Vec
     Ok(one_frame(found))
 }
 
+/// What there is of an entry for a device.
+pub(super) enum Give {
+    Body(Vec<u8>),
+    /// It waits here for something else. Whose it is shows then.
+    Later,
+    /// It is not here any more, or not for that device.
+    Never,
+}
+/// The entries as many devices may have them, one by one.
+pub(super) struct Shelf<'a> {
+    g: &'a Group<'a>,
+    branch: Branch,
+    standings: BTreeMap<DeviceId, Standing>,
+    /// `facts_for` a device with a leaf, and one without.
+    facts: [Option<BTreeMap<EntryHash, Vec<u8>>>; 2],
+}
+impl<'a> Shelf<'a> {
+    pub fn new(g: &'a Group<'a>) -> R<Self> {
+        Ok(Self {
+            g,
+            branch: Branch::read(g)?,
+            standings: BTreeMap::new(),
+            facts: [None, None],
+        })
+    }
+    /// What `bodies` would give to a member's device.
+    pub fn give(&mut self, to: DeviceId, hash: EntryHash) -> R<Give> {
+        let (g, branch) = (self.g, &self.branch);
+        let standing = self.standings.entry(to);
+        let standing = &*standing.or_insert_with(|| stands(g, branch, to));
+        let which = match standing {
+            Standing::Leaf { .. } => 0,
+            Standing::Waiting => 1,
+            _ => return Ok(Give::Never),
+        };
+        let facts = match &mut self.facts[which] {
+            Some(facts) => facts,
+            none => none.insert(facts_for(g, standing, to)?.into_iter().collect()),
+        };
+        if let Some(body) = facts.get(&hash) {
+            return Ok(Give::Body(body.clone()));
+        }
+        let entry = one(
+            g.tx,
+            &format!(
+                "SELECT kind,{EPOCH},state,body FROM group_entry e WHERE conversation=?1 AND hash=?2"
+            ),
+            params![g.id.0.as_slice(), hash.0.as_slice()],
+            |r| Ok((r.get(0)?, epoch(r, 1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok(match entry {
+            Some((kind, epoch, state, body)) if visible(g, standing, kind, epoch, state) => {
+                Give::Body(body)
+            }
+            Some((.., WAITING, _)) => Give::Later,
+            _ => Give::Never,
+        })
+    }
+}
+
 /// For each device the entries it may have, as `bodies` would give them.
 pub(super) fn shown(
     g: &Group<'_>,
@@ -386,6 +473,7 @@ pub(super) fn shown(
 /// `by` has all it may have up to `after`. Only this device's own texts and its last Commit wait for
 /// somebody to have them.
 pub(super) fn fetched(g: &Group<'_>, by: DeviceId, after: u64) -> R<Vec<MessageKey>> {
+    queue::given_up_to(g, after, by)?;
     let unproven = states::current(g)?.filter(|state| state.unproven);
     let hashes = rows(
         g.tx,

@@ -32,7 +32,11 @@
 //!   stored, so a run that dies first is notified by the next one, or after a start, as a
 //!   pull's are).
 
+use super::super::group::queue::FromQueue;
 use super::*;
+use crate::group::DeviceId;
+use crate::group::wire::GroupFrame;
+use crate::message::group_store::queue::MAX_PARCEL;
 
 /// How often this device fetches from its queues while its network is on (spec 6.4).
 const FETCH_EVERY_MS: u64 = 300_000;
@@ -210,6 +214,17 @@ fn entry_frame(held: QueueEntry, conversation: ConversationId) -> Option<(Origin
         installation: held.sender_install,
     };
     (id == conversation).then_some((from, frame))
+}
+
+/// The entries of the kind 19 frame that an opened entry holds, if it is a `Put` of `group` and no
+/// longer than this app makes one for a queue.
+fn group_entries(held: QueueEntry, group: ConversationId) -> Option<Vec<Vec<u8>>> {
+    match GroupFrame::decode(&auth::payload(&held.frame, 19).ok()?).ok()? {
+        GroupFrame::Put { group: of, entries } if of == group && entries.len() <= MAX_PARCEL => {
+            Some(entries)
+        }
+        _ => None,
+    }
 }
 
 impl Manager {
@@ -456,11 +471,11 @@ impl Manager {
             else {
                 break;
             };
-            let Some((conversation, sender_secret)) = run
+            let Some((conversation, sender_secret, group)) = run
                 .queues
                 .iter()
                 .find(|q| q.id == id)
-                .map(|q| (q.conversation, q.sender_secret.clone()))
+                .map(|q| (q.conversation, q.sender_secret.clone(), q.group))
             else {
                 continue;
             };
@@ -471,9 +486,16 @@ impl Manager {
                 continue;
             }
             taken += 1;
-            let took = self
-                .queue_entry(conversation, &sender_secret, &entry, request)
-                .await;
+            let took = if group {
+                let (took, more) = self
+                    .queue_group_entries(conversation, &sender_secret, &entry, request)
+                    .await;
+                taken += more;
+                took
+            } else {
+                self.queue_entry(conversation, &sender_secret, &entry, request)
+                    .await
+            };
             let Some(run) = self.messages.queue.fetch.run.as_mut() else {
                 return;
             };
@@ -600,6 +622,45 @@ impl Manager {
             Err(error) if error.code == ErrorCode::InvalidMessage => Took::Taken,
             Err(_) => Took::Failed,
         }
+    }
+
+    /// Takes what an entry of a group's queue holds: a `Put` of that group, as over a session (M9 spec
+    /// 9.3). Also says how many entries there were beyond the first.
+    async fn queue_group_entries(
+        &mut self,
+        group: ConversationId,
+        sender_secret: &[u8; 32],
+        entry: &Entry,
+        request: Request,
+    ) -> (Took, usize) {
+        let Some(held) = open_entry(entry, sender_secret) else {
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            self.shared.queue.unopened();
+            return (Took::Taken, 0);
+        };
+        let from = DeviceId {
+            peer: held.sender_peer,
+            installation: held.sender_install,
+        };
+        let Some(entries) = group_entries(held, group) else {
+            return (Took::Taken, 0);
+        };
+        let Ok(local) = self.local() else {
+            return (Took::Failed, 0);
+        };
+        if from.installation == local.device.installation_id() {
+            return (Took::Taken, 0);
+        }
+        let (mut took, more) = (Took::Taken, entries.len().saturating_sub(1));
+        for entry in entries {
+            took = match self.group_from_queue(group, from, entry, request).await {
+                FromQueue::Failed => return (Took::Failed, more),
+                FromQueue::Waits => Took::Held,
+                FromQueue::Fresh if took == Took::Taken => Took::Moved,
+                FromQueue::Fresh | FromQueue::Done => took,
+            };
+        }
+        (took, more)
     }
 
     /// The round's `ACK`, in a spawned task, for each queue whose taken prefix grew.
@@ -738,6 +799,7 @@ mod tests {
             recipient_secret: Zeroizing::new([5; 32]),
             sender_secret: Zeroizing::new([2; 32]),
             last_seq: 77,
+            group: false,
         };
         let sig = |s: &str| -> [u8; 64] {
             BASE64URL_NOPAD

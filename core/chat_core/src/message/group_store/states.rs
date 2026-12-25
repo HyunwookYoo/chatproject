@@ -805,6 +805,8 @@ struct Built {
     state: State,
     /// The Commit, then its Welcome and `Reflected` when it adds a device.
     entries: Vec<Vec<u8>>,
+    /// Whom it adds, also in place of an older leaf.
+    adds: Vec<DeviceId>,
     leaves: Leaves,
 }
 enum Unfit {
@@ -871,6 +873,7 @@ fn build(
         before,
         state,
         entries,
+        adds: came.collect(),
         leaves,
     }))
 }
@@ -888,6 +891,13 @@ fn store(g: &Group<'_>, parent: &State, built: Built, wall: u64) -> R<MadeCommit
         .map(|entry| entries::keep(g, entry, entries::DONE, Some(g.me), wall))
         .collect::<R<Vec<_>>>()?;
     entries::followed(g, hash, &built.leaves, entries.first().copied())?;
+    // What the new ones have to know comes first. Nobody else needs the Welcome.
+    let queues = queue::with_queue(g)?;
+    let mut new = queues.clone();
+    new.retain(|device| built.adds.contains(device));
+    queue::add_reflected(g, &built.state.ids, &new, wall)?;
+    queue::add(g, &entries[..1], &queues, wall)?;
+    queue::add(g, &entries[1..], &new, wall)?;
     trim(g)?;
     Ok(MadeCommit {
         commit: hash,

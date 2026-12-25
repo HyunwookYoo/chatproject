@@ -1,0 +1,916 @@
+#![cfg(all(feature = "test-hooks", debug_assertions))]
+// The shared harness carries helpers these tests do not use.
+#![allow(dead_code, unused_imports)]
+//! A member's device that is off gets the group's entries through its own queue, though nobody who made
+//! one is on when it comes back (M9 design 6.4, 9.3).
+include!("support/group_people.rs");
+use axum::body::Body;
+use axum::http::{Request, header};
+use http_body_util::BodyExt;
+use push_wire::BASE64URL_NOPAD;
+use tower::ServiceExt;
+include!("support/queue_server.rs");
+use chat_core::storage_fixture::{QueueLook, QueueSaid, entry_hash};
+
+/// `group_entry.kind`.
+const FACT: u8 = 1;
+const APP: u8 = 2;
+const COMMIT: u8 = 3;
+const WELCOME: u8 = 4;
+const REFLECTED: u8 = 5;
+
+impl GroupNet {
+    /// These devices use the queue server.
+    async fn use_queues(&self, cores: &[usize]) {
+        for n in cores {
+            let on = self.core(*n);
+            configure(on, QUEUE_URL);
+            on.account.set_queue_mode(QueueMode::Always).await.unwrap();
+        }
+    }
+    /// The core starts again and goes on with the queue server.
+    async fn open_queues(&mut self, n: usize) {
+        self.open(n).await;
+        configure(self.core(n), QUEUE_URL);
+    }
+    /// The queue that `n` has for the group now.
+    async fn queue(&self, n: usize, group: GroupId) -> Option<QueueOwnRow> {
+        let mut own = active(self.core(n)).await.into_iter();
+        own.find(|queue| queue.conversation == group && queue.server_confirmed)
+    }
+    async fn look(&self, n: usize, group: GroupId) -> QueueLook {
+        self.store(n).group_queues(group).await.unwrap()
+    }
+    /// The queue on the card that `n` has of `whom`.
+    async fn card_queue(&self, n: usize, group: GroupId, whom: usize) -> Option<QueueId> {
+        let look = self.look(n, group).await;
+        let mut cards = look.cards.into_iter();
+        cards.find(|card| card.device == self.id(whom))?.queue
+    }
+    /// Until each of them has the others' cards, those name the queues they have, and each knows that the
+    /// others have its entries. What is left when a device goes off would go into its queue.
+    async fn know_queues(&self, group: GroupId, cores: &[usize]) {
+        self.pass_until(async || {
+            for whom in cores {
+                let Some(queue) = self.queue(*whom, group).await else {
+                    return false;
+                };
+                if !self.look(*whom, group).await.waiting.is_empty() {
+                    return false;
+                }
+                for n in cores {
+                    if self.card_queue(*n, group, *whom).await != Some(queue.queue_id) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .await;
+        self.settle_after(200).await;
+    }
+    /// A group of these devices, which are linked, know each other's queues and have nothing to do.
+    async fn with_queues(&self, cores: &[usize]) -> (GroupId, Arc<FakeQueueServer>) {
+        let server = queue_server(&self.backend);
+        (self.with_server(cores).await, server)
+    }
+    async fn with_server(&self, cores: &[usize]) -> GroupId {
+        let group = self.found(cores).await;
+        self.use_queues(cores).await;
+        self.link_all().await;
+        self.know_queues(group, cores).await;
+        group
+    }
+    async fn text(&self, n: usize, group: GroupId, id: u8, body: &str) -> MessageKey {
+        let groups = self.core(n).account.groups();
+        let view = groups.send_text(group, MessageId([id; 16]), body.into());
+        view.await.unwrap().key
+    }
+    /// How many new texts it was notified of.
+    fn alerts(&self, n: usize, group: GroupId) -> u32 {
+        let events = self.core(n).events.0.lock().unwrap();
+        let items = events.iter().filter_map(|event| match event {
+            CoreEvent::Notify { items } => Some(items.clone()),
+            _ => None,
+        });
+        let items = items.flatten().filter(|item| item.conversation == group);
+        items.map(|item| item.new_messages).sum()
+    }
+    async fn newest_text(&self, n: usize, group: GroupId) -> EntryHash {
+        let look = self.store(n).group_look(group).await.unwrap();
+        look.newest_text.unwrap()
+    }
+    /// Until `n` shows these texts.
+    async fn shows(&self, n: usize, group: GroupId, texts: &[&str]) {
+        self.pass_until(async || self.texts(n, group).await == texts)
+            .await;
+    }
+    async fn is_sent(&self, n: usize, key: MessageKey) -> bool {
+        delivery(self.core(n), key).await == DeliveryState::SentDirect
+    }
+}
+
+/// The groups' entries in each item that a queue holds now.
+fn items(server: &FakeQueueServer, queue: &QueueOwnRow) -> Vec<Vec<Vec<u8>>> {
+    let held = server.stored(queue.queue_id).into_iter();
+    held.map(|ct| {
+        let entry = QueueEntry::open(&ct, &queue.sender_secret).unwrap();
+        let (kind, inner) = opened(&entry.frame);
+        assert_eq!(kind, 19);
+        match GroupFrame::decode(&inner).unwrap() {
+            GroupFrame::Put { group, entries } if group == queue.conversation => entries,
+            _ => panic!("not a put of the group"),
+        }
+    })
+    .collect()
+}
+/// The kind of each entry in a queue, in order.
+fn kinds(server: &FakeQueueServer, queue: &QueueOwnRow) -> Vec<u8> {
+    let entries = items(server, queue).into_iter().flatten();
+    entries.map(|entry| entry[2]).collect()
+}
+/// How often an entry is in a queue.
+fn count(server: &FakeQueueServer, queue: &QueueOwnRow, hash: EntryHash) -> usize {
+    let entries = items(server, queue).into_iter().flatten();
+    entries.filter(|entry| entry_hash(entry) == hash).count()
+}
+/// How many items `from` has sent to a queue, taken or not.
+fn sent_to(server: &FakeQueueServer, from: &Fixture, queue: &QueueOwnRow) -> usize {
+    let sent = server.sends(from).into_iter().flat_map(|call| call.queues);
+    sent.filter(|id| *id == queue.queue_id).count()
+}
+
+// Texts
+
+#[tokio::test]
+async fn an_offline_member_gets_the_text_from_its_queue() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2]).await;
+    let queue = net.queue(2, group).await.unwrap();
+    net.stop(2).await;
+    let key = net.text(0, group, 1, "9 am?").await;
+    net.shows(1, group, &["9 am?"]).await;
+    let hash = net.newest_text(0, group).await;
+    net.pass_until(async || count(&server, &queue, hash) == 1)
+        .await;
+    assert!(net.is_sent(0, key).await);
+    net.settle_after(500).await;
+    net.stop(0).await;
+    net.stop(1).await;
+
+    net.open_queues(2).await;
+    net.shows(2, group, &["9 am?"]).await;
+    net.settle_after(500).await;
+    assert_eq!(net.alerts(2, group), 1);
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+    // It comes no second time over the sessions.
+    net.open_queues(0).await;
+    net.open_queues(1).await;
+    net.link_all().await;
+    net.settle_after(500).await;
+    assert_eq!(net.texts(2, group).await, ["9 am?"]);
+    assert_eq!(net.alerts(2, group), 1);
+}
+
+#[tokio::test]
+async fn the_queue_taking_a_text_means_sent() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let (group, server) = net.with_queues(&[0, 1]).await;
+    let queue = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+    server.hold_sends(true);
+    let key = net.text(0, group, 1, "hi").await;
+    net.pass_until(async || sent_to(&server, net.core(0), &queue) == 1)
+        .await;
+    assert_eq!(delivery(net.core(0), key).await, DeliveryState::Queued);
+    server.hold_sends(false);
+    net.pass_until(async || net.is_sent(0, key).await).await;
+    assert_eq!(net.look(0, group).await.waiting.len(), 0);
+}
+
+/// The text is on its way over a session when the other device goes.
+#[tokio::test]
+async fn what_a_session_did_not_bring_goes_into_the_queue() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let (group, server) = net.with_queues(&[0, 1]).await;
+    let queue = net.queue(1, group).await.unwrap();
+    let account = &net.core(0).account;
+    account
+        .group_test_slow(Duration::from_secs(60))
+        .await
+        .unwrap();
+    let key = net.text(0, group, 1, "hi").await;
+    for _ in 0..5 {
+        net.advance(1_000);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let hash = net.newest_text(0, group).await;
+    assert_eq!(count(&server, &queue, hash), 0);
+    assert!(!net.is_sent(0, key).await);
+    net.stop(1).await;
+    net.pass_until(async || count(&server, &queue, hash) == 1)
+        .await;
+    net.pass_until(async || net.is_sent(0, key).await).await;
+    net.open_queues(1).await;
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+    assert_eq!(net.texts(1, group).await, ["hi"]);
+}
+
+#[tokio::test]
+async fn reads_are_never_queued() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2]).await;
+    let queue = net.queue(2, group).await.unwrap();
+    net.stop(2).await;
+    for n in [0, 1] {
+        let account = &net.core(n).account;
+        let mut settings = account.queue_state().await.unwrap().services;
+        settings.share_read = true;
+        account.set_service_settings(settings).await.unwrap();
+    }
+    let key = net.text(0, group, 1, "hi").await;
+    net.shows(1, group, &["hi"]).await;
+    let lamport = message(net.core(1), key).await.unwrap().lamport;
+    let groups = net.core(1).account.groups();
+    groups.mark_read(group, lamport).await.unwrap();
+    net.pass_until(async || message(net.core(0), key).await.unwrap().read_by == 1)
+        .await;
+    net.settle_after(500).await;
+    let look = net.store(1).group_look(group).await.unwrap();
+    let text = net.newest_text(0, group).await;
+    assert_eq!(count(&server, &queue, text), 1);
+    assert_eq!(count(&server, &queue, look.newest_read.unwrap()), 0);
+    assert_eq!(kinds(&server, &queue), [APP]);
+}
+
+#[tokio::test]
+async fn an_entry_goes_once_per_device() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2]).await;
+    let queues = [
+        net.queue(1, group).await.unwrap(),
+        net.queue(2, group).await.unwrap(),
+    ];
+    net.stop(1).await;
+    net.stop(2).await;
+    let before = queues.each_ref().map(|q| sent_to(&server, net.core(0), q));
+    let key = net.text(0, group, 1, "hi").await;
+    net.pass_until(async || net.is_sent(0, key).await).await;
+    let hash = net.newest_text(0, group).await;
+    net.go_on(5).await;
+    for (queue, before) in queues.iter().zip(before) {
+        assert_eq!(count(&server, queue, hash), 1);
+        assert_eq!(sent_to(&server, net.core(0), queue), before + 1);
+    }
+    // It goes no second time after a start, nor when the server has dropped it.
+    net.stop(0).await;
+    server.sweep((NOW + 90_000) * 1000).await;
+    for queue in &queues {
+        assert_eq!(server.held(queue.queue_id), 0);
+    }
+    net.open_queues(0).await;
+    net.pass_until(async || !server.calls_from(net.core(0)).is_empty())
+        .await;
+    net.go_on(30).await;
+    for queue in &queues {
+        assert_eq!(count(&server, queue, hash), 0);
+    }
+}
+
+// Coming in
+
+#[tokio::test]
+async fn a_newcomer_can_queue_for_an_offline_member() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let server = queue_server(&net.backend);
+    net.use_queues(&[0, 1, 2]).await;
+    net.meet(0, 1).await;
+    net.meet(0, 2).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.all_in(group, &[1]).await;
+    net.know_queues(group, &[0, 1]).await;
+    let queue = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+
+    let groups = net.core(0).account.groups();
+    let invite = vec![net.id(2).peer];
+    groups.invite(group, invite).await.unwrap();
+    let key = net.invite_at(2, 0).await;
+    net.accept(2, key).await;
+    net.all_in(group, &[2]).await;
+    net.pass_until(async || net.card_queue(2, group, 1).await == Some(queue.queue_id))
+        .await;
+    net.settle_after(500).await;
+    net.stop(0).await;
+    let key = net.text(2, group, 1, "hello").await;
+    net.pass_until(async || net.is_sent(2, key).await).await;
+    net.stop(2).await;
+
+    // Who that is and the Commit that let it in are in the queue too, but not what is only for it.
+    let kinds = kinds(&server, &queue);
+    assert!([FACT, COMMIT, APP].iter().all(|kind| kinds.contains(kind)));
+    assert!(!kinds.contains(&WELCOME) && !kinds.contains(&REFLECTED));
+    net.open_queues(1).await;
+    net.shows(1, group, &["hello"]).await;
+    assert_eq!(net.members(1, group).await.len(), 3);
+}
+
+/// Three people. The guest is off when it is let in, and the member whose changes it needs is off too.
+/// Then the one who let it in goes. What is left is in the guest's queue.
+async fn let_in_while_off() -> (GroupNet, GroupId, Arc<FakeQueueServer>, QueueOwnRow) {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let server = queue_server(&net.backend);
+    net.use_queues(&[0, 1, 2]).await;
+    net.meet(0, 1).await;
+    net.meet(0, 2).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.all_in(group, &[1]).await;
+    net.know_queues(group, &[0, 1]).await;
+    net.stop(1).await;
+    let key = net.text(0, group, 1, "from before").await;
+    net.pass_until(async || net.is_sent(0, key).await).await;
+
+    net.never_commit(0, true).await;
+    // The guest takes part in no group while it is on, so it hears nothing over a session.
+    let guest = &net.core(2).account;
+    guest.group_test_m8_peer(true).await.unwrap();
+    let groups = net.core(0).account.groups();
+    let invite = vec![net.id(2).peer];
+    groups.invite(group, invite).await.unwrap();
+    let key = net.invite_at(2, 0).await;
+    net.accept(2, key).await;
+    net.pass_until(async || {
+        net.asks(0, group, 2).await.is_some() && net.queue(2, group).await.is_some()
+    })
+    .await;
+    assert!(!net.is_in(2, group).await);
+    let queue = net.queue(2, group).await.unwrap();
+    net.stop(2).await;
+    let before = server.sends(net.core(0)).len();
+    net.never_commit(0, false).await;
+    net.pass_until(async || kinds(&server, &queue).contains(&REFLECTED))
+        .await;
+    net.settle_after(500).await;
+    // What the others said goes in one item, and nothing from before is there.
+    let held = items(&server, &queue);
+    let held: Vec<_> = held.iter().map(|entries| entries.len()).collect();
+    assert!(held[0] > 1 && held[1..] == [1, 1, 1], "{held:?}");
+    let kinds = kinds(&server, &queue);
+    let (facts, rest) = kinds.split_at(held[0]);
+    assert!(facts.iter().all(|kind| *kind == FACT));
+    assert_eq!(rest, [COMMIT, WELCOME, REFLECTED]);
+    assert!(server.sends(net.core(0)).len() - before <= 2);
+    let key = net.text(0, group, 2, "welcome").await;
+    net.pass_until(async || net.is_sent(0, key).await).await;
+    net.settle_after(500).await;
+    net.stop(0).await;
+    (net, group, server, queue)
+}
+
+#[tokio::test]
+async fn the_offline_joiner_finds_its_welcome_in_the_queue() {
+    let (mut net, group, server, queue) = let_in_while_off().await;
+    // In any order: what the others said is behind what needs it.
+    let disk = rusqlite::Connection::open(&server.db).unwrap();
+    let ends = "SELECT min(seq),max(seq) FROM entry WHERE queue_id=?1";
+    let id = [&queue.queue_id[..]];
+    let ends = disk.query_row(ends, id, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
+    let (first, last) = ends.unwrap();
+    let back = "UPDATE entry SET seq=?3 WHERE queue_id=?1 AND seq=?2";
+    disk.execute(back, rusqlite::params![id[0], first, last + 1])
+        .unwrap();
+    net.open_queues(2).await;
+    net.all_in(group, &[2]).await;
+    net.shows(2, group, &["welcome"]).await;
+    assert_eq!(net.members(2, group).await.len(), 3);
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+}
+
+/// One of the items is lost: what the others said, the Commit, the Welcome or what the state reflects.
+#[tokio::test]
+async fn a_joiner_gets_what_its_queue_lacks_over_a_session() {
+    for lost in 0..4 {
+        let (mut net, group, server, queue) = let_in_while_off().await;
+        let disk = rusqlite::Connection::open(&server.db).unwrap();
+        let seqs = "SELECT seq FROM entry WHERE queue_id=?1 ORDER BY seq LIMIT 1 OFFSET ?2";
+        let sql = format!("DELETE FROM entry WHERE queue_id=?1 AND seq=({seqs})");
+        let gone = disk.execute(&sql, rusqlite::params![&queue.queue_id[..], lost]);
+        assert_eq!(gone.unwrap(), 1);
+        net.open_queues(2).await;
+        net.pass_until(async || !server.fetches(net.core(2)).is_empty())
+            .await;
+        net.go_on(5).await;
+        assert!(!net.is_in(2, group).await, "{lost}");
+        net.open_queues(0).await;
+        net.link(0, 2).await;
+        net.all_in(group, &[2]).await;
+        net.shows(2, group, &["welcome"]).await;
+    }
+}
+
+// Who sends nothing
+
+#[tokio::test]
+async fn no_queue_means_no_request() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let server = queue_server(&net.backend);
+    net.use_queues(&[0, 1, 3]).await;
+    configure(net.core(2), QUEUE_URL);
+    let account = &net.core(2).account;
+    account.set_queue_mode(QueueMode::Never).await.unwrap();
+    net.meet(2, 0).await;
+    net.meet(2, 1).await;
+    net.meet(2, 3).await;
+    let group = net.create(2, &[0, 1]).await;
+    for n in [0, 1] {
+        let key = net.invite_at(n, 2).await;
+        net.accept(n, key).await;
+    }
+    net.all_in(group, &[0, 1]).await;
+    net.link(0, 1).await;
+    net.know_queues(group, &[0, 1]).await;
+    net.pass_until(async || net.card_queue(2, group, 1).await.is_some())
+        .await;
+    let queue = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+
+    // It writes, lets somebody in and puts somebody out, all with a member that is off.
+    net.text(2, group, 1, "hi").await;
+    net.shows(0, group, &["hi"]).await;
+    let groups = net.core(2).account.groups();
+    let invite = vec![net.id(3).peer];
+    groups.invite(group, invite).await.unwrap();
+    let key = net.invite_at(3, 2).await;
+    net.accept(3, key).await;
+    net.all_in(group, &[3]).await;
+    let groups = net.core(2).account.groups();
+    groups.remove(group, net.id(0).peer).await.unwrap();
+    net.pass_until(async || net.leaves(3, group).await.len() == 3)
+        .await;
+    net.go_on(10).await;
+    assert!(server.calls_from(net.core(2)).is_empty());
+    assert_eq!(net.look(2, group).await.waiting.len(), 0);
+    let text = net.newest_text(2, group).await;
+    assert_eq!(count(&server, &queue, text), 0);
+    // The one who is off gets it all over a session.
+    net.open_queues(1).await;
+    net.link(2, 1).await;
+    net.shows(1, group, &["hi"]).await;
+    net.pass_until(async || net.leaves(1, group).await.len() == 3)
+        .await;
+}
+
+/// What waited for the server when the person turned the queue off never goes.
+#[tokio::test]
+async fn turning_the_queue_off_stops_what_waits() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let (group, server) = net.with_queues(&[0, 1]).await;
+    net.stop(1).await;
+    server.refuse(503);
+    net.text(0, group, 1, "hi").await;
+    net.pass_until(async || !server.sends(net.core(0)).is_empty())
+        .await;
+    assert_eq!(net.look(0, group).await.waiting.len(), 1);
+    let account = &net.core(0).account;
+    account.set_queue_mode(QueueMode::Never).await.unwrap();
+    let before = server.sends(net.core(0)).len();
+    server.refuse(0);
+    net.pass_until(async || net.look(0, group).await.waiting.is_empty())
+        .await;
+    net.go_on(60).await;
+    assert_eq!(server.sends(net.core(0)).len(), before);
+    // Its card says so.
+    let own = net.look(0, group).await.cards.into_iter();
+    let own = own.filter(|card| card.device == net.id(0));
+    assert_eq!(own.map(|card| card.queue).collect::<Vec<_>>(), [None]);
+}
+
+// Limits
+
+/// What groups may put into queues is used up, and a 1:1 text to the same device still goes.
+#[tokio::test]
+async fn a_group_leaves_half_the_budget() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let server = queue_server(&net.backend);
+    net.use_queues(&[0, 1]).await;
+    net.meet(0, 1).await;
+    let direct = net.direct(0, 1).await;
+    let group = net.with_server(&[0, 1]).await;
+    let ready = async |n: usize| {
+        let own = active(net.core(n)).await.into_iter();
+        let confirmed = own.filter(|queue| queue.server_confirmed).count();
+        let keeps = tables(net.core(n)).await.peers.into_iter();
+        confirmed == 2 && keeps.filter(|row| row.queue.is_some()).count() == 1
+    };
+    net.pass_until(async || ready(0).await && ready(1).await)
+        .await;
+    let queue = net.queue(1, group).await.unwrap();
+    let own = active(net.core(1)).await.into_iter();
+    let own = own.filter(|queue| queue.conversation == direct);
+    let one_to_one = own.last().unwrap();
+    net.stop(1).await;
+
+    let now = NOW * 1000 + net.passed.get();
+    net.store(0).group_set_budget(100, now).await.unwrap();
+    // More than what comes back in the seconds until it is sealed.
+    net.text(0, group, 1, &"a".repeat(12_000)).await;
+    let one_to_one_goes = async |net: &GroupNet, n: u8| {
+        let messages = net.core(0).account.messages();
+        let id = MessageId([n; 16]);
+        let sent = messages.send_text(net.id(1).peer, id, "one to one".into());
+        sent.await.unwrap();
+        let before = sent_to(&server, net.core(0), &one_to_one);
+        net.pass_until(async || sent_to(&server, net.core(0), &one_to_one) > before)
+            .await;
+    };
+    one_to_one_goes(&net, 9).await;
+    net.pass_until(async || server.held(one_to_one.queue_id) == 1)
+        .await;
+    net.go_on(15).await;
+    assert_eq!(server.held(queue.queue_id), 0);
+    assert_eq!(net.look(0, group).await.waiting.len(), 0);
+
+    // A start fills nothing up.
+    let left = net.look(0, group).await.budget;
+    assert!(left < 1_000_000, "{left}");
+    net.stop(0).await;
+    net.open_queues(0).await;
+    net.go_on(5).await;
+    let left = net.look(0, group).await.budget;
+    assert!(left < 1_000_000, "{left}");
+    // An hour gives as much as the server gives, or half of it.
+    net.advance(3_600_000);
+    let key = net.text(0, group, 2, "later").await;
+    net.pass_until(async || net.is_sent(0, key).await).await;
+    let hash = net.newest_text(0, group).await;
+    assert_eq!(count(&server, &queue, hash), 1);
+    let left = net.look(0, group).await.budget;
+    assert!((2_000_000..3_000_000).contains(&left), "{left}");
+    // While the server takes its time with an item of the group, a 1:1 text goes all the same.
+    server.hold_sends(true);
+    let before = sent_to(&server, net.core(0), &queue);
+    net.text(0, group, 3, "last").await;
+    net.pass_until(async || sent_to(&server, net.core(0), &queue) > before)
+        .await;
+    one_to_one_goes(&net, 8).await;
+    server.hold_sends(false);
+}
+
+/// A queue that is full, and one that takes no more for now, stop nothing: the text goes by a session.
+#[tokio::test]
+async fn a_full_or_limited_queue_is_no_failure() {
+    let mut net = GroupNet::lasting(&[&[0], &[1], &[2]], 0, 7_200).await;
+    let limits = queue_server::Limits {
+        send_per_minute: 300,
+        send_burst: 300,
+        ..Default::default()
+    };
+    let server = queue_server_with(&net.backend, limits);
+    let group = net.with_server(&[0, 1, 2]).await;
+    let (full, other) = (
+        net.queue(1, group).await.unwrap(),
+        net.queue(2, group).await.unwrap(),
+    );
+    // A card made before the devices were linked may still be there.
+    net.pass_until(async || server.held(full.queue_id) == 0)
+        .await;
+    net.stop(1).await;
+    for n in 0..=256u16 {
+        let ct = [n.to_be_bytes(); 20].concat();
+        let said = server
+            .send_as(full.queue_id, &full.sender_secret, &ct)
+            .await;
+        let room = if n < 256 {
+            ItemResult::Ok
+        } else {
+            ItemResult::Full
+        };
+        assert_eq!(said, room);
+    }
+    let before = sent_to(&server, net.core(0), &full);
+    let key = net.text(0, group, 1, "one").await;
+    net.shows(2, group, &["one"]).await;
+    net.settle_after(500).await;
+    assert!(net.is_sent(0, key).await);
+    assert_eq!(sent_to(&server, net.core(0), &full), before + 1);
+    assert_eq!(net.look(0, group).await.waiting.len(), 0);
+
+    // The server lets nobody write into a queue for a while. This device tries again, and not for ever.
+    net.stop(2).await;
+    let one_more = async || {
+        let said = server.send_as(other.queue_id, &other.sender_secret, &[7; 40]);
+        said.await == ItemResult::Ok
+    };
+    while one_more().await {}
+    let left = net.look(0, group).await.budget;
+    let before = sent_to(&server, net.core(0), &other);
+    let key = net.text(0, group, 2, "two").await;
+    net.go_on(15).await;
+    assert_eq!(delivery(net.core(0), key).await, DeliveryState::Queued);
+    let tries = sent_to(&server, net.core(0), &other) - before;
+    assert!((2..=5).contains(&tries), "{tries}");
+    assert!(net.look(0, group).await.budget >= left);
+    net.go_on(600).await;
+    assert_eq!(sent_to(&server, net.core(0), &other), before + 8);
+    assert_eq!(net.look(0, group).await.waiting.len(), 0);
+    assert_eq!(delivery(net.core(0), key).await, DeliveryState::Queued);
+    net.open_queues(2).await;
+    net.link(0, 2).await;
+    net.shows(2, group, &["one", "two"]).await;
+    net.pass_until(async || net.is_sent(0, key).await).await;
+    net.open_queues(1).await;
+    net.link(0, 1).await;
+    net.shows(1, group, &["one", "two"]).await;
+}
+
+// This device's own queue and card
+
+#[tokio::test]
+async fn a_smaller_group_changes_queue_and_card_at_once() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2]).await;
+    let mut before = Vec::new();
+    for n in [0, 1, 2] {
+        before.push(net.queue(n, group).await.unwrap().queue_id);
+    }
+    let groups = net.core(2).account.groups();
+    groups.leave(group).await.unwrap();
+    net.pass_until(async || {
+        let gone = server.queues().into_iter();
+        !gone.into_iter().any(|queue| before.contains(&queue))
+    })
+    .await;
+    net.know_queues(group, &[0, 1]).await;
+    for n in [0, 1] {
+        let new = net.queue(n, group).await.unwrap();
+        assert!(!before.contains(&new.queue_id));
+        assert_eq!(tables(net.core(n)).await.own.len(), 1);
+    }
+    // One card more each, and the one who is out has no part in it.
+    assert_eq!(net.look(0, group).await.cards.len(), 2);
+    assert_eq!(server.queues().len(), 2);
+}
+
+/// The first thing that a device finds in its queue is that somebody is out, so that queue has to go. There
+/// is more in it than one answer of the server holds.
+#[tokio::test]
+async fn the_old_queue_is_read_to_its_end_first() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let limits = queue_server::Limits {
+        send_burst: 300,
+        ..Default::default()
+    };
+    let server = queue_server_with(&net.backend, limits);
+    let group = net.with_server(&[0, 1, 2]).await;
+    let queue = net.queue(2, group).await.unwrap();
+    net.stop(2).await;
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(1).peer).await.unwrap();
+    net.pass_until(async || net.leaves(0, group).await.len() == 2)
+        .await;
+    net.stop(1).await;
+    let texts: Vec<_> = (0..70)
+        .map(|n| format!("{n:02}{}", "a".repeat(15_000)))
+        .collect();
+    for (n, text) in texts.iter().enumerate() {
+        net.text(0, group, n as u8, text).await;
+    }
+    net.pass_until(async || server.held(queue.queue_id) > 70)
+        .await;
+    net.settle_after(500).await;
+    net.stop(0).await;
+    net.open_queues(2).await;
+    net.pass_until(async || !server.queues().contains(&queue.queue_id))
+        .await;
+    net.go_on(5).await;
+    assert_eq!(net.texts(2, group).await, texts);
+}
+
+/// Cards are the word of other people's devices.
+#[tokio::test]
+async fn an_old_card_never_wins() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2]).await;
+    let queue = net.queue(2, group).await.unwrap();
+    let look = net.look(0, group).await;
+    let card = look.cards.iter().find(|card| card.device == net.id(2));
+    let serial = card.unwrap().serial;
+    let store = net.store(2);
+    let made = async |serial: u64, id: u8| {
+        let key = public_key(&[id; 32]);
+        let card = store.group_queue_card(group, serial, (QUEUE_URL.into(), key, [id; 32]));
+        card.await.unwrap()
+    };
+    let take = async |entry: &[u8]| net.store(0).group_take(group, net.id(2), entry, WALL).await;
+    let older = made(serial - 1, 1).await;
+    assert!(take(&older).await.is_ok());
+    // The bytes of its signature are the last ones.
+    let mut forged = made(serial + 1, 2).await;
+    *forged.last_mut().unwrap() ^= 1;
+    take(&forged).await.unwrap();
+    // Serials end where the database's numbers end, or no newer card could ever come.
+    let last = made(i64::MAX as u64, 3).await;
+    let number = |serial: u64| [&[0x1b][..], &serial.to_be_bytes()].concat();
+    let at = last.windows(9).position(|at| at == number(i64::MAX as u64));
+    let mut beyond = last;
+    beyond[at.unwrap()..][..9].copy_from_slice(&number(u64::MAX));
+    assert_eq!(
+        take(&beyond).await.err().map(|error| error.code),
+        Some(ErrorCode::InvalidMessage)
+    );
+    let now = net.card_queue(0, group, 2).await;
+    assert_eq!(now, Some(queue.queue_id));
+    net.stop(2).await;
+    net.text(0, group, 1, "hi").await;
+    let hash = async || net.store(0).group_look(group).await.unwrap().newest_text;
+    net.pass_until(async || hash().await.is_some()).await;
+    let hash = net.newest_text(0, group).await;
+    net.pass_until(async || count(&server, &queue, hash) == 1)
+        .await;
+}
+
+/// A card of a member names a queue on another server, one that is not there, or the queue of somebody
+/// else. The others get theirs all the same, and no request goes elsewhere.
+#[tokio::test]
+async fn a_false_card_costs_only_its_own_device() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2]).await;
+    let (own, other) = (
+        net.queue(1, group).await.unwrap(),
+        net.queue(2, group).await.unwrap(),
+    );
+    let serial = net
+        .look(0, group)
+        .await
+        .cards
+        .iter()
+        .map(|c| c.serial)
+        .max();
+    let mut serial = serial.unwrap();
+    let store = net.store(1);
+    let mut cards = Vec::new();
+    for queue in [
+        ("https://elsewhere.test", own.queue_id, own.sender_secret),
+        (QUEUE_URL, public_key(&[9; 32]), [9; 32]),
+        (QUEUE_URL, other.queue_id, other.sender_secret),
+        // It names its queue with a key that is not that queue's.
+        (QUEUE_URL, other.queue_id, [9; 32]),
+    ] {
+        serial += 1;
+        let queue = (queue.0.into(), queue.1, queue.2);
+        cards.push(store.group_queue_card(group, serial, queue).await.unwrap());
+    }
+    drop(store);
+    // A card made before the devices were linked may still be there.
+    net.pass_until(async || server.held(own.queue_id) == 0)
+        .await;
+    net.stop(1).await;
+    net.stop(2).await;
+    let mut texts = Vec::new();
+    for (n, card) in cards.iter().enumerate() {
+        let taken = net.store(0).group_take(group, net.id(1), card, WALL).await;
+        taken.unwrap();
+        net.reread(group, &[0]).await;
+        let sends = server.sends(net.core(0)).len();
+        let body = format!("text {n}");
+        let key = net.text(0, group, n as u8, &body).await;
+        net.pass_until(async || net.is_sent(0, key).await).await;
+        net.go_on(20).await;
+        texts.push(body);
+        let hash = net.newest_text(0, group).await;
+        assert!((1..=2).contains(&count(&server, &other, hash)), "{n}");
+        assert!(server.sends(net.core(0)).len() - sends <= 4, "{n}");
+        assert_eq!(net.look(0, group).await.waiting.len(), 0, "{n}");
+    }
+    assert_eq!(server.held(own.queue_id), 0);
+    net.open_queues(2).await;
+    let texts: Vec<_> = texts.iter().map(|text| &text[..]).collect();
+    net.shows(2, group, &texts).await;
+}
+
+/// The fourth person's computer, 4, is revoked, and then the third person is put out.
+#[tokio::test]
+async fn whoever_is_out_gets_nothing_in_its_queue() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3, 4]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2, 3, 4]).await;
+    let queues = [
+        net.queue(2, group).await.unwrap(),
+        net.queue(4, group).await.unwrap(),
+    ];
+    net.stop(2).await;
+    net.stop(4).await;
+    let key = net.text(0, group, 1, "before").await;
+    net.pass_until(async || net.is_sent(0, key).await).await;
+    let hash = net.newest_text(0, group).await;
+    net.pass_until(async || queues.iter().all(|queue| count(&server, queue, hash) == 1))
+        .await;
+    net.settle_after(500).await;
+    let sent = |net: &GroupNet, queue: usize| {
+        let from = [0, 1, 3].into_iter();
+        let sent = from.map(|n| sent_to(&server, net.core(n), &queues[queue]));
+        sent.sum::<usize>()
+    };
+    let computer = sent(&net, 1);
+    let record = net.person(4).published(&recovered(4, &[103], 1)).entry;
+    let record = net.change(0, group, &record).await;
+    net.spread(0, group, &[record]).await;
+    net.pass_until(async || net.leaves(1, group).await.len() == 4)
+        .await;
+    net.settle_after(500).await;
+    let person = sent(&net, 0);
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(2).peer).await.unwrap();
+    net.pass_until(async || net.leaves(1, group).await.len() == 3)
+        .await;
+    net.text(0, group, 2, "after").await;
+    net.shows(1, group, &["before", "after"]).await;
+    net.text(1, group, 3, "too").await;
+    net.shows(0, group, &["before", "after", "too"]).await;
+    net.go_on(20).await;
+    assert_eq!((sent(&net, 0), sent(&net, 1)), (person, computer));
+}
+
+// What comes by a queue
+
+/// Everybody whose card names the queue can put anything into it.
+#[tokio::test]
+async fn bad_items_do_not_block_what_is_behind_them() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, server) = net.with_queues(&[0, 1, 2]).await;
+    let queue = net.queue(2, group).await.unwrap();
+    net.stop(2).await;
+    let put = async |group: GroupId, entries: Vec<Vec<u8>>| {
+        let frame = GroupFrame::Put { group, entries }.encode();
+        entry_from(&net, 1, frame.to_vec(), &queue)
+    };
+    let change = vec![0x83, 0x01, 0x01, 0x40];
+    for ct in [
+        vec![7; 100],
+        entry_from(&net, 1, b"no frame".to_vec(), &queue),
+        entry_from(&net, 1, envelope(17, b"a 1:1 frame"), &queue),
+        entry_from(&net, 1, envelope(19, b"no inner frame"), &queue),
+        put(ConversationId([3; 32]), vec![change.clone()]).await,
+        put(group, vec![]).await,
+        put(group, vec![change.clone(), b"nothing".to_vec()]).await,
+        put(group, vec![change; 65]).await,
+    ] {
+        let taken = server.send_as(queue.queue_id, &queue.sender_secret, &ct);
+        assert_eq!(taken.await, ItemResult::Ok);
+    }
+    let key = net.text(0, group, 1, "hi").await;
+    net.pass_until(async || net.is_sent(0, key).await).await;
+    net.settle_after(500).await;
+    assert_eq!(server.held(queue.queue_id), 9);
+    net.stop(0).await;
+    net.stop(1).await;
+    net.open_queues(2).await;
+    net.shows(2, group, &["hi"]).await;
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+}
+fn entry_from(net: &GroupNet, n: usize, frame: Vec<u8>, queue: &QueueOwnRow) -> Vec<u8> {
+    let entry = QueueEntry {
+        sender_peer: net.id(n).peer,
+        sender_install: net.id(n).installation,
+        frame,
+    };
+    entry.seal(&queue.sender_secret)
+}
+
+// The server
+
+#[tokio::test]
+async fn the_server_file_holds_no_group_or_account_bytes() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let (group, server) = net.with_queues(&[0, 1]).await;
+    let queue = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+    let key = net.text(0, group, 1, "into the queue").await;
+    let groups = net.core(0).account.groups();
+    groups.rename(group, "mountains".into()).await.unwrap();
+    net.pass_until(async || net.is_sent(0, key).await && server.held(queue.queue_id) == 2)
+        .await;
+    let disk = server.disk();
+    let named = |bytes: &[u8]| disk.windows(bytes.len()).any(|at| at == bytes);
+    // What is there is found.
+    assert!(named(&queue.queue_id));
+    for (what, bytes) in [
+        ("group", &group.0[..]),
+        ("name", b"hiking"),
+        ("new name", b"mountains"),
+        ("text", b"into the queue"),
+        ("writer", &net.id(0).peer.0),
+        ("reader", &net.id(1).peer.0),
+        ("writer's device", &net.id(0).installation.0),
+        ("reader's device", &net.id(1).installation.0),
+    ] {
+        assert!(!named(bytes), "the server's disk holds the {what}");
+    }
+}

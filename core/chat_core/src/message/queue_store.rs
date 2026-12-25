@@ -39,6 +39,11 @@ type R<T> = Result<T, CoreError>;
 /// (`MAX_ITEMS`), so every `Sent` leaves fewer expired rows than it found.
 const EXPIRED_MAX: i64 = 256;
 
+/// The JSON of one `SEND` item around its base64 `ct` (the queue id, signature, time, keys),
+/// with room to spare; and around all the items.
+pub(crate) const SEND_ITEM_JSON: usize = 256;
+pub(crate) const SEND_BODY_JSON: usize = 64;
+
 /// The devices a `SEND` is for (spec 8.1): those no direct send reaches now.
 pub(crate) enum Unreached {
     /// The attempt of text or receipt `key` did not reach `devices`: the frames they still
@@ -125,12 +130,15 @@ pub(crate) struct Fetchable {
     /// What its entries are sealed with (`QueueEntry`).
     pub sender_secret: Zeroizing<[u8; 32]>,
     pub last_seq: u64,
+    /// It is a group's, and takes only what goes between a group's devices.
+    pub group: bool,
 }
 
 /// What a reconcile looks at.
 pub(crate) struct QueueView {
     pub mode: QueueMode,
-    /// The conversations with a group, in id order.
+    /// The conversations with an MLS group, in id order: the 1:1 ones that have one, and the groups
+    /// this device is in, comes into or leaves.
     pub conversations: Vec<ConversationId>,
     pub own: Vec<OwnQueue>,
 }
@@ -632,7 +640,8 @@ fn retire_one(tx: &Transaction<'_>, seal: &Sealer<'_>, id: QueueId, withdraw: bo
     let Some((conversation, at)) = retire(tx, id, seal.routing.wall)? else {
         return Ok(false);
     };
-    Ok(withdraw && seal.queue_ref(tx, conversation, at, None)?)
+    // A group's cards say where its queues are.
+    Ok(withdraw && !is_group(tx, conversation)? && seal.queue_ref(tx, conversation, at, None)?)
 }
 
 /// The `Active` queue `id` goes `Retiring` at `wall` (or just after the conversation's last
@@ -653,7 +662,7 @@ fn retire(tx: &Transaction<'_>, id: QueueId, wall: u64) -> R<Option<(Conversatio
 
 /// A new `Active` queue's row with its keys, unconfirmed, made at `wall` (or just after the
 /// conversation's last frame).
-fn insert(tx: &Transaction<'_>, queue: &NewQueue, wall: u64) -> R<()> {
+pub(super) fn insert(tx: &Transaction<'_>, queue: &NewQueue, wall: u64) -> R<()> {
     let at = wall.max(floor(tx, queue.conversation)?.saturating_add(1));
     tx.execute(
         "INSERT INTO queue_own VALUES(?1,?2,?3,?4,?5,0,NULL,0,0)",
@@ -671,8 +680,8 @@ fn insert(tx: &Transaction<'_>, queue: &NewQueue, wall: u64) -> R<()> {
 
 /// The server took the `CREATE` of `id`: an unconfirmed `Active` queue gets its `QueueRef` for
 /// `server_url` sealed and is confirmed (its next `RECV` starts at seq 0). `None`: no such
-/// queue (dropped, or confirmed before); `Some(false)`: it cannot be sealed now and stays
-/// unconfirmed.
+/// queue (dropped, or confirmed before); `Some(false)`: nothing was sealed, as it cannot be now
+/// and the queue stays unconfirmed, or as the queue is a group's.
 fn confirm(
     tx: &Transaction<'_>,
     seal: &Sealer<'_>,
@@ -696,23 +705,36 @@ fn confirm(
     let Some((conversation, sender_secret, created_at_ms)) = row else {
         return Ok(None);
     };
-    let body = QueueRefBody {
-        server_url: server_url.to_owned(),
-        queue_id: id,
-        sender_secret,
-    };
-    if !seal.queue_ref(tx, conversation, created_at_ms, Some(body))? {
-        return Ok(Some(false));
+    let group = is_group(tx, conversation)?;
+    if !group {
+        let body = QueueRefBody {
+            server_url: server_url.to_owned(),
+            queue_id: id,
+            sender_secret,
+        };
+        if !seal.queue_ref(tx, conversation, created_at_ms, Some(body))? {
+            return Ok(Some(false));
+        }
     }
     tx.execute(
         "UPDATE queue_own SET server_confirmed=1,last_seq=0 WHERE queue_id=?1",
         params![id.as_slice()],
     )
     .map_err(sql)?;
-    Ok(Some(true))
+    Ok(Some(!group))
 }
 
-fn mode(c: &Connection) -> R<QueueMode> {
+/// A group has no `QueueRef`: this device's card names its queue there (M9 spec 6.4).
+fn is_group(c: &Connection, conversation: ConversationId) -> R<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation WHERE id=?1 AND kind=2)",
+        params![conversation.0.as_slice()],
+        |r| r.get(0),
+    )
+    .map_err(sql)
+}
+
+pub(super) fn mode(c: &Connection) -> R<QueueMode> {
     let mode = c
         .query_row("SELECT mode FROM queue_local WHERE id=1", [], |r| {
             r.get::<_, i64>(0)
@@ -728,7 +750,7 @@ fn mode(c: &Connection) -> R<QueueMode> {
 
 /// Every queue a fetch asks, of a conversation this device has, in one query.
 fn fetchable(c: &Connection) -> R<Vec<Fetchable>> {
-    c.prepare("SELECT q.queue_id,q.conversation,q.recipient_secret,q.sender_secret,q.last_seq FROM queue_own q JOIN conversation v ON v.id=q.conversation WHERE q.state=1 OR q.server_confirmed=1 ORDER BY q.conversation,q.created_at_ms")
+    c.prepare("SELECT q.queue_id,q.conversation,q.recipient_secret,q.sender_secret,q.last_seq,v.kind=2 FROM queue_own q JOIN conversation v ON v.id=q.conversation WHERE q.state=1 OR q.server_confirmed=1 ORDER BY q.conversation,q.created_at_ms")
         .map_err(sql)?
         .query_map([], |r| {
             Ok(Fetchable {
@@ -737,6 +759,7 @@ fn fetchable(c: &Connection) -> R<Vec<Fetchable>> {
                 recipient_secret: Zeroizing::new(bytes(r, 2)?),
                 sender_secret: Zeroizing::new(bytes(r, 3)?),
                 last_seq: uint(r, 4)?,
+                group: r.get(5)?,
             })
         })
         .map_err(sql)?
@@ -747,7 +770,7 @@ fn fetchable(c: &Connection) -> R<Vec<Fetchable>> {
 fn load(c: &Connection) -> R<QueueView> {
     let mode = mode(c)?;
     let conversations = c
-        .prepare("SELECT m.conversation FROM mls_conversation m JOIN conversation v ON v.id=m.conversation ORDER BY m.conversation")
+        .prepare("SELECT m.conversation FROM mls_conversation m JOIN conversation v ON v.id=m.conversation UNION SELECT conversation FROM group_chat WHERE phase<2 ORDER BY 1")
         .map_err(sql)?
         .query_map([], |r| Ok(ConversationId(bytes(r, 0)?)))
         .map_err(sql)?

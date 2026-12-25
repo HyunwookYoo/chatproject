@@ -128,7 +128,7 @@ impl Shared {
             QueueEvent::Acked { answers, .. } => {
                 counts.acked += ok(&mut answers.iter().map(|(_, a)| a));
             }
-            QueueEvent::Received { .. } => {}
+            QueueEvent::Received { .. } | QueueEvent::GroupSent { .. } => {}
         }
     }
 }
@@ -171,17 +171,17 @@ pub(crate) struct Runtime {
 /// Failed runs in a row, and the scheduler time the next run is due: the M4 back-off (1 s
 /// doubling to 5 min) after a failure, the job's own period after a success.
 #[derive(Default)]
-struct Backoff {
+pub(super) struct Backoff {
     failures: u64,
-    at: u64,
+    pub(super) at: u64,
 }
 
 impl Backoff {
-    fn fail(&mut self, now: u64) {
+    pub(super) fn fail(&mut self, now: u64) {
         self.failures = self.failures.saturating_add(1);
         self.at = now.saturating_add(crate::message::scheduler::retry_delay(self.failures));
     }
-    fn ok(&mut self, now: u64, every: u64) {
+    pub(super) fn ok(&mut self, now: u64, every: u64) {
         self.failures = 0;
         self.at = now.saturating_add(every);
     }
@@ -237,6 +237,15 @@ pub(crate) enum QueueEvent {
         ts: u64,
         url: Arc<str>,
         refused: bool,
+    },
+    /// A `SEND` of a group's items came back: the rows that each stands for and its bytes, with the
+    /// answers in the same order, or why there are none.
+    GroupSent {
+        ticket: u64,
+        group: ConversationId,
+        items: Vec<(Vec<u64>, u64)>,
+        answers: Result<Vec<ItemResult>, QueueError>,
+        url: Arc<str>,
     },
 }
 
@@ -515,6 +524,18 @@ impl Manager {
                     self.queue_refused(&url);
                 }
                 self.queue_sent(ticket, what, items, answers, ts).await
+            }
+            QueueEvent::GroupSent {
+                ticket,
+                group,
+                items,
+                answers,
+                url,
+            } => {
+                if answers.as_ref().is_err_and(QueueError::refused) {
+                    self.queue_refused(&url);
+                }
+                self.group_queue_answered(ticket, group, items, answers).await
             }
         }
     }

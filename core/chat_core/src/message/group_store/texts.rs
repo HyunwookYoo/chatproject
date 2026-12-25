@@ -147,6 +147,7 @@ pub(super) fn seal(g: &Group<'_>, due: Due, now: u64, wall: u64) -> R<GroupDbRep
             )?;
         }
         _ => {
+            queue::add(g, &[hash], &queue::with_queue(g)?, wall)?;
             entries::carries(g, hash, g.me, message.msg_id)?;
             write(
                 g.tx,

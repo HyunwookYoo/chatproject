@@ -516,15 +516,22 @@ CREATE TABLE group_read (
     lamport INTEGER NOT NULL CHECK(lamport>=since),
     PRIMARY KEY(conversation,person,since)
 ) STRICT;
--- Entries put into a device's queue. Each goes in once, also after the server dropped it.
+-- Entries that this device still has to put into other devices' queues, oldest first. A row goes when that
+-- is done or not needed any more, so an entry goes in once, also after the server dropped it. packed: the
+-- item may carry others of the device too. after_ms: not before this time (scheduler time).
 CREATE TABLE group_queued (
+    n INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     peer BLOB NOT NULL CHECK(length(peer)=32),
     installation BLOB NOT NULL CHECK(length(installation)=32),
     hash BLOB NOT NULL CHECK(length(hash)=32),
-    PRIMARY KEY(conversation,peer,installation,hash)
+    packed INTEGER NOT NULL CHECK(packed IN (0,1)),
+    tries INTEGER NOT NULL CHECK(tries>=0),
+    after_ms INTEGER NOT NULL CHECK(after_ms>=0),
+    made_at_ms INTEGER NOT NULL CHECK(made_at_ms>=0),
+    UNIQUE(conversation,peer,installation,hash)
 ) STRICT;
--- Bytes all groups together may still put into queues. Starts full, at 16 MiB.
+-- Bytes all groups together may still put into queues, at at_ms (scheduler time). Starts full, at 16 MiB.
 CREATE TABLE group_budget (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     tokens INTEGER NOT NULL CHECK(tokens BETWEEN 0 AND 16777216),
