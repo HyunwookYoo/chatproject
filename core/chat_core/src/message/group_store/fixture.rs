@@ -98,8 +98,8 @@ pub(crate) enum GroupTestOp {
     Claim(Vec<(u64, CommitHash)>),
     Look,
     Queues,
-    /// Makes a queue of this device.
-    NewQueue,
+    /// This device makes its queue at this time.
+    NewQueue(u64),
     /// What is left of what groups may put into queues, and when that was so (scheduler time).
     Budget(u64, u64),
     Phase(u8),
@@ -345,13 +345,13 @@ pub(super) fn test_op(
                     .ok_or_else(corrupt)?,
             })
         }
-        GroupTestOp::NewQueue => {
+        GroupTestOp::NewQueue(wall) => {
             let reach = Reach {
                 server: Some("https://queue".into()),
                 wanted: true,
                 ..Reach::default()
             };
-            let made = queue::for_request(&Group::load(tx, group, local, me)?, &reach, 0)?;
+            let made = queue::for_request(&Group::load(tx, group, local, me)?, &reach, wall)?;
             assert!(made.is_some());
             GroupTestReply::Known
         }
@@ -1293,8 +1293,8 @@ impl Fixture {
         answer!(self.group_test(group, GroupTestOp::Queues).await?, GroupTestReply::Queues(look) => look)
     }
     /// Makes a queue of this device for the group, if it has none.
-    pub async fn group_new_queue(&self, group: GroupId) -> R<()> {
-        answer!(self.group_test(group, GroupTestOp::NewQueue).await?, GroupTestReply::Known => ())
+    pub async fn group_new_queue(&self, group: GroupId, wall: u64) -> R<()> {
+        answer!(self.group_test(group, GroupTestOp::NewQueue(wall)).await?, GroupTestReply::Known => ())
     }
     /// What becomes of that queue now.
     pub async fn group_own_queue(&self, group: GroupId, read: bool, now: u64) -> R<OwnQueue> {

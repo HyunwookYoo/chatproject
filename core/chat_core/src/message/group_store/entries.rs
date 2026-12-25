@@ -644,6 +644,7 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
         taken.cards.extend(invite::used_up(g.tx, leave)?);
     }
     let stays = left.map(|_| mine(g));
+    let over = g.facts.over(&g.now);
     store_fact(g, &fact, body)?;
     g.facts.insert(fact.clone())?;
     if let Fact::Change(Change {
@@ -658,8 +659,14 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
     let before = std::mem::replace(&mut g.now, g.facts.roster());
     let gone = |device: &DeviceId| !g.now.allows(*device);
     // What a device that is not in yet has to know of that is in the changes (`queue::came_in`).
-    if g.phase == GroupPhase::Member && before.devices().iter().any(gone) {
-        queue::somebody_is_out(g)?;
+    if g.phase == GroupPhase::Member {
+        // Somebody may have come and gone while this device was off, and it hears of the end first.
+        if before.devices().iter().any(gone) || !g.facts.over(&g.now).is_subset(&over) {
+            queue::somebody_is_out(g)?;
+        }
+        if let Fact::Record(record) = &fact {
+            queue::had_more(g, record)?;
+        }
     }
     let in_now = |roster: &Roster| roster.people.contains_key(&g.me.peer);
     if in_now(&g.now) && !in_now(&before) {
