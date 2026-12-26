@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 pub(super) const FACT: u8 = 1;
 pub(super) const APP: u8 = 2;
 pub(super) const COMMIT: u8 = 3;
-const WELCOME: u8 = 4;
+pub(super) const WELCOME: u8 = 4;
 pub(super) const REFLECTED: u8 = 5;
 pub(super) const JOIN: u8 = 6;
 const CARD: u8 = 7;

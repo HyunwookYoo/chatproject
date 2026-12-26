@@ -705,6 +705,30 @@ async fn an_app_that_stays_on_trusts_what_it_read_for_less_than_a_day() {
     }
 }
 
+/// The server's answer took hours. It says what was in the queue when it was asked.
+#[tokio::test]
+async fn a_late_answer_is_as_old_as_its_question() {
+    let mut all = Removed::before(Some(0)).await;
+    all.net.start_at(1, NOW + 100).await;
+    configure(all.net.core(1), QUEUE_URL);
+    all.has_read(Some(100)).await;
+    let (net, server) = (&all.net, &all.server);
+    let account = &net.core(1).account;
+    let reads = server.fetches(net.core(1)).len();
+    server.hold_answers(true);
+    account.push_messages_deleted().await.unwrap();
+    net.until(async || server.fetches(net.core(1)).len() > reads)
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The device slept meanwhile, so only the wall clock went on.
+    net.clocks(&[1], 12 * 3_600);
+    server.hold_answers(false);
+    net.settle_after(100).await;
+    server.refuse(503);
+    net.clocks(&[1], 24 * 3_600 - 600);
+    assert!(!all.seals().await);
+}
+
 /// Nobody puts anything into a queue that is off, so it says nothing more, also if the server's last answer
 /// comes later. The same if this device has no server any more.
 #[tokio::test]

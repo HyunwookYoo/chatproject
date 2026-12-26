@@ -57,6 +57,8 @@ struct FakeQueueServer {
     lose_acks: std::sync::atomic::AtomicBool,
     /// While true, `RECV`s wait before the server reads them.
     hold_recv: tokio::sync::watch::Sender<bool>,
+    /// `RECV`s are done, but their answers wait.
+    hold_answers: tokio::sync::watch::Sender<bool>,
     /// While true, `ACK`s wait before the server reads them.
     hold_acks: tokio::sync::watch::Sender<bool>,
     /// While true, `SEND`s wait before the server reads them.
@@ -90,6 +92,7 @@ impl FakeQueueServer {
             hold: tokio::sync::watch::channel(false).0,
             lose_acks: Default::default(),
             hold_recv: tokio::sync::watch::channel(false).0,
+            hold_answers: tokio::sync::watch::channel(false).0,
             hold_acks: tokio::sync::watch::channel(false).0,
             hold_sends: tokio::sync::watch::channel(false).0,
             refuse: Default::default(),
@@ -124,6 +127,9 @@ impl FakeQueueServer {
 
     fn hold_recv(&self, held: bool) {
         self.hold_recv.send_replace(held);
+    }
+    fn hold_answers(&self, held: bool) {
+        self.hold_answers.send_replace(held);
     }
 
     fn hold_acks(&self, held: bool) {
@@ -265,6 +271,9 @@ impl FakeQueueServer {
         };
         if command == CommandName::Create {
             let _ = self.hold.subscribe().wait_for(|held| !*held).await;
+        }
+        if command == CommandName::Recv && from.is_some() {
+            let _ = self.hold_answers.subscribe().wait_for(|held| !*held).await;
         }
         let status = response.status().as_u16();
         let body = response

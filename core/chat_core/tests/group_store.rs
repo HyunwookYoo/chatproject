@@ -3709,6 +3709,54 @@ async fn a_commit_and_a_change_wait_for_room_in_the_budget() {
     assert!((DAY - 300_000..=DAY).contains(&(now - begun)));
 }
 
+/// A newcomer cannot use a Commit without its Welcome and what that says is reflected, so those wait as
+/// long as the Commit does, at a limited queue and for room in the budget.
+#[tokio::test]
+async fn a_welcome_waits_as_long_as_its_commit() {
+    let team = team(1).await;
+    let (group, founder) = (team.group, &team.phones[0]);
+    let person = TestPerson::new(50);
+    let guest = phone(&person, 150, &[150]).await;
+    let accept = person.accept(group, "guest", team.person(0), StayId(group.0), &[]);
+    let join = guest.group_ask_with(group, 1_000, queue(9)).await.unwrap();
+    for entry in [&accept.entry, &person.record(&[150], 10).entry, &join] {
+        let taken = founder.group_take(group, founder.id, entry, 1_000).await;
+        taken.unwrap();
+    }
+    founder.group_commit(group, false, 1_000).await.unwrap();
+    let look = async |budget, now| {
+        founder.group_set_budget(budget, now).await.unwrap();
+        let found = founder.group_to_queue(group, &[], SERVER, (now, false));
+        found.await.unwrap()
+    };
+    let kinds = async || -> BTreeSet<u8> {
+        let waiting = founder.group_queues(group).await.unwrap().waiting;
+        let look = founder.group_look(group).await.unwrap();
+        let kind = |hash| look.entries.iter().find(|entry| entry.0 == hash).unwrap().1;
+        waiting.into_iter().map(|row| kind(row.1)).collect()
+    };
+    let begun = 1_000 * DAY;
+    let (mut now, mut full) = (begun, true);
+    // By turns there is no room and the queue is limited.
+    while now < begun + 6 * HOUR {
+        let (items, next) = look(if full { 0 } else { BUDGET }, now).await;
+        for item in &items {
+            let said = founder.group_queue_said(group, &item.rows, QueueSaid::Limited, 0, now);
+            said.await.unwrap();
+        }
+        let all = BTreeSet::from([FACT, COMMIT, WELCOME, REFLECTED]);
+        assert_eq!(kinds().await, all, "after {} s", (now - begun) / 1_000);
+        now = next.unwrap_or(now + 300_000);
+        full = !full;
+    }
+    // About a day, as the first pauses were longer here.
+    while let (_, Some(next)) = look(0, now).await {
+        assert!(next > now && next <= begun + DAY + HOUR);
+        now = next;
+    }
+    assert!(kinds().await.is_empty());
+}
+
 /// The log keeps an entry for 30 days, and whoever comes in later needs the change as well.
 #[tokio::test]
 async fn an_old_change_is_tried_as_long_as_a_new_one() {

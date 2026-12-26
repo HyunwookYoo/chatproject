@@ -635,7 +635,7 @@ impl Manager {
             self.group_queue_unread(group);
         }
         for (group, whole) in read {
-            self.group_queue_read(group, whole, request).await;
+            self.group_queue_read(group, whole.then_some(now), request).await;
         }
         self.queue_take_some(request).await;
     }

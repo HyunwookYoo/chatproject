@@ -9,7 +9,7 @@
 //! | goes | the queue took it, or the device got it over a session first (`entries::handed`, `given`) |
 //! | goes | the device may not have it, its card names no queue on this server, or the mode is "never" |
 //! | goes | the queue said no too often (`LIMITED_TRIES`, `GONE_TRIES`) |
-//! | goes | the budget has no room. A `Commit` or a `Change` waits for that (`WHO_IS_IN_TRIES`) |
+//! | goes | the budget has no room. What says who is in waits for that (`WHO_IS_IN_TRIES`) |
 //!
 //! So an entry goes in once, also after a restart and after the server dropped it: others have it too.
 //! If the app ends between the server's yes and `queued`, the same bytes go again and the server keeps
@@ -20,7 +20,7 @@
 use super::super::mls_group::signer_of;
 use super::super::queue_store::{self, NewQueue, SEND_BODY_JSON, SEND_ITEM_JSON};
 use super::super::store::{bytes, integer, uint};
-use super::entries::{self, COMMIT, FACT, device};
+use super::entries::{self, COMMIT, FACT, REFLECTED, WELCOME, device};
 use super::serve::{Give, Shelf};
 use super::*;
 use crate::account::random_secret;
@@ -39,9 +39,9 @@ const HOUR_MS: u64 = 3_600_000;
 /// How often an item is tried that its queue has no room for now. The pause doubles from a second, so
 /// this takes two minutes and the queue takes 120 other items meanwhile.
 const LIMITED_TRIES: u32 = 8;
-/// The same for what says who is in the group (`Commit` and `Change`), at its queue or because the budget has
-/// no room. This takes a day, so a member that fills a queue for less does not keep it out. One that does it
-/// all day does, and the queue's device cannot tell.
+/// The same for what says who is in the group (`Commit` and `Change`, and for a newcomer `Welcome` and
+/// `Reflected`), at its queue or because the budget has no room. This takes a day, so a member that fills a
+/// queue for less does not keep it out. One that does it all day does, and the queue's device cannot tell.
 const WHO_IS_IN_TRIES: u32 = 296;
 /// The same for a queue that the server does not know. It may be about to be made.
 const GONE_TRIES: u32 = 3;
@@ -389,8 +389,15 @@ pub(super) fn to_queue(
 fn says_who_is_in(g: &Group<'_>, n: u64) -> R<bool> {
     let found = one(
         g.tx,
-        "SELECT 1 FROM group_queued q WHERE conversation=?1 AND n=?2 AND (packed=1 OR EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=q.conversation AND e.hash=q.hash AND e.kind IN (?3,?4)))",
-        params![g.id.0.as_slice(), integer(n)?, FACT, COMMIT],
+        "SELECT 1 FROM group_queued q WHERE conversation=?1 AND n=?2 AND (packed=1 OR EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=q.conversation AND e.hash=q.hash AND e.kind IN (?3,?4,?5,?6)))",
+        params![
+            g.id.0.as_slice(),
+            integer(n)?,
+            FACT,
+            COMMIT,
+            WELCOME,
+            REFLECTED
+        ],
         |_| Ok(()),
     )?;
     Ok(found.is_some())

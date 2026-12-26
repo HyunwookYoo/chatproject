@@ -206,20 +206,20 @@ impl Manager {
             known.queue_met = None;
         }
     }
-    /// This device's queue of the group has nothing more in it, and that is all that was put there
-    /// (`whole`).
+    /// This device's queue of the group has nothing more in it. If that is all that was put there, `whole`
+    /// says when this was asked (wall time).
     pub(in crate::account::manager) async fn group_queue_read(
         &mut self,
         group: GroupId,
-        whole: bool,
+        whole: Option<u64>,
         request: Request,
     ) {
-        let now = (self.schedule_now(), self.services.clock.wall_ms());
+        let now = self.schedule_now();
         if self.load_groups(request).await.is_ok()
             && let Some(known) = self.known_group(group)
         {
             (known.queue_read, known.card_at) = (true, 0);
-            known.queue_whole = whole.then_some(now);
+            known.queue_whole = whole.map(|asked_at| (now, asked_at));
             self.group_soon();
         }
     }
