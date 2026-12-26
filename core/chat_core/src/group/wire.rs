@@ -5,7 +5,7 @@
 //! one frame together with that frame's head.
 //!
 //! A frame's inner body is `[1, op, ...]`, decoded by the rules of `mailbox::wire` and within the
-//! same limit. Requests use ops 0-8 and replies ops 16-25, so a request can never be read as a
+//! same limit. Requests use ops 0-9 and replies ops 16-25, so a request can never be read as a
 //! reply. A frame carries entries as bytes: a bad one does not spoil the others.
 use std::fmt;
 
@@ -14,17 +14,20 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::card::{
-    DeviceCard, DeviceJoin, StateInfo, list, put_commits, put_devices, take_commits, take_devices,
+    DeviceCard, DeviceJoin, StateInfo, list, put_commits, put_device, put_devices, take_commits,
+    take_device, take_devices,
 };
 use super::change::{Fact, put_ids};
 use super::{
     ChangeId, CommitHash, DeviceId, EntryHash, FRAME_KIND, GroupId, MAX_CHANGE_BYTES, MAX_HELLOS,
-    MAX_ONLINE, MAX_PAGE, MAX_REFLECTED, R, invalid,
+    MAX_OFFERS, MAX_ONLINE, MAX_PAGE, MAX_PEOPLE, MAX_REFLECTED, R, invalid,
 };
 use crate::mailbox::wire::{
     PlainRecord, array, blob, conversation, finish, fixed, int, open, put_record, start,
     take_record,
 };
+use crate::message::types::MessageId;
+use crate::mls::payload::invite_fits;
 use crate::mls::wire::MAX_INNER;
 
 /// Longest head of the byte string that holds an entry in a frame.
@@ -54,6 +57,7 @@ const OP_PUT: u64 = 5;
 const OP_NEWS: u64 = 6;
 const OP_STATE_INFO: u64 = 7;
 const OP_PLAIN: u64 = 8;
+const OP_OFFERS: u64 = 9;
 const RE_OK: u64 = 16;
 const RE_HELLO: u64 = 17;
 const RE_MY_GROUPS: u64 = 18;
@@ -311,11 +315,37 @@ pub struct MyGroup {
     pub accept: Vec<u8>,
 }
 
+/// An invite that nobody answered yet, told only to this account's own devices: its message in the
+/// 1:1 conversation, and what `Content::GroupInvite` says.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpenInvite {
+    /// This account itself, for an invite that it sent.
+    pub sender: DeviceId,
+    pub msg_id: MessageId,
+    pub lamport: u64,
+    pub prev_hash: [u8; 32],
+    pub payload_hash: [u8; 32],
+    pub sent_at_ms: u64,
+    pub seen: bool,
+    /// A signed `Invite` change.
+    pub invite: Vec<u8>,
+    pub title: String,
+    pub names: Vec<String>,
+    pub count: u32,
+}
+impl OpenInvite {
+    pub(crate) fn id(&self) -> ChangeId {
+        ChangeId(Sha256::digest(&self.invite).into())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum GroupFrame {
     /// Up to `MAX_HELLOS`.
     Hello(Vec<GroupHello>),
     MyGroups(Vec<MyGroup>),
+    /// Up to `MAX_OFFERS`, see `offers_in_frame`.
+    Offers(Vec<OpenInvite>),
     /// Asks for the hashes of the changes and records and then of the current cards and joins, each
     /// part in hash order.
     Facts {
@@ -425,6 +455,59 @@ fn my_groups(d: &mut Decoder<'_>) -> R<Vec<MyGroup>> {
     })
 }
 
+fn put_offer(e: &mut Encoder<Vec<u8>>, offer: &OpenInvite) {
+    e.array(12).unwrap();
+    put_device(e, &offer.sender);
+    e.bytes(&offer.msg_id.0).unwrap();
+    e.u64(offer.lamport).unwrap();
+    e.bytes(&offer.prev_hash).unwrap();
+    e.bytes(&offer.payload_hash).unwrap();
+    e.u64(offer.sent_at_ms).unwrap();
+    e.bool(offer.seen).unwrap();
+    e.bytes(&offer.invite).unwrap();
+    e.str(&offer.title).unwrap();
+    e.array(offer.names.len() as u64).unwrap();
+    for name in &offer.names {
+        e.str(name).unwrap();
+    }
+    e.u32(offer.count).unwrap();
+}
+fn offer(d: &mut Decoder<'_>) -> R<OpenInvite> {
+    if array(d, 12)? != 12 {
+        return Err(invalid());
+    }
+    let text = |d: &mut Decoder<'_>| Ok(d.str().map_err(|_| invalid())?.to_owned());
+    let offer = OpenInvite {
+        sender: take_device(d)?,
+        msg_id: MessageId(fixed(d)?),
+        lamport: int(d)?,
+        prev_hash: fixed(d)?,
+        payload_hash: fixed(d)?,
+        sent_at_ms: int(d)?,
+        seen: flag(d)?,
+        invite: blob(d, MAX_CHANGE_BYTES)?,
+        title: text(d)?,
+        names: list(d, MAX_PEOPLE, text)?,
+        count: int(d)?.try_into().map_err(|_| invalid())?,
+    };
+    match invite_fits(&offer.title, &offer.names) {
+        true => Ok(offer),
+        false => Err(invalid()),
+    }
+}
+/// The first of `offers`, as many as one `Offers` carries.
+pub(crate) fn offers_in_frame(offers: impl IntoIterator<Item = OpenInvite>) -> Vec<OpenInvite> {
+    let mut used = 0;
+    let fits = |offer: &OpenInvite| {
+        let mut e = Encoder::new(Vec::new());
+        put_offer(&mut e, offer);
+        used += e.into_writer().len();
+        used <= ROOM
+    };
+    let offers = offers.into_iter().take(MAX_OFFERS);
+    offers.take_while(fits).collect()
+}
+
 impl GroupFrame {
     /// The canonical CBOR body, without the account envelope.
     pub fn inner(&self) -> Zeroizing<Vec<u8>> {
@@ -442,6 +525,11 @@ impl GroupFrame {
             Self::MyGroups(groups) => {
                 e = start(3, OP_MY_GROUPS);
                 put_my_groups(&mut e, groups);
+            }
+            Self::Offers(offers) => {
+                e = start(3, OP_OFFERS);
+                e.array(offers.len() as u64).unwrap();
+                offers.iter().for_each(|offer| put_offer(&mut e, offer));
             }
             Self::Facts { group, skip } => {
                 e = of(4, OP_FACTS, group);
@@ -483,6 +571,7 @@ impl GroupFrame {
         let frame = match (op, fields) {
             (OP_HELLO, 3) => Self::Hello(hellos(d)?),
             (OP_MY_GROUPS, 3) => Self::MyGroups(my_groups(d)?),
+            (OP_OFFERS, 3) => Self::Offers(list(d, MAX_OFFERS, offer)?),
             (OP_FACTS, 4) => Self::Facts {
                 group: conversation(d)?,
                 skip: int(d)?.try_into().map_err(|_| invalid())?,
@@ -611,6 +700,7 @@ impl fmt::Debug for GroupFrame {
         f.write_str(match self {
             Self::Hello(_) => "Hello",
             Self::MyGroups(_) => "MyGroups",
+            Self::Offers(_) => "Offers",
             Self::Facts { .. } => "Facts",
             Self::Heads { .. } => "Heads",
             Self::Bodies { .. } => "Bodies",
@@ -731,6 +821,21 @@ mod tests {
             accept: vec![0xaa; accept],
         }
     }
+    fn open_invite(invite: usize, names: usize) -> OpenInvite {
+        OpenInvite {
+            sender: device(0xab),
+            msg_id: MessageId([5; 16]),
+            lamport: 6,
+            prev_hash: [7; 32],
+            payload_hash: [8; 32],
+            sent_at_ms: 9,
+            seen: true,
+            invite: vec![0xaa; invite],
+            title: "hidden title".into(),
+            names: vec!["n".repeat(64); names],
+            count: 50,
+        }
+    }
     fn frames() -> Vec<GroupFrame> {
         let (group, hash) = (ELSEWHERE, EntryHash([0xdd; 32]));
         let entries = vec![b"hidden entry".to_vec(), vec![2; 300]];
@@ -750,6 +855,7 @@ mod tests {
             },
             GroupFrame::StateInfo { group },
             GroupFrame::Plain { group, hash },
+            GroupFrame::Offers(vec![open_invite(200, 1), open_invite(300, 0)]),
         ]
     }
     fn replies() -> Vec<GroupReply> {
@@ -880,7 +986,7 @@ mod tests {
             assert!(decode(&long).is_none(), "long array head of {kind}");
             let endless = [&[0x9f], &bytes[1..], &[0xff]].concat();
             assert!(decode(&endless).is_none(), "endless array of {kind}");
-            for unknown in [9, 10, 15] {
+            for unknown in [10, 11, 15] {
                 let other = [&bytes[..2], &[unknown], &bytes[3..]].concat();
                 assert!(decode(&other).is_none(), "unknown kind {unknown}");
             }
@@ -968,6 +1074,21 @@ mod tests {
         assert!(reads(GroupFrame::MyGroups(vec![my_group(2, 16_384)])));
         assert!(!reads(GroupFrame::MyGroups(vec![my_group(2, 16_385)])));
         assert!(!reads(GroupFrame::MyGroups(vec![my_group(3, 1)])));
+        let offers = |count, invite, names| GroupFrame::Offers(vec![open_invite(invite, names); count]);
+        assert!(reads(offers(64, 1, 0)));
+        assert!(!reads(offers(65, 1, 0)));
+        assert!(reads(offers(1, 16_384, 50)));
+        assert!(!reads(offers(1, 16_385, 0)));
+        assert!(!reads(offers(1, 1, 51)));
+        let mut long = open_invite(1, 0);
+        long.title = "t".repeat(129);
+        assert!(!reads(GroupFrame::Offers(vec![long])));
+        for (all, sent) in [(offers(4, 16_384, 50), 3), (offers(100, 300, 1), 64)] {
+            let GroupFrame::Offers(all) = all else { unreachable!() };
+            let part = offers_in_frame(all);
+            assert_eq!(part.len(), sent);
+            assert!(reads(GroupFrame::Offers(part)));
+        }
         let bodies = |count| GroupFrame::Bodies {
             group,
             hashes: hashes(count),

@@ -15,6 +15,7 @@ pub(super) mod invite;
 pub(crate) mod join;
 mod leave;
 mod missed;
+pub(crate) mod offer;
 pub(crate) mod push;
 pub(crate) mod queue;
 mod serve;
@@ -33,20 +34,21 @@ use crate::group::choose::Tip;
 use crate::group::mls::Leaf;
 use crate::group::roster::{ChangeSet, Roster};
 use crate::group::service::{GroupView, InviteCard};
-use crate::group::wire::{Entry, MyGroup};
+use crate::group::wire::{Entry, MyGroup, OpenInvite};
 use crate::group::{ChangeId, CommitHash, DeviceId, EntryHash, GroupId};
 use crate::mailbox::wire::PlainRecord;
 use crate::mls::MlsProvider;
 use crate::{CoreError, ErrorCode};
 use join::Times;
 pub(crate) use missed::Carried;
+use offer::Offered;
 use openmls_traits::OpenMlsProvider as _;
 use push::Pushed;
 pub(crate) use push::Unpushed;
 use queue::{NotTaken, OwnQueue, Reach, ToQueue};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
 pub use states::Judged;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use texts::{Due, Waiting};
 
 type R<T> = Result<T, CoreError>;
@@ -107,6 +109,17 @@ pub(crate) enum GroupDbOp {
         mine: MyGroup,
         at: Times,
         reach: Reach,
+    },
+    /// The open invites for another device of this account, without those it was `told` of. The
+    /// operation's id is zero, as is that of the next one.
+    Offers {
+        told: BTreeSet<ChangeId>,
+        wall: u64,
+    },
+    /// An open invite that another device of this account has.
+    TakeOffer {
+        offer: Box<OpenInvite>,
+        wall: u64,
     },
     /// Newer account records of members, which name other devices.
     Records {
@@ -326,7 +339,7 @@ impl GroupDbOp {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List { .. } | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
             Self::Card { .. } | Self::View { .. } | Self::Mine { .. } | Self::Relay { .. } => false,
-            Self::Missed { .. } | Self::Plain { .. } | Self::Held => false,
+            Self::Missed { .. } | Self::Plain { .. } | Self::Held | Self::Offers { .. } => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -348,6 +361,8 @@ pub(crate) enum GroupDbReply {
     },
     View(Box<GroupView>),
     Mine(Vec<MyGroup>),
+    Offers(Vec<OpenInvite>),
+    Offered(Offered),
     /// After `Learn`, `Records` and `AskIn`, and what this person changed.
     Mended(News),
     /// `handle`: this device needs a push handle for the group.
@@ -425,6 +440,7 @@ impl GroupDbReply {
             Self::Accepted { group, news } => [&[*group], &news.cards[..]].concat(),
             Self::Mended(news) => news.cards.clone(),
             Self::Stopped(invites) => invites.clone(),
+            Self::Offered(Offered::Stored(conversation)) => vec![*conversation],
             Self::Taken(taken) => taken.cards.clone(),
             Self::Pushed(Some(pushed)) => pushed.taken.cards.clone(),
             _ => Vec::new(),
@@ -695,6 +711,10 @@ pub(super) fn group_op(
             GroupDbReply::Mended(leave::rename(&mut load()?, title, wall)?)
         }
         GroupDbOp::Mine { wall } => GroupDbReply::Mine(join::mine(&tx, local, me, wall)?),
+        GroupDbOp::Offers { told, wall } => GroupDbReply::Offers(offer::open(&tx, &told, wall)?),
+        GroupDbOp::TakeOffer { offer, wall } => {
+            GroupDbReply::Offered(offer::take(&tx, local, identity, *offer, wall)?)
+        }
         GroupDbOp::Learn { mine, at, reach } => {
             GroupDbReply::Mended(join::learn(&tx, local, me, mine, at, &reach)?)
         }

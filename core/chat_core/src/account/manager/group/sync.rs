@@ -18,7 +18,7 @@ use crate::account::auth;
 use crate::account::connection::NO_PLACE;
 use crate::account::manager::mls;
 use crate::group::card::StateInfo;
-use crate::group::wire::MyGroup;
+use crate::group::wire::{MyGroup, OpenInvite};
 use crate::message::group_store::{Carried, Judged};
 use crate::mls::wire::{MlsFrame, MlsReply};
 use iroh::endpoint::{Connection, ConnectionError};
@@ -75,7 +75,7 @@ pub(super) struct Link {
     given: BTreeSet<GroupId>,
 }
 impl Link {
-    fn new(connection: Connection, say: BTreeSet<GroupId>, lists: bool) -> Self {
+    pub(super) fn new(connection: Connection, say: BTreeSet<GroupId>, lists: bool) -> Self {
         Self {
             conn: connection.stable_id(),
             connection,
@@ -93,6 +93,15 @@ impl Link {
             pulled: None,
             given: BTreeSet::new(),
         }
+    }
+    /// A link for the open invites alone, or with them.
+    pub(super) fn offer(&mut self, offers: Vec<OpenInvite>) {
+        self.pushes.push_back(Push::Offers(offers));
+    }
+    /// Whether open invites are still on their way to it.
+    pub(super) fn is_offered(&self) -> bool {
+        let out = matches!(self.out, Some(Out::Push(Push::Offers(_))));
+        out || self.pushes.iter().any(|push| matches!(push, Push::Offers(_)))
     }
     /// Whether there is still room for more.
     fn leave_out(&mut self, hashes: impl IntoIterator<Item = EntryHash>) -> bool {
@@ -135,8 +144,9 @@ pub(super) enum Out {
 pub(super) enum Push {
     Put(GroupId, Vec<EntryHash>),
     News(GroupId, Vec<EntryHash>),
-    /// To a device of this account only.
+    /// This and the next one go to a device of this account only.
     Mine(Vec<MyGroup>),
+    Offers(Vec<OpenInvite>),
 }
 
 /// What a device has for this one.
@@ -392,6 +402,7 @@ fn answers(frame: &GroupFrame, reply: &GroupReply) -> bool {
         (GroupFrame::Heads { .. }, GroupReply::Heads { .. }) => true,
         (GroupFrame::Bodies { .. }, GroupReply::Bodies(_)) => true,
         (GroupFrame::Put { .. } | GroupFrame::News { .. }, GroupReply::Ok) => true,
+        (GroupFrame::Offers(_), GroupReply::Ok) => true,
         (GroupFrame::StateInfo { group }, GroupReply::StateInfo(info)) => info.group == *group,
         (GroupFrame::Plain { group, .. }, GroupReply::Plain(plain)) => plain
             .as_ref()
@@ -899,6 +910,8 @@ impl Manager {
             match push {
                 Push::Put(group, _) | Push::News(group, _) => link.say(group),
                 Push::Mine(_) => link.lists = true,
+                // `offer_invites` makes it anew.
+                Push::Offers(_) => {}
             }
         }
     }
@@ -985,6 +998,7 @@ impl Manager {
         }) {
             let (group, frame) = match &push {
                 Push::Mine(mine) => (NO_GROUP, GroupFrame::MyGroups(mine.clone())),
+                Push::Offers(offers) => (NO_GROUP, GroupFrame::Offers(offers.clone())),
                 Push::News(group, hashes) => (
                     *group,
                     GroupFrame::News {
@@ -1232,7 +1246,7 @@ impl Manager {
                     Out::Plain {
                         group, seq, missed, ..
                     } => return self.plain_again(device, group, seq, missed),
-                    Out::Version => Vec::new(),
+                    Out::Version | Out::Push(Push::Offers(_)) => Vec::new(),
                 };
                 self.rest(device, about);
             }
@@ -1301,6 +1315,7 @@ impl Manager {
                     mine.iter().for_each(|mine| link.tell_again(mine.group));
                 }
             }
+            (Out::Push(Push::Offers(offers)), _) => self.messages.group.offered.told(device, &offers),
             // It lacks something of the group, which it can pull after a `Hello`.
             (Out::Push(Push::Put(group, _)), GroupReply::Refused) => {
                 if let Some(link) = self.link_of(device) {
@@ -1466,6 +1481,7 @@ impl Manager {
             let quiet = quiet && !self.asks_for_missed(*device);
             link.out.is_none() && (older || quiet)
         };
+        let told = runtime.offered.is_idle();
         let now = self.schedule_now();
         let settled = |known: &Known| {
             let done = !known.stale && !known.has_to_look(now) && known.pull.is_none();
@@ -1479,6 +1495,7 @@ impl Manager {
                 || runtime.links.get(device).is_some_and(|l| l.conn == conn)
         });
         linked
+            && told
             && runtime.dialing.is_quiet()
             && !self.is_sending()
             && self.queues_are_quiet()
@@ -1635,6 +1652,10 @@ impl Manager {
                 self.learn_groups(groups, request).await?;
                 GroupReply::MyGroups(Vec::new())
             }
+            GroupFrame::Offers(offers) if from.peer == self.group_me()?.peer => {
+                self.take_offers(offers, request).await?;
+                GroupReply::Ok
+            }
             GroupFrame::StateInfo { group } => {
                 if self.known_group(group).is_none() {
                     return Ok(GroupReply::Refused);
@@ -1665,7 +1686,7 @@ impl Manager {
                     _ => GroupReply::Busy,
                 }
             }
-            GroupFrame::MyGroups(_) => GroupReply::Refused,
+            GroupFrame::MyGroups(_) | GroupFrame::Offers(_) => GroupReply::Refused,
         })
     }
     /// Pulls from a device that asked something itself, if this one asks it too.

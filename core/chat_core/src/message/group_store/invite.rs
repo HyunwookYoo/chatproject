@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 /// What the 1:1 conversation shows of an invite to a group that has no name yet.
 pub(in crate::message) const NO_TITLE: &str = "그룹";
 /// `group_invite.state`.
-const OPEN: u8 = 0;
+pub(super) const OPEN: u8 = 0;
 const JOINED: u8 = 1;
 const DECLINED: u8 = 2;
 
@@ -259,14 +259,25 @@ pub(in crate::message) fn catch_up(
     me: DeviceId,
     invite: &Change,
 ) -> R<()> {
-    if view::phase(tx, invite.group)?.is_some() {
-        let g = Group::load(tx, invite.group, local, me)?;
-        let stay = StayId(invite.id().0);
-        if g.facts.accept(stay).is_some() || is_used_up(&g, stay) {
-            accepted(&g, invite)?;
-        }
+    if let Some(g) = answered(tx, local, me, invite)? {
+        accepted(&g, invite)?;
     }
     Ok(())
+}
+/// The group of this invite, if that says that the invite was accepted or is used up.
+pub(super) fn answered<'a>(
+    tx: &'a Transaction<'a>,
+    local: &'a LocalAccount,
+    me: DeviceId,
+    invite: &Change,
+) -> R<Option<Group<'a>>> {
+    if view::phase(tx, invite.group)?.is_none() {
+        return Ok(None);
+    }
+    let g = Group::load(tx, invite.group, local, me)?;
+    let stay = StayId(invite.id().0);
+    let answered = g.facts.accept(stay).is_some() || is_used_up(&g, stay);
+    Ok(answered.then_some(g))
 }
 
 struct Row {

@@ -1186,6 +1186,50 @@ async fn a_long_text_wakes_the_phone() {
     assert_eq!(net.alerts(1, group), 1);
 }
 
+/// The phone's own computer tells it of the open invite as well (design 8.2).
+#[tokio::test]
+async fn an_invite_by_push_and_from_an_own_device_alerts_once() {
+    for push_first in [true, false] {
+        let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
+        let proxy = proxy(&net.backend);
+        net.link(1, 2).await;
+        net.meet(0, 1).await;
+        let direct = net.direct(0, 1).await;
+        net.desktops(&[0, 1]);
+        net.phones(&[2]).await;
+        let phone = net.id(2).installation;
+        net.pass_until(async || {
+            let handle = peer_handle(net.core(0), direct, phone).await;
+            handle.flatten().is_some()
+        })
+        .await;
+        net.asleep(2).await;
+        net.create(0, &[1]).await;
+        net.pass_until(async || pushed(&proxy).len() == 1).await;
+        let invite = pushed(&proxy).remove(0);
+        net.invite_at(1, 0).await;
+        net.awake(2).await;
+        if push_first {
+            assert_eq!(net.receive(2, &invite).await, PushOutcome::Notified);
+        }
+        net.link(1, 2).await;
+        net.pass_until(async || {
+            let asked = net.asked(1, 2).await;
+            asked.iter().any(|f| matches!(f, GroupFrame::Offers(_)))
+        })
+        .await;
+        net.go_on(10).await;
+        if !push_first {
+            assert_eq!(net.receive(2, &invite).await, PushOutcome::Updated);
+        }
+        assert_eq!(net.invites(2, 0).await.len(), 1);
+        assert_eq!(net.alerts(2, direct), 1);
+        let notice = net.notices(2, direct).pop().unwrap();
+        assert_eq!(notice.preview.as_deref(), Some("그룹 초대: hiking"));
+        assert_eq!(notice.unread, 1);
+    }
+}
+
 #[tokio::test]
 async fn an_invite_says_so_and_only_the_first_answer_is_pushed() {
     let mut net = GroupNet::new(&[&[0], &[1]]).await;

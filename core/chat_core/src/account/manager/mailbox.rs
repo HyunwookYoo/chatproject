@@ -2446,6 +2446,7 @@ impl Manager {
     /// processing when a push brought it (`push_received`, which knows whether it was read
     /// already).
     pub(super) async fn text_stored(&mut self, key: MessageKey, via: &Via, request: Request) {
+        self.messages.group.text_stored();
         match via {
             Via::Direct(_) => self.notify(vec![key], Vec::new(), request).await,
             Via::Push | Via::Queue => {}

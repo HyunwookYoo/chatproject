@@ -1188,6 +1188,18 @@ impl Fixture {
     pub async fn group_list(&self) -> R<Vec<GroupId>> {
         answer!(self.group(ConversationId([0; 32]), GroupDbOp::List { wall: 0 }).await?, GroupDbReply::Groups(groups, ..) => groups)
     }
+    /// What another own device is told of the invites that are open.
+    pub async fn group_offers(&self, wall: u64) -> R<Vec<OpenInvite>> {
+        let told = BTreeSet::new();
+        let op = GroupDbOp::Offers { told, wall };
+        answer!(self.group(ConversationId(GLOBAL), op).await?, GroupDbReply::Offers(offers) => offers)
+    }
+    /// Whether an open invite of another own device was stored.
+    pub async fn group_take_offer(&self, offer: OpenInvite, wall: u64) -> R<bool> {
+        let offer = Box::new(offer);
+        let op = GroupDbOp::TakeOffer { offer, wall };
+        answer!(self.group(ConversationId(GLOBAL), op).await?, GroupDbReply::Offered(offered) => matches!(offered, Offered::Stored(_)))
+    }
     pub async fn group_cursor(&self, group: GroupId, from: DeviceId) -> R<u64> {
         answer!(self.group(group, GroupDbOp::Cursor { from }).await?, GroupDbReply::Cursor(after) => after)
     }

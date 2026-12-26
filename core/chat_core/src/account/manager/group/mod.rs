@@ -29,6 +29,7 @@ mod commit;
 mod connect;
 mod join;
 mod missed;
+mod offer;
 mod push;
 pub(super) mod queue;
 mod refusal;
@@ -39,6 +40,7 @@ use connect::Dialing;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub use connect::{GroupWant, targets as group_targets};
 use missed::Missed;
+use offer::Offered;
 use queue::Queues;
 use refusal::Refusals;
 use send::Notices;
@@ -77,6 +79,7 @@ pub(crate) struct Runtime {
     /// Stands for the account records that the groups were read with.
     records: [u8; 32],
     notices: Option<Notices>,
+    offered: Offered,
     dialing: Dialing,
     refusals: Refusals,
     queues: Queues,
@@ -389,6 +392,7 @@ impl Manager {
             runtime.groups = None;
             runtime.over.clear();
             runtime.links.clear();
+            runtime.offered = Offered::default();
             runtime.ends.clear();
             runtime.dialing.start_over();
             runtime.queues = Queues::default();
@@ -635,6 +639,7 @@ impl Manager {
         self.keep_up(request).await?;
         self.follow_records()?;
         self.link_sessions();
+        self.offer_invites(request).await?;
         self.choose(request).await?;
         self.take_entries(request).await?;
         self.start_pulls(request).await?;

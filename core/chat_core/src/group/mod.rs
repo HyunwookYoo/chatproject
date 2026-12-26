@@ -40,6 +40,8 @@ pub(crate) const FRAME_KIND: u8 = 19;
 pub(crate) const MAX_REFLECTED: usize = 1_800;
 /// Hashes or entries in one frame.
 pub(crate) const MAX_PAGE: usize = 512;
+/// Invites in one `Offers`.
+pub(crate) const MAX_OFFERS: usize = 64;
 /// Groups in one `wire::GroupFrame::Hello`, and online devices named for each.
 pub(crate) const MAX_HELLOS: usize = 40;
 pub(crate) const MAX_ONLINE: usize = 16;

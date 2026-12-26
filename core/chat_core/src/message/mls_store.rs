@@ -1076,27 +1076,11 @@ pub(super) fn open_app(
                     false => Some(identity.peer),
                 };
                 let key = text.ok_or_else(invalid)?;
-                let invite = to.map(|to| invite::read(&tx, local, key, invite, to, now as u64)).transpose()?;
-                match invite.flatten() {
+                match to {
                     None => Stored::Rejected,
-                    Some(invite) => {
-                        let stored = store_text(
-                            &tx,
-                            sender_peer,
-                            sender_install,
-                            conversation,
-                            &message,
-                            INVITE_KIND,
-                            &invite::shown_as(title),
-                            &ct_hash,
-                            now,
-                            own,
-                        )?;
-                        if matches!(stored, Stored::New) {
-                            invite::keep(&tx, key, &invite, title, names, *count)?;
-                            invite::catch_up(&tx, local, identity.into(), &invite)?;
-                        }
-                        stored
+                    Some(to) => {
+                        let card = (invite.as_slice(), title.as_str(), names.as_slice(), *count);
+                        store_invite(&tx, (local, identity), key, to, &message, card, &ct_hash, now)?
                     }
                 }
             }
@@ -1375,7 +1359,7 @@ pub(super) fn mark_peer_mls(
 
 /// Whether a decrypted application message was taken (stored, already stored, or nothing to
 /// store) or refused the way M4 refuses a text frame.
-enum Stored {
+pub(super) enum Stored {
     Yes,
     /// Taken, and its text was inserted just now.
     New,
@@ -1469,6 +1453,41 @@ fn apply_receipt(
         touch(tx, &changed)?;
     }
     Ok(())
+}
+
+/// Stores a message with an invite to `to` and its card, if that is one: `card` is the signed
+/// `Invite`, the title, the names and the count.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn store_invite(
+    tx: &Transaction<'_>,
+    (local, identity): (&LocalAccount, Identity),
+    key: MessageKey,
+    to: PeerId,
+    message: &ChatMessage,
+    (invite, title, names, count): (&[u8], &str, &[String], u32),
+    ct_hash: &[u8; 32],
+    now: i64,
+) -> R<Stored> {
+    let Some(invite) = invite::read(tx, local, key, invite, to, now as u64)? else {
+        return Ok(Stored::Rejected);
+    };
+    let stored = store_text(
+        tx,
+        key.sender,
+        key.installation,
+        key.conversation,
+        message,
+        INVITE_KIND,
+        &invite::shown_as(title),
+        ct_hash,
+        now,
+        key.sender == identity.peer,
+    )?;
+    if matches!(stored, Stored::New) {
+        invite::keep(tx, key, &invite, title, names, count)?;
+        invite::catch_up(tx, local, identity.into(), &invite)?;
+    }
+    Ok(stored)
 }
 
 /// Stores a received text the way M4 `receive` does (same sender/conversation rules, idempotent

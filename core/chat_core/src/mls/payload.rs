@@ -300,7 +300,7 @@ pub(crate) fn take_queue(
     }))
 }
 
-fn invite_fits(title: &str, names: &[String]) -> bool {
+pub(crate) fn invite_fits(title: &str, names: &[String]) -> bool {
     (title.is_empty() || shown(title, MAX_TITLE_BYTES))
         && names.len() <= MAX_PEOPLE
         && names.iter().all(|name| shown(name, MAX_NAME_BYTES))

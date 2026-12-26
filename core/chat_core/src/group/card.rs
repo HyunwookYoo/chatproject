@@ -120,11 +120,11 @@ pub(super) fn list<T>(
     (0..array(d, max)?).map(|_| item(d)).collect()
 }
 
-fn put_device(e: &mut Encoder<Vec<u8>>, device: &DeviceId) {
+pub(super) fn put_device(e: &mut Encoder<Vec<u8>>, device: &DeviceId) {
     e.bytes(&device.installation.0).unwrap();
     e.bytes(&device.peer.0).unwrap();
 }
-fn take_device(d: &mut Decoder<'_>) -> R<DeviceId> {
+pub(super) fn take_device(d: &mut Decoder<'_>) -> R<DeviceId> {
     Ok(DeviceId {
         installation: install(d)?,
         peer: peer(d)?,
