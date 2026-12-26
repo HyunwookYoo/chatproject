@@ -3631,6 +3631,84 @@ async fn the_budget_counts_what_the_server_keeps() {
     assert_eq!((look.waiting.len(), look.budget), (0, size - 1));
 }
 
+/// A member may write into a queue all the time, so that the server takes nothing else for it. That keeps a
+/// text out after a while, but not what says who is in the group.
+#[tokio::test]
+async fn a_commit_and_a_change_are_tried_for_a_day_at_a_limited_queue() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    has_queue(group, b, &[a]).await;
+    a.group_write(group, 1, "hi").await.unwrap();
+    a.group_seal_next(group).await.unwrap().unwrap();
+    step(a, group).await;
+    a.group_rename(group, "new", 2_000).await.unwrap();
+
+    let begun = 1_000 * DAY;
+    let (mut now, mut tries) = (begun, BTreeMap::<u8, Vec<u64>>::new());
+    loop {
+        let found = a.group_to_queue(group, &[], SERVER, (now, false));
+        let (items, next) = found.await.unwrap();
+        for item in &items {
+            for entry in entries_in(item) {
+                tries.entry(entry[2]).or_default().push(now - begun);
+            }
+            let size = item.ct.len() as u64;
+            let said = a.group_queue_said(group, &item.rows, QueueSaid::Limited, size, now);
+            said.await.unwrap();
+        }
+        match next {
+            _ if !items.is_empty() => {}
+            Some(at) => now = at,
+            None => break,
+        }
+    }
+    assert!(a.group_queues(group).await.unwrap().waiting.is_empty());
+    let first = [0, 1, 3, 7, 15, 31, 63, 127, 255, 511].map(|at| at * 1_000);
+    let (change, text) = (&tries[&1], &tries[&2]);
+    assert_eq!(text[..], first[..8]);
+    assert_eq!(&tries[&3], change);
+    assert_eq!(change[..10], first);
+    assert!(change[9..].windows(2).all(|two| two[1] - two[0] == 300_000));
+    assert!((DAY - 300_000..=DAY).contains(change.last().unwrap()));
+}
+
+/// The log keeps an entry for 30 days, and whoever comes in later needs the change as well.
+#[tokio::test]
+async fn an_old_change_is_tried_as_long_as_a_new_one() {
+    let team = team(1).await;
+    let (group, founder) = (team.group, &team.phones[0]);
+    let wall = 31 * DAY;
+    founder.group_prune(group, wall).await.unwrap();
+    let person = TestPerson::new(50);
+    let guest = phone(&person, 150, &[150]).await;
+    let accept = person.accept(group, "guest", team.person(0), StayId(group.0), &[]);
+    let join = guest.group_ask_with(group, wall, queue(9)).await.unwrap();
+    for entry in [&accept.entry, &person.record(&[150], 10).entry, &join] {
+        let taken = founder.group_take(group, founder.id, entry, wall).await;
+        taken.unwrap();
+    }
+    founder.group_commit(group, false, wall).await.unwrap();
+    let packed = async || {
+        let waiting = founder.group_queues(group).await.unwrap().waiting;
+        waiting.iter().filter(|row| row.2).count()
+    };
+    let before = packed().await;
+    let (begun, mut now) = (1_000 * DAY, 1_000 * DAY);
+    while now < begun + HOUR {
+        let found = founder.group_to_queue(group, &[], SERVER, (now, false));
+        let (items, next) = found.await.unwrap();
+        for item in &items {
+            let size = item.ct.len() as u64;
+            let said = founder.group_queue_said(group, &item.rows, QueueSaid::Limited, size, now);
+            said.await.unwrap();
+        }
+        now = if items.is_empty() { next.unwrap() } else { now };
+    }
+    assert!(before >= 4, "{before}");
+    assert_eq!(packed().await, before);
+}
+
 /// `whom` has a queue, and these others know that.
 async fn has_queue(group: GroupId, whom: &Phone, others: &[&Phone]) {
     let card = whom.group_queue_card(group, 5_000, queue(9)).await.unwrap();

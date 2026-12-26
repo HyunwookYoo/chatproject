@@ -19,7 +19,7 @@
 use super::super::mls_group::signer_of;
 use super::super::queue_store::{self, NewQueue, SEND_BODY_JSON, SEND_ITEM_JSON};
 use super::super::store::{bytes, integer, uint};
-use super::entries::{self, device};
+use super::entries::{self, COMMIT, FACT, device};
 use super::serve::{Give, Shelf};
 use super::*;
 use crate::account::random_secret;
@@ -38,6 +38,10 @@ const HOUR_MS: u64 = 3_600_000;
 /// How often an item is tried that its queue has no room for now. The pause doubles from a second, so
 /// this takes two minutes and the queue takes 120 other items meanwhile.
 const LIMITED_TRIES: u32 = 8;
+/// The same for what says who is in the group (`Commit` and `Change`). A member that writes into a queue all
+/// the time must not keep that out, so this takes a day. By then the queue is full, and its device does not
+/// trust it.
+const WHO_IS_IN_TRIES: u32 = 296;
 /// The same for a queue that the server does not know. It may be about to be made.
 const GONE_TRIES: u32 = 3;
 /// How long this device keeps its queue at least after it changed it because somebody was out. Without that a
@@ -46,7 +50,7 @@ const CHANGE_MS: u64 = 600_000;
 /// How many entries one item carries. Each is a transaction where it is taken.
 pub(crate) const MAX_PARCEL: usize = 64;
 const PAUSE_MS: u64 = 1_000;
-const MAX_PAUSE_MS: u64 = PAUSE_MS << LIMITED_TRIES;
+const MAX_PAUSE_MS: u64 = 300_000;
 
 /// How this device can be reached now, for its card.
 #[derive(Clone, Default)]
@@ -374,6 +378,16 @@ pub(super) fn to_queue(
     keep_budget(g.tx, left, now)?;
     Ok(found)
 }
+/// Only changes are packed.
+fn says_who_is_in(g: &Group<'_>, n: u64) -> R<bool> {
+    let found = one(
+        g.tx,
+        "SELECT 1 FROM group_queued q WHERE conversation=?1 AND n=?2 AND (packed=1 OR EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=q.conversation AND e.hash=q.hash AND e.kind IN (?3,?4)))",
+        params![g.id.0.as_slice(), integer(n)?, FACT, COMMIT],
+        |_| Ok(()),
+    )?;
+    Ok(found.is_some())
+}
 /// What came of a `SEND`. The server counts no bytes that it did not keep, so they come `back`. Returns the
 /// texts that are sent with this.
 pub(super) fn queued(
@@ -410,18 +424,20 @@ pub(super) fn queued(
     }
     for (n, why) in not {
         let most = match why {
+            NotTaken::Limited if says_who_is_in(g, *n)? => WHO_IS_IN_TRIES,
             NotTaken::Limited => LIMITED_TRIES,
             NotTaken::Gone => GONE_TRIES,
             NotTaken::Refused => 0,
         };
         write(
             g.tx,
-            "UPDATE group_queued SET tries=tries+1,after_ms=?3+(?4<<tries) WHERE conversation=?1 AND n=?2",
+            "UPDATE group_queued SET tries=tries+1,after_ms=?3+min(?4<<min(tries,9),?5) WHERE conversation=?1 AND n=?2",
             params![
                 g.id.0.as_slice(),
                 integer(*n)?,
                 integer(now)?,
-                integer(PAUSE_MS)?
+                integer(PAUSE_MS)?,
+                integer(MAX_PAUSE_MS)?
             ],
         )?;
         write(

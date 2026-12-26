@@ -1083,6 +1083,54 @@ async fn a_full_or_limited_queue_is_no_failure() {
     net.shows(1, group, &["one", "two"]).await;
 }
 
+/// A member writes into core 1's queue all the time, so that the server takes nothing else for it, and then
+/// stops.
+#[tokio::test]
+async fn a_queue_at_its_limit_gets_the_removal_later_and_holds_up_nothing() {
+    let mut net = GroupNet::lasting(&[&[0], &[1], &[2], &[3]], 0, 7_200).await;
+    let server = queue_server(&net.backend);
+    let (group, _, one_to_one) = beside_one_to_one(&net, &[0, 1, 2, 3]).await;
+    let limited = net.queue(1, group).await.unwrap();
+    let other = net.queue(2, group).await.unwrap();
+    for n in [1, 2, 3] {
+        net.stop(n).await;
+    }
+    let one_more = async || {
+        let said = server.send_as(limited.queue_id, &limited.sender_secret, &[7; 40]);
+        said.await == ItemResult::Ok
+    };
+    while one_more().await {}
+    let junk = server.held(limited.queue_id);
+
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(3).peer).await.unwrap();
+    net.pass_until(async || kinds(&server, &other).contains(&COMMIT))
+        .await;
+    let before = sent_to(&server, net.core(0), &limited);
+    for _ in 0..80 {
+        net.advance(10_000);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let tries = sent_to(&server, net.core(0), &limited) - before;
+    assert!((1..=60).contains(&tries), "{tries}");
+    let waits = async || {
+        let waiting = net.look(0, group).await.waiting;
+        waiting.iter().any(|row| row.0 == net.id(1))
+    };
+    assert!(waits().await && server.held(limited.queue_id) == junk);
+    net.text(0, group, 1, "to the others").await;
+    net.write_to_queue(&server, &one_to_one, &[(2, "to one")])
+        .await;
+    net.pass_until(async || kinds(&server, &other).contains(&APP))
+        .await;
+    assert!(waits().await && server.held(limited.queue_id) == junk);
+
+    net.clocks(&[0], 120);
+    net.pass_until(async || !waits().await).await;
+    // The removal and its Commit.
+    assert_eq!(server.held(limited.queue_id), junk + 2);
+}
+
 // This device's own queue and card
 
 #[tokio::test]
@@ -1569,17 +1617,18 @@ impl FakeQueueServer {
 }
 
 const JUNK: usize = 60 * 64;
-/// A group whose queue comes before that of the 1:1 conversation. Core 1 is off, and its queue of the group
-/// is full of a member's junk. Core 1's queue of the 1:1 conversation.
-async fn flooded_beside_one_to_one() -> (GroupNet, ConversationId, Arc<FakeQueueServer>, QueueOwnRow)
-{
-    let mut net = GroupNet::new(&[&[0], &[1]]).await;
-    let server = queue_server_with(&net.backend, no_limits());
-    net.use_queues(&[0, 1]).await;
+/// A group of these cores whose queue comes before that of the 1:1 conversation of cores 0 and 1. Core 1's
+/// queue of that conversation.
+async fn beside_one_to_one(
+    net: &GroupNet,
+    cores: &[usize],
+) -> (GroupId, ConversationId, QueueOwnRow) {
+    net.use_queues(cores).await;
     net.meet(0, 1).await;
     let direct = net.direct(0, 1).await;
-    let group = net.found_before(&[0, 1], direct).await;
-    net.know_queues(group, &[0, 1]).await;
+    let group = net.found_before(cores, direct).await;
+    net.link_all().await;
+    net.know_queues(group, cores).await;
     let own = async |net: &GroupNet| {
         let own = active(net.core(1)).await.into_iter();
         let mut own = own.filter(|queue| queue.conversation == direct && queue.server_confirmed);
@@ -1587,10 +1636,19 @@ async fn flooded_beside_one_to_one() -> (GroupNet, ConversationId, Arc<FakeQueue
     };
     net.pass_until(async || {
         let known = tables(net.core(0)).await.peers.into_iter();
-        own(&net).await.is_some() && known.filter(|row| row.queue.is_some()).count() == 1
+        own(net).await.is_some() && known.filter(|row| row.queue.is_some()).count() == 1
     })
     .await;
-    let one_to_one = own(&net).await.unwrap();
+    let one_to_one = own(net).await.unwrap();
+    (group, direct, one_to_one)
+}
+/// Core 1 is off, and its queue of the group is full of a member's junk. Core 1's queue of the 1:1
+/// conversation.
+async fn flooded_beside_one_to_one() -> (GroupNet, ConversationId, Arc<FakeQueueServer>, QueueOwnRow)
+{
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let server = queue_server_with(&net.backend, no_limits());
+    let (group, direct, one_to_one) = beside_one_to_one(&net, &[0, 1]).await;
     let queue = net.queue(1, group).await.unwrap();
     net.stop(1).await;
     flood(&net, &server, &queue, (0, 60)).await;
