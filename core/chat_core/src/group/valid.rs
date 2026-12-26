@@ -225,7 +225,7 @@ mod tests {
             Err(Refusal::Invalid)
         ));
         assert!(matches!(
-            after(&|leaves| drop(leaves.pop())),
+            after(&|leaves| leaves.truncate(3)),
             Err(Refusal::Invalid)
         ));
     }

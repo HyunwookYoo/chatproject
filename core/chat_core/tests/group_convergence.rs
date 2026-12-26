@@ -192,11 +192,9 @@ impl Sim {
     fn new(seed: u64, count: usize, reach_percent: u64, split_days: u64) -> Self {
         let mut rng = Rng(seed);
         let mut reach = vec![vec![false; count]; count];
-        for a in 0..count {
-            for b in 0..a {
-                let ok = rng.chance(reach_percent);
-                (reach[a][b], reach[b][a]) = (ok, ok);
-            }
+        for (a, b) in (0..count).flat_map(|a| (0..a).map(move |b| (a, b))) {
+            let ok = rng.chance(reach_percent);
+            (reach[a][b], reach[b][a]) = (ok, ok);
         }
         // The attacker is a person of its own.
         let person = |i: usize| match i {

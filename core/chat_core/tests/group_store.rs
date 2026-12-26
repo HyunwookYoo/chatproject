@@ -1857,7 +1857,7 @@ async fn change_lines_appear_once() {
     let start = (START, "person 2".to_owned(), false);
     let look = b.group_look(group).await.unwrap();
     // What the group was when it came in is no news.
-    assert_eq!(look.messages, [start.clone()]);
+    assert_eq!(look.messages, std::slice::from_ref(&start));
     for change in changes.iter().chain(&changes) {
         for phone in [a, b] {
             phone.group_take(group, a.id, change, 2_000).await.unwrap();

@@ -724,8 +724,8 @@ pub(super) mod tests {
         }
         // The first state is the group's.
         assert!(!fine(vec![(0, CommitHash([1; 32]))], 1));
-        let changes: [fn(&mut Vec<(u64, CommitHash)>); 3] =
-            [|c| c[31].0 += 1, |c| c.swap(4, 5), |c| c[7].0 = c[6].0];
+        type Change = fn(&mut Vec<(u64, CommitHash)>);
+        let changes: [Change; 3] = [|c| c[31].0 += 1, |c| c.swap(4, 5), |c| c[7].0 = c[6].0];
         for change in changes {
             let mut bad = commits(GROUP, 100, 32);
             change(&mut bad);

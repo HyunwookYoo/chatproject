@@ -55,7 +55,8 @@ impl GroupNet {
                 let Some(queue) = self.queue(*whom, group).await else {
                     return false;
                 };
-                for (to, hash, _) in self.look(*whom, group).await.waiting {
+                let waiting = self.look(*whom, group).await.waiting;
+                if let Some((to, hash, _)) = waiting.into_iter().next() {
                     // A change or a card stays here if the device took it by itself, or its answer was lost.
                     // That costs an item more, but not in these tests.
                     let n = cores.iter().find(|n| self.id(**n) == to).unwrap();
@@ -1034,8 +1035,8 @@ async fn a_group_leaves_half_the_budget() {
         .await;
     let queue = net.queue(1, group).await.unwrap();
     let own = active(net.core(1)).await.into_iter();
-    let own = own.filter(|queue| queue.conversation == direct);
-    let one_to_one = own.last().unwrap();
+    let mut own = own.filter(|queue| queue.conversation == direct);
+    let one_to_one = own.next_back().unwrap();
     net.stop(1).await;
 
     let now = NOW * 1000 + net.passed.get();
