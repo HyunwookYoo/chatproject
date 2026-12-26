@@ -274,6 +274,10 @@ pub(crate) struct Connecting {
     /// Whether a device was dialed again under a renewal of the record it showed
     /// (`Manager::connect_dialed`), which happens once per connect.
     pub(crate) renewed: bool,
+    /// Whether a device was connected, even if that connection is gone by now.
+    pub(crate) met: bool,
+    /// Whether the devices were gone through a second time after that (`Manager::connect_next`).
+    pub(crate) again: bool,
     /// How the last device that failed ended.
     pub(crate) last: CoreError,
 }
@@ -292,6 +296,8 @@ impl Connecting {
             dialing: None,
             under: [0; 32],
             renewed: false,
+            met: false,
+            again: false,
             last: CoreError::new(ErrorCode::AccountRestricted, "Account operation unavailable"),
         }
     }

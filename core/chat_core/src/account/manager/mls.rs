@@ -211,7 +211,8 @@ pub(crate) struct Runtime {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) hold_delivery: bool,
     /// While true, the answers to this device's group setup requests (`GroupQuery`, and
-    /// `KeyPackageRequest`) wait in `held_answers` until it is false again.
+    /// `KeyPackageRequest`), and to the dial of a connect, wait in `held_answers` until it is
+    /// false again.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     hold_answers: bool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -556,7 +557,7 @@ impl AccountHandle {
         self.mls_test(MlsTest::HoldDelivery(hold)).await.map(|_| ())
     }
     /// Holds the answers to this device's group setup requests (`GroupQuery`, and
-    /// `KeyPackageRequest` to create a group), or handles the held ones and stops holding.
+    /// `KeyPackageRequest`) and to the dial of a connect, or handles the held ones and stops holding.
     pub async fn mls_test_hold_answers(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldAnswers(hold)).await.map(|_| ())
     }
@@ -2326,12 +2327,18 @@ impl Manager {
             },
             None => Ok(()),
         };
+        let mut met = false;
         let result = match (observed, dialed) {
             (Err(error), Ok((conn, ..))) => {
                 conn.close(0u32.into(), b"account record changed");
                 Err(error)
             }
-            (Ok(()), Ok((conn, grant, _))) => self.install_grant(conn, grant, None).await,
+            (Ok(()), Ok((conn, grant, _))) => {
+                let installed = self.install_grant(conn.clone(), grant, None).await;
+                met = installed.is_ok()
+                    && (self.ready_session(peer, installation) || conn.close_reason().is_some());
+                installed
+            }
             (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
         };
         // A connect dials under the record this device holds, which may be older than the one
@@ -2348,6 +2355,7 @@ impl Manager {
             });
         if let Some(c) = self.auth.connecting.as_mut() {
             c.dialing = None;
+            c.met |= met;
             if renewed {
                 c.renewed = true;
                 c.tried -= 1;
@@ -2538,7 +2546,9 @@ impl Manager {
         if self.messages.mls.hold_answers
             && matches!(
                 event.task,
-                Task::Query { .. } | Task::KeyPackage { .. }
+                Task::Query { .. }
+                    | Task::KeyPackage { .. }
+                    | Task::Dial { what: DialFor::Connect, .. }
             )
         {
             self.messages.mls.held_answers.push(event);

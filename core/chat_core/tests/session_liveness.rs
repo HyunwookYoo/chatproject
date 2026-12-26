@@ -170,3 +170,55 @@ async fn peer_read_reaches_other_device_when_original_session_is_stale() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// The other device lets the connection of a connect go before this one has taken it, as when it
+/// dialed at the same moment. This one dials once more, and not for ever.
+#[tokio::test]
+async fn a_connect_whose_connection_is_gone_at_once_dials_once_more() {
+    for losses in [1, 2] {
+        let result = connect_losing(losses).await;
+        assert_eq!(result.is_ok(), losses == 1, "{result:?}");
+    }
+}
+/// The same for a session that was there before, while another device of the account is dialed.
+#[tokio::test]
+async fn a_connect_that_loses_the_session_it_found_dials_that_device() {
+    let id = |seed: u8| derive_device(Secret32::from([seed; 32])).unwrap().installation_id();
+    let after = (B2..).find(|seed| id(*seed) > id(B1)).unwrap();
+    let (mut a, b1, _net, _conv) = accounts(&[A1], &[B1, after]).await;
+    let a1 = a.pop().unwrap();
+    let (a_id, b_id) = (installation(&a1).await, installation(&b1).await);
+    assert_eq!(sessions(&a1, b_id).await.1.len(), 1);
+    a1.account.mls_test_hold_dials(true).await.unwrap();
+    let (account, peer) = (a1.account.clone(), b1.peer);
+    let connect = tokio::spawn(async move { account.connect_account(peer).await });
+    // The connect goes past B1 to the other device, which is never on.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    b1.account.mls_test_close_session(a_id).await.unwrap();
+    until!(sessions(&a1, b_id).await.1.is_empty());
+    a1.account.mls_test_hold_dials(false).await.unwrap();
+    connect.await.unwrap().unwrap();
+    assert_eq!(sessions(&a1, b_id).await.1, [true]);
+}
+async fn connect_losing(losses: usize) -> Result<(), CoreError> {
+    let (mut a, b1, _net, _conv) = accounts(&[A1], &[B1]).await;
+    let a1 = a.pop().unwrap();
+    let (a_id, b_id) = (installation(&a1).await, installation(&b1).await);
+    a1.account.mls_test_close_session(b_id).await.unwrap();
+    until!(sessions(&a1, b_id).await.1.is_empty() && sessions(&b1, a_id).await.1.is_empty());
+    a1.account.mls_test_hold_dials(true).await.unwrap();
+    let (account, peer) = (a1.account.clone(), b1.peer);
+    let connect = tokio::spawn(async move { account.connect_account(peer).await });
+    for _ in 0..losses {
+        a1.account.mls_test_hold_answers(true).await.unwrap();
+        a1.account.mls_test_hold_dials(false).await.unwrap();
+        until!(sessions(&b1, a_id).await.1 == [false]);
+        b1.account.mls_test_close_session(a_id).await.unwrap();
+        // The close has to get there.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        a1.account.mls_test_hold_dials(true).await.unwrap();
+        a1.account.mls_test_hold_answers(false).await.unwrap();
+    }
+    a1.account.mls_test_hold_dials(false).await.unwrap();
+    connect.await.unwrap()
+}

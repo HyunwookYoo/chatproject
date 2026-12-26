@@ -3765,7 +3765,9 @@ impl Manager {
             return;
         };
         while let Some(&installation) = c.devices.get(c.tried) {
-            if self.ready_session(c.peer, installation) || self.is_refused_by(installation) {
+            let ready = self.ready_session(c.peer, installation);
+            c.met |= ready;
+            if ready || self.is_refused_by(installation) {
                 c.tried += 1;
                 continue;
             }
@@ -3787,6 +3789,13 @@ impl Manager {
             c.last = unavailable(ErrorCode::AccountRestricted);
         }
         let connected = c.devices.iter().any(|i| self.ready_session(c.peer, *i));
+        // Two devices that dial each other at once keep one connection. The other one may be gone
+        // before the one they keep is here.
+        if !connected && c.met && !c.again {
+            (c.again, c.tried) = (true, 0);
+            self.auth.connecting = Some(c);
+            return self.connect_next();
+        }
         let _ = c.reply.send(if connected { Ok(()) } else { Err(c.last) });
     }
     /// Whether a ready, currently authorized session with that device exists.
