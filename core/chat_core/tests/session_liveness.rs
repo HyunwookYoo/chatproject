@@ -180,6 +180,12 @@ async fn a_connect_whose_connection_is_gone_at_once_dials_once_more() {
         assert_eq!(result.is_ok(), losses == 1, "{result:?}");
     }
 }
+/// How many times `from` dialed the device of `seed`.
+fn dials(from: &Fixture, seed: u8) -> usize {
+    let to = derive_device(Secret32::from([seed; 32])).unwrap();
+    let network = from.slot.network().unwrap();
+    network.account_dials_for_test(to.transport_public_key())
+}
 /// The same for a session that was there before, while another device of the account is dialed.
 #[tokio::test]
 async fn a_connect_that_loses_the_session_it_found_dials_that_device() {
@@ -189,16 +195,18 @@ async fn a_connect_that_loses_the_session_it_found_dials_that_device() {
     let a1 = a.pop().unwrap();
     let (a_id, b_id) = (installation(&a1).await, installation(&b1).await);
     assert_eq!(sessions(&a1, b_id).await.1.len(), 1);
+    let before = dials(&a1, after);
     a1.account.mls_test_hold_dials(true).await.unwrap();
     let (account, peer) = (a1.account.clone(), b1.peer);
     let connect = tokio::spawn(async move { account.connect_account(peer).await });
     // The connect goes past B1 to the other device, which is never on.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    until!(a1.account.mls_test_is_dialing(id(after)).await.unwrap());
     b1.account.mls_test_close_session(a_id).await.unwrap();
     until!(sessions(&a1, b_id).await.1.is_empty());
     a1.account.mls_test_hold_dials(false).await.unwrap();
     connect.await.unwrap().unwrap();
     assert_eq!(sessions(&a1, b_id).await.1, [true]);
+    assert_eq!(dials(&a1, after), before + 1, "only what was connected is dialed again");
 }
 async fn connect_losing(losses: usize) -> Result<(), CoreError> {
     let (mut a, b1, _net, _conv) = accounts(&[A1], &[B1]).await;
@@ -214,8 +222,7 @@ async fn connect_losing(losses: usize) -> Result<(), CoreError> {
         a1.account.mls_test_hold_dials(false).await.unwrap();
         until!(sessions(&b1, a_id).await.1 == [false]);
         b1.account.mls_test_close_session(a_id).await.unwrap();
-        // The close has to get there.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until!(a1.account.mls_test_held_gone().await.unwrap());
         a1.account.mls_test_hold_dials(true).await.unwrap();
         a1.account.mls_test_hold_answers(false).await.unwrap();
     }

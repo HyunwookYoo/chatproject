@@ -3766,8 +3766,9 @@ impl Manager {
         };
         while let Some(&installation) = c.devices.get(c.tried) {
             let ready = self.ready_session(c.peer, installation);
-            c.met |= ready;
-            if ready || self.is_refused_by(installation) {
+            c.met.extend(ready.then_some(installation));
+            let lost = c.again && !c.met.contains(&installation);
+            if ready || lost || self.is_refused_by(installation) {
                 c.tried += 1;
                 continue;
             }
@@ -3791,7 +3792,7 @@ impl Manager {
         let connected = c.devices.iter().any(|i| self.ready_session(c.peer, *i));
         // Two devices that dial each other at once keep one connection. The other one may be gone
         // before the one they keep is here.
-        if !connected && c.met && !c.again {
+        if !connected && !c.met.is_empty() && !c.again {
             (c.again, c.tried) = (true, 0);
             self.auth.connecting = Some(c);
             return self.connect_next();

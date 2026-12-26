@@ -11,7 +11,7 @@ use iroh::endpoint::Connection;
 use minicbor::{Decoder, Encoder, data::Type};
 use std::{
     cmp::Ordering,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering as Atomic}},
     time::Duration,
 };
@@ -274,9 +274,9 @@ pub(crate) struct Connecting {
     /// Whether a device was dialed again under a renewal of the record it showed
     /// (`Manager::connect_dialed`), which happens once per connect.
     pub(crate) renewed: bool,
-    /// Whether a device was connected, even if that connection is gone by now.
-    pub(crate) met: bool,
-    /// Whether the devices were gone through a second time after that (`Manager::connect_next`).
+    /// The devices that were connected, even if that connection is gone by now.
+    pub(crate) met: BTreeSet<super::InstallationId>,
+    /// Whether those were gone through a second time (`Manager::connect_next`).
     pub(crate) again: bool,
     /// How the last device that failed ended.
     pub(crate) last: CoreError,
@@ -296,7 +296,7 @@ impl Connecting {
             dialing: None,
             under: [0; 32],
             renewed: false,
-            met: false,
+            met: BTreeSet::new(),
             again: false,
             last: CoreError::new(ErrorCode::AccountRestricted, "Account operation unavailable"),
         }
@@ -306,6 +306,18 @@ impl Connecting {
 fn close_once(conn: &Connection, reason: &[u8]) {
     if conn.close_reason().is_none() {
         conn.close(0u32.into(), reason);
+    }
+}
+/// Why a connection ends on which this device could not answer a request, or stopped.
+const STREAM_ENDED: &[u8] = b"account stream ended";
+/// What a request that was sent and got no answer means. `PeerNotConnected` if the other app ended
+/// the connection as a released M4 app does over a request that it does not know, else
+/// `TransportFailed`: a connection that was replaced or got lost says nothing of the other app.
+pub(crate) fn unanswered(conn: &Connection) -> ErrorCode {
+    use iroh::endpoint::ConnectionError::ApplicationClosed;
+    match conn.close_reason() {
+        Some(ApplicationClosed(close)) if close.reason == STREAM_ENDED => ErrorCode::PeerNotConnected,
+        _ => ErrorCode::TransportFailed,
     }
 }
 /// Why a connection ends that this device has no place for.
@@ -392,7 +404,7 @@ pub(crate) fn close_name(conn: &Connection) -> &'static str {
     use iroh::endpoint::ConnectionError as E;
     const PEER: [(&[u8], &str); 7] = [
         (b"simultaneous dial", "peer_simultaneous_dial"),
-        (b"account stream ended", "peer_stream_ended"),
+        (STREAM_ENDED, "peer_stream_ended"),
         (b"new account proof", "peer_new_proof"),
         (b"account restricted", "peer_restricted"),
         (b"account authentication failed", "peer_auth_failed"),
@@ -618,7 +630,7 @@ pub(crate) fn reader(
                 Err(_) => break "timeout",
             }
         };
-        close_once(&conn, b"account stream ended");
+        close_once(&conn, STREAM_ENDED);
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             let mut trace = trace.lock().unwrap();

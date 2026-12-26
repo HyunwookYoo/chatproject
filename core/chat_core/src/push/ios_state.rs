@@ -314,10 +314,8 @@ pub(crate) fn sync_all(source: &dyn StateSource, dir: &Path) {
 /// Whether there is a file that this app would not write in another way.
 fn is_written(path: &Path) -> bool {
     let mut magic = [0; 4];
-    match fs::File::open(path) {
-        Ok(mut file) => file.read_exact(&mut magic).is_err() || magic != OLD_MAGIC,
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
-    }
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut magic));
+    read.is_ok() && magic != OLD_MAGIC
 }
 
 /// Replaces the tag's file: written to a temporary file next to it, then renamed over it.
@@ -521,11 +519,13 @@ mod tests {
             fs::write(path, b"x").unwrap();
         }
         let kept = push.join(state_file_name(&[3; 16]));
-        fs::write(&kept, b"old").unwrap();
+        fs::write(&kept, b"CNP2").unwrap();
         let outdated = push.join(state_file_name(&[4; 16]));
         fs::write(&outdated, b"CNP1\0\0").unwrap();
+        let cut_off = push.join(state_file_name(&[5; 16]));
+        fs::write(&cut_off, b"CNP").unwrap();
         let source = Source {
-            tags: [1, 3, 4].map(|n| ([n; 32], ([n; 16], true))).into(),
+            tags: [1, 3, 4, 5].map(|n| ([n; 32], ([n; 16], true))).into(),
         };
         sync_all(&source, &push);
         assert!(!stale.exists() && !temporary.exists());
@@ -535,6 +535,7 @@ mod tests {
             encode_state("a", &contact(), &[1; 32])
         );
         assert_eq!(fs::read(&outdated).unwrap(), encode_state("a", &contact(), &[4; 32]));
-        assert_eq!(fs::read(&kept).unwrap(), b"old", "an existing file is left");
+        assert_eq!(fs::read(&cut_off).unwrap(), encode_state("a", &contact(), &[5; 32]));
+        assert_eq!(fs::read(&kept).unwrap(), b"CNP2", "an existing file is left");
     }
 }

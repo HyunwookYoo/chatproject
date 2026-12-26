@@ -25,7 +25,7 @@
 use super::*;
 use crate::account::{
     Lookup, auth,
-    connection::{Input, Session},
+    connection::{Input, Session, unanswered},
 };
 use crate::message::mls_group::{
     Committed, DELIVER_WELCOME, Delivery, DueDelivery, Giving, GroupOp, GroupReply, Outcome,
@@ -139,7 +139,7 @@ struct Collect {
     waiting: BTreeSet<InstallationId>,
     key_packages: Vec<Vec<u8>>,
     remove: Vec<InstallationId>,
-    /// A device gave no KeyPackage that can be used, and is worth asking again.
+    /// A device gave no KeyPackage that can be used.
     missed: bool,
 }
 
@@ -191,8 +191,8 @@ pub(crate) struct Runtime {
     /// Hash of the device lists and ready sessions seen by the last poll.
     fingerprint: Option<[u8; 32]>,
     /// Accounts that refused kind 17 like an M4 app: they answered the M4 `Reject
-    /// (UnsupportedVersion)`, or, with no sign of MLS ever, closed the stream or connection
-    /// without an answer. Messages for them wait for the update (`waiting_peer_update`), and
+    /// (UnsupportedVersion)`, or, with no sign of MLS ever, closed the connection as that app
+    /// does (`unanswered`). Messages for them wait for the update (`waiting_peer_update`), and
     /// they are not asked again before the back-off ends or their record changes.
     pub(super) outdated: BTreeMap<InstallationId, Outdated>,
     /// Installations of other accounts that answered or sent a kind 17 request properly (this
@@ -410,10 +410,9 @@ pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MlsReply,
             .await
             .map_err(|_| ErrorCode::TransportFailed)?;
         send.finish().map_err(|_| ErrorCode::TransportFailed)?;
-        // Sent, and the stream or connection ended without an answer: `PeerNotConnected`.
-        let reply = auth::read_frame(&mut recv, 61_440)
-            .await
-            .map_err(|_| ErrorCode::PeerNotConnected)?;
+        let Ok(reply) = auth::read_frame(&mut recv, 61_440).await else {
+            return Err(unanswered(&session.conn));
+        };
         if refused(session, &reply) {
             return Ok(MlsReply::GroupsOnly);
         }
@@ -499,6 +498,8 @@ pub(crate) enum MlsTest {
     Rejoin(PeerId),
     HoldDelivery(bool),
     HoldAnswers(bool),
+    HeldGone,
+    Dialing(InstallationId),
     AnswerKeyPackages(Option<MlsReply>),
     Sent,
     SentTo(InstallationId),
@@ -560,6 +561,20 @@ impl AccountHandle {
     /// `KeyPackageRequest`) and to the dial of a connect, or handles the held ones and stops holding.
     pub async fn mls_test_hold_answers(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldAnswers(hold)).await.map(|_| ())
+    }
+    /// Whether a connection that a dial brought is gone while the answer of the dial is held.
+    pub async fn mls_test_held_gone(&self) -> Result<bool, CoreError> {
+        match self.mls_test(MlsTest::HeldGone).await? {
+            MlsTestReply::Allowed(gone) => Ok(gone),
+            _ => unreachable!(),
+        }
+    }
+    /// Whether a dial of `installation` is out, held or not.
+    pub async fn mls_test_is_dialing(&self, installation: InstallationId) -> Result<bool, CoreError> {
+        match self.mls_test(MlsTest::Dialing(installation)).await? {
+            MlsTestReply::Allowed(dialing) => Ok(dialing),
+            _ => unreachable!(),
+        }
     }
     /// Answers every `KeyPackageRequest` with this, or as usual again.
     pub async fn mls_test_answer_key_packages(
@@ -747,6 +762,16 @@ impl Manager {
                     }
                 }
                 MlsTestReply::Done
+            }
+            MlsTest::HeldGone => {
+                let held = &self.messages.mls.held_answers;
+                MlsTestReply::Allowed(held.iter().any(|event| {
+                    matches!(&event.answer, Answer::Dial(_, Ok((conn, ..))) if conn.close_reason().is_some())
+                }))
+            }
+            MlsTest::Dialing(installation) => {
+                let mut dialing = self.messages.mls.dialing.iter();
+                MlsTestReply::Allowed(dialing.any(|dial| dial.2 == installation))
             }
             MlsTest::AnswerKeyPackages(answer) => {
                 self.messages.mls.key_package_answer = answer;
@@ -1148,10 +1173,17 @@ impl Manager {
         }
     }
 
-    /// The installation answered or sent kind 17 properly: it runs M5.
+    /// The installation answered or sent kind 17 properly: it runs M5. If it was not asked until
+    /// now, its account's conversation is looked at again.
     pub(super) fn speaks_mls(&mut self, installation: InstallationId) {
         self.messages.mls.spoke.insert(installation);
-        self.messages.mls.outdated.remove(&installation);
+        if let Some(outdated) = self.messages.mls.outdated.remove(&installation)
+            && let Ok(local) = self.local()
+            && let Ok(conversation) = conversation_id(local.keys.peer_id(), outdated.peer)
+        {
+            let sync = &mut self.messages.mls.sync;
+            sync.insert(conversation, (outdated.peer, 0));
+        }
     }
 
     /// Queued Commits/Welcomes of the conversation for `recipient`, to send ahead of an
@@ -1682,14 +1714,16 @@ impl Manager {
             return;
         }
         self.messages.mls.sync.remove(&conversation);
-        // One that refused kind 17 is asked when something changes, and not again after a pause.
+        // One that refused kind 17 is asked when something changes, and else when its back-off ends.
         let again = self.messages.mls.missed.contains_key(&conversation);
-        let sessions: Vec<Session> = plan
-            .add
-            .iter()
-            .filter(|installation| !again || !self.outdated_now(**installation))
-            .filter_map(|installation| self.mls_session_for(*installation))
-            .collect();
+        let sessions = plan.add.iter().filter_map(|i| self.mls_session_for(*i));
+        let (waiting, sessions): (Vec<Session>, Vec<Session>) =
+            sessions.partition(|s| again && self.outdated_now(s.grant.installation));
+        let outdated = &self.messages.mls.outdated;
+        let ends = waiting.iter().filter_map(|s| outdated.get(&s.grant.installation));
+        if let Some(until) = ends.map(|o| o.until).min() {
+            self.messages.mls.sync.insert(conversation, (peer, until));
+        }
         if sessions.is_empty() {
             if !plan.remove.is_empty() {
                 self.commit_members(conversation, peer, Vec::new(), plan.remove, request)
@@ -1734,7 +1768,7 @@ impl Manager {
             }
             _ => None,
         };
-        let missed = key_package.is_none() && !self.outdated_now(installation);
+        let missed = key_package.is_none();
         let Some(collect) = self.messages.mls.collecting.get_mut(&conversation) else {
             return;
         };
@@ -1809,7 +1843,8 @@ impl Manager {
                 self.messages.mls.sync.insert(conversation, (peer, at));
             }
             Ok(GroupReply::Committed(Committed::Held(lookup))) => self.note_hold(lookup),
-            _ => {}
+            Ok(_) => {}
+            Err(_) => self.sync_again(conversation, peer),
         }
     }
 
@@ -2362,7 +2397,7 @@ impl Manager {
             });
         if let Some(c) = self.auth.connecting.as_mut() {
             c.dialing = None;
-            c.met |= met;
+            c.met.extend(met.then_some(installation));
             if renewed {
                 c.renewed = true;
                 c.tried -= 1;
@@ -2569,8 +2604,9 @@ impl Manager {
             answer,
         } = event;
         // A device answering a kind 17 request with the M4 refusal has not updated yet; so has
-        // one that just closed the stream or connection, if its account never showed MLS. Any
-        // proper answer from the account means it has updated.
+        // one that closed the connection as that app does, if its account never showed MLS. Any
+        // proper answer from the account means it has updated. Every other failure says nothing
+        // of the app.
         let own = self.local().ok().map(|local| local.keys.peer_id());
         if let Some(installation) = installation {
             match (&answer, Some(answered) != own) {

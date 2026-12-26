@@ -2,7 +2,7 @@
 use super::*;
 use crate::account::{
     auth,
-    connection::{Registry, Session},
+    connection::{Registry, Session, unanswered},
 };
 use crate::message::{
     mls_group::{Delivery, DueDelivery},
@@ -35,8 +35,8 @@ pub(crate) enum AttemptOutcome {
     /// The recipient answered the kind 17 frame with the M4 `Reject(UnsupportedVersion)`: it
     /// has not updated yet. The message waits (`waiting_peer_update`), it does not fail.
     PeerUpdateRequired,
-    /// The `App` frame was written and the stream or connection ended without an answer: what a
-    /// released M4 app does with kind 17 (it closes the connection), or a lost answer.
+    /// The `App` frame was written and the other app ended the connection without an answer: what
+    /// a released M4 app does with kind 17, or an app that could not answer or stopped.
     NoReply,
     Transient(ErrorCode),
     Blocked(BlockReason),
@@ -497,9 +497,9 @@ impl NetworkAttempt {
                 .map_err(|_| ErrorCode::TransportFailed)?;
             written = true;
             send.finish().map_err(|_| ErrorCode::TransportFailed)?;
-            let body = auth::read_frame(&mut recv, 61440)
-                .await
-                .map_err(|_| ErrorCode::PeerNotConnected)?;
+            let Ok(body) = auth::read_frame(&mut recv, 61440).await else {
+                return Err(unanswered(&lease.session.conn));
+            };
             if !self.authority.permits(&lease) {
                 return Err(ErrorCode::AccountRestricted);
             }
