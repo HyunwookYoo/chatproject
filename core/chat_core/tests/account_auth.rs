@@ -1876,13 +1876,19 @@ async fn held_incoming_lookup_leaves_reads_answering() {
         .unwrap();
     ready_with(&a, b.peer).await;
 }
+/// Whether the other end closed the connection. It sends its reason. Soon after that it forgets the
+/// connection and answers a late packet with a reset, and one that is read before the reason was
+/// reported takes its place.
+fn closed_by_peer(reason: &iroh::endpoint::ConnectionError) -> bool {
+    use iroh::endpoint::ConnectionError::{ApplicationClosed, Reset};
+    matches!(reason, ApplicationClosed(_) | Reset)
+}
 /// Incoming handshakes that have not authenticated are capped at 8: a contact still
 /// authenticates beside silent connections up to the cap (4 from endpoints of no account, the
 /// rest from devices of another contact), one over it is closed at once, and the handshake's
 /// time limit closes each silent one and frees its slot.
 #[tokio::test]
 async fn incoming_handshakes_are_capped_and_time_limited() {
-    use iroh::endpoint::ConnectionError::ApplicationClosed;
     let (a, b, backend) = pair().await;
     // Contact C's devices may take the slots the endpoints of no account leave.
     let c_peer = derive_account(&Secret32::from([3; 32])).unwrap().peer_id();
@@ -1909,7 +1915,7 @@ async fn incoming_handshakes_are_capped_and_time_limited() {
     let closed = tokio::time::timeout(Duration::from_secs(2), over.closed())
         .await
         .expect("a connection over the cap stayed open");
-    assert!(matches!(closed, ApplicationClosed(_)), "{closed:?}");
+    assert!(closed_by_peer(&closed), "{closed:?}");
     assert!(
         silent_ones
             .iter()
@@ -1919,7 +1925,7 @@ async fn incoming_handshakes_are_capped_and_time_limited() {
     tokio::time::timeout(Duration::from_secs(30), async {
         for (_, conn) in &silent_ones {
             let closed = conn.closed().await;
-            assert!(matches!(closed, ApplicationClosed(_)), "{closed:?}");
+            assert!(closed_by_peer(&closed), "{closed:?}");
         }
     })
     .await
@@ -2016,7 +2022,6 @@ async fn record_of_account_not_known_is_dropped_at_load() {
 /// and the four over their share are closed at once.
 #[tokio::test]
 async fn strangers_leave_handshake_slots_for_known_devices() {
-    use iroh::endpoint::ConnectionError::ApplicationClosed;
     let (a, b, _) = pair().await;
     a.account.contact_test_add(b.peer).await.unwrap();
     a.account.refresh_record(b.peer).await.unwrap();
@@ -2035,7 +2040,7 @@ async fn strangers_leave_handshake_slots_for_known_devices() {
         .filter_map(|(_, conn)| conn.close_reason())
         .collect();
     assert_eq!(closed.len(), 4, "{closed:?}");
-    assert!(closed.iter().all(|c| matches!(c, ApplicationClosed(_))), "{closed:?}");
+    assert!(closed.iter().all(closed_by_peer), "{closed:?}");
 }
 /// A (device 11), and B's device 12 as a raw peer with a session A dialed (`raw_peer`), and B's
 /// record.
