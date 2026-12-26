@@ -77,7 +77,7 @@ pub enum NseError {
     #[error("not an application message")]
     NotApplication,
     /// Authenticated, but not a text message (a receipt, an unknown kind or an undecodable
-    /// payload), or a group's text from somebody who is not in it: there is nothing to show.
+    /// payload), or from a device that may not write there (any more): there is nothing to show.
     #[error("nothing to show")]
     NoPreview,
 }
@@ -132,19 +132,23 @@ fn direct(content: Content) -> Result<NsePreview, NseError> {
         _ => Err(NseError::NoPreview),
     }
 }
-/// The same with the state file of a conversation, which for a group says who its people are. The
-/// sender is the one of the MLS leaf, whatever the message says.
+/// The same with the state file of a conversation, which says who may write there. The sender is the
+/// one of the MLS leaf, whatever the message says.
 pub fn decrypt_state(state: &StateFile<'_>, ciphertext: &[u8]) -> Result<NsePreview, NseError> {
     let Some(writers) = &state.writers else {
         return decrypt_readonly(state.snapshot, ciphertext);
     };
-    let (sender, Content::Text { body }) = open(state.snapshot, ciphertext)? else {
-        return Err(NseError::NoPreview);
-    };
+    let (sender, content) = open(state.snapshot, ciphertext)?;
     // A person or a device that is out can still seal for the states from before that.
     let mut writers = writers.iter().filter(|writer| writer.person == sender.peer);
     let writer = writers.find(|writer| writer.devices.contains(&sender.installation));
     let name = &writer.ok_or(NseError::NoPreview)?.name;
+    if !state.group {
+        return direct(content);
+    }
+    let Content::Text { body } = content else {
+        return Err(NseError::NoPreview);
+    };
     Ok(shown(Some(&**name).filter(|name| !name.is_empty()), &body))
 }
 

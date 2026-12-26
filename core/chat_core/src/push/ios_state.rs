@@ -2,11 +2,12 @@
 //!
 //! The extension never writes group state. The app keeps one file per conversation that a push
 //! of this device can name, in `<snapshot_dir>/push/<hex(tag)>.state`, formatted
-//! `b"CNP1" | alias_len u16be | alias UTF-8 | export_snapshot bytes`. The extension reads it
-//! (`decode_state`) and decrypts one pushed ciphertext against the snapshot. A group (M9 9.4) has the
-//! same front part with its title, then its people and the devices they have now:
-//! `b"CNP2" | title_len u16be | title | count u16be | count * (account id 32 | name_len u16be | name |
-//! devices u16be | devices * installation id 32) | export_snapshot bytes`.
+//! `b"CNP3" | alias_len u16be | alias UTF-8 | count u16be | count * (account id 32 | name_len u16be |
+//! name | devices u16be | devices * installation id 32) | export_snapshot bytes`. The extension reads it
+//! (`decode_state`) and decrypts one pushed ciphertext against the snapshot. The list has the contact
+//! and the devices it has now: a device that is out keeps the keys of the last epochs. A group (M9 9.4)
+//! has the same with `CNP2`, its title and its other people. An app before that wrote
+//! `b"CNP1" | alias_len u16be | alias | export_snapshot bytes` for a contact.
 //!
 //! * A file exists exactly for the conversations a received push's tag names (the current
 //!   handle is set and the group exists, as `PushDbOp::Tagged` looks them up), and only while
@@ -19,7 +20,7 @@
 //!   operation that changed no conversation's state. The file of a large group is some 300 KB, so the
 //!   writer waits with it while entries come one after the other (`MessageDbOp::has_more`).
 //! * At every start (`push_configure` with a snapshot directory) files of tags that are not
-//!   current are removed, and a current tag without a file gets one (`sync_all`).
+//!   current are removed, and a current tag without a file, or with a `CNP1` one, gets one (`sync_all`).
 //! * A file is replaced atomically (a temporary file, then a rename), so the extension reads the
 //!   old or the new state, never a mix. It is not synced to disk: it is derived from the
 //!   database and written again with the conversation's next change; a file torn by a power
@@ -36,7 +37,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
 use data_encoding::HEXLOWER;
@@ -45,7 +46,9 @@ use push_wire::Tag;
 use crate::account::{InstallationId, PeerId};
 
 /// First bytes of a state file.
-pub const STATE_MAGIC: [u8; 4] = *b"CNP1";
+pub const STATE_MAGIC: [u8; 4] = *b"CNP3";
+/// First bytes of one from an app that did not say whose texts may be shown.
+const OLD_MAGIC: [u8; 4] = *b"CNP1";
 /// First bytes of a group's.
 pub const GROUP_MAGIC: [u8; 4] = *b"CNP2";
 /// The folder under the snapshot directory (the App Group container) with the state files and
@@ -59,11 +62,11 @@ pub fn state_file_name(tag: &Tag) -> String {
     format!("{}{STATE_SUFFIX}", HEXLOWER.encode(tag))
 }
 
-/// One of the other people in a group. Only a text of these devices is shown with the name.
+/// The contact, or one of the other people in a group. Only a text of these devices is shown.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Writer<'a> {
     pub person: PeerId,
-    /// As this person knows them, empty without a name.
+    /// In a group as this person knows them, empty without a name.
     pub name: Cow<'a, str>,
     pub devices: Vec<InstallationId>,
 }
@@ -81,7 +84,8 @@ impl std::fmt::Debug for Writer<'_> {
 pub struct StateFile<'a> {
     /// The contact's alias or the group's title; empty without one.
     pub alias: &'a str,
-    /// Of a group: the other people in it. Whoever is not here may not write there.
+    pub group: bool,
+    /// Whoever is not here may not write there. `None` in an old file, which does not say it.
     pub writers: Option<Vec<Writer<'a>>>,
     /// `mls::nse::export_snapshot` of the conversation.
     pub snapshot: &'a [u8],
@@ -90,6 +94,7 @@ impl std::fmt::Debug for StateFile<'_> {
     /// Never prints an id, a name or a key.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StateFile")
+            .field("group", &self.group)
             .field("writers", &self.writers.as_ref().map(Vec::len))
             .field("snapshot", &self.snapshot.len())
             .finish_non_exhaustive()
@@ -97,17 +102,16 @@ impl std::fmt::Debug for StateFile<'_> {
 }
 
 /// The state file bytes. An alias longer than `u16::MAX` bytes is cut at a character boundary.
-pub fn encode_state(alias: &str, snapshot: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(6 + alias.len() + snapshot.len());
-    out.extend_from_slice(&STATE_MAGIC);
-    put_text(&mut out, alias);
-    out.extend_from_slice(snapshot);
-    out
+pub fn encode_state(alias: &str, contact: &Writer<'_>, snapshot: &[u8]) -> Vec<u8> {
+    encode(STATE_MAGIC, alias, std::slice::from_ref(contact), snapshot)
 }
 /// The same for a group. Its people and their devices are far fewer than `u16::MAX`.
 pub fn encode_group_state(title: &str, writers: &[Writer<'_>], snapshot: &[u8]) -> Vec<u8> {
+    encode(GROUP_MAGIC, title, writers, snapshot)
+}
+fn encode(magic: [u8; 4], title: &str, writers: &[Writer<'_>], snapshot: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + title.len() + writers.len() * 96 + snapshot.len());
-    out.extend_from_slice(&GROUP_MAGIC);
+    out.extend_from_slice(&magic);
     put_text(&mut out, title);
     for writer in put_count(&mut out, writers) {
         out.extend_from_slice(&writer.person.0);
@@ -139,8 +143,8 @@ pub fn decode_state(bytes: &[u8]) -> Option<StateFile<'_>> {
     let (magic, mut rest) = bytes.split_first_chunk::<4>()?;
     let alias = take_text(&mut rest)?;
     let writers = match *magic {
-        STATE_MAGIC => None,
-        GROUP_MAGIC => {
+        OLD_MAGIC => None,
+        STATE_MAGIC | GROUP_MAGIC => {
             // A file torn by a power loss may say any count, so nothing is set aside for it.
             let mut writers = Vec::new();
             for _ in 0..take_u16(&mut rest)? {
@@ -161,6 +165,7 @@ pub fn decode_state(bytes: &[u8]) -> Option<StateFile<'_>> {
     };
     Some(StateFile {
         alias,
+        group: *magic == GROUP_MAGIC,
         writers,
         snapshot: rest,
     })
@@ -282,7 +287,7 @@ pub(crate) fn refresh(source: &dyn StateSource, dir: &Path, changes: &Changes) {
 }
 
 /// Removes every file of a tag that is not current (and leftover temporary files), and writes
-/// the file of a current tag that has none.
+/// the file of a current tag that has none or an old one.
 pub(crate) fn sync_all(source: &dyn StateSource, dir: &Path) {
     let Some(live) = source.live() else { return };
     let names: BTreeSet<String> = live.iter().map(|(_, tag)| state_file_name(tag)).collect();
@@ -298,11 +303,20 @@ pub(crate) fn sync_all(source: &dyn StateSource, dir: &Path) {
         }
     }
     for (conversation, tag) in &live {
-        if !dir.join(state_file_name(tag)).exists()
+        if !is_written(&dir.join(state_file_name(tag)))
             && let Some(bytes) = source.contents(*conversation)
         {
             let _ = write_state(dir, tag, &bytes);
         }
+    }
+}
+
+/// Whether there is a file that this app would not write in another way.
+fn is_written(path: &Path) -> bool {
+    let mut magic = [0; 4];
+    match fs::File::open(path) {
+        Ok(mut file) => file.read_exact(&mut magic).is_err() || magic != OLD_MAGIC,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
     }
 }
 
@@ -337,20 +351,32 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// The contact of a 1:1 conversation.
+    fn contact() -> Writer<'static> {
+        Writer {
+            person: PeerId([1; 32]),
+            name: "".into(),
+            devices: vec![InstallationId([4; 32])],
+        }
+    }
+
     #[test]
     fn state_bytes_round_trip_and_bad_ones_are_refused() {
-        let bytes = encode_state("앨리스", b"snapshot");
-        assert_eq!(&bytes[..4], b"CNP1");
+        let bytes = encode_state("앨리스", &contact(), b"snapshot");
+        assert_eq!(&bytes[..4], b"CNP3");
         assert_eq!(&bytes[4..6], &9u16.to_be_bytes());
-        assert_eq!(
-            decode_state(&bytes),
-            Some(StateFile {
-                alias: "앨리스",
-                writers: None,
-                snapshot: b"snapshot"
-            })
-        );
-        assert_eq!(decode_state(&encode_state("", b"")).unwrap().alias, "");
+        let mut state = StateFile {
+            alias: "앨리스",
+            group: false,
+            writers: Some(vec![contact()]),
+            snapshot: b"snapshot",
+        };
+        assert_eq!(decode_state(&bytes).as_ref(), Some(&state));
+        // What an app wrote that did not name the devices.
+        let old = [b"CNP1\x00\x09".as_slice(), "앨리스".as_bytes(), b"snapshot"].concat();
+        state.writers = None;
+        assert_eq!(decode_state(&old), Some(state));
+        assert_eq!(decode_state(&encode_state("", &contact(), b"")).unwrap().alias, "");
         for bad in [
             &b""[..],
             b"CNP",
@@ -362,7 +388,7 @@ mod tests {
             assert_eq!(decode_state(bad), None, "{bad:?}");
         }
         let long = "가".repeat(30_000); // 90,000 bytes
-        let cut = encode_state(&long, b"s");
+        let cut = encode_state(&long, &contact(), b"s");
         let decoded = decode_state(&cut).unwrap();
         assert_eq!(decoded.alias, "가".repeat(21_845));
         assert_eq!(decoded.snapshot, b"s");
@@ -454,7 +480,7 @@ mod tests {
             )
         }
         fn contents(&self, conversation: [u8; 32]) -> Option<Vec<u8>> {
-            Some(encode_state("a", &conversation))
+            Some(encode_state("a", &contact(), &conversation))
         }
     }
 
@@ -471,7 +497,7 @@ mod tests {
         };
         refresh(&source, &push, &changes);
         let one = push.join(state_file_name(&[1; 16]));
-        assert_eq!(fs::read(&one).unwrap(), encode_state("a", &[1; 32]));
+        assert_eq!(fs::read(&one).unwrap(), encode_state("a", &contact(), &[1; 32]));
         assert!(!push.join(state_file_name(&[2; 16])).exists());
         source.tags.insert([1; 32], ([1; 16], false));
         refresh(&source, &push, &changes);
@@ -496,16 +522,19 @@ mod tests {
         }
         let kept = push.join(state_file_name(&[3; 16]));
         fs::write(&kept, b"old").unwrap();
+        let outdated = push.join(state_file_name(&[4; 16]));
+        fs::write(&outdated, b"CNP1\0\0").unwrap();
         let source = Source {
-            tags: BTreeMap::from([([1; 32], ([1; 16], true)), ([3; 32], ([3; 16], true))]),
+            tags: [1, 3, 4].map(|n| ([n; 32], ([n; 16], true))).into(),
         };
         sync_all(&source, &push);
         assert!(!stale.exists() && !temporary.exists());
         assert!(inbox.exists(), "the extension's inbox is not a state file");
         assert_eq!(
             fs::read(push.join(state_file_name(&[1; 16]))).unwrap(),
-            encode_state("a", &[1; 32])
+            encode_state("a", &contact(), &[1; 32])
         );
+        assert_eq!(fs::read(&outdated).unwrap(), encode_state("a", &contact(), &[4; 32]));
         assert_eq!(fs::read(&kept).unwrap(), b"old", "an existing file is left");
     }
 }

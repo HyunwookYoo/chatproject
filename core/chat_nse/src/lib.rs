@@ -175,10 +175,17 @@ mod tests {
         build_full(3, 2, 0)
     }
 
+    /// The state file of a contact with this name, who wrote the texts of `fixture`.
+    fn state(alias: &str, fixture: &Fixture, snapshot: &[u8]) -> Vec<u8> {
+        let (person, device) = fixture.sender;
+        let contact = Writer { person, name: "".into(), devices: vec![device] };
+        encode_state(alias, &contact, snapshot)
+    }
+
     #[test]
     fn state_file_opens_with_nse_open() {
         let fixture = fixture();
-        let (_dir, push) = folder(&encode_state("앨리스", &fixture.snapshot));
+        let (_dir, push) = folder(&state("앨리스", &fixture, &fixture.snapshot));
         for (seq, ciphertext) in fixture.ciphertexts.iter().enumerate() {
             let notice = nse_open(push.clone(), b64(&TAG), b64(&stripped(ciphertext)));
             assert!(notice.decrypted, "{notice:?}");
@@ -187,7 +194,7 @@ mod tests {
             assert_eq!(notice.body.len(), 48);
         }
         // Without an alias the title is the generic one.
-        let (_dir, push) = folder(&encode_state("", &fixture.snapshot));
+        let (_dir, push) = folder(&state("", &fixture, &fixture.snapshot));
         let notice = nse_open(push, b64(&TAG), b64(&stripped(&fixture.ciphertexts[0])));
         assert!(notice.decrypted);
         assert_eq!(notice.title, GENERIC);
@@ -203,6 +210,25 @@ mod tests {
         assert!(notice.decrypted);
         assert_eq!(notice.title, "민수");
         assert!(notice.body.starts_with("M1b probe message 0 "));
+    }
+
+    /// The state still has the keys of a device that the contact took out, or somebody has them whom
+    /// the contact's own device let in.
+    #[test]
+    fn a_contacts_text_shows_only_from_a_device_it_has() {
+        let fixture = fixture();
+        let e = b64(&stripped(&fixture.ciphertexts[0]));
+        let (person, device) = fixture.sender;
+        let (stranger, other) = (PeerId([9; 32]), InstallationId([9; 32]));
+        let shown = |person, devices: &[InstallationId]| {
+            let contact = Writer { person, name: "".into(), devices: devices.to_vec() };
+            let (_dir, push) = folder(&encode_state("민수", &contact, &fixture.snapshot));
+            nse_open(push, b64(&TAG), e.clone())
+        };
+        assert!(shown(person, &[other, device]).decrypted);
+        for (person, devices) in [(person, &[other][..]), (person, &[]), (stranger, &[device])] {
+            assert_eq!(shown(person, devices), NseNotice::generic("민수"));
+        }
     }
 
     /// The same state as a group's with these people.
@@ -260,7 +286,7 @@ mod tests {
     #[test]
     fn nse_open_stale_state_is_generic() {
         let fixture = fixture();
-        let (_dir, push) = folder(&encode_state("앨리스", &fixture.snapshot));
+        let (_dir, push) = folder(&state("앨리스", &fixture, &fixture.snapshot));
         let generic = NseNotice::generic("앨리스");
         assert_eq!(generic.body, GENERIC);
         assert_eq!(generic.title, "앨리스");
@@ -280,7 +306,7 @@ mod tests {
             assert_eq!(nse_open(push.clone(), b64(&TAG), e), generic);
         }
         // A file that is not a state file, a bare snapshot, a state of no group.
-        for bytes in [b"NOPE".to_vec(), fixture.snapshot.clone(), encode_state("x", b"CNS2")] {
+        for bytes in [b"NOPE".to_vec(), fixture.snapshot.clone(), state("x", &fixture, b"CNS2")] {
             let (_dir, push) = folder(&bytes);
             let notice = nse_open(push, b64(&TAG), b64(&stripped(&fixture.ciphertexts[0])));
             assert!(!notice.decrypted && notice.body == GENERIC, "{notice:?}");

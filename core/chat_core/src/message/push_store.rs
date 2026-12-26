@@ -1288,8 +1288,8 @@ pub(super) fn read_up(tx: &Transaction<'_>, conversation: ConversationId) -> R<b
 
 /// What the iOS state files (`push::ios_state`) read: a tag names a conversation exactly as
 /// `PushDbOp::Tagged` finds it (a current handle, a group, the conversation), and the file holds
-/// the contact's alias from `local` with the conversation's `export_snapshot`, or a group's title and
-/// the names of its people with the group's. A read that fails is `None`: no file is written or removed
+/// the contact's alias and devices from `local` with the conversation's `export_snapshot`, or a group's
+/// title and the names of its people with the group's. A read that fails is `None`: no file is written or removed
 /// for it. A device that was removed from its account has no tag that names anything.
 pub(crate) struct IosStateSource<'a> {
     pub c: &'a Connection,
@@ -1303,9 +1303,16 @@ fn is_out(local: &LocalAccount) -> bool {
     let me = local.device.installation_id();
     found.is_some_and(|found| found.record.devices.iter().all(|device| device.installation_id != me))
 }
+/// The devices that `peer` has now, whose 1:1 messages this device takes.
+fn devices(local: &LocalAccount, peer: PeerId) -> Vec<InstallationId> {
+    let known = local.remote.iter().find(|known| known.peer == peer);
+    let listed = known.iter().flat_map(|known| &known.accepted.record.devices);
+    listed.map(|device| device.installation_id).collect()
+}
 impl IosStateSource<'_> {
     /// What changes with the account, which was `before`: all files go when this device is out, and come
-    /// when it is in again, and those of the groups have the names that this person gave to contacts.
+    /// when it is in again, those of the groups have the names that this person gave to contacts, and that
+    /// of a contact has its devices.
     pub(crate) fn after_account(&self, before: Option<&LocalAccount>) -> ios_state::Changes {
         let names = |local: &LocalAccount| -> Vec<_> {
             let contacts = local.contacts.iter();
@@ -1321,6 +1328,17 @@ impl IosStateSource<'_> {
                 q.query_map([], |r| bytes::<32>(r, 0))?.collect()
             };
             changes.conversations = groups().unwrap_or_default();
+        }
+        let Some(before) = before.filter(|_| !changes.all) else {
+            return changes;
+        };
+        for known in &self.local.remote {
+            if devices(before, known.peer) != devices(self.local, known.peer) {
+                let peer = known.peer.0.as_slice();
+                let find = "SELECT id FROM conversation WHERE peer=?1";
+                let found = self.c.query_row(find, params![peer], |r| bytes::<32>(r, 0));
+                changes.conversations.extend(found);
+            }
         }
         changes
     }
@@ -1372,7 +1390,12 @@ impl ios_state::StateSource for IosStateSource<'_> {
             .iter()
             .find(|contact| contact.peer.0 == peer)
             .map_or("", |contact| contact.alias.as_str());
-        Some(ios_state::encode_state(alias, &snapshot))
+        let contact = ios_state::Writer {
+            person: PeerId(peer),
+            name: "".into(),
+            devices: devices(self.local, PeerId(peer)),
+        };
+        Some(ios_state::encode_state(alias, &contact, &snapshot))
     }
 }
 
