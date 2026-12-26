@@ -6,6 +6,9 @@
 include!("support/mls_messaging.rs");
 use chat_core::storage_fixture::MlsFrame;
 
+/// A third installation of account A.
+const A3: u8 = 15;
+
 /// A = [A1, A2], B = [B1]. A1 and A2 each have B as a contact and dial B1 (B1 dials nobody, so
 /// no `connect_account` of B's takes A's sessions away). B1 makes the group with both.
 async fn three() -> (Fixture, Fixture, Fixture, Arc<Backend>, ConversationId) {
@@ -783,6 +786,164 @@ async fn a_join_request_that_comes_late_loses_nothing() {
     assert!(epoch > before);
     idle(&all, 120).await;
     assert_eq!(state(&b1, conv).await.group_epoch, epoch);
+}
+
+/// How often `from` asked `to` for a KeyPackage.
+async fn asked_for_key(from: &Fixture, to: &Fixture) -> usize {
+    sent_to(from, installation(to).await, "key_package_request").await
+}
+
+/// A recovered account: A2 is A's only device now. It has no KeyPackage to give at first, so B1
+/// takes A1 out alone. B1 asks A2 again, and nobody has to write, connect or ask for that.
+#[tokio::test]
+async fn a_recovered_device_that_was_busy_gets_in() {
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    grouped(&a1, &b1, conv).await;
+    let epoch = state(&b1, conv).await.group_epoch.unwrap();
+    let (ia1, person) = (installation(&a1).await, a1.peer);
+    drop(a1);
+    b1.account.mls_test_close_session(ia1).await.unwrap();
+    let new = record(A, &[A2], 1);
+    publish(&net, A, &new);
+    let a2 = device(A, A2, &new, &net).await;
+    let busy = Some(MlsReply::Busy);
+    a2.account.mls_test_answer_key_packages(busy).await.unwrap();
+    assert!(b1.account.refresh_record(person).await.is_err());
+    let hash = chat_core::account::record_hash(&new);
+    b1.account.confirm_remote_record(person, hash).await.unwrap();
+    link(&a2, &b1).await;
+    befriend(&a2, &b1).await;
+    conversation(&a2, &b1).await;
+    b1.account.connect_account(person).await.unwrap();
+
+    settle!([&a2, &b1], asked_for_key(&b1, &a2).await >= 1);
+    settle!([&a2, &b1], state(&b1, conv).await.group_epoch > Some(epoch));
+    let alone = state(&b1, conv).await;
+    assert_eq!(alone.members, [installation(&b1).await]);
+    idle(&[&a2, &b1], 10).await;
+    a2.account.mls_test_answer_key_packages(None).await.unwrap();
+    settle!([&a2, &b1], agreed(&a2, &b1, conv).await);
+    assert_eq!(state(&b1, conv).await.group_epoch, Some(epoch + 2));
+}
+
+/// A device that never gives a usable KeyPackage is asked less and less, no Commit comes of it,
+/// and texts between the others go on.
+#[tokio::test]
+async fn a_device_without_a_usable_key_package_is_asked_less_and_less() {
+    let other = mls_detached_key_package(peer_of(A), [A3; 32]);
+    let answers = [
+        MlsReply::Busy,
+        MlsReply::KeyPackage(vec![7; 40]),
+        MlsReply::KeyPackage(other),
+    ];
+    for answer in answers {
+        let (a1, a2, b1, _net, conv) = three_with(&[B1], false).await;
+        let (answer, epoch) = (Some(answer), state(&b1, conv).await.group_epoch);
+        a2.account.mls_test_answer_key_packages(answer).await.unwrap();
+        a2.account.connect_account(b1.peer).await.unwrap();
+        idle(&[&a1, &a2, &b1], 200).await;
+        let asked = asked_for_key(&b1, &a2).await;
+        assert!((5..=10).contains(&asked), "B1 asked {asked} times");
+        assert_eq!(state(&b1, conv).await.group_epoch, epoch);
+        let text = send(&b1, &a1, 1, "goes on").await;
+        settle!([&a1, &b1], message(&a1, text.key).await.is_some());
+    }
+}
+
+/// A1 and B1 have a group. A2 and A3 know B1 and have no session with it yet.
+async fn two_to_come() -> ([Fixture; 4], ConversationId) {
+    let ra = record(A, &[A1, A2, A3], 0);
+    let rb = record(B, &[B1], 0);
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let a2 = device(A, A2, &ra, &net).await;
+    let a3 = device(A, A3, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    for a in [&a1, &a2, &a3] {
+        a.account.intro_test_hold(true).await.unwrap();
+        link(a, &b1).await;
+        befriend(a, &b1).await;
+        conversation(a, &b1).await;
+    }
+    befriend(&b1, &a1).await;
+    let conv = conversation(&b1, &a1).await;
+    a1.account.connect_account(b1.peer).await.unwrap();
+    grouped(&b1, &a1, conv).await;
+    ([a1, a2, a3, b1], conv)
+}
+
+/// A2 and A3 come at once, and what A2 gives is no KeyPackage. A3 gets in all the same.
+#[tokio::test]
+async fn nonsense_from_one_device_keeps_no_other_out() {
+    let ([a1, a2, a3, b1], conv) = two_to_come().await;
+    let nonsense = Some(MlsReply::KeyPackage(vec![7; 40]));
+    a2.account.mls_test_answer_key_packages(nonsense).await.unwrap();
+    a2.account.connect_account(b1.peer).await.unwrap();
+    a3.account.connect_account(b1.peer).await.unwrap();
+    settle!([&a1, &a2, &a3, &b1], agreed(&a3, &b1, conv).await);
+    let ia2 = installation(&a2).await;
+    assert!(!state(&b1, conv).await.members.contains(&ia2));
+}
+
+/// A2 is an M4 app, which its answer says. B1 does not ask it again while it goes on to ask A3.
+#[tokio::test]
+async fn an_m4_device_is_not_asked_again_with_the_others() {
+    let ([a1, a2, a3, b1], _conv) = two_to_come().await;
+    a2.account.message_test_m4_peer(true).await.unwrap();
+    let busy = Some(MlsReply::Busy);
+    a3.account.mls_test_answer_key_packages(busy).await.unwrap();
+    let all = [&a1, &a2, &a3, &b1];
+    a2.account.connect_account(b1.peer).await.unwrap();
+    settle!(all, asked_for_key(&b1, &a2).await == 1);
+    a3.account.connect_account(b1.peer).await.unwrap();
+    settle!(all, asked_for_key(&b1, &a3).await >= 1);
+    let before = asked_for_key(&b1, &a2).await;
+    idle(&all, 100).await;
+    assert!(asked_for_key(&b1, &a3).await >= 5);
+    assert_eq!(asked_for_key(&b1, &a2).await, before);
+}
+
+/// The app goes to the background, comes back and dials `to`.
+async fn back_from_the_background(f: &Fixture, to: &Fixture) {
+    for suspend in [true, false] {
+        match suspend {
+            true => f.account.request_suspend(),
+            false => f.account.request_resume(),
+        };
+        while f.account.lifecycle_status() == 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    online(f).await;
+    link(f, to).await;
+    f.account.mls_test_hold_answers(false).await.unwrap();
+    f.account.connect_account(to.peer).await.unwrap();
+}
+
+/// A1 goes to the background while B1's answer about a new group is out, and asks again.
+#[tokio::test]
+async fn an_app_that_was_suspended_while_it_asked_asks_again() {
+    let (a1, b1, _net, conv) = setup(&[B1]).await;
+    a1.account.mls_test_hold_answers(true).await.unwrap();
+    let text = send(&a1, &b1, 1, "before the background").await;
+    let ib1 = installation(&b1).await;
+    settle!([&a1, &b1], sent_to(&a1, ib1, "group_query").await == 1);
+    idle(&[&a1, &b1], 2).await;
+    back_from_the_background(&a1, &b1).await;
+    settle!([&a1, &b1], message(&b1, text.key).await.is_some());
+    assert!(agreed(&a1, &b1, conv).await);
+}
+
+/// The same while the KeyPackage of a device that is not in the group yet is on its way.
+#[tokio::test]
+async fn an_app_that_was_suspended_while_it_added_a_device_adds_it() {
+    let (a1, a2, b1, _net, conv) = three_with(&[B1], false).await;
+    b1.account.mls_test_hold_answers(true).await.unwrap();
+    a2.account.connect_account(b1.peer).await.unwrap();
+    settle!([&a1, &a2, &b1], asked_for_key(&b1, &a2).await == 1);
+    idle(&[&a1, &a2, &b1], 2).await;
+    back_from_the_background(&b1, &a2).await;
+    settle!([&a1, &a2, &b1], agreed(&a2, &b1, conv).await);
 }
 
 /// A1 revoked A2 and still has a delivery queued for it: A2 is never dialed. A delivery queued

@@ -38,7 +38,7 @@ use crate::mls::{
     group::{
         CLASS_FUTURE_EPOCH, CLASS_NO_GROUP, CLASS_OTHER, CLASS_OUT_OF_ORDER, inspect_key_package,
     },
-    identity::MlsCredential,
+    identity::{MlsCredential, verify_leaf},
     wire::{MlsFrame, MlsReply},
 };
 use sha2::{Digest, Sha256};
@@ -139,6 +139,8 @@ struct Collect {
     waiting: BTreeSet<InstallationId>,
     key_packages: Vec<Vec<u8>>,
     remove: Vec<InstallationId>,
+    /// A device gave no KeyPackage that can be used, and is worth asking again.
+    missed: bool,
 }
 
 #[derive(Default)]
@@ -157,6 +159,12 @@ pub(crate) struct Runtime {
     /// Conversations to compare with the device lists, not before the given time.
     sync: BTreeMap<ConversationId, (PeerId, u64)>,
     collecting: BTreeMap<ConversationId, Collect>,
+    /// How many times a conversation was left with a present device that is not in yet, since the
+    /// device lists or the sessions changed.
+    missed: BTreeMap<ConversationId, u64>,
+    /// The lifecycle ticket that the requests in `phases` and `collecting` went out under. An answer
+    /// that comes after it is dropped.
+    ticket: u64,
     /// One delivery per recipient of a conversation at a time, in epoch order.
     pub(super) inflight: BTreeSet<(ConversationId, InstallationId)>,
     /// When each recipient of a queued delivery without a session was last dialed (or found not
@@ -203,11 +211,14 @@ pub(crate) struct Runtime {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) hold_delivery: bool,
     /// While true, the answers to this device's group setup requests (`GroupQuery`, and
-    /// `KeyPackageRequest` to create a group) wait in `held_answers` until it is false again.
+    /// `KeyPackageRequest`) wait in `held_answers` until it is false again.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     hold_answers: bool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     held_answers: Vec<MlsEvent>,
+    /// What this device answers a `KeyPackageRequest` with, instead of a KeyPackage of its own.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    key_package_answer: Option<MlsReply>,
     /// The M4-peer fixture: this core behaves like a released M4 app (kind 16 only).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) m4_peer: bool,
@@ -487,6 +498,7 @@ pub(crate) enum MlsTest {
     Rejoin(PeerId),
     HoldDelivery(bool),
     HoldAnswers(bool),
+    AnswerKeyPackages(Option<MlsReply>),
     Sent,
     SentTo(InstallationId),
     CloseSession(InstallationId),
@@ -547,6 +559,15 @@ impl AccountHandle {
     /// `KeyPackageRequest` to create a group), or handles the held ones and stops holding.
     pub async fn mls_test_hold_answers(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldAnswers(hold)).await.map(|_| ())
+    }
+    /// Answers every `KeyPackageRequest` with this, or as usual again.
+    pub async fn mls_test_answer_key_packages(
+        &self,
+        answer: Option<MlsReply>,
+    ) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::AnswerKeyPackages(answer))
+            .await
+            .map(|_| ())
     }
     /// Every kind 17 frame this actor sent, as `op` or `op:content type`.
     pub async fn mls_test_sent_frames(&self) -> Result<Vec<String>, CoreError> {
@@ -724,6 +745,10 @@ impl Manager {
                         self.mls_event(event).await;
                     }
                 }
+                MlsTestReply::Done
+            }
+            MlsTest::AnswerKeyPackages(answer) => {
+                self.messages.mls.key_package_answer = answer;
                 MlsTestReply::Done
             }
             MlsTest::Sent => MlsTestReply::Sent(
@@ -1649,9 +1674,12 @@ impl Manager {
             return;
         }
         self.messages.mls.sync.remove(&conversation);
+        // One that refused kind 17 is asked when something changes, and not again after a pause.
+        let again = self.messages.mls.missed.contains_key(&conversation);
         let sessions: Vec<Session> = plan
             .add
             .iter()
+            .filter(|installation| !again || !self.outdated_now(**installation))
             .filter_map(|installation| self.mls_session_for(*installation))
             .collect();
         if sessions.is_empty() {
@@ -1668,6 +1696,7 @@ impl Manager {
                 waiting: sessions.iter().map(|s| s.grant.installation).collect(),
                 key_packages: Vec::new(),
                 remove: plan.remove,
+                missed: false,
             },
         );
         let body = MlsFrame::KeyPackageRequest.encode().to_vec();
@@ -1688,13 +1717,22 @@ impl Manager {
         result: Result<MlsReply, ErrorCode>,
         request: Request,
     ) {
+        let Some(peer) = self.messages.mls.collecting.get(&conversation).map(|c| c.peer) else {
+            return;
+        };
+        let key_package = match result {
+            Ok(MlsReply::KeyPackage(bytes)) if self.is_key_package_of(&bytes, peer, installation) => {
+                Some(bytes)
+            }
+            _ => None,
+        };
+        let missed = key_package.is_none() && !self.outdated_now(installation);
         let Some(collect) = self.messages.mls.collecting.get_mut(&conversation) else {
             return;
         };
         collect.waiting.remove(&installation);
-        if let Ok(MlsReply::KeyPackage(bytes)) = result {
-            collect.key_packages.push(bytes);
-        }
+        collect.missed |= missed;
+        collect.key_packages.extend(key_package);
         if !collect.waiting.is_empty() {
             return;
         }
@@ -1702,15 +1740,43 @@ impl Manager {
             peer,
             key_packages,
             remove,
+            missed,
             ..
         }) = self.messages.mls.collecting.remove(&conversation)
         else {
             return;
         };
+        if missed {
+            self.sync_again(conversation, peer);
+        }
         if !key_packages.is_empty() || !remove.is_empty() {
             self.commit_members(conversation, peer, key_packages, remove, request)
                 .await;
         }
+    }
+
+    /// The group still differs from the device lists: looked at again after 1 s, doubling up to
+    /// 5 min as long as that goes on.
+    fn sync_again(&mut self, conversation: ConversationId, peer: PeerId) {
+        let now = self.schedule_now();
+        let mls = &mut self.messages.mls;
+        let missed = mls.missed.entry(conversation).or_default();
+        *missed += 1;
+        let at = now.saturating_add(crate::message::scheduler::retry_delay(*missed));
+        mls.sync.insert(conversation, (peer, at));
+    }
+
+    /// Whether `bytes` is a KeyPackage of the device that was asked for it. One that names another
+    /// device would leave the asked one out, and it would be asked for ever.
+    fn is_key_package_of(&self, bytes: &[u8], peer: PeerId, installation: InstallationId) -> bool {
+        let Some(account) = self.recipient_account(peer, installation) else {
+            return false;
+        };
+        let (Ok(info), Some(record)) = (inspect_key_package(bytes), self.held_record(account)) else {
+            return false;
+        };
+        verify_leaf(&info.credential, &info.signature_key, account, &record.record)
+            .is_ok_and(|named| named == installation)
     }
 
     async fn commit_members(
@@ -1759,6 +1825,7 @@ impl Manager {
         mls.rejoins.insert(conversation, counters);
         mls.phases.remove(&conversation);
         mls.collecting.remove(&conversation);
+        mls.missed.remove(&conversation);
         mls.sync.remove(&conversation);
         mls.joined_with.remove(&conversation);
         mls.missing.remove(&conversation);
@@ -2408,11 +2475,22 @@ impl Manager {
         if self.messages.mls.m4_peer {
             return;
         }
+        // The answers to what an earlier lifecycle asked never come.
+        let mls = &mut self.messages.mls;
+        if mls.ticket != request.ticket {
+            mls.ticket = request.ticket;
+            for (conversation, asked) in std::mem::take(&mut mls.collecting) {
+                mls.sync.insert(conversation, (asked.peer, 0));
+            }
+            mls.phases
+                .retain(|_, p| !matches!(p, Phase::Querying { .. } | Phase::Collecting { .. }));
+        }
         // A changed device list or a new session may change who belongs in each group.
         let fingerprint = self.mls_fingerprint();
         if self.messages.mls.fingerprint != Some(fingerprint) {
             self.messages.mls.fingerprint = Some(fingerprint);
             self.messages.mls.recheck = true;
+            self.messages.mls.missed.clear();
             if let Ok(GroupReply::Groups(groups)) = self
                 .group_db(NO_CONVERSATION, GroupOp::Groups, request)
                 .await
@@ -2460,7 +2538,7 @@ impl Manager {
         if self.messages.mls.hold_answers
             && matches!(
                 event.task,
-                Task::Query { .. } | Task::KeyPackage { sync: false, .. }
+                Task::Query { .. } | Task::KeyPackage { .. }
             )
         {
             self.messages.mls.held_answers.push(event);
@@ -2762,6 +2840,10 @@ impl Manager {
             MlsFrame::KeyPackageRequest => {
                 if !self.mls_trusted(sender) {
                     return Ok(MlsReply::ContactRequired);
+                }
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                if let Some(answer) = &self.messages.mls.key_package_answer {
+                    return Ok(answer.clone());
                 }
                 // Each KeyPackage keeps private keys here until it is used: an installation gets
                 // at most one per `KEY_PACKAGE_GAP_MS`, and only its newest few are kept.
