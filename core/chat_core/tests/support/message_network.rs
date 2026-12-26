@@ -24,6 +24,8 @@ use zeroize::Zeroizing;
 #[allow(dead_code)]
 #[path = "account_store.rs"]
 mod support;
+#[path = "online.rs"]
+mod online;
 const NOW: u64 = 1_800_000_000;
 #[derive(Default)]
 struct Backend {
@@ -330,21 +332,7 @@ impl Fixture {
         .unwrap();
         assert_eq!(account.lifecycle_status(), 0);
         account.snapshot().await.unwrap();
-        network.execute(NetworkOp::Start).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let NetworkReply::Info(info) = network.execute(NetworkOp::Info).await.unwrap()
-                else {
-                    panic!()
-                };
-                if info.state == NetworkState::Online {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        online::go_online(&network).await;
         Self {
             _sql: sql_store::Store::from_fixture(account.storage_test_fixture()),
             _dir: dir,

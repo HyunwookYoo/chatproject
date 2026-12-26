@@ -229,30 +229,5 @@ async fn lifecycle_idle_handle(account: &AccountHandle) {
     assert_eq!(account.lifecycle_status(), 0);
 }
 async fn online(f: &Fixture) {
-    f.slot
-        .network()
-        .unwrap()
-        .execute(NetworkOp::Start)
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let NetworkReply::Info(info) = f
-                .slot
-                .network()
-                .unwrap()
-                .execute(NetworkOp::Info)
-                .await
-                .unwrap()
-            else {
-                panic!()
-            };
-            if info.state == NetworkState::Online {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    online::go_online(&f.slot.network().unwrap()).await;
 }
