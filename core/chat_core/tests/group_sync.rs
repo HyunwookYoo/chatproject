@@ -141,10 +141,13 @@ async fn hello_names_only_shared_groups() {
     assert!(sent.iter().any(|frame| contains(&frame.1, &shared.0)));
     assert!(!sent.iter().any(|frame| contains(&frame.1, &other.0)));
     // Asked for the other group by name, it gives nothing away either.
-    let theirs = net.asked(1, 0).await;
-    let Some(GroupFrame::Hello(mut hellos)) = theirs.into_iter().next() else {
-        panic!("no hello")
-    };
+    // Who is greeted before it said `Hello` says none: its answer has the same in it.
+    let asked = [net.asked(0, 1).await, net.asked(1, 0).await].concat();
+    let hello = asked.into_iter().find_map(|frame| match frame {
+        GroupFrame::Hello(hellos) => Some(hellos),
+        _ => None,
+    });
+    let mut hellos = hello.expect("no hello");
     hellos[0].group = other;
     let ask = async |frame: GroupFrame| {
         let account = &net.core(1).account;
