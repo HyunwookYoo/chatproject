@@ -312,6 +312,7 @@ void main() {
       await tester.tap(find.text(_choices[QueueMode.never]!));
       await tester.pumpAndSettle();
       expect(client.queue.recordRelay, isTrue);
+      expect(find.textContaining('그룹에서는 모든 멤버에게 전해져요'), findsOneWidget);
       for (final label in ['계정 정보 중계', '연결 중계', '푸시 보내기', '읽음 표시 보내기']) {
         await tester.ensureVisible(find.text(label));
         await tester.pumpAndSettle();

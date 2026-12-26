@@ -4,16 +4,18 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../account/account_model.dart';
+import '../group/group_client.dart';
 import '../src/rust/api/account.dart' as a;
 import '../src/rust/api/chat.dart' as rust;
 import 'error_messages.dart';
 import 'message_bridge.dart';
 import 'message_client.dart';
+import 'room.dart';
 
 /// Bounded, disposable projection. The existing AccountModel is borrowed, never
 /// opened or disposed here; its coherent snapshot also serves late listeners.
 class MessageModel extends ChangeNotifier {
-  MessageModel(this.client, {required this.account}) {
+  MessageModel(this.client, {required this.account, this.groups}) {
     _subscription = client.events().listen(
       _event,
       onError: (Object failure) => _failure(failure),
@@ -25,6 +27,9 @@ class MessageModel extends ChangeNotifier {
 
   final MessageClient client;
   final AccountModel account;
+
+  /// Null where no group is ever opened or joined.
+  final GroupClient? groups;
   late final StreamSubscription<rust.ChatEvent> _subscription;
   bool _disposed = false;
   bool _ready = false;
@@ -35,7 +40,8 @@ class MessageModel extends ChangeNotifier {
   Future<void>? _refresh;
   Future<bool>? _send;
   ({String body, Uint8List id})? _pendingSend;
-  Uint8List? _peer;
+  Room? _room;
+  bool _loaded = false;
   int _messagePages = 1;
   int _conversationPages = 1;
   MessageCursor? _messageNext;
@@ -57,6 +63,12 @@ class MessageModel extends ChangeNotifier {
   MessageKey? scrollAnchor;
   bool saving = false;
   bool get ready => _ready && !_disposed;
+
+  /// What `messages` belong to, once it is open.
+  Room? get room => currentConversation == null ? null : _room;
+
+  /// The newest messages of `room` were read, also if there are none.
+  bool get loaded => room != null && _loaded;
   bool get busy => _opening || _refresh != null || saving || _commandBusy;
   bool get hasOlder => currentConversation == null
       ? _conversationNext != null
@@ -73,13 +85,7 @@ class MessageModel extends ChangeNotifier {
   void _accountChanged() {
     if (_disposed) return;
     final view = account.snapshot;
-    final allowed = switch (view?.phase) {
-      a.AccountPhase.localReady ||
-      a.AccountPhase.publishPending ||
-      a.AccountPhase.active ||
-      a.AccountPhase.conflict => true,
-      _ => false,
-    };
+    final allowed = hasConversations(view);
     final identity = view == null
         ? null
         : '${_bytes(view.publicPeerId ?? [])}/${_bytes(view.installation ?? [])}';
@@ -91,7 +97,8 @@ class MessageModel extends ChangeNotifier {
       _conversations = const [];
       currentConversation = null;
       scrollAnchor = null;
-      _peer = null;
+      _room = null;
+      _loaded = false;
       _pendingSend = null;
       _send = null;
       saving = false;
@@ -134,10 +141,14 @@ class MessageModel extends ChangeNotifier {
     unawaited(reload());
   }
 
-  Future<void> openConversation(List<int> peer) async {
+  Future<void> openConversation(List<int> peer) => _open(PersonRoom(peer));
+  Future<void> openGroup(List<int> group) => _open(GroupRoom(group));
+
+  Future<void> _open(Room room) async {
     if (!ready) return;
     final generation = ++_generation;
-    _peer = Uint8List.fromList(peer);
+    _room = room;
+    _loaded = false;
     _pendingSend = null;
     _send = null;
     saving = false;
@@ -152,16 +163,25 @@ class MessageModel extends ChangeNotifier {
     errorCode = null;
     notifyListeners();
     try {
-      final view = await client.openDm(peer: List.of(peer));
-      if (!_current(generation)) return;
-      // open_dm has no global revision envelope: use only selection identity.
-      // A room shows no last/unread, so it never reads them.
-      currentConversation = ConversationView(
-        id: Uint8List.fromList(view.id),
-        peer: Uint8List.fromList(view.peer!),
-        unread: BigInt.zero,
-        changeRevision: view.changeRevision,
-      );
+      switch (room) {
+        case PersonRoom(:final peer):
+          final view = await client.openDm(peer: List.of(peer));
+          if (!_current(generation)) return;
+          // open_dm has no global revision envelope: use only selection identity.
+          // A room shows no last/unread, so it never reads them.
+          currentConversation = ConversationView(
+            id: Uint8List.fromList(view.id),
+            peer: Uint8List.fromList(view.peer!),
+            unread: BigInt.zero,
+            changeRevision: view.changeRevision,
+          );
+        case GroupRoom(:final group):
+          currentConversation = ConversationView(
+            id: group,
+            unread: BigInt.zero,
+            changeRevision: BigInt.zero,
+          );
+      }
       await reload();
     } catch (failure) {
       if (_current(generation)) _failure(failure);
@@ -272,8 +292,6 @@ class MessageModel extends ChangeNotifier {
           }
           passRevision = page.revision;
           for (final row in page.items) {
-            // Group conversations have no screen yet.
-            if (row.group != null) continue;
             conversations[_bytes(row.id)] = row;
           }
           conversationCursor = page.next;
@@ -327,6 +345,7 @@ class MessageModel extends ChangeNotifier {
           scrollAnchor = null;
         }
         revision = passRevision;
+        _loaded = selected != null;
         errorCode = null;
         notifyListeners();
       }
@@ -340,8 +359,11 @@ class MessageModel extends ChangeNotifier {
 
   /// True authorizes the caller to clear its composer only after durable commit.
   /// A failed/lost reply retains its token until matching cancellation is confirmed.
-  Future<bool> send(String body) {
-    if (!ready || _peer == null || currentConversation == null) {
+  /// `explain` is asked when the room does not take the text any more: whether the screen says why
+  /// by now, so that there is no error to show.
+  Future<bool> send(String body, {Future<bool> Function()? explain}) {
+    final room = this.room;
+    if (!ready || room == null) {
       return Future.value(false);
     }
     if (_send != null) {
@@ -360,29 +382,47 @@ class MessageModel extends ChangeNotifier {
     saving = true;
     errorCode = null;
     final generation = _generation;
-    final peer = Uint8List.fromList(_peer!);
     // Install the guard before calling the client or notifying any listeners.
     final result = Completer<bool>();
     _send = result.future;
-    unawaited(_save(peer, action.id, body, generation).then(result.complete));
+    unawaited(
+      _save(room, action.id, body, generation, explain).then(result.complete),
+    );
     notifyListeners();
     return result.future;
   }
 
   Future<bool> _save(
-    List<int> peer,
+    Room room,
     List<int> id,
     String body,
     int generation,
+    Future<bool> Function()? explain,
   ) async {
     try {
-      final row = await client.sendText(peer: peer, id: id, body: body);
+      final row = await switch (room) {
+        PersonRoom(:final peer) => client.sendText(
+          peer: peer,
+          id: id,
+          body: body,
+        ),
+        GroupRoom(:final group) => groups!.sendGroupText(
+          group: group,
+          id: id,
+          body: body,
+        ),
+      };
       if (!_current(generation)) return false;
       _pendingSend = null;
       _showSaved(row);
       return true;
     } catch (failure) {
-      if (_current(generation)) _failure(failure);
+      final explained =
+          explain != null &&
+          failure is rust.CoreError &&
+          failure.code == rust.ErrorCode.notAvailable &&
+          await explain();
+      if (!explained && _current(generation)) _failure(failure);
       return false;
     } finally {
       if (_current(generation)) {
@@ -464,10 +504,7 @@ class MessageModel extends ChangeNotifier {
 
   /// Per-call completion for UI retry bookkeeping, never remote read truth.
   /// An empty filtered set is a successful no-op only while still current.
-  Future<bool> markVisibleRead(List<MessageKey> keys) async {
-    if (!ready || currentConversation == null) return false;
-    final generation = _generation;
-    final conversation = Uint8List.fromList(currentConversation!.id);
+  Future<bool> markVisibleRead(List<MessageKey> keys) {
     final incoming = {
       for (final row in _messages.where((row) => !row.outgoing))
         _key(row.key): row.key,
@@ -478,13 +515,34 @@ class MessageModel extends ChangeNotifier {
       if (row != null) visible[_key(row)] = row;
     }
     final selected = visible.values.toList();
-    try {
-      for (var i = 0; i < selected.length; i += 50) {
-        if (!_current(generation)) return false;
-        await client.markRead(
+    return _mark([
+      for (var i = 0; i < selected.length; i += 50)
+        (conversation) => client.markRead(
           conversation: conversation,
           keys: selected.skip(i).take(50).toList(),
-        );
+        ),
+    ]);
+  }
+
+  /// A chat with one person is on the screen and nothing in it was unread. That
+  /// too ends a notification, as one for an accepted invite has no row.
+  Future<bool> markOpened() => _mark([
+    (conversation) =>
+        client.markRead(conversation: conversation, keys: const []),
+  ]);
+
+  /// A group was seen up to this place.
+  Future<bool> markGroupRead(BigInt lamport) =>
+      _mark([(group) => groups!.markGroupRead(group: group, lamport: lamport)]);
+
+  Future<bool> _mark(List<Future<void> Function(Uint8List)> calls) async {
+    if (!ready || currentConversation == null) return false;
+    final generation = _generation;
+    final conversation = Uint8List.fromList(currentConversation!.id);
+    try {
+      for (final call in calls) {
+        if (!_current(generation)) return false;
+        await call(conversation);
         if (!_current(generation)) return false;
       }
       return _current(generation);
@@ -517,6 +575,15 @@ class MessageModel extends ChangeNotifier {
     super.dispose();
   }
 }
+
+/// Whether the account can show and change conversations now.
+bool hasConversations(a.AccountView? view) => switch (view?.phase) {
+  a.AccountPhase.localReady ||
+  a.AccountPhase.publishPending ||
+  a.AccountPhase.active ||
+  a.AccountPhase.conflict => true,
+  _ => false,
+};
 
 // Fixed field separators preserve every identifier's bytes, unlike generated ==.
 String _bytes(List<int> bytes) => bytes.join(',');

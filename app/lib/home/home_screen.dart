@@ -27,6 +27,8 @@ class HomeScreen extends StatefulWidget {
     this.account,
     this.messages,
     this.onOpenConversation,
+    this.onOpenGroup,
+    this.onNewGroup,
   });
 
   final CoreClient core;
@@ -34,6 +36,8 @@ class HomeScreen extends StatefulWidget {
   final AccountModel? account;
   final MessageClient? messages;
   final ValueChanged<List<int>>? onOpenConversation;
+  final ValueChanged<List<int>>? onOpenGroup;
+  final VoidCallback? onNewGroup;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -128,6 +132,12 @@ class _HomeScreenState extends State<HomeScreen> {
                     style: TextStyle(fontSize: 30, fontWeight: FontWeight.w700, color: AppColors.text),
                   ),
                   const Spacer(),
+                  if (widget.onNewGroup case final newGroup?)
+                    IconButton(
+                      tooltip: '새 그룹',
+                      icon: const Icon(Icons.group_add_outlined, color: AppColors.textSecondary),
+                      onPressed: newGroup,
+                    ),
                   if (widget.network != null)
                     IconButton(
                       tooltip: '네트워크 측정',
@@ -170,6 +180,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? ConversationListScreen(
                         model: _messages!,
                         onOpen: widget.onOpenConversation!,
+                        onOpenGroup: widget.onOpenGroup,
                       )
                     : const Center(
                         child: Column(

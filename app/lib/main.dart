@@ -8,6 +8,10 @@ import 'account/account_model.dart';
 import 'account/account_routes.dart';
 import 'account/invite_links.dart';
 import 'core_client.dart';
+import 'group/group_client.dart';
+import 'group/group_model.dart';
+import 'group/group_screen.dart';
+import 'group/new_group_screen.dart';
 import 'home/home_screen.dart';
 import 'mailbox/mailbox_client.dart';
 import 'mailbox/mailbox_model.dart';
@@ -15,6 +19,7 @@ import 'mailbox/mailbox_platform.dart';
 import 'mailbox/notifier.dart';
 import 'message/message_client.dart';
 import 'message/message_model.dart';
+import 'message/room.dart';
 import 'message/screens/conversation_screen.dart';
 import 'network/network_client.dart';
 import 'push/push_client.dart';
@@ -44,6 +49,7 @@ class ChatApp extends StatefulWidget {
     this.network,
     this.account,
     this.messages,
+    this.groups,
     this.mailbox,
     this.mailboxPlatform = const ChannelMailboxPlatform(),
     this.push,
@@ -54,6 +60,7 @@ class ChatApp extends StatefulWidget {
   final CoreClient core;
   final AccountModel? account;
   final MessageClient? messages;
+  final GroupClient? groups;
   final MailboxClient? mailbox;
   final MailboxPlatform mailboxPlatform;
   final NetworkClient? network;
@@ -68,7 +75,8 @@ class ChatApp extends StatefulWidget {
 }
 
 class _ChatAppState extends State<ChatApp> {
-  bool _roomOpen = false;
+  /// The conversation on screen.
+  Room? _room;
   final _navigator = GlobalKey<NavigatorState>();
   MailboxModel? _mailbox;
   Notifier? _notifier;
@@ -121,41 +129,72 @@ class _ChatAppState extends State<ChatApp> {
   }) async {
     final messages = widget.messages;
     if (messages == null) return;
-    final peer = await conversationPeer(
+    final room = await conversationRoom(
       messages,
       conversationId: conversationId,
       platformId: platformId,
       notifier: _notifier,
     );
     final context = _navigator.currentContext;
-    if (peer != null && context != null && context.mounted) {
-      await _openConversation(context, peer);
+    if (room != null && context != null && context.mounted) {
+      await _open(context, room);
     }
   }
 
-  Future<void> _openConversation(BuildContext context, List<int> peer) async {
+  /// One conversation is open at a time. With `replace` the new one takes the place of the screen
+  /// that leads to it.
+  Future<void> _open(
+    BuildContext context,
+    Room room, {
+    bool replace = false,
+  }) async {
     final account = widget.account;
     final messages = widget.messages;
-    if (_roomOpen || account == null || messages == null) return;
-    _roomOpen = true;
-    _notifier?.openPeer = List.of(peer);
+    final groups = widget.groups;
+    if ((_room != null && !replace) || account == null || messages == null) {
+      return;
+    }
+    if (room is GroupRoom && groups == null) return;
+    _room = room;
+    _notifier?.openRoom = room;
+    final route = MaterialPageRoute<void>(
+      builder: (context) => _ConversationRoute(
+        account: account,
+        messages: messages,
+        groups: groups,
+        room: room,
+        onShown: _push?.conversationShown,
+        onOpenGroup: (group) =>
+            unawaited(_open(context, GroupRoom(group), replace: true)),
+      ),
+    );
     try {
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => _ConversationRoute(
-            account: account,
-            messages: messages,
-            peer: List.of(peer),
-            onShown: _push?.conversationShown,
-          ),
-        ),
-      );
+      final navigator = Navigator.of(context);
+      await (replace
+          ? navigator.pushReplacement(route)
+          : navigator.push(route));
     } finally {
-      _roomOpen = false;
-      _notifier?.openPeer = null;
-      _push?.conversationShown(null);
+      // Another one may have taken its place.
+      if (identical(_room, room)) {
+        _room = null;
+        _notifier?.openRoom = null;
+        _push?.conversationShown(null);
+      }
     }
   }
+
+  void _newGroup(BuildContext context, GroupClient groups) => unawaited(
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => NewGroupScreen(
+          groups: groups,
+          account: widget.account!,
+          onCreated: (group) =>
+              unawaited(_open(context, GroupRoom(group), replace: true)),
+        ),
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -170,7 +209,15 @@ class _ChatAppState extends State<ChatApp> {
             network: widget.network,
             account: widget.account,
             messages: widget.messages,
-            onOpenConversation: (peer) => _openConversation(context, peer),
+            onOpenConversation: (peer) => _open(context, PersonRoom(peer)),
+            onOpenGroup: (group) => _open(context, GroupRoom(group)),
+            onNewGroup: switch (widget.groups) {
+              final groups? when widget.account != null => () => _newGroup(
+                context,
+                groups,
+              ),
+              _ => null,
+            },
           );
           return widget.account == null
               ? home
@@ -180,7 +227,7 @@ class _ChatAppState extends State<ChatApp> {
                   push: _push,
                   onOpenConversation: widget.messages == null
                       ? null
-                      : (peer) => _openConversation(context, peer),
+                      : (peer) => _open(context, PersonRoom(peer)),
                   child: home,
                 );
         },
@@ -195,12 +242,18 @@ class _ConversationRoute extends StatefulWidget {
   const _ConversationRoute({
     required this.account,
     required this.messages,
-    required this.peer,
+    required this.groups,
+    required this.room,
+    required this.onOpenGroup,
     this.onShown,
   });
   final AccountModel account;
   final MessageClient messages;
-  final List<int> peer;
+
+  /// Never null for a group.
+  final GroupClient? groups;
+  final Room room;
+  final ValueChanged<List<int>> onOpenGroup;
 
   /// The id of the conversation on screen, once it is known.
   final ValueChanged<List<int>?>? onShown;
@@ -209,13 +262,25 @@ class _ConversationRoute extends StatefulWidget {
 }
 
 class _ConversationRouteState extends State<_ConversationRoute> {
-  late final _model = MessageModel(widget.messages, account: widget.account);
+  late final _model = MessageModel(
+    widget.messages,
+    account: widget.account,
+    groups: widget.groups,
+  );
+  GroupModel? _group;
   List<int>? _shown;
 
   @override
   void initState() {
     super.initState();
     _model.addListener(_conversationChanged);
+    if (widget.room case GroupRoom(:final group)) {
+      _group = GroupModel(
+        widget.groups!,
+        account: widget.account,
+        group: group,
+      );
+    }
   }
 
   void _conversationChanged() {
@@ -226,12 +291,20 @@ class _ConversationRouteState extends State<_ConversationRoute> {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      ConversationScreen(model: _model, peer: widget.peer);
+  Widget build(BuildContext context) => switch (widget.room) {
+    PersonRoom(:final peer) => ConversationScreen(
+      model: _model,
+      peer: peer,
+      onOpenGroup: widget.onOpenGroup,
+    ),
+    GroupRoom() => GroupScreen(messages: _model, group: _group!),
+  };
+
   @override
   void dispose() {
     _model.removeListener(_conversationChanged);
     _model.dispose();
+    _group?.dispose();
     super.dispose();
   }
 }

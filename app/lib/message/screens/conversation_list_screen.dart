@@ -1,5 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import '../../group/group_screen.dart' show GroupTitle;
+import '../../group/group_text.dart';
+import '../message_bridge.dart';
 import '../message_model.dart';
 import 'message_presentation.dart';
 
@@ -9,9 +12,11 @@ class ConversationListScreen extends StatefulWidget {
     super.key,
     required this.model,
     required this.onOpen,
+    this.onOpenGroup,
   });
   final MessageModel model;
   final ValueChanged<List<int>> onOpen;
+  final ValueChanged<List<int>>? onOpenGroup;
   @override
   State<ConversationListScreen> createState() => _ConversationListScreenState();
 }
@@ -45,6 +50,20 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
     if (oldWidget.model != widget.model) unawaited(widget.model.reload());
   }
 
+  /// The icon and the number tell a group from a person of the same name.
+  Widget _groupTitle(GroupSummary group) => Row(
+    children: [
+      const Icon(Icons.group_outlined, size: 20),
+      const SizedBox(width: 8),
+      Flexible(
+        child: GroupTitle(
+          title: group.title,
+          members: group.phase == GroupPhase.member ? group.members : 0,
+        ),
+      ),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.model,
@@ -52,6 +71,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
       final model = widget.model;
       if (!model.ready) return const Center(child: Text('계정을 열면 대화를 볼 수 있어요.'));
       final conversations = model.conversations;
+      final people = People(model.account.snapshot);
       final header = [
         if (model.error case final String error)
           Padding(
@@ -108,30 +128,48 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
                   );
                 }
                 final conversation = conversations[index];
+                final group = conversation.group;
                 return ListTile(
                   key: ValueKey(conversation.id.join(',')),
                   contentPadding: const EdgeInsets.symmetric(
                     vertical: 8,
                     horizontal: 4,
                   ),
-                  title: Text(peerLabel(model, conversation.peer!)),
+                  title: group == null
+                      ? Text(peerLabel(model, conversation.peer!))
+                      : _groupTitle(group),
                   subtitle: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      if (group != null && group.phase != GroupPhase.member)
+                        Text(
+                          group.phase == GroupPhase.joining
+                              ? '연결을 기다리는 중'
+                              : '나간 그룹',
+                        ),
                       if (conversation.last case final last?) ...[
                         Text(
-                          last.body,
+                          group == null && last.kind == MessageKind.text
+                              ? last.body
+                              : lastText(last, people),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                         ),
                         Text(messageTime(last.sentAtMs)),
-                        if (last.outgoing) Text(deliveryLabel(last.state)),
+                        if (last.outgoing)
+                          Text(
+                            group == null
+                                ? deliveryLabel(last.state)
+                                : groupDeliveryLabel(last),
+                          ),
                       ],
                       if (conversation.unread > BigInt.zero)
                         Text('미확인 ${conversation.unread}개'),
                     ],
                   ),
-                  onTap: () => widget.onOpen(List.of(conversation.peer!)),
+                  onTap: () => group == null
+                      ? widget.onOpen(List.of(conversation.peer!))
+                      : widget.onOpenGroup?.call(List.of(conversation.id)),
                 );
               },
             ),

@@ -10,6 +10,7 @@ import 'package:chat_app/message/screens/conversation_list_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/conversation_fixture.dart';
+import 'support/fake_group_client.dart';
 import 'support/fake_message_client.dart';
 import 'support/fake_network_client.dart';
 import 'account_onboarding_test.dart' show ScreenClient;
@@ -222,31 +223,90 @@ void main() {
       expect(t.takeException(), isNull);
     },
   );
-  testWidgets('a group conversation is not listed yet', (t) async {
+  testWidgets('groups and chats share the list and open their own screens', (
+    t,
+  ) async {
     await f.open();
-    f.client.conversations = [
-      ConversationView(
-        id: bytes(9),
-        group: const GroupSummary(
-          title: 'hiking',
-          members: 4,
-          phase: GroupPhase.member,
-        ),
-        last: row(1),
-        unread: BigInt.one,
-        changeRevision: BigInt.two,
+    final g = GroupFixture();
+    await g.open();
+    g.client.conversations = [
+      groupRow(
+        9,
+        last: groupMessage(1, body: '9시에 봐요'),
+        unread: 2,
+        revision: 9,
       ),
-      conversation(1),
+      groupRow(
+        8,
+        title: '',
+        last: groupMessage(1, sender: 4, body: '지영', kind: MessageKind.joined),
+        revision: 8,
+      ),
+      groupRow(
+        7,
+        title: '떠난 모임',
+        phase: GroupPhase.leaving,
+        last: groupMessage(1, sender: 4, body: '모르는 사람의 글'),
+        revision: 7,
+      ),
+      groupRow(
+        6,
+        title: '새 모임',
+        phase: GroupPhase.joining,
+        last: groupMessage(1, sender: me, body: '네!', readBy: 2),
+        revision: 6,
+      ),
+      ConversationView(
+        id: bytes(1),
+        peer: bytes(2),
+        last: groupMessage(1, body: '주말 등산', kind: MessageKind.invite),
+        unread: BigInt.one,
+        changeRevision: BigInt.one,
+      ),
     ];
+    final opened = <(String, int)>[];
     await pumpConversation(
       t,
       Scaffold(
-        body: ConversationListScreen(model: f.model, onOpen: (_) {}),
+        body: ConversationListScreen(
+          model: g.model,
+          onOpen: (peer) => opened.add(('person', peer.first)),
+          onOpenGroup: (group) => opened.add(('group', group.first)),
+        ),
       ),
     );
-    expect(f.model.conversations.single.id, bytes(1));
-    expect(find.byType(ListTile), findsOneWidget);
-    expect(t.takeException(), isNull);
+    String iso(String name) => '\u2068$name\u2069';
+    for (final text in [
+      iso('주말 등산'),
+      '${iso('민수')}: 9시에 봐요',
+      '미확인 2개',
+      '그룹',
+      '연락처에 없는 ${iso('지영')}님이 참여했어요',
+      '나간 그룹',
+      '모르는 사람의 글',
+      '연결을 기다리는 중',
+      '읽음 2',
+      iso('민수'),
+      '그룹 초대: ${iso('주말 등산')}',
+    ]) {
+      await t.scrollUntilVisible(find.text(text), 100);
+      expect(find.text(text), findsOneWidget, reason: text);
+    }
+    expect(find.text('전달됨'), findsNothing);
+    await t.tap(find.text(iso('민수')));
+    await t.scrollUntilVisible(find.text(iso('주말 등산')), -100);
+    await t.tap(find.text(iso('주말 등산')));
+    expect(opened, [('person', 2), ('group', 9)]);
+    expect(
+      find.text(' (4)'),
+      findsNWidgets(2),
+      reason:
+          'who is not in, or '
+          'out, does not know the number',
+    );
+    expect(g.groups.views, 0, reason: 'the list reads no group');
+    await t.pumpWidget(const SizedBox());
+    await g.close();
   });
   testWidgets(
     'empty list directs contacts and bounded cursor paging loads older conversations',
