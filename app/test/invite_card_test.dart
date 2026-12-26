@@ -197,7 +197,7 @@ void main() {
     expect(find.text('${isolatedName('민수')}님을 그룹에 초대했어요'), findsOneWidget);
     expect(find.text('참여'), findsNothing);
     expect(find.text('새 메시지로 보내기'), findsNothing);
-    expect(find.text('보내지 않은 초대예요'), findsOneWidget);
+    expect(find.text('보내기를 취소한 초대예요'), findsOneWidget);
     expect(find.text('아직 답을 기다리고 있어요'), findsNothing);
     f.client.rows = [
       groupMessage(1, sender: me, body: '주말 등산', kind: MessageKind.invite),

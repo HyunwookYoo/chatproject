@@ -390,6 +390,12 @@ void main() {
         await t.pumpAndSettle();
         expect(t.takeException(), isNull);
         expect(find.text('글').hitTestable(), findsOneWidget);
+        f.client.rows = [for (var i = 1; i < 60; i++) groupMessage(i)];
+        await f.model.reload();
+        await f.model.loadOlder();
+        await t.pumpAndSettle();
+        expect(find.text('최신 메시지로 이동'), findsOneWidget);
+        expect(t.takeException(), isNull);
       });
     }
   }

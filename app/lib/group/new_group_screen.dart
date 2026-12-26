@@ -56,13 +56,7 @@ class _NewGroupScreenState extends State<NewGroupScreen> {
         invite: _peers(widget.account, _chosen),
       );
       if (!mounted) return;
-      if (isOnTop(context)) {
-        widget.onCreated(group);
-      } else {
-        // The person went on and may come back here. What is still filled in would make it twice.
-        _title.clear();
-        _chosen.clear();
-      }
+      isOnTop(context) ? widget.onCreated(group) : closeScreen(context);
     } catch (failure) {
       if (mounted) setState(() => _error = groupErrorCode(failure));
     } finally {
@@ -124,11 +118,8 @@ class _InviteToGroupScreenState extends State<InviteToGroupScreen> {
 
   Future<void> _invite() async {
     final group = widget.group;
-    if (!await group.invite(_peers(group.account, _chosen)) || !mounted) return;
-    if (isOnTop(context)) {
-      Navigator.pop(context);
-    } else {
-      setState(_chosen.clear);
+    if (await group.invite(_peers(group.account, _chosen)) && mounted) {
+      closeScreen(context);
     }
   }
 

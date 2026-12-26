@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' show max;
 import 'dart:ui' show ViewFocusEvent, ViewFocusState;
 
 import 'package:flutter/material.dart';
@@ -52,6 +53,7 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
   bool _readFailed = false;
   bool _focused = true;
   int _generation = 0;
+  String _text = '';
   int _edits = 0;
   bool _selected = false;
   AppLifecycleState? _lifecycle;
@@ -69,7 +71,12 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
     _scroll.addListener(_scheduleRead);
   }
 
-  void _edited() => _edits++;
+  /// The end of a syllable and a moved cursor also come here, and are no edits.
+  void _edited() {
+    if (_composer.text == _text) return;
+    _text = _composer.text;
+    _edits++;
+  }
 
   @override
   void didUpdateWidget(RoomView oldWidget) {
@@ -243,7 +250,6 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
     if (sent &&
         mounted &&
         generation == _generation &&
-        ModalRoute.of(context)?.isCurrent == true &&
         edits == _edits &&
         _composer.text == body) {
       _composer.clear();
@@ -407,7 +413,13 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
                     ),
                     // In a low window this scrolls, as it would not fit.
                     ConstrainedBox(
-                      constraints: BoxConstraints(maxHeight: space.maxHeight),
+                      constraints: BoxConstraints(
+                        maxHeight: max(
+                          0,
+                          space.maxHeight -
+                              (model.hasLatest ? kMinInteractiveDimension : 0),
+                        ),
+                      ),
                       child: SingleChildScrollView(
                         primary: false,
                         reverse: true,

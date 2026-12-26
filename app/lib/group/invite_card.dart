@@ -174,7 +174,7 @@ class _InviteCardViewState extends State<InviteCardView>
         else
           ...switch (card.state) {
             _ when mine && widget.row.state == DeliveryState.cancelled =>
-              const [Text('보내지 않은 초대예요')],
+              const [Text('보내기를 취소한 초대예요')],
             InviteState.open when mine => const [Text('아직 답을 기다리고 있어요')],
             InviteState.open => _open(),
             InviteState.expired => [

@@ -229,15 +229,14 @@ void main() {
     await t.pumpAndSettle();
     expect(find.byType(GroupScreen), findsNothing);
     expect(_draft(t), '쓰던 글');
-    // What was typed for the group is used up, so it is not made again.
     await t.pageBack();
     await t.pumpAndSettle();
-    expect(find.byType(NewGroupScreen), findsOneWidget);
-    expect(find.text('주말 등산'), findsNothing);
+    expect(find.byType(NewGroupScreen), findsNothing);
+    expect(find.byTooltip('새 그룹'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   }, variant: windows);
 
-  testWidgets('invites that go out under a chat are not sent again', (t) async {
+  testWidgets('a screen that is done under a chat is gone', (t) async {
     final app = await _open(t, [groupRow(8), conversation(1, revision: 2)]);
     app.os.onOpenConversation!(_number(8));
     await t.pumpAndSettle();
@@ -257,8 +256,32 @@ void main() {
     expect(find.byType(ConversationScreen), findsOneWidget);
     await t.pageBack();
     await t.pumpAndSettle();
-    expect(find.byType(InviteToGroupScreen), findsOneWidget);
-    expect(t.widget<FilledButton>(invite).enabled, isFalse);
+    expect(find.byType(InviteToGroupScreen), findsNothing);
+    expect(find.byType(GroupInfoScreen), findsOneWidget);
+    // The same for leaving. The group itself stays, and counts as seen again.
+    await t.tap(find.text('그룹 나가기'));
+    await t.pumpAndSettle();
+    final left = app.groups.answer = Completer();
+    await t.tap(find.text('나가기'));
+    await t.pump();
+    app.os.onOpenConversation!(_number(1));
+    await t.pumpAndSettle();
+    app.messages.rows = [groupMessage(1, body: '새 글')];
+    left.complete();
+    await t.pumpAndSettle();
+    expect(find.byType(ConversationScreen), findsOneWidget);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(find.byType(GroupInfoScreen), findsNothing);
+    expect(find.byType(GroupScreen), findsOneWidget);
+    app.messages.controller.add(
+      rust.ChatEvent.messagesChanged(
+        revision: app.messages.revision += BigInt.one,
+        conversation: bytes(8),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(app.groups.reads, [1]);
     await t.pumpWidget(const SizedBox());
   }, variant: windows);
 
@@ -383,6 +406,78 @@ void main() {
     expect(_draft(t), '첫 글');
     await t.pumpWidget(const SizedBox());
   }, variant: both);
+
+  for (final group in [false, true]) {
+    testWidgets('a text that is sent under another room is not sent again, '
+        'group=$group', (t) async {
+      final app = await _open(t, [conversation(1), groupRow(8, revision: 2)]);
+      Completer<void>? answer;
+      app.messages.sending = (id, body) async {
+        await answer!.future;
+        return groupMessage(900, sender: me, body: body);
+      };
+      List<String> sent() => group
+          ? [for (final text in app.groups.sent) text.id]
+          : [for (final id in app.messages.tokens) id.join(',')];
+      final (own, other) = group ? (8, 1) : (1, 8);
+      Future<void> sendUnderAnother() async {
+        answer = app.groups.answer = Completer();
+        await t.tap(find.text('보내기'));
+        app.os.onOpenConversation!(_number(other));
+        await t.pumpAndSettle();
+      }
+
+      app.os.onOpenConversation!(_number(own));
+      await t.pumpAndSettle();
+      // The last syllable is still being put together, and is done when the input loses the focus.
+      await t.showKeyboard(_composer);
+      t.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '한 번만',
+          selection: TextSelection.collapsed(offset: 4),
+          composing: TextRange(start: 3, end: 4),
+        ),
+      );
+      // It fails: the text stays and goes again as the same one.
+      await sendUnderAnother();
+      answer!.completeError(
+        const rust.CoreError(code: rust.ErrorCode.storageFull, detail: ''),
+      );
+      await t.pumpAndSettle();
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect(_draft(t), '한 번만');
+      await t.showKeyboard(_composer);
+      t.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '한 번만',
+          selection: TextSelection.collapsed(offset: 4),
+          composing: TextRange(start: 3, end: 4),
+        ),
+      );
+      await sendUnderAnother();
+      answer!.complete();
+      await t.pumpAndSettle();
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect(sent(), hasLength(2));
+      expect(sent().toSet(), hasLength(1));
+      expect(_draft(t), isEmpty);
+      // What is typed meanwhile is another text.
+      await t.enterText(_composer, '한 번만');
+      answer = app.groups.answer = Completer();
+      await t.tap(find.text('보내기'));
+      await t.enterText(_composer, '다음 글');
+      app.os.onOpenConversation!(_number(other));
+      await t.pumpAndSettle();
+      answer!.complete();
+      await t.pumpAndSettle();
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect(_draft(t), '다음 글');
+      await t.pumpWidget(const SizedBox());
+    }, variant: both);
+  }
 
   testWidgets('a tap for a room that is open goes back to it', (t) async {
     final app = await _open(t, [

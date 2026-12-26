@@ -96,9 +96,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     )) {
       return;
     }
-    if (await group.leave() && mounted && isOnTop(context)) {
-      Navigator.of(context).pop();
-    }
+    if (await group.leave() && mounted) closeScreen(context);
   }
 
   Widget _member(GroupView view, GroupMember member) {
@@ -266,9 +264,7 @@ class _RenameDialogState extends State<_RenameDialog> {
   }
 
   Future<void> _save(String title) async {
-    if (await widget.group.rename(title) && mounted && isOnTop(context)) {
-      Navigator.pop(context);
-    }
+    if (await widget.group.rename(title) && mounted) closeScreen(context);
   }
 
   @override
