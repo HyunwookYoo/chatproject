@@ -363,6 +363,9 @@ pub(super) fn decline(tx: &Transaction<'_>, me: PeerId, key: MessageKey, wall: u
 
 /// Who has an invite from this account that can still be accepted.
 pub(super) fn invited(g: &Group<'_>, wall: u64) -> R<Vec<PeerId>> {
+    if !g.now.people.contains_key(&g.me.peer) {
+        return Ok(Vec::new());
+    }
     let invites = rows(
         g.tx,
         "SELECT i.body FROM group_invite i JOIN message m ON m.conversation=i.conversation AND m.msg_id=i.msg_id AND m.sender_peer=i.inviter AND m.sender_install=i.sender_install WHERE i.group_id=?1 AND i.inviter=?2 AND i.state=0 AND i.expires_at_ms>?3 AND m.cancel_requested=0",

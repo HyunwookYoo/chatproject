@@ -102,7 +102,7 @@ impl GroupNet {
         assert_eq!(self.unread(PHONE, key.conversation).await, 1);
         assert_eq!(self.alerts(PHONE, key.conversation), 1);
         let shown = self.notices(PHONE, key.conversation).remove(0).preview;
-        assert_eq!(shown.as_deref(), Some("그룹 초대: hiking"));
+        assert_eq!(shown.as_deref(), Some("그룹 초대: \u{2068}hiking\u{2069}"));
     }
     /// The frames with invites that `from` sent to `to`.
     async fn offers(&self, from: usize, to: usize) -> Vec<Vec<OpenInvite>> {

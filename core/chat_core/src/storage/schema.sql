@@ -387,6 +387,8 @@ INSERT INTO service_local VALUES(1,1,1,1,0);
 -- the first lamport and up to the second one come in read.
 -- queue_out: 1 while somebody who is out knows this device's queue of the group and the handle that its
 -- pushes go to. queue_out_ms is when it gave them up for that last (scheduler time), 0 if it never did.
+-- learned: 1 if another own device said that the person is in the group or wants in. While this device waits
+-- for its first Welcome, that one may be in already.
 CREATE TABLE group_chat (
     conversation BLOB PRIMARY KEY NOT NULL CHECK(length(conversation)=32),
     tip BLOB NOT NULL CHECK(length(tip)=32),
@@ -413,6 +415,7 @@ CREATE TABLE group_chat (
     ahead_to INTEGER NOT NULL CHECK(ahead_to>=ahead_from),
     queue_out INTEGER NOT NULL CHECK(queue_out IN (0,1)),
     queue_out_ms INTEGER NOT NULL CHECK(queue_out_ms>=0),
+    learned INTEGER NOT NULL CHECK(learned IN (0,1)),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
 ) STRICT;
 -- kind: 1 signed change, 2 account record. person is who signed it.

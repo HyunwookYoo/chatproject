@@ -1,9 +1,9 @@
 //! What the app shows of a group conversation.
 use super::super::{
-    store::{bytes, invalid, preview_text, sql_error},
+    store::{bytes, invalid, preview_text, said_by, sql_error},
     types::{ConversationId, GroupPhase, GroupSummary},
 };
-use super::{Group, facts, invite, one, rows, states, write};
+use super::{Group, facts, invite, join, one, rows, states, write};
 use crate::CoreError;
 use crate::account::storage::schema::LocalAccount;
 use crate::account::{PeerId, contacts::Contact};
@@ -72,7 +72,7 @@ pub(in crate::message) fn notice(
     Ok((
         title,
         Some(match name.filter(|name| !name.is_empty()) {
-            Some(name) => format!("{name}: {text}"),
+            Some(name) => said_by(&name, &text),
             // The group's changes are gone, or somebody's name was never here.
             None => text,
         }),
@@ -146,13 +146,17 @@ pub(super) fn view(g: &Group<'_>, wall: u64) -> Result<GroupView, CoreError> {
         me: *peer == g.me.peer,
         contact: invite::is_contact(g, *peer),
     });
+    // Only a guest may take its `Accept` back. That would also end the stay on an own device that is in,
+    // so what an own device said counts until the group's changes are here.
+    let may_be_in = g.phase == GroupPhase::Joining && join::is_learned(g)?;
+    let is_in = g.now.people.contains_key(&g.me.peer);
     let mut former = writers_names(g)?;
     former.retain(|person| !g.now.people.contains_key(&person.peer));
     Ok(GroupView {
         id: g.id,
         title: summary(g.tx, g.id)?.title,
         phase: g.phase,
-        connecting: g.now.people.contains_key(&g.me.peer) && states::current(g)?.is_none(),
+        connecting: may_be_in || (is_in && states::current(g)?.is_none()),
         i_am_owner: g.now.owner == Some(g.me.peer),
         members: members.collect(),
         former,

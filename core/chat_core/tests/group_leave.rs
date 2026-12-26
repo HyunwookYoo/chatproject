@@ -965,6 +965,85 @@ async fn someone_who_left_comes_back_in_the_same_conversation() {
     assert_eq!(net.members(1, group).await, net.members(0, group).await);
 }
 
+/// It is a guest again, and its other device hears of that.
+#[tokio::test]
+async fn someone_who_comes_back_may_cancel_where_it_accepted() {
+    // Whether it was out, or still on its way.
+    for out in [true, false] {
+        let (mut net, group) = GroupNet::team(&[&[0], &[1, 2]]).await;
+        net.never_commit(0, !out).await;
+        net.leave(1, group).await;
+        let phase = [GroupPhase::Leaving, GroupPhase::Left][usize::from(out)];
+        net.all_at(group, phase, &[1, 2]).await;
+        let key = net.invited_again(0, group, 1).await;
+        net.stop(0).await;
+        net.accept(1, key).await;
+        if out {
+            net.all_at(group, GroupPhase::Joining, &[1, 2]).await;
+            assert!(!net.view(1, group).await.unwrap().connecting);
+            assert!(net.view(2, group).await.unwrap().connecting);
+        } else {
+            // They still have their states.
+            net.all_at(group, GroupPhase::Member, &[1, 2]).await;
+        }
+    }
+}
+
+/// Each device took up an invite of its own, and then hears that the other one did too.
+#[tokio::test]
+async fn a_guest_that_hears_of_another_accept_says_that_it_changed() {
+    let (mut net, group, keys) = invited_twice().await;
+    for n in [0, 1] {
+        net.stop(n).await;
+    }
+    net.cut(2, 3).await;
+    for (n, key) in [(2, keys[0]), (3, keys[1])] {
+        net.accept(n, key).await;
+        assert!(!net.view(n, group).await.unwrap().connecting);
+    }
+    let changed = async |n: usize| {
+        let messages = net.core(n).account.messages();
+        let page = messages.list_conversations(None, 50).await.unwrap();
+        let shown = page.items.into_iter().find(|shown| shown.id == group);
+        shown.unwrap().change_revision
+    };
+    let before = [changed(2).await, changed(3).await];
+    net.link(2, 3).await;
+    for (n, before) in [2, 3].into_iter().zip(before) {
+        net.pass_until(async || net.view(n, group).await.unwrap().connecting)
+            .await;
+        assert!(changed(n).await > before);
+    }
+}
+
+/// What an own device said was about the time before the person left.
+#[tokio::test]
+async fn a_new_accept_after_a_cancel_may_be_cancelled() {
+    let (mut net, group, keys) = invited_twice().await;
+    for n in [0, 1] {
+        net.stop(n).await;
+    }
+    net.accept(2, keys[0]).await;
+    net.all_at(group, GroupPhase::Joining, &[3]).await;
+    assert!(net.view(3, group).await.unwrap().connecting);
+    net.leave(2, group).await;
+    net.all_at(group, GroupPhase::Leaving, &[3]).await;
+    net.accept(3, keys[1]).await;
+    let view = net.view(3, group).await.unwrap();
+    assert_eq!((view.phase, view.connecting), (GroupPhase::Joining, false));
+}
+
+#[tokio::test]
+async fn whoever_left_has_no_open_invites() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    net.meet(0, 1).await;
+    let group = net.create(0, &[1]).await;
+    let guest = net.id(1).peer;
+    assert_eq!(net.view(0, group).await.unwrap().invited, [guest]);
+    net.leave(0, group).await;
+    assert_eq!(net.view(0, group).await.unwrap().invited, []);
+}
+
 /// Whoever wrote something keeps the name it had in the group, also when it or this person goes.
 #[tokio::test]
 async fn what_is_shown_keeps_the_names_of_its_writers() {

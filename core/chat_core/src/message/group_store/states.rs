@@ -223,7 +223,7 @@ pub(super) fn begin(
     let joined = (phase == GroupPhase::Member).then_some(wall);
     write(
         tx,
-        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,0,0,0,0,0)",
+        "INSERT INTO group_chat VALUES(?1,?1,0,?5,?2,?3,?4,0,0,'',0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,NULL,0,0,0,0,0,0)",
         params![
             group.0.as_slice(),
             wall,

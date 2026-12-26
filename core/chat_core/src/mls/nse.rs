@@ -16,7 +16,7 @@ use super::kv::{KvStore, storage_error};
 use super::payload::Content;
 use super::push_ct::{self, PushCtError};
 use crate::group::DeviceId;
-use crate::message::store::{ACCEPTED_TEXT, invite_text};
+use crate::message::store::{ACCEPTED_TEXT, invite_text, said_by};
 use crate::message::types::ConversationId;
 use crate::push::ios_state::StateFile;
 use crate::{CoreError, ErrorCode};
@@ -51,7 +51,7 @@ impl NsePreview {
     /// The text of the notification, in a group with the name first, as the app's own are.
     pub fn body(self) -> String {
         match self.sender {
-            Some(sender) => format!("{sender}: {}", self.preview),
+            Some(sender) => said_by(&sender, &self.preview),
             None => self.preview,
         }
     }
@@ -288,7 +288,11 @@ mod tests {
             record: Vec::new(),
             join,
         };
-        assert_eq!(of(invite("hiking")).unwrap(), "그룹 초대: hiking");
+        assert_eq!(of(invite("hiking")).unwrap(), "그룹 초대: \u{2068}hiking\u{2069}");
+        // Only the title is cut, so what comes after it keeps its direction.
+        let cut = format!("그룹 초대: \u{2068}{}\u{2069}", "가".repeat(9));
+        assert_eq!(of(invite(&"가".repeat(40))).unwrap(), cut);
+        assert!(cut.len() <= super::PREVIEW_BYTES);
         assert_eq!(of(invite("")).unwrap(), "그룹 초대");
         assert_eq!(of(answer(Some(vec![1]))).unwrap(), ACCEPTED_TEXT);
         assert_eq!(of(answer(None)).unwrap(), GAVE_UP);

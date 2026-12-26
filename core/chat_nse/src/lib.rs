@@ -252,7 +252,7 @@ mod tests {
         let notice = nse_open(push.clone(), b64(&TAG), e.clone());
         assert!(notice.decrypted);
         assert_eq!(notice.title, "주말 등산");
-        assert!(notice.body.starts_with("민수: M1b probe message 0 "), "{notice:?}");
+        assert!(notice.body.starts_with("\u{2068}민수\u{2069}: M1b probe message 0 "), "{notice:?}");
         // Another epoch, or no text at all.
         for e in [b64(&stripped(&fixture.next)), String::new()] {
             assert_eq!(nse_open(push.clone(), b64(&TAG), e), NseNotice::generic("주말 등산"));

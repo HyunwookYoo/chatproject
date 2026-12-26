@@ -49,7 +49,9 @@ pub struct GroupView {
     pub id: Vec<u8>,
     pub title: String,
     pub phase: GroupPhase,
-    /// The person is a member, and this device waits for a member to let it in.
+    /// This device waits for a member to let it in, and the person is a member, or may be one on
+    /// another own device. Leaving would end that. If it is false while `phase` is `Joining`, the
+    /// person waits to get in and may cancel with `leave_group`.
     pub connecting: bool,
     pub i_am_owner: bool,
     /// Empty once this person is out.

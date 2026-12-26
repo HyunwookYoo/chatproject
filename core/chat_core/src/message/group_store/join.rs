@@ -147,7 +147,23 @@ pub(super) fn learn(
             return Ok(News::default());
         }
     }
-    come_in(tx, (local, me), mine.group, change, at, reach)
+    let news = come_in(tx, (local, me), mine.group, change, at, reach)?;
+    write(
+        tx,
+        "UPDATE group_chat SET learned=1 WHERE conversation=?1",
+        params![mine.group.0.as_slice()],
+    )?;
+    Ok(news)
+}
+/// Whether another own device named the group, or one more `Accept` for it, since this device wants in.
+pub(super) fn is_learned(g: &Group<'_>) -> R<bool> {
+    let learned = one(
+        g.tx,
+        "SELECT learned FROM group_chat WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+        |r| r.get(0),
+    )?;
+    learned.ok_or_else(corrupt)
 }
 
 /// The person is in the group by `accept`, or founded it: this device takes that as a change. If it
@@ -191,7 +207,7 @@ fn come_in(
     if begins {
         write(
             tx,
-            "UPDATE group_chat SET rejoin_count=0,rejoin_after_ms=?2 WHERE conversation=?1",
+            "UPDATE group_chat SET rejoin_count=0,rejoin_after_ms=?2,learned=0 WHERE conversation=?1",
             params![
                 group.0.as_slice(),
                 integer(at.now.saturating_add(REJOIN_MIN_GAP_MS))?

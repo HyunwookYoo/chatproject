@@ -209,14 +209,24 @@ impl ChangeSet {
             .filter(move |c| c.signer == person && matches!(c.body, ChangeBody::Accept { .. }))
     }
 
-    /// What everybody goes by who is in the group, was in it or wanted in.
+    /// What everybody goes by who is in the group, was in it or wanted in. Whoever is out goes by the
+    /// name for its newest invite.
     pub fn names(&self) -> BTreeMap<PeerId, String> {
-        let mut names = BTreeMap::new();
-        for (_, change) in self.changes() {
-            if let ChangeBody::Found { name, .. } | ChangeBody::Accept { name, .. } = &change.body {
-                names.insert(change.signer, name.clone());
-            }
+        let mut newest = BTreeMap::new();
+        for (id, change) in self.changes() {
+            let (at, name) = match &change.body {
+                ChangeBody::Found { name, .. } => (None, name),
+                ChangeBody::Accept { invite, name } => match invite.body {
+                    ChangeBody::Invite { expires_at_ms, .. } => (Some(expires_at_ms), name),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let known = newest.entry(change.signer).or_insert((at, id, name));
+            *known = (*known).max((at, id, name));
         }
+        let names = newest.into_iter();
+        let mut names: BTreeMap<_, _> = names.map(|(who, (_, _, n))| (who, n.clone())).collect();
         let people = self.roster().people.into_iter();
         names.extend(people.map(|(peer, person)| (peer, person.name)));
         names
@@ -710,7 +720,7 @@ mod tests {
                 to: self.peer(to),
                 random: self.unique(),
                 lifts: lifts.iter().map(|l| ChangeId(self.id(l))).collect(),
-                expires_at_ms: 0,
+                expires_at_ms: self.changes.len() as u64,
             };
             let id = self.sign(signer, body);
             self.labels.insert(label, id.0);
@@ -1021,6 +1031,26 @@ mod tests {
                 }
                 rng.shuffle(&mut c.changes);
             }
+        }
+    }
+
+    /// The ids are in no order of time, so several names show that none is right by chance.
+    #[test]
+    fn whoever_is_out_goes_by_its_last_name() {
+        for n in 0..8 {
+            let mut c = Cast::base();
+            c.leave('O', &["G"]);
+            c.leave('M', &["m"]);
+            for (label, who) in [("o2", 'O'), ("m2", 'M')] {
+                c.invite(label, "a", who, 'A', &[]);
+                c.accept(label, who, &format!("{who} {n}"));
+                c.leave(who, &[label]);
+            }
+            let names = c.set().names();
+            for who in ['O', 'M'] {
+                assert_eq!(names[&c.peer(who)], format!("{who} {n}"));
+            }
+            assert_eq!(names[&c.peer('P')], "P");
         }
     }
 

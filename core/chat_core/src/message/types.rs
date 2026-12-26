@@ -104,8 +104,8 @@ pub struct MessageView {
     pub read_by: u32,
 }
 impl MessageView {
-    /// Whether this is an invite to a group without a title. What `body` says of it then is not the
-    /// inviter's.
+    /// Whether this is an invite to a group without a title, whose `body` is a word of this device. It is
+    /// also true for a group that is really called that. The card has the title in both cases.
     pub fn is_untitled_invite(&self) -> bool {
         self.kind == MessageKind::Invite && self.body == super::group_store::invite::NO_TITLE
     }

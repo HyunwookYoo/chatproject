@@ -1553,7 +1553,11 @@ async fn a_notification_names_the_group_and_the_sender() {
             panic!("{n}: {notices:?}")
         };
         assert_eq!((item.title.as_str(), item.peer), ("hiking", None), "{n}");
-        assert_eq!(item.preview, Some(format!("{name}: 9 am?")), "{n}");
+        assert_eq!(
+            item.preview,
+            Some(format!("\u{2068}{name}\u{2069}: 9 am?")),
+            "{n}"
+        );
         assert_eq!((item.new_messages, item.unread), (1, 1), "{n}");
         assert!(!format!("{item:?}").contains("hiking"));
     }
@@ -1561,7 +1565,10 @@ async fn a_notification_names_the_group_and_the_sender() {
     net.settle().await;
     let last = net.notices(2, group).pop().unwrap();
     let other = net.name_in(2, group, 1).await;
-    assert_eq!(last.preview, Some(format!("{other}: or 10? 외 1개")));
+    assert_eq!(
+        last.preview,
+        Some(format!("\u{2068}{other}\u{2069}: or 10? 외 1개"))
+    );
     assert_eq!((last.new_messages, last.unread), (1, 2));
 }
 impl GroupNet {

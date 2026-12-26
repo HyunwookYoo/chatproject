@@ -693,9 +693,9 @@ async fn the_extension_shows_group_and_sender() {
         extension(dir.path(), &pushed.tag, &pushed.ciphertext())
     };
     let shown = |text: &str| ("주말 등산".to_owned(), Some(text.to_owned()));
-    assert_eq!(shows(0), shown("민수: 9시에 봐요"));
+    assert_eq!(shows(0), shown("\u{2068}민수\u{2069}: 9시에 봐요"));
     // The name that this person gave to the contact, not the one in the group.
-    assert_eq!(shows(1), shown("remote: ok"));
+    assert_eq!(shows(1), shown("\u{2068}remote\u{2069}: ok"));
 }
 
 #[tokio::test]
@@ -771,7 +771,7 @@ async fn a_text_of_whoever_was_removed_shows_the_group_name_only() {
     let sealed = out.group_bodies(group, net.id(1), &[sealed]).await.unwrap();
     let ciphertext = pushed_form(group, &sealed[0]);
     let shown = extension(dir.path(), &tag, &ciphertext);
-    assert_eq!(shown, ("hiking".into(), Some("person 2: let me in".into())));
+    assert_eq!(shown, ("hiking".into(), Some("\u{2068}person 2\u{2069}: let me in".into())));
 
     let person = net.id(2).peer;
     net.core(0)
@@ -816,7 +816,7 @@ async fn a_text_of_a_device_that_was_removed_shows_the_group_name_only() {
     };
     let (kept, gone) = (seal(2).await, seal(3).await);
     let shown = |ciphertext: &[u8]| extension(dir.path(), &tag, ciphertext).1;
-    let text = Some("person 2: let me in".to_owned());
+    let text = Some("\u{2068}person 2\u{2069}: let me in".to_owned());
     assert_eq!((shown(&kept), shown(&gone)), (text.clone(), text.clone()));
 
     let (person, device) = (net.id(2).peer, net.id(3).installation);
@@ -865,7 +865,7 @@ async fn many_texts_at_once_do_not_write_the_file_each_time() {
     net.pass_until(async || pushed(&proxy).len() == 65).await;
     let last = &pushed(&proxy)[64];
     let shown = extension(dir.path(), &last.tag, &last.ciphertext());
-    assert_eq!(shown, ("hiking".into(), Some("founder: 9 am?".into())));
+    assert_eq!(shown, ("hiking".into(), Some("\u{2068}founder\u{2069}: 9 am?".into())));
 }
 
 /// A phone that slept gets them from its queue.
@@ -1019,7 +1019,7 @@ async fn push_queue_and_sync_alert_once() {
         let last = net.notices(1, group).pop().unwrap();
         assert_eq!(
             (last.title.as_str(), last.preview.as_deref()),
-            ("hiking", Some("founder: 9 am?"))
+            ("hiking", Some("\u{2068}founder\u{2069}: 9 am?"))
         );
         assert_eq!((last.peer, last.unread), (None, 1));
         // Read here already: nothing is shown any more.
@@ -1181,7 +1181,7 @@ async fn a_long_text_wakes_the_phone() {
             .preview
             .as_ref()
             .unwrap()
-            .starts_with("founder: aaa")
+            .starts_with("\u{2068}founder\u{2069}: aaa")
     );
     assert_eq!(net.alerts(1, group), 1);
 }
@@ -1225,7 +1225,7 @@ async fn an_invite_by_push_and_from_an_own_device_alerts_once() {
         assert_eq!(net.invites(2, 0).await.len(), 1);
         assert_eq!(net.alerts(2, direct), 1);
         let notice = net.notices(2, direct).pop().unwrap();
-        assert_eq!(notice.preview.as_deref(), Some("그룹 초대: hiking"));
+        assert_eq!(notice.preview.as_deref(), Some("그룹 초대: \u{2068}hiking\u{2069}"));
         assert_eq!(notice.unread, 1);
     }
 }
@@ -1257,7 +1257,7 @@ async fn an_invite_says_so_and_only_the_first_answer_is_pushed() {
     net.awake(1).await;
     assert_eq!(net.receive(1, &invite).await, PushOutcome::Notified);
     let notice = net.notices(1, direct).pop().unwrap();
-    assert_eq!(notice.preview.as_deref(), Some("그룹 초대: hiking"));
+    assert_eq!(notice.preview.as_deref(), Some("그룹 초대: \u{2068}hiking\u{2069}"));
     assert_eq!((notice.peer, notice.unread), (Some(net.id(0).peer), 1));
 
     // The founder is away. The guest accepts, and then does not want to any more.

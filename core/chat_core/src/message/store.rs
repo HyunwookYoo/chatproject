@@ -1685,11 +1685,14 @@ pub(crate) const PREVIEW_BYTES: usize = 48;
 /// The start of `body` a notification shows: at most `PREVIEW_BYTES` bytes, cut at a character
 /// boundary.
 pub(crate) fn preview_prefix(body: &str) -> &str {
-    let mut end = body.len().min(PREVIEW_BYTES);
-    while !body.is_char_boundary(end) {
+    prefix(body, PREVIEW_BYTES)
+}
+fn prefix(text: &str, bytes: usize) -> &str {
+    let mut end = text.len().min(bytes);
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    &body[..end]
+    &text[..end]
 }
 /// A notification's body (M7): the start of the last unread text (`preview_prefix`), and
 /// `"<start> 외 N개"` when `more` (N) other messages are unread too.
@@ -1705,8 +1708,22 @@ pub fn preview_text(body: &str, more: u32) -> String {
 pub(crate) fn invite_text(title: &str) -> String {
     match title {
         "" | super::group_store::invite::NO_TITLE => "그룹 초대".to_owned(),
-        title => format!("그룹 초대: {title}"),
+        title => {
+            // The end of a long title is cut here, so that the mark after it stays.
+            const BEFORE: &str = "그룹 초대: ";
+            let room = PREVIEW_BYTES - BEFORE.len() - isolated("").len();
+            format!("{BEFORE}{}", isolated(prefix(title, room)))
+        }
     }
+}
+/// A name that somebody else chose, in a sentence. Its direction ends with it, as with `isolatedName` in
+/// the app.
+fn isolated(name: &str) -> String {
+    format!("\u{2068}{name}\u{2069}")
+}
+/// What a notification shows of a text in a group.
+pub(crate) fn said_by(name: &str, text: &str) -> String {
+    format!("{}: {text}", isolated(name))
 }
 /// What a notification shows of the first answer that accepts an invite.
 pub(crate) const ACCEPTED_TEXT: &str = "그룹 초대를 수락했어요";

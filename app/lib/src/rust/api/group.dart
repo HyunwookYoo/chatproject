@@ -148,7 +148,9 @@ class GroupView {
   final String title;
   final GroupPhase phase;
 
-  /// The person is a member, and this device waits for a member to let it in.
+  /// This device waits for a member to let it in, and the person is a member, or may be one on
+  /// another own device. Leaving would end that. If it is false while `phase` is `Joining`, the
+  /// person waits to get in and may cancel with `leave_group`.
   final bool connecting;
   final bool iAmOwner;
 

@@ -1625,6 +1625,85 @@ async fn an_own_device_names_every_accept() {
     assert!(named == all);
 }
 
+/// The app lets the person cancel while it waits for an answer, and that leaves the group on all
+/// devices. A device that has no more than the word of an own one does not know if the person is in.
+#[tokio::test]
+async fn a_device_that_only_heard_of_a_group_is_connecting() {
+    let mut net = GroupNet::new(&[&[0, 2], &[1, 3]]).await;
+    for n in [2, 3] {
+        net.stop(n).await;
+    }
+    net.meet(0, 1).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.all_in(group, &[1]).await;
+    net.settle_after(500).await;
+    // The founder has no `Accept`, and the other person has one.
+    for (old, new) in [(0, 2), (1, 3)] {
+        net.start(new).await;
+        for n in [old, new] {
+            let slow = Duration::from_secs(3);
+            net.core(n).account.group_test_slow(slow).await.unwrap();
+        }
+        net.link(old, new).await;
+        net.until(async || net.view(new, group).await.is_some())
+            .await;
+        net.stop(old).await;
+        for restart in [false, true] {
+            if restart {
+                net.stop(new).await;
+                net.start(new).await;
+            }
+            let view = net.view(new, group).await.unwrap();
+            assert_eq!((view.phase, view.members), (GroupPhase::Joining, vec![]));
+            assert!(view.connecting, "{new} {restart}");
+        }
+        net.start(old).await;
+        net.link(old, new).await;
+        net.all_in(group, &[new]).await;
+    }
+}
+
+/// Nobody let the person in yet. The other device cannot know that, so only the one where the person
+/// accepted takes it back.
+#[tokio::test]
+async fn only_the_device_that_accepted_may_cancel() {
+    let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    net.link(1, 2).await;
+    net.meet(0, 1).await;
+    net.direct(0, 1).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.stop(0).await;
+    net.accept(1, key).await;
+    net.pass_until(async || net.view(2, group).await.is_some())
+        .await;
+    net.settle_after(500).await;
+    for restart in [false, true] {
+        if restart {
+            for n in [1, 2] {
+                net.stop(n).await;
+                net.start(n).await;
+            }
+            net.link(1, 2).await;
+            net.settle_after(500).await;
+        }
+        for (n, connecting) in [(1, false), (2, true)] {
+            let view = net.view(n, group).await.unwrap();
+            assert_eq!(view.phase, GroupPhase::Joining);
+            assert_eq!(view.connecting, connecting, "{n} {restart}");
+        }
+    }
+    let groups = net.core(1).account.groups();
+    groups.leave(group).await.unwrap();
+    net.pass_until(async || {
+        let view = net.view(2, group).await.unwrap();
+        view.phase != GroupPhase::Joining && !view.connecting
+    })
+    .await;
+}
+
 /// Another own device says that the person is in a group, and nobody says more.
 #[tokio::test]
 async fn a_device_that_hears_of_a_group_and_no_more_stops() {

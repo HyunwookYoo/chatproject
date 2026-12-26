@@ -146,8 +146,8 @@ mod tests {
         // Account 2 is in a group with this one, then the group is over.
         c.execute_batch(
             "PRAGMA foreign_keys=OFF;
-             INSERT INTO group_chat(conversation,tip,epoch,phase,phase_at_ms,join_at,rejoin_count,rejoin_after_ms,title,members,read_to,read_at_ms,ahead_from,ahead_to,queue_out,queue_out_ms)
-             VALUES(zeroblob(32),zeroblob(32),0,0,0,0,0,0,'',2,0,0,0,0,0,0)",
+             INSERT INTO group_chat(conversation,tip,epoch,phase,phase_at_ms,join_at,rejoin_count,rejoin_after_ms,title,members,read_to,read_at_ms,ahead_from,ahead_to,queue_out,queue_out_ms,learned)
+             VALUES(zeroblob(32),zeroblob(32),0,0,0,0,0,0,'',2,0,0,0,0,0,0,0)",
         )
         .unwrap();
         c.execute(
