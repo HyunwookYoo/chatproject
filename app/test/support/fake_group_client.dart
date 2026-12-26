@@ -125,6 +125,9 @@ class FakeGroupClient implements GroupClient {
   /// What the next commands fail with, and what happens before they answer.
   rust.ErrorCode? failure;
   void Function()? before;
+
+  /// Holds the answer of the next commands back.
+  Completer<void>? answer;
   Completer<GroupView>? pending;
   rust.ErrorCode? viewFailure;
   final calls = <String>[];
@@ -136,6 +139,7 @@ class FakeGroupClient implements GroupClient {
   Future<void> _call(String call) async {
     calls.add(call);
     before?.call();
+    if (answer case final answer?) await answer.future;
     if (failure case final code?) {
       throw rust.CoreError(code: code, detail: 'private');
     }

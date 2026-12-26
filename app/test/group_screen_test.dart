@@ -4,6 +4,7 @@ import 'package:chat_app/account/screens/contact_preview_screen.dart';
 import 'package:chat_app/group/group_client.dart';
 import 'package:chat_app/group/group_screen.dart';
 import 'package:chat_app/message/message_bridge.dart';
+import 'package:chat_app/message/screens/conversation_screen.dart';
 import 'package:chat_app/src/rust/api/account.dart' as a;
 import 'package:chat_app/src/rust/api/chat.dart' as rust;
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/conversation_fixture.dart' show pumpConversation;
 import 'support/fake_group_client.dart';
+import 'support/fake_message_client.dart' show bytes;
 
 void main() {
   late GroupFixture f;
@@ -364,6 +366,33 @@ void main() {
     expect(heard[order[3]], endsWith('읽음 2'));
     semantics.dispose();
   });
+
+  for (final scale in [1.0, 2.0]) {
+    for (final person in [true, false]) {
+      testWidgets('a low window with a keyboard fits, person=$person at '
+          '$scale', (t) async {
+        await f.open();
+        t.view.physicalSize = const Size(800, 360);
+        t.view.devicePixelRatio = 1;
+        t.view.viewInsets = const FakeViewPadding(bottom: 180);
+        addTearDown(t.view.reset);
+        f.groups.view = groupNow(members: [member(me, '현우', owner: true)]);
+        await pumpConversation(
+          t,
+          person
+              ? ConversationScreen(model: f.model, peer: bytes(2))
+              : GroupScreen(messages: f.model, group: f.group),
+          scale: scale,
+        );
+        expect(t.takeException(), isNull);
+        expect(find.text('보내기').hitTestable(), findsOneWidget);
+        await t.enterText(find.byType(TextField), '글');
+        await t.pumpAndSettle();
+        expect(t.takeException(), isNull);
+        expect(find.text('글').hitTestable(), findsOneWidget);
+      });
+    }
+  }
 
   testWidgets('200 percent text fits a small phone', (t) async {
     await f.open();

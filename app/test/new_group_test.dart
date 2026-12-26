@@ -54,6 +54,21 @@ void main() {
     expect(created, List.filled(32, 1));
   });
 
+  testWidgets('two quick taps make one group', (t) async {
+    await f.open();
+    await show(t);
+    await t.enterText(field('그룹 이름'), '주말 등산');
+    await t.enterText(field('내 이름'), '현우');
+    await t.pump();
+    final create = t
+        .widget<FilledButton>(find.widgetWithText(FilledButton, '만들기'))
+        .onPressed!;
+    create();
+    create();
+    await t.pumpAndSettle();
+    expect(f.groups.calls, hasLength(1));
+  });
+
   testWidgets('Korean names stop at 128 and 64 bytes', (t) async {
     await f.open();
     await show(t);
@@ -107,6 +122,11 @@ void main() {
     await t.tap(find.text('만들기'));
     await t.pumpAndSettle();
     expect(find.textContaining('아직 공개되지 않아'), findsOneWidget);
+    f.groups.failure = rust.ErrorCode.accountRestricted;
+    await t.tap(find.text('만들기'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('계정과 기기 상태를 확인'), findsOneWidget);
+    expect(find.textContaining('방장'), findsNothing);
     expect(text(t, '그룹 이름'), '주말 등산');
     expect(on(t, '만들기'), isTrue);
     expect(created, isNull);

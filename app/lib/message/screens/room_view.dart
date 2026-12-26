@@ -250,148 +250,172 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
     }
   }
 
+  /// The input, and what there is to say above it.
+  Widget _foot() => Column(
+    children: [
+      if (model.error case final String error)
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 110),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                model.errorCode == rust.ErrorCode.storageFull
+                    ? '$error 기존 메시지는 지우지 않아요. 대기 메시지 한도도 확인해 주세요.'
+                    : error,
+              ),
+            ),
+          ),
+        ),
+      if (_readFailed)
+        TextButton(
+          onPressed: model.busy ? null : _retryRead,
+          child: const Text('읽음 반영 다시 시도'),
+        ),
+      if (model.saving) Semantics(liveRegion: true, child: const Text('저장 중')),
+      if (widget.closed case final closed?)
+        closed
+      else
+        Padding(
+          padding: const EdgeInsets.all(12),
+          child: Shortcuts(
+            shortcuts: const {
+              SingleActivator(LogicalKeyboardKey.enter, control: true):
+                  _SendIntent(),
+              SingleActivator(LogicalKeyboardKey.enter, meta: true):
+                  _SendIntent(),
+            },
+            child: Actions(
+              actions: {
+                _SendIntent: CallbackAction<_SendIntent>(
+                  onInvoke: (_) {
+                    unawaited(_send());
+                    return null;
+                  },
+                ),
+              },
+              child: Column(
+                children: [
+                  TextField(
+                    controller: _composer,
+                    minLines: 1,
+                    maxLines: 4,
+                    keyboardType: TextInputType.multiline,
+                    textInputAction: TextInputAction.newline,
+                    decoration: const InputDecoration(
+                      labelText: '메시지 입력',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: FilledButton(
+                      onPressed:
+                          model.saving || model.currentConversation == null
+                          ? null
+                          : _send,
+                      child: const Text('보내기'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) {
     _scheduleRead();
+    late final places = {
+      for (final (index, row) in model.messages.indexed)
+        messageIdentity(row.key): index,
+    };
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 760),
         child: !model.ready
             ? const Text('계정을 열면 대화를 볼 수 있어요.')
-            : Column(
-                children: [
-                  if (model.hasLatest)
-                    TextButton(
-                      onPressed: model.busy ? null : _latest,
-                      child: const Text('최신 메시지로 이동'),
-                    ),
-                  Expanded(
-                    child: SizedBox(
-                      key: _viewport,
-                      child: NotificationListener<ScrollMetricsNotification>(
-                        onNotification: (_) {
-                          _scheduleRead();
-                          return false;
-                        },
-                        child: ListView.builder(
-                          key: const ValueKey('message-viewport'),
-                          controller: _scroll,
-                          reverse: true,
-                          itemCount: model.messages.length + 1,
-                          itemBuilder: (context, index) {
-                            if (index < model.messages.length) {
-                              final row = model.messages[index];
+            : LayoutBuilder(
+                builder: (context, space) => Column(
+                  children: [
+                    if (model.hasLatest)
+                      TextButton(
+                        onPressed: model.busy ? null : _latest,
+                        child: const Text('최신 메시지로 이동'),
+                      ),
+                    Expanded(
+                      child: SizedBox(
+                        key: _viewport,
+                        child: NotificationListener<ScrollMetricsNotification>(
+                          onNotification: (_) {
+                            _scheduleRead();
+                            return false;
+                          },
+                          child: ListView.builder(
+                            key: const ValueKey('message-viewport'),
+                            controller: _scroll,
+                            reverse: true,
+                            itemCount: model.messages.length + 1,
+                            // A new message moves every row. Without this a row
+                            // that is kept alive out of view would be lost then.
+                            findChildIndexCallback: (key) =>
+                                places[(key as ValueKey<String>).value],
+                            itemBuilder: (context, index) {
+                              if (index < model.messages.length) {
+                                final row = model.messages[index];
+                                final id = messageIdentity(row.key);
+                                return KeyedSubtree(
+                                  key: ValueKey(id),
+                                  child: Padding(
+                                    key: _rows.putIfAbsent(id, GlobalKey.new),
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 6,
+                                      horizontal: 16,
+                                    ),
+                                    child: widget.row(row),
+                                  ),
+                                );
+                              }
                               return Padding(
-                                key: _rows.putIfAbsent(
-                                  messageIdentity(row.key),
-                                  GlobalKey.new,
+                                padding: const EdgeInsets.all(16),
+                                child: Column(
+                                  children: [
+                                    if (model.messages.isEmpty &&
+                                        (model.busy || widget.empty != null))
+                                      Text(
+                                        model.busy
+                                            ? '대화를 불러오는 중'
+                                            : widget.empty!,
+                                      ),
+                                    if (model.hasOlder)
+                                      TextButton(
+                                        onPressed: model.busy
+                                            ? null
+                                            : model.loadOlder,
+                                        child: const Text('이전 메시지 더 보기'),
+                                      ),
+                                  ],
                                 ),
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 6,
-                                  horizontal: 16,
-                                ),
-                                child: widget.row(row),
                               );
-                            }
-                            return Padding(
-                              padding: const EdgeInsets.all(16),
-                              child: Column(
-                                children: [
-                                  if (model.messages.isEmpty &&
-                                      (model.busy || widget.empty != null))
-                                    Text(
-                                      model.busy ? '대화를 불러오는 중' : widget.empty!,
-                                    ),
-                                  if (model.hasOlder)
-                                    TextButton(
-                                      onPressed: model.busy
-                                          ? null
-                                          : model.loadOlder,
-                                      child: const Text('이전 메시지 더 보기'),
-                                    ),
-                                ],
-                              ),
-                            );
-                          },
+                            },
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                  if (model.error case final String error)
+                    // In a low window this scrolls, as it would not fit.
                     ConstrainedBox(
-                      constraints: const BoxConstraints(maxHeight: 110),
+                      constraints: BoxConstraints(maxHeight: space.maxHeight),
                       child: SingleChildScrollView(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: Semantics(
-                          liveRegion: true,
-                          child: Text(
-                            model.errorCode == rust.ErrorCode.storageFull
-                                ? '$error 기존 메시지는 지우지 않아요. 대기 메시지 한도도 확인해 주세요.'
-                                : error,
-                          ),
-                        ),
+                        primary: false,
+                        reverse: true,
+                        child: _foot(),
                       ),
                     ),
-                  if (_readFailed)
-                    TextButton(
-                      onPressed: model.busy ? null : _retryRead,
-                      child: const Text('읽음 반영 다시 시도'),
-                    ),
-                  if (model.saving)
-                    Semantics(liveRegion: true, child: const Text('저장 중')),
-                  if (widget.closed case final closed?)
-                    closed
-                  else
-                    Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Shortcuts(
-                        shortcuts: const {
-                          SingleActivator(
-                            LogicalKeyboardKey.enter,
-                            control: true,
-                          ): _SendIntent(),
-                          SingleActivator(LogicalKeyboardKey.enter, meta: true):
-                              _SendIntent(),
-                        },
-                        child: Actions(
-                          actions: {
-                            _SendIntent: CallbackAction<_SendIntent>(
-                              onInvoke: (_) {
-                                unawaited(_send());
-                                return null;
-                              },
-                            ),
-                          },
-                          child: Column(
-                            children: [
-                              TextField(
-                                controller: _composer,
-                                minLines: 1,
-                                maxLines: 4,
-                                keyboardType: TextInputType.multiline,
-                                textInputAction: TextInputAction.newline,
-                                decoration: const InputDecoration(
-                                  labelText: '메시지 입력',
-                                  border: OutlineInputBorder(),
-                                ),
-                              ),
-                              Align(
-                                alignment: Alignment.centerRight,
-                                child: FilledButton(
-                                  onPressed:
-                                      model.saving ||
-                                          model.currentConversation == null
-                                      ? null
-                                      : _send,
-                                  child: const Text('보내기'),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
+                  ],
+                ),
               ),
       ),
     );

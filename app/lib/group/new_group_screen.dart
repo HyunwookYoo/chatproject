@@ -12,6 +12,7 @@ import 'group_client.dart';
 import 'group_model.dart';
 import 'group_text.dart';
 import 'name_field.dart';
+import 'on_top.dart';
 
 /// Makes a group and invites contacts into it.
 class NewGroupScreen extends StatefulWidget {
@@ -43,6 +44,7 @@ class _NewGroupScreenState extends State<NewGroupScreen> {
   }
 
   Future<void> _create(String title, String myName) async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -53,7 +55,14 @@ class _NewGroupScreenState extends State<NewGroupScreen> {
         myName: myName,
         invite: _peers(widget.account, _chosen),
       );
-      if (mounted) widget.onCreated(group);
+      if (!mounted) return;
+      if (isOnTop(context)) {
+        widget.onCreated(group);
+      } else {
+        // The person went on and may come back here. What is still filled in would make it twice.
+        _title.clear();
+        _chosen.clear();
+      }
     } catch (failure) {
       if (mounted) setState(() => _error = groupErrorCode(failure));
     } finally {
@@ -115,8 +124,11 @@ class _InviteToGroupScreenState extends State<InviteToGroupScreen> {
 
   Future<void> _invite() async {
     final group = widget.group;
-    if (await group.invite(_peers(group.account, _chosen)) && mounted) {
+    if (!await group.invite(_peers(group.account, _chosen)) || !mounted) return;
+    if (isOnTop(context)) {
       Navigator.pop(context);
+    } else {
+      setState(_chosen.clear);
     }
   }
 

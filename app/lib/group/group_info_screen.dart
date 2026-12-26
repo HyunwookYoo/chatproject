@@ -10,6 +10,7 @@ import 'group_model.dart';
 import 'group_text.dart';
 import 'name_field.dart';
 import 'new_group_screen.dart';
+import 'on_top.dart';
 
 /// Who is in a group, and what can be done about that. Borrows the group of the conversation.
 class GroupInfoScreen extends StatefulWidget {
@@ -95,7 +96,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     )) {
       return;
     }
-    if (await group.leave() && mounted) Navigator.of(context).pop();
+    if (await group.leave() && mounted && isOnTop(context)) {
+      Navigator.of(context).pop();
+    }
   }
 
   Widget _member(GroupView view, GroupMember member) {
@@ -263,7 +266,9 @@ class _RenameDialogState extends State<_RenameDialog> {
   }
 
   Future<void> _save(String title) async {
-    if (await widget.group.rename(title) && mounted) Navigator.pop(context);
+    if (await widget.group.rename(title) && mounted && isOnTop(context)) {
+      Navigator.pop(context);
+    }
   }
 
   @override

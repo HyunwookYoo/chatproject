@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/conversation_fixture.dart' show pumpConversation;
 import 'support/fake_group_client.dart';
+import 'support/fake_message_client.dart' show bytes;
 
 void main() {
   late GroupFixture f;
@@ -93,6 +94,24 @@ void main() {
     await t.pumpAndSettle();
     expect(f.groups.calls, ['rename:일요일 등산', 'rename:일요일 등산']);
     expect(find.byType(AlertDialog), findsNothing);
+  });
+
+  testWidgets('only remove and rename speak of the owner', (t) async {
+    await f.open();
+    await show(t, view: groupNow(members: owned));
+    f.groups.failure = rust.ErrorCode.accountRestricted;
+    final owner = find.textContaining('방장만 할 수 있어요');
+    for (final (call, speaks) in [
+      (() => f.group.remove(bytes(4)), true),
+      (() => f.group.invite([bytes(2)]), false),
+      (() => f.group.rename('일요일 등산'), true),
+      (f.group.leave, false),
+    ]) {
+      expect(await call(), isFalse);
+      await t.pumpAndSettle();
+      expect(owner, speaks ? findsOneWidget : findsNothing);
+      expect(find.textContaining('계정과 기기 상태를 확인'), findsOneWidget);
+    }
   });
 
   testWidgets('a full group cannot invite', (t) async {

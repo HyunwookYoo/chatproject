@@ -42,12 +42,13 @@ class GroupModel extends ChangeNotifier {
 
   /// Of the last thing the person did, or of reading a group that never came up.
   rust.ErrorCode? errorCode;
+  bool _ownerOnly = false;
 
   /// Says why there is no view.
   String get absence => _ready ? error ?? '그룹을 불러오는 중' : '계정을 열면 대화를 볼 수 있어요.';
   String? get error => errorCode == null
       ? null
-      : groupErrorMessage(errorCode!, account.snapshot);
+      : groupErrorMessage(errorCode!, account.snapshot, ownerOnly: _ownerOnly);
 
   /// The members know this person as one of them.
   bool get isIn => view?.members.any((member) => member.me) ?? false;
@@ -94,17 +95,23 @@ class GroupModel extends ChangeNotifier {
 
   Future<bool> invite(List<Uint8List> peers) =>
       _run(() => client.inviteToGroup(group: id, invite: peers));
-  Future<bool> remove(List<int> peer) =>
-      _run(() => client.removeFromGroup(group: id, peer: peer));
+  Future<bool> remove(List<int> peer) => _run(
+    () => client.removeFromGroup(group: id, peer: peer),
+    ownerOnly: true,
+  );
   Future<bool> rename(String title) =>
-      _run(() => client.renameGroup(group: id, title: title));
+      _run(() => client.renameGroup(group: id, title: title), ownerOnly: true);
 
   /// Also takes an answer back that let nobody in yet.
   Future<bool> leave() => _run(() => client.leaveGroup(group: id));
 
   /// What the call changed comes with an event.
-  Future<bool> _run(Future<void> Function() action) async {
+  Future<bool> _run(
+    Future<void> Function() action, {
+    bool ownerOnly = false,
+  }) async {
     if (busy || !_ready) return false;
+    _ownerOnly = ownerOnly;
     final before = view;
     busy = true;
     errorCode = null;

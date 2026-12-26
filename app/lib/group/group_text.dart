@@ -91,20 +91,23 @@ String groupDeliveryLabel(MessageView row) => row.readBy > 0
 rust.ErrorCode groupErrorCode(Object failure) =>
     failure is rust.CoreError ? failure.code : rust.ErrorCode.notAvailable;
 
-/// What the person can do after a group call failed.
-String groupErrorMessage(rust.ErrorCode code, a.AccountView? account) =>
-    switch (code) {
-      rust.ErrorCode.invalidMessage => '쓸 수 없는 이름이에요. 글자를 바꾸거나 줄여서 다시 시도해 주세요.',
-      rust.ErrorCode.contactRequired =>
-        '내 연락처에 있는 사람만 초대할 수 있어요. 먼저 연락처에 추가해 주세요.',
-      rust.ErrorCode.inviteExpired => '초대가 만료됐어요. 다시 초대해 달라고 해 주세요.',
-      rust.ErrorCode.messageNotFound => '초대를 찾을 수 없어요. 다시 초대해 달라고 해 주세요.',
-      rust.ErrorCode.accountRestricted =>
-        '방장만 할 수 있어요. 내가 방장이면 계정과 기기 상태를 확인해 주세요.',
-      rust.ErrorCode.notAvailable when account?.publication.accepted == null =>
-        '내 계정이 아직 공개되지 않아 그룹을 쓸 수 없어요. 인터넷에 연결하고 잠시 뒤 다시 시도해 주세요.',
-      rust.ErrorCode.notAvailable => '지금은 할 수 없어요. 잠시 뒤 다시 시도해 주세요.',
-      rust.ErrorCode.busy => '다른 일을 하는 중이에요. 잠시 뒤 다시 시도해 주세요.',
-      rust.ErrorCode.coreNotStarted => '앱이 아직 준비 중이에요. 잠시 뒤 다시 시도해 주세요.',
-      _ => messageErrorMessage(code),
-    };
+/// What the person can do after a group call failed. `ownerOnly` is for a call that only the owner
+/// may make.
+String groupErrorMessage(
+  rust.ErrorCode code,
+  a.AccountView? account, {
+  bool ownerOnly = false,
+}) => switch (code) {
+  rust.ErrorCode.invalidMessage => '쓸 수 없는 이름이에요. 글자를 바꾸거나 줄여서 다시 시도해 주세요.',
+  rust.ErrorCode.contactRequired => '내 연락처에 있는 사람만 초대할 수 있어요. 먼저 연락처에 추가해 주세요.',
+  rust.ErrorCode.inviteExpired => '초대가 만료됐어요. 다시 초대해 달라고 해 주세요.',
+  rust.ErrorCode.messageNotFound => '초대를 찾을 수 없어요. 다시 초대해 달라고 해 주세요.',
+  rust.ErrorCode.accountRestricted when ownerOnly =>
+    '방장만 할 수 있어요. 내가 방장이면 계정과 기기 상태를 확인해 주세요.',
+  rust.ErrorCode.notAvailable when account?.publication.accepted == null =>
+    '내 계정이 아직 공개되지 않아 그룹을 쓸 수 없어요. 인터넷에 연결하고 잠시 뒤 다시 시도해 주세요.',
+  rust.ErrorCode.notAvailable => '지금은 할 수 없어요. 잠시 뒤 다시 시도해 주세요.',
+  rust.ErrorCode.busy => '다른 일을 하는 중이에요. 잠시 뒤 다시 시도해 주세요.',
+  rust.ErrorCode.coreNotStarted => '앱이 아직 준비 중이에요. 잠시 뒤 다시 시도해 주세요.',
+  _ => messageErrorMessage(code),
+};

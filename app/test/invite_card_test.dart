@@ -78,6 +78,24 @@ void main() {
     expect(opened, f.groups.card.group);
   });
 
+  testWidgets('two quick taps answer once', (t) async {
+    await f.open();
+    await show(t);
+    await t.enterText(name(), '철수');
+    await t.pump();
+    final join = t
+        .widget<FilledButton>(find.widgetWithText(FilledButton, '참여'))
+        .onPressed!;
+    final decline = t
+        .widget<TextButton>(find.widgetWithText(TextButton, '거절'))
+        .onPressed!;
+    join();
+    join();
+    decline();
+    await t.pumpAndSettle();
+    expect(f.groups.calls, ['join:철수']);
+  });
+
   testWidgets('declining changes only the card', (t) async {
     await f.open();
     await show(t);
@@ -179,6 +197,14 @@ void main() {
     expect(find.text('${isolatedName('민수')}님을 그룹에 초대했어요'), findsOneWidget);
     expect(find.text('참여'), findsNothing);
     expect(find.text('새 메시지로 보내기'), findsNothing);
+    expect(find.text('보내지 않은 초대예요'), findsOneWidget);
+    expect(find.text('아직 답을 기다리고 있어요'), findsNothing);
+    f.client.rows = [
+      groupMessage(1, sender: me, body: '주말 등산', kind: MessageKind.invite),
+    ];
+    f.client.changed(2);
+    await t.pumpAndSettle();
+    expect(find.text('아직 답을 기다리고 있어요'), findsOneWidget);
   });
 
   testWidgets('the typed name survives scrolling away', (t) async {
@@ -208,8 +234,14 @@ void main() {
     await t.pumpAndSettle();
     expect(name(), findsNothing);
     expect(f.client.reads, isEmpty);
+    // Every row moves by one.
+    f.client.rows = [...f.client.rows, groupMessage(40, body: 'text 40')];
+    f.client.changed(2);
+    await t.pumpAndSettle();
+    expect(find.text('text 40'), findsOneWidget);
     place.jumpTo(there);
     await t.pumpAndSettle();
+    await t.scrollUntilVisible(name(), 100, scrollable: list);
     expect(t.widget<TextField>(name()).controller!.text, '철수');
     expect(t.takeException(), isNull);
   });

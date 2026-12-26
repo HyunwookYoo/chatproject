@@ -11,6 +11,7 @@ import 'group_client.dart';
 import 'group_info_screen.dart';
 import 'group_model.dart';
 import 'group_text.dart';
+import 'on_top.dart';
 
 /// The conversation of a group. Borrows the projection of its texts and the group itself.
 class GroupScreen extends StatefulWidget {
@@ -38,7 +39,9 @@ class _GroupScreenState extends State<GroupScreen> {
   }
 
   Future<void> _cancel() async {
-    if (await group.leave() && mounted) await Navigator.of(context).maybePop();
+    if (await group.leave() && mounted && isOnTop(context)) {
+      await Navigator.of(context).maybePop();
+    }
   }
 
   /// A text that the group does not take needs no error once the input is gone.

@@ -10,6 +10,7 @@ import '../theme/tokens.dart';
 import 'group_client.dart';
 import 'group_text.dart';
 import 'name_field.dart';
+import 'on_top.dart';
 import 'reread.dart';
 
 /// An invite to a group in the chat with one person. The message only says that there is one: all
@@ -100,6 +101,7 @@ class _InviteCardViewState extends State<InviteCardView>
   }
 
   Future<bool> _answer(Future<void> Function() call) async {
+    if (_busy) return false;
     final before = _card?.state;
     setState(() {
       _busy = true;
@@ -126,7 +128,7 @@ class _InviteCardViewState extends State<InviteCardView>
     final joined = await _answer(() async {
       group = await widget.groups.joinGroup(key: widget.row.key, myName: name);
     });
-    if (joined && mounted) widget.onOpenGroup?.call(group!);
+    if (joined && mounted && isOnTop(context)) widget.onOpenGroup?.call(group!);
   }
 
   Future<void> _decline() =>
@@ -171,6 +173,8 @@ class _InviteCardViewState extends State<InviteCardView>
           )
         else
           ...switch (card.state) {
+            _ when mine && widget.row.state == DeliveryState.cancelled =>
+              const [Text('보내지 않은 초대예요')],
             InviteState.open when mine => const [Text('아직 답을 기다리고 있어요')],
             InviteState.open => _open(),
             InviteState.expired => [

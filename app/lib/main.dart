@@ -75,8 +75,8 @@ class ChatApp extends StatefulWidget {
 }
 
 class _ChatAppState extends State<ChatApp> {
-  /// The conversation on screen.
-  Room? _room;
+  /// The conversations that are open, the one on top last. No room is in here twice.
+  final _rooms = <_OpenRoom>[];
   final _navigator = GlobalKey<NavigatorState>();
   MailboxModel? _mailbox;
   Notifier? _notifier;
@@ -141,8 +141,8 @@ class _ChatAppState extends State<ChatApp> {
     }
   }
 
-  /// One conversation is open at a time. With `replace` the new one takes the place of the screen
-  /// that leads to it.
+  /// Opens a conversation on top of what is there, or goes back to it if it is open. With `replace`
+  /// it takes the place of the screen of `context`, which has to be on top.
   Future<void> _open(
     BuildContext context,
     Room room, {
@@ -151,36 +151,47 @@ class _ChatAppState extends State<ChatApp> {
     final account = widget.account;
     final messages = widget.messages;
     final groups = widget.groups;
-    if ((_room != null && !replace) || account == null || messages == null) {
-      return;
-    }
+    if (account == null || messages == null) return;
     if (room is GroupRoom && groups == null) return;
-    _room = room;
-    _notifier?.openRoom = room;
-    final route = MaterialPageRoute<void>(
-      builder: (context) => _ConversationRoute(
-        account: account,
-        messages: messages,
-        groups: groups,
-        room: room,
-        onShown: _push?.conversationShown,
-        onOpenGroup: (group) =>
-            unawaited(_open(context, GroupRoom(group), replace: true)),
-      ),
-    );
-    try {
-      final navigator = Navigator.of(context);
-      await (replace
-          ? navigator.pushReplacement(route)
-          : navigator.push(route));
-    } finally {
-      // Another one may have taken its place.
-      if (identical(_room, room)) {
-        _room = null;
-        _notifier?.openRoom = null;
-        _push?.conversationShown(null);
+    final navigator = Navigator.of(context);
+    for (final open in _rooms) {
+      if (open.room == room) {
+        navigator.popUntil((route) => route == open.route);
+        return;
       }
     }
+    late final _OpenRoom open;
+    open = _OpenRoom(
+      room,
+      MaterialPageRoute<void>(
+        builder: (context) => _ConversationRoute(
+          account: account,
+          messages: messages,
+          groups: groups,
+          room: room,
+          onShown: (conversation) {
+            open.shown = conversation;
+            _roomsChanged();
+          },
+          onOpenGroup: (group) =>
+              unawaited(_open(context, GroupRoom(group), replace: true)),
+        ),
+      ),
+    );
+    _rooms.add(open);
+    _roomsChanged();
+    await (replace
+        ? navigator.pushReplacement(open.route)
+        : navigator.push(open.route));
+    _rooms.remove(open);
+    _roomsChanged();
+  }
+
+  /// Only the conversation on top is quiet.
+  void _roomsChanged() {
+    final top = _rooms.lastOrNull;
+    _notifier?.openRoom = top?.room;
+    _push?.conversationShown(top?.shown);
   }
 
   void _newGroup(BuildContext context, GroupClient groups) => unawaited(
@@ -236,6 +247,15 @@ class _ChatAppState extends State<ChatApp> {
   }
 }
 
+class _OpenRoom {
+  _OpenRoom(this.room, this.route);
+  final Room room;
+  final Route<void> route;
+
+  /// The id of the conversation, once it is known.
+  List<int>? shown;
+}
+
 /// One active room owns a disposable projection, borrowing the opened account
 /// and the core's cached message client/event broadcast. No core/account close.
 class _ConversationRoute extends StatefulWidget {
@@ -245,7 +265,7 @@ class _ConversationRoute extends StatefulWidget {
     required this.groups,
     required this.room,
     required this.onOpenGroup,
-    this.onShown,
+    required this.onShown,
   });
   final AccountModel account;
   final MessageClient messages;
@@ -255,8 +275,8 @@ class _ConversationRoute extends StatefulWidget {
   final Room room;
   final ValueChanged<List<int>> onOpenGroup;
 
-  /// The id of the conversation on screen, once it is known.
-  final ValueChanged<List<int>?>? onShown;
+  /// The id of the conversation, once it is known.
+  final ValueChanged<List<int>> onShown;
   @override
   State<_ConversationRoute> createState() => _ConversationRouteState();
 }
@@ -286,8 +306,7 @@ class _ConversationRouteState extends State<_ConversationRoute> {
   void _conversationChanged() {
     final id = _model.currentConversation?.id;
     if (id == null || listEquals(id, _shown)) return;
-    _shown = List.of(id);
-    widget.onShown?.call(_shown);
+    widget.onShown(_shown = List.of(id));
   }
 
   @override
