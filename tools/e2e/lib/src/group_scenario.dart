@@ -7,6 +7,7 @@ import 'controller.dart';
 import 'diagnostic.dart';
 import 'mailbox_scenario.dart' show AirplaneMode, Foreground;
 import 'protocol.dart';
+import 'push_scenario.dart' show AppNotification;
 
 /// Who plays whom. Three stay to the end: the founder, whom nobody can remove
 /// and who sends the text of step 3; the keeper, who hands it on; and the
@@ -58,19 +59,24 @@ String hashed(List<Object?> id) => sha256.convert(id.cast<int>()).toString();
 /// 1. The founder makes the group and invites four, who accept. All five show
 ///    the same five people, are at the same last Commit and have a session with
 ///    each other. The founder's first text comes to all.
-/// 2. At the same time the leaver leaves and the founder takes the removed one
-///    out. The three that stay end at the same last Commit.
+/// 2. The founder and the removed one are cut off from the others. The founder
+///    takes the removed one out while the leaver leaves, and neither side hears
+///    of the other's change: the founder commits the removal, and the keeper or
+///    the phone commits the leave, on the same Commit. Then they meet, and the
+///    three that stay end at the same last Commit.
 /// 3. The phone goes off the network. The founder writes a text, which the
 ///    keeper gets, and its process ends. The phone comes back and gets the
-///    text: one line, one alert.
-/// 4. The removed one, which was on all the time and got a 1:1 text that the
-///    founder wrote after the group text, has nothing after the first text.
+///    text: one line, one alert, one notification of the app.
+/// 4. The removed one, which is on and got a 1:1 text that the founder wrote
+///    after the group text, has nothing after the first text.
 Future<void> runGroupScenario(
   Controller controller,
   GroupCast cast, {
   required AirplaneMode airplane,
   required Foreground foreground,
   required Future<void> Function(Participant) stop,
+  // What the participant's app has posted.
+  required Future<List<AppNotification>> Function(Participant) notifications,
   void Function(String, Map<String, Object?>)? evidence,
   Duration timeout = const Duration(seconds: 60),
   // A Commit is made in turns 10 s apart, and a dial that failed rests 30 s.
@@ -221,15 +227,16 @@ Future<void> runGroupScenario(
   }
 
   final peers = <Participant, List<Object?>>{};
+  // The persons as every device answers them: one device each.
+  List<String> hashes(Iterable<Participant> people) =>
+      [for (final person in people) hashed(peers[person]!)]..sort();
   // Whether [p] is in and shows exactly these people.
   Future<bool> shows(Participant p, List<Participant> people) async {
     final v = await view(p);
     final members = (v['members'] as List).map((m) => (m as Map)['peer']);
-    final wanted = {for (final person in people) hashed(peers[person]!)};
     return v['phase'] == 'Member' &&
         v['connecting'] == false &&
-        members.length == wanted.length &&
-        wanted.containsAll(members);
+        same(members.toList(), hashes(people));
   }
 
   // [devices] show each other and nobody else, by the same names, and are in
@@ -249,11 +256,38 @@ Future<void> runGroupScenario(
       names ??= [v['title'], shown];
       return tip != null &&
           f['tip'] == tip &&
-          f['devices'] == devices.length &&
+          same(f['devices'], hashes(devices)) &&
           same(names, [v['title'], shown]);
     });
   }
 
+  // Whether [p] is at a Commit of its own that follows [parent] and leaves
+  // exactly these people in.
+  Future<bool> committed(
+    Participant p,
+    Object? parent,
+    Iterable<Participant> people,
+  ) async {
+    final f = await facts(p);
+    return same(f['devices'], hashes(people)) &&
+        (f['made'] as List).any(
+          (made) =>
+              (made as Map)['commit'] == f['tip'] && made['parent'] == parent,
+        );
+  }
+
+  // The epochs of the Commits that each of those who stay made.
+  Future<Map<String, Object?>> made() async => {
+    for (final MapEntry(key: side, value: p) in cast.sides.entries)
+      if (cast.stay.contains(p))
+        '${side}_commits': [
+          for (final made in (await facts(p))['made'] as List)
+            (made as Map)['epoch'],
+        ],
+  };
+
+  const title = 'm9 group';
+  String body(int n) => 'm9 text $n';
   List<int> id(int n) => List.filled(16, 0x90 + n);
   // The first [n] texts of the founder, as every device shows them.
   List<String> texts(int n) => [for (var i = 1; i <= n; i++) hashed(id(i))];
@@ -261,12 +295,21 @@ Future<void> runGroupScenario(
     await call(founder, 'group_local_send_text', {
       'group': group,
       'id': id(n),
-      'body': 'm9 text $n',
+      'body': body(n),
     });
   }
 
-  Future<Map<String, Object?>> alerts(Participant p) async =>
-      object(await call(p, 'mailbox_local_test_counters'));
+  // The core counts the alerts; the app posts one notification for a group.
+  Future<Map<String, Object?>> counters() async =>
+      object(await call(phone, 'mailbox_local_test_counters'));
+  Future<int> since(Map<String, Object?> before, String what) async =>
+      ((await counters())[what] as int) - (before[what] as int);
+  Future<List<AppNotification>> posted() async => [
+    for (final shown in await notifications(phone))
+      if (shown.tag == 'message' && shown.title == title) shown,
+  ];
+  Future<bool> hasPosted(int n) async =>
+      (await posted()).any((shown) => (shown.text ?? '').contains(body(n)));
 
   // Setup: the accounts, and the founder as each guest's contact.
   for (final p in cast.all) {
@@ -286,7 +329,7 @@ Future<void> runGroupScenario(
   // 1. One group of five.
   group = object(
     await call(founder, 'group_local_create', {
-      'title': 'm9 group',
+      'title': title,
       'name': 'founder',
       'invite': [for (final guest in cast.guests) peers[guest]],
     }),
@@ -327,6 +370,7 @@ Future<void> runGroupScenario(
     ];
     require(same(known, [hashed(peers[founder]!)]), 'strangers');
   }
+  final silent = await counters();
   await write(1);
   await until(
     () =>
@@ -334,12 +378,30 @@ Future<void> runGroupScenario(
     (all) => all,
     'first_text',
   );
+  // Its alert may take 5 s, and must not count for the next text.
+  await until(
+    () => since(silent, 'notifications'),
+    (alerts) => alerts > 0,
+    'first_alert',
+  );
+  await until(() => hasPosted(1), (posted) => posted, 'first_posted');
+  final agreedOn = await facts(founder);
   evidence?.call('all_in', {
     'people': cast.all.length,
-    'epoch': (await facts(founder))['epoch'],
+    'epoch': agreedOn['epoch'],
   });
 
-  // 2. Two changes at once: neither waits for the other's answer.
+  // 2. Two changes at once. The founder is cut off from those who hear of the
+  // leave, and so is the removed one, or it could be the one to commit that.
+  final cut = [founder, removed];
+  for (final p in cut) {
+    await call(p, 'set_offline', {'offline': true});
+  }
+  await until(
+    () => each(cut, (p) async => (await network(p))['state'] == 'Stopped'),
+    (all) => all,
+    'apart',
+  );
   await Future.wait([
     call(leaver, 'group_local_leave', {'group': group}),
     call(founder, 'group_local_remove', {
@@ -347,6 +409,20 @@ Future<void> runGroupScenario(
       'peer': peers[removed],
     }),
   ]);
+  final parent = agreedOn['tip'];
+  await until(
+    () async =>
+        await committed(founder, parent, cast.all.where((p) => p != removed)) &&
+        (await committed(keeper, parent, cast.all.where((p) => p != leaver)) ||
+            await committed(phone, parent, cast.all.where((p) => p != leaver))),
+    (all) => all,
+    'rivals',
+    within: slow,
+  );
+  evidence?.call('rivals', await made());
+  for (final p in cut) {
+    await call(p, 'set_offline', {'offline': false});
+  }
   await until(
     () => agreed(cast.stay),
     (all) => all,
@@ -365,6 +441,7 @@ Future<void> runGroupScenario(
   evidence?.call('three_left', {
     'people': cast.stay.length,
     'epoch': (await facts(founder))['epoch'],
+    ...await made(),
   });
 
   // 3. The phone goes off, the way the platform does it.
@@ -375,7 +452,7 @@ Future<void> runGroupScenario(
     (v) => v['state'] == 'Stopped',
     'phone_off',
   );
-  final before = await alerts(phone);
+  final before = await counters();
   await write(2);
   await until(
     () async => (await facts(keeper))['texts'],
@@ -408,28 +485,30 @@ Future<void> runGroupScenario(
     within: slow,
   );
   final took = back.elapsedMilliseconds;
-  Future<int> since(String what) async =>
-      ((await alerts(phone))[what] as int) - (before[what] as int);
   await until(
-    () => since('notifications'),
-    (alerted) => alerted > 0,
+    () => since(before, 'notifications'),
+    (alerts) => alerts > 0,
     'phone_alerted',
   );
+  await until(() => hasPosted(2), (posted) => posted, 'phone_posted');
   // Long enough for a second line or a second alert to come.
   await Future<void>.delayed(quiet);
   final shown = await facts(phone);
   require(same(shown['texts'], texts(2)) && shown['gaps'] == 0, 'phone_once');
-  final notifications = await since('notifications');
-  final notified = await since('notified');
-  require(notifications == 1 && notified == 1, 'one_alert');
+  final alerts = await since(before, 'notifications');
+  final notified = await since(before, 'notified');
+  require(alerts == 1 && notified == 1, 'one_alert');
+  final left = (await posted()).length;
+  require(left == 1, 'one_posted');
   // It has no queue of its own and gave nobody a push handle.
   final queue = object(await call(phone, 'queue_local_test_counts'));
   require(queue['created'] == 0, 'no_queue');
   final push = object(await call(phone, 'push_local_status'));
   require(push['handles'] == 0, 'no_push');
   evidence?.call('phone_received', {
-    'notifications': notifications,
+    'notifications': alerts,
     'notified': notified,
+    'posted': left,
     'return_to_stored_ms': took,
   });
 
@@ -443,6 +522,7 @@ Future<void> runGroupScenario(
 /// Notes each side of the m9 group as fixed values (`group_local_facts`,
 /// `network_info`): `m9_network_<side>`, `m9_phase_<side>`,
 /// `m9_members_<side>` (people it shows), `m9_devices_<side>` (of its state),
+/// `m9_made_<side>` (Commits it made, whichever branch won),
 /// `m9_tip_<side>` (its last Commit: sides with the same letter are at the
 /// same one), `m9_epoch_<side>`, `m9_links_<side>` (sessions with devices of
 /// the group), `m9_waiting_<side>` (entries that wait for others),
@@ -487,11 +567,10 @@ Future<void> noteGroups(Map<String, Participant> sides, Object? group) async {
           ? phase as String
           : 'unknown',
     );
-    note(
-      'members',
-      factBucket(members is List ? members.length : null, 'p', 6),
-    );
-    note('devices', factBucket(facts?['devices'], 'd', 6));
+    int? count(Object? list) => list is List ? list.length : null;
+    note('members', factBucket(count(members), 'p', 6));
+    note('devices', factBucket(count(facts?['devices']), 'd', 6));
+    note('made', factBucket(count(facts?['made']), 'c', 5));
     final tip = facts?['tip'];
     if (tip != null && !tips.contains(tip)) tips.add(tip);
     note(
@@ -515,7 +594,6 @@ Future<void> noteGroups(Map<String, Participant> sides, Object? group) async {
       false => 'no',
       _ => 'unknown',
     });
-    final texts = facts?['texts'];
-    note('texts', factBucket(texts is List ? texts.length : null, 't', 3));
+    note('texts', factBucket(count(facts?['texts']), 't', 3));
   }
 }

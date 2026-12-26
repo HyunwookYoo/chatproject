@@ -482,6 +482,7 @@ class SummaryTests(unittest.TestCase):
                 'transport': None, 'push': None, 'queue': None}
         facts = {'m9_tip_founder': 'a', 'm9_tip_keeper': 'b', 'm9_tip_leaver': 'none',
                  'm9_phase_removed': 'Left', 'm9_members_phone': 'p3', 'm9_devices_phone': 'd3',
+                 'm9_made_founder': 'c2',
                  'm9_epoch_phone': 'e4', 'm9_links_phone': 'l2', 'm9_waiting_phone': 'w0',
                  'm9_lost_phone': 'no', 'm9_texts_phone': 't1', 'm9_network_phone': 'Online'}
         bad = [{'m9_tip_founder': 'PRIVATE_TOKEN'}, {'m9_group_founder': 'a'},

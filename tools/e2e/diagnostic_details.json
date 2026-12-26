@@ -44,7 +44,10 @@
     "Foreground participant is not owned",
     "Future not completed",
     "Group scenario deadline: all_in",
+    "Group scenario deadline: apart",
     "Group scenario deadline: created",
+    "Group scenario deadline: first_alert",
+    "Group scenario deadline: first_posted",
     "Group scenario deadline: first_text",
     "Group scenario deadline: initial_account",
     "Group scenario deadline: invited",
@@ -53,13 +56,16 @@
     "Group scenario deadline: out",
     "Group scenario deadline: phone_alerted",
     "Group scenario deadline: phone_off",
+    "Group scenario deadline: phone_posted",
     "Group scenario deadline: phone_received",
     "Group scenario deadline: removed_reachable",
+    "Group scenario deadline: rivals",
     "Group scenario deadline: three_left",
     "Group scenario deadline: ticket",
     "Group scenario: no_push",
     "Group scenario: no_queue",
     "Group scenario: one_alert",
+    "Group scenario: one_posted",
     "Group scenario: phone_isolated",
     "Group scenario: phone_once",
     "Group scenario: removed_got_nothing",
@@ -2785,6 +2791,15 @@
       "d6plus",
       "unknown"
     ],
+    "m9_made_founder": [
+      "c0",
+      "c1",
+      "c2",
+      "c3",
+      "c4",
+      "c5plus",
+      "unknown"
+    ],
     "m9_tip_founder": [
       "a",
       "b",
@@ -2868,6 +2883,15 @@
       "d4",
       "d5",
       "d6plus",
+      "unknown"
+    ],
+    "m9_made_keeper": [
+      "c0",
+      "c1",
+      "c2",
+      "c3",
+      "c4",
+      "c5plus",
       "unknown"
     ],
     "m9_tip_keeper": [
@@ -2955,6 +2979,15 @@
       "d6plus",
       "unknown"
     ],
+    "m9_made_leaver": [
+      "c0",
+      "c1",
+      "c2",
+      "c3",
+      "c4",
+      "c5plus",
+      "unknown"
+    ],
     "m9_tip_leaver": [
       "a",
       "b",
@@ -3040,6 +3073,15 @@
       "d6plus",
       "unknown"
     ],
+    "m9_made_phone": [
+      "c0",
+      "c1",
+      "c2",
+      "c3",
+      "c4",
+      "c5plus",
+      "unknown"
+    ],
     "m9_tip_phone": [
       "a",
       "b",
@@ -3123,6 +3165,15 @@
       "d4",
       "d5",
       "d6plus",
+      "unknown"
+    ],
+    "m9_made_removed": [
+      "c0",
+      "c1",
+      "c2",
+      "c3",
+      "c4",
+      "c5plus",
       "unknown"
     ],
     "m9_tip_removed": [

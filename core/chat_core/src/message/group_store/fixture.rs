@@ -171,6 +171,8 @@ pub struct GroupLook {
     /// Hash, kind and state, in the order they were taken.
     pub entries: Vec<(EntryHash, u8, u8)>,
     pub states: Vec<StateLook>,
+    /// The Commits that this device made, on whichever branch: epoch, hash and parent, in order.
+    pub made: Vec<(u64, CommitHash, Option<CommitHash>)>,
     /// Kind (as in `message.kind`), body and whether it counts as unread, by lamport.
     pub messages: Vec<(u8, String, bool)>,
     pub unread: u64,
@@ -554,6 +556,22 @@ fn look(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<GroupLook> {
                 current: state.current,
             })
             .collect(),
+        made: rows(
+            tx,
+            "SELECT epoch,commit_hash,parent FROM group_entry WHERE conversation=?1 AND kind=3 AND maker_peer=?2 AND maker_install=?3 AND commit_hash IS NOT NULL ORDER BY seq",
+            params![
+                group.0.as_slice(),
+                me.peer.0.as_slice(),
+                me.installation.0.as_slice()
+            ],
+            |r| {
+                Ok((
+                    uint(r, 0)?,
+                    CommitHash(bytes(r, 1)?),
+                    states::hash_or_null(r, 2)?,
+                ))
+            },
+        )?,
         messages: rows(
             tx,
             "SELECT kind,body,outgoing=0 AND seen_local=0 FROM message WHERE conversation=?1 ORDER BY lamport,msg_id",

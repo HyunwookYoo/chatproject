@@ -6,6 +6,7 @@ import 'package:chat_e2e/src/controller.dart';
 import 'package:chat_e2e/src/diagnostic.dart';
 import 'package:chat_e2e/src/group_scenario.dart';
 import 'package:chat_e2e/src/protocol.dart';
+import 'package:chat_e2e/src/push_scenario.dart' show AppNotification;
 import 'package:test/test.dart';
 import 'controller_test.dart' show MockParticipant;
 
@@ -37,6 +38,7 @@ Future<void> run(GroupFixture fixture, {Duration? timeout}) => runGroupScenario(
   foreground: (participant) async =>
       fixture.actions.add('${participant.name} foreground'),
   stop: fixture.stop,
+  notifications: (participant) async => fixture.posted,
   evidence: (stage, data) => fixture.stages.add((stage, data)),
   timeout: timeout ?? const Duration(seconds: 2),
   slow: timeout ?? const Duration(seconds: 2),
@@ -121,6 +123,7 @@ void main() {
       await run(fixture);
       expect(fixture.stages.map((s) => s.$1), [
         'all_in',
+        'rivals',
         'three_left',
         'sender_off',
         'phone_received',
@@ -133,10 +136,14 @@ void main() {
         'phone join',
         'removed join',
         'founder text',
+        'founder offline true',
+        'removed offline true',
         // Both were asked before either answered: the fixture holds the
         // answers back until it has both.
         'leaver leave',
         'founder remove',
+        'founder offline false',
+        'removed offline false',
         'phone airplane true',
         'phone offline true',
         'founder text',
@@ -147,12 +154,30 @@ void main() {
         'phone foreground',
       ]);
       for (final (_, data) in fixture.stages) {
-        expect(data.values, everyElement(anyOf(isA<int>(), isA<bool>())));
+        expect(
+          data.values,
+          everyElement(
+            anyOf(isA<int>(), isA<bool>(), everyElement(isA<int>())),
+          ),
+        );
       }
+      expect(fixture.stages[1].$2, {
+        'founder_commits': [1, 2],
+        'keeper_commits': [2],
+        'phone_commits': <int>[],
+      });
+      expect(fixture.stages[2].$2, {
+        'people': 3,
+        'epoch': 3,
+        'founder_commits': [1, 2],
+        'keeper_commits': [2, 3],
+        'phone_commits': <int>[],
+      });
       expect(
         waitMs.keys,
         containsAll([
           'Group scenario deadline: all_in',
+          'Group scenario deadline: rivals',
           'Group scenario deadline: three_left',
           'Group scenario deadline: keeper_has_text',
           'Group scenario deadline: phone_received',
@@ -190,6 +215,7 @@ void main() {
         'm9_phase_removed': 'Left',
         'm9_members_phone': 'p3',
         'm9_epoch_phone': 'e3',
+        'm9_made_keeper': 'c2',
         'm9_lost_phone': 'no',
         'm9_texts_phone': 't1',
       },
@@ -218,6 +244,24 @@ void main() {
       },
     ),
     ('deaf', 'removed_reachable', {'m9_phase_removed': 'Left'}),
+    ('member_missing', 'all_in', {'m9_members_phone': 'p4'}),
+    ('device_left_over', 'all_in', {'m9_devices_phone': 'd6plus'}),
+    ('other_name', 'all_in', {'m9_members_phone': 'p5'}),
+    ('text_lost', 'first_text', {'m9_texts_leaver': 't0'}),
+    ('no_first_alert', 'first_alert', {'m9_texts_phone': 't1'}),
+    ('not_posted', 'first_posted', {'m9_texts_phone': 't1'}),
+    ('never_cut', 'apart', {'m9_network_founder': 'Online'}),
+    ('one_maker', 'rivals', {'m9_made_founder': 'c2', 'm9_made_keeper': 'c0'}),
+    (
+      'other_parent',
+      'rivals',
+      {'m9_made_founder': 'c2', 'm9_made_keeper': 'c1'},
+    ),
+    ('knew_both', 'rivals', {'m9_devices_founder': 'd3'}),
+    ('lingers', 'out', {'m9_phase_removed': 'Leaving'}),
+    ('still_on', 'phone_off', {'m9_network_phone': 'Online'}),
+    ('keeper_missed', 'keeper_has_text', {'m9_texts_keeper': 't1'}),
+    ('not_posted_again', 'phone_posted', {'m9_texts_phone': 't2'}),
   ]) {
     test('$fault runs into the limit of $step and notes fixed facts', () async {
       final fixture = GroupFixture()..fault = fault;
@@ -237,7 +281,7 @@ void main() {
         }
         // Every key and value is an allowed one.
         expect(safeFacts(failureFacts, loadSafeFacts()), failureFacts);
-        expect(failureFacts.length, 5 * 10);
+        expect(failureFacts.length, 5 * 11);
       } finally {
         failureFacts.clear();
         await fixture.close();
@@ -249,9 +293,12 @@ void main() {
     ('duplicate', 'phone_once'),
     ('gap', 'phone_once'),
     ('second_alert', 'one_alert'),
+    ('two_in_one_alert', 'one_alert'),
+    ('posted_twice', 'one_posted'),
     ('queue', 'no_queue'),
     ('push', 'no_push'),
     ('leak', 'removed_got_nothing'),
+    ('removed_off', 'removed_got_nothing'),
     ('extra_contact', 'strangers'),
   ]) {
     test('the scenario fails on $fault', () async {
@@ -287,12 +334,19 @@ class GroupFixture {
   final active = <String>{};
   final joined = <String>{};
   final out = <String>{};
+  // Who is out as each device sees it: a side that is cut off knows only of
+  // its own change, until everybody is on again.
+  final gone = {for (final name in people) name: <String>{}};
+  final made = <String, List<Map<String, Object?>>>{};
+  final tip = {for (final name in people) name: 'first'};
   final offline = <String>{};
   // The texts each device shows in the group.
   final texts = {for (final name in people) name: <String>[]};
   var missed = <String>[];
   var direct = 0;
   var alerts = 0;
+  var notified = 0;
+  var posted = <AppNotification>[];
   final both = Completer<void>();
 
   List<int> peer(String name) => List.filled(32, people.indexOf(name) + 1);
@@ -310,22 +364,65 @@ class GroupFixture {
     }
   }
 
+  List<String> byHash(List<String> names) =>
+      [...names]..sort((a, b) => hashed(peer(a)).compareTo(hashed(peer(b))));
+
   Future<void> stop(Participant participant) async {
     actions.add('${participant.name} stopped');
     await sockets.remove(participant.name)!.close();
   }
 
-  List<String> get members => [
+  List<String> members(String of) => [
     for (final name in people)
-      if ((name == 'founder' || joined.contains(name)) && !out.contains(name))
+      if ((name == 'founder' || joined.contains(name)) &&
+          !gone[of]!.contains(name))
         name,
   ];
 
+  void commit(String name, int epoch, String after) {
+    made[name] = [
+      ...?made[name],
+      {
+        'epoch': epoch,
+        'commit': 'by $name $epoch',
+        'parent': fault == 'other_parent' && name == 'keeper' && epoch == 2
+            ? 'another'
+            : after,
+      },
+    ];
+    tip[name] = 'by $name $epoch';
+  }
+
+  // Both sides made their change. The keeper takes the founder's Commit and
+  // makes the one that brings its own change back.
+  void meet() {
+    for (final name in people) {
+      gone[name] = {...out};
+    }
+    commit('keeper', 3, tip['founder']!);
+    for (final name in people) {
+      tip[name] = tip['keeper']!;
+    }
+  }
+
   void give(String name, String text) {
+    if (fault == 'text_lost' && name == 'leaver') return;
     texts[name]!.add(text);
     if (name != 'phone') return;
-    alerts += fault == 'second_alert' && text == missed.lastOrNull ? 2 : 1;
+    final late = text == missed.lastOrNull;
+    if (fault == 'no_first_alert') return;
+    alerts += fault == 'second_alert' && late ? 2 : 1;
+    notified += fault == 'two_in_one_alert' && late ? 2 : 1;
+    if (fault == 'not_posted' || fault == 'not_posted_again' && late) return;
+    final shown = AppNotification(
+      'message',
+      'm9 group',
+      'founder: ${bodies[text]}',
+    );
+    posted = [shown, if (fault == 'posted_twice' && late) shown];
   }
+
+  final bodies = <String, String>{};
 
   void back() {
     if (fault == 'never_back') return;
@@ -362,7 +459,13 @@ class GroupFixture {
           'account_local_connect_account':
         break;
       case 'network_info':
-        final off = offline.contains(name);
+        final off =
+            offline.contains(name) &&
+                !(fault == 'never_cut' && name == 'founder') &&
+                !(fault == 'still_on' && name == 'phone') ||
+            fault == 'removed_off' &&
+                name == 'removed' &&
+                !sockets.containsKey('founder');
         return {
           'ticket': off ? null : 'ticket-$name',
           'state': off ? 'Stopped' : 'Online',
@@ -371,9 +474,12 @@ class GroupFixture {
         final off = args['offline'] as bool;
         actions.add('$name offline $off');
         off ? offline.add(name) : offline.remove(name);
-        if (!off) back();
+        if (!off && name == 'phone') back();
+        if (!off && offline.isEmpty && out.length == 2 && name == 'removed') {
+          meet();
+        }
       case 'mailbox_local_test_counters':
-        return {'missing': 0, 'notifications': alerts, 'notified': alerts};
+        return {'missing': 0, 'notifications': alerts, 'notified': notified};
       case 'queue_local_test_counts':
         return {'created': fault == 'queue' ? 1 : 0};
       case 'push_local_status':
@@ -408,16 +514,41 @@ class GroupFixture {
       case 'group_local_join':
         actions.add('$name join');
         joined.add(name);
+        if (joined.length == 4) {
+          commit('founder', 1, 'none');
+          for (final name in people) {
+            tip[name] = tip['founder']!;
+          }
+        }
         return {'group': 'g'};
       case 'group_local_leave' || 'group_local_remove':
         actions.add('$name ${op.split('_').last}');
         out.add(op.endsWith('leave') ? name : 'removed');
+        if (op.endsWith('leave')) {
+          for (final name in ['keeper', 'leaver', 'phone']) {
+            gone[name] = {'leaver'};
+          }
+          final before = tip['keeper']!;
+          tip['phone'] = 'by keeper 2';
+          if (fault == 'one_maker') {
+            tip['keeper'] = 'by keeper 2';
+          } else {
+            commit('keeper', 2, before);
+          }
+        } else {
+          gone['founder'] = {'removed', if (fault == 'knew_both') 'leaver'};
+          commit('founder', 2, tip['founder']!);
+        }
         if (out.length == 2) both.complete();
         await both.future;
       case 'group_local_send_text':
         actions.add('$name text');
         final text = hashed(args['id'] as List);
-        for (final to in members) {
+        bodies[text] = args['body'] as String;
+        for (final to in members(name)) {
+          if (fault == 'keeper_missed' && to == 'keeper' && out.isNotEmpty) {
+            continue;
+          }
           if (offline.contains(to)) {
             missed.add(text);
             if (fault == 'early') texts[to]!.add(text);
@@ -430,42 +561,59 @@ class GroupFixture {
       case 'group_local_view':
         return {
           'title': 'hash',
-          'phase': out.contains(name) ? 'Left' : 'Member',
+          'phase': gone[name]!.contains(name) ? 'Left' : 'Member',
           'connecting': false,
           'invited': 0,
           'members': [
-            for (final member in members)
-              {
-                'peer': hashed(peer(member)),
-                'name': 'hash of $member',
-                'owner': member == 'founder',
-                'me': member == name,
-                'contact':
-                    member != name && (name == 'founder' || member == 'founder')
-                    ? true
-                    : fault == 'extra_contact' &&
+            for (final member in byHash(members(name)))
+              // On every device, so that they agree and are all wrong.
+              if (!(fault == 'member_missing' && member == 'keeper'))
+                {
+                  'peer': hashed(peer(member)),
+                  'name':
+                      fault == 'other_name' &&
                           name == 'phone' &&
-                          member == 'keeper',
-              },
+                          member == 'keeper'
+                      ? 'another'
+                      : 'hash of $member',
+                  'owner': member == 'founder',
+                  'me': member == name,
+                  'contact':
+                      member != name &&
+                          (name == 'founder' || member == 'founder')
+                      ? true
+                      : fault == 'extra_contact' &&
+                            name == 'phone' &&
+                            member == 'keeper',
+                },
           ],
         };
       case 'group_local_facts':
-        final gone = out.contains(name);
+        final left = gone[name]!.contains(name);
         final apart = fault == 'strangers_apart' && name != 'founder';
         return {
-          'phase': gone ? 'Left' : 'Member',
-          'tip': gone
+          'phase': !left
+              ? 'Member'
+              : fault == 'lingers' && name == 'removed'
+              ? 'Leaving'
+              : 'Left',
+          'tip': left
               ? null
               : fault == 'forked' && name == 'phone' && out.isNotEmpty
               ? 'other'
-              : 'tip ${out.length}',
-          'epoch': gone ? null : 1 + out.length,
-          'devices': gone ? 0 : members.length,
-          'links': gone
+              : tip[name],
+          'epoch': left ? null : 1 + gone[name]!.length,
+          'made': left ? <Object?>[] : made[name] ?? <Object?>[],
+          'devices': [
+            if (!left)
+              for (final member in byHash(members(name))) hashed(peer(member)),
+            if (fault == 'device_left_over' && name == 'phone') 'another',
+          ],
+          'links': left
               ? 0
               : apart
               ? 1
-              : members.length - 1,
+              : members(name).length - 1,
           'waiting': 0,
           'lost': false,
           'texts': texts[name],

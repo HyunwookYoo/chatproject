@@ -174,16 +174,28 @@ async fn facts(handle: &AccountHandle, group: GroupId) -> Result<Value, CoreErro
     let texts = lines.iter().filter(|line| line.kind == MessageKind::Text);
     let texts: Vec<_> = texts.map(|line| hash(&line.key.id.0)).collect();
     let linked = BTreeSet::<DeviceId>::from_iter(handle.group_test_linked().await?);
-    let devices = &status.tip.leaves;
+    let leaves = &status.tip.leaves;
+    let mut devices: Vec<_> = leaves.iter().map(|device| hash(&device.peer.0)).collect();
+    devices.sort();
+    let made = look.made.iter().map(|(epoch, commit, parent)| {
+        json!({
+            "epoch": epoch,
+            "commit": hash(&commit.0),
+            "parent": parent.map(|parent| hash(&parent.0)),
+        })
+    });
     let tip = status.tip.commits.last();
     Ok(json!({
         "phase": status.phase,
         // The last Commit of the state this device is in.
         "tip": tip.map(|(_, commit)| hash(&commit.0)),
         "epoch": tip.map(|(epoch, _)| epoch),
-        "devices": devices.len(),
+        // The Commits that this device made, whichever branch won.
+        "made": made.collect::<Vec<_>>(),
+        // The person of each device in that state.
+        "devices": devices,
         // With how many of the other devices there is a session.
-        "links": devices.iter().filter(|device| linked.contains(device)).count(),
+        "links": leaves.iter().filter(|device| linked.contains(device)).count(),
         // Entries that wait for something else to come (`group_entry.state`).
         "waiting": look.entries.iter().filter(|entry| entry.2 == 0).count(),
         // Another branch wins, and this device cannot go there by itself.

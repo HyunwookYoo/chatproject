@@ -229,13 +229,16 @@ async fn facts_say_where_the_device_stands() {
     control.hide(group);
     control.private.extend(forms(&commit.0));
     let asked = json!({"group":hash(&group.0)});
+    let mut devices = [hash(&net.id(0).peer.0), hash(&net.id(1).peer.0)];
+    devices.sort();
     assert_eq!(
         control.call("facts", asked.clone()).await,
         json!({
             "phase": "Member",
             "tip": hash(&commit.0),
             "epoch": epoch,
-            "devices": 2,
+            "made": [],
+            "devices": devices,
             "links": 1,
             "waiting": 0,
             "lost": false,
@@ -254,7 +257,8 @@ async fn facts_say_where_the_device_stands() {
             "phase": "Left",
             "tip": null,
             "epoch": null,
-            "devices": 0,
+            "made": [],
+            "devices": [],
             "links": 0,
             "waiting": 0,
             "lost": false,
@@ -262,6 +266,37 @@ async fn facts_say_where_the_device_stands() {
             "gaps": 0,
         })
     );
+}
+
+#[tokio::test]
+async fn facts_have_the_commits_that_this_device_made() {
+    let (net, group) = two_in().await;
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(1).peer).await.unwrap();
+    net.pass_until(async || net.phase(1, group).await == Some(GroupPhase::Left))
+        .await;
+    let tip = net.store(0).group_status(group).await.unwrap().tip.commits;
+    let mut control = Control::new(&net, 0).await;
+    control.hide(group);
+    // A Commit names the one before it; the first state has the group's id for one.
+    let made: Vec<_> = tip
+        .windows(2)
+        .map(|two| {
+            json!({
+                "epoch": two[1].0,
+                "commit": hash(&two[1].1.0),
+                "parent": hash(&two[0].1.0),
+            })
+        })
+        .collect();
+    assert_eq!(made.len(), 2, "one took the guest in, one took them out");
+    for (_, commit) in &tip {
+        control.private.extend(forms(&commit.0));
+    }
+    let asked = json!({"group":hash(&group.0)});
+    let facts = control.call("facts", asked).await;
+    assert_eq!(facts["made"], json!(made));
+    assert_eq!(facts["devices"], json!([hash(&net.id(0).peer.0)]));
 }
 
 #[tokio::test]

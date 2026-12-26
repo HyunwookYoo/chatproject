@@ -322,6 +322,8 @@ Future<void> main(List<String> arguments) async {
     final appClocks = <String, Future<int> Function()>{};
     final appAirplane = <String, Future<void> Function(bool)>{};
     final appForeground = <String, Future<void> Function()>{};
+    final appNotifications =
+        <String, Future<List<AppNotification>> Function()>{};
     PushPhone? pushPhone;
     for (var i = 1; i <= windowsCount; i++) {
       run.phase = _Phase.windowsStart;
@@ -665,6 +667,16 @@ Future<void> main(List<String> arguments) async {
             '$package/.MainActivity',
           ], requireSuccess: false);
         };
+        appNotifications[name] = () async {
+          final dump = await run.command(sdk.adb, [
+            ...adb,
+            'shell',
+            'dumpsys',
+            'notification',
+            '--noredact',
+          ]);
+          return parseNotifications(dump.stdout as String, package);
+        };
         if (pushScenario && i == 0) {
           var latest = first;
           Future<ProcessResult> shell(List<String> args) => run.command(
@@ -705,16 +717,7 @@ Future<void> main(List<String> arguments) async {
                 throw StateError('Push broadcast failed');
               }
             },
-            notifications: () async {
-              final dump = await run.command(sdk.adb, [
-                ...adb,
-                'shell',
-                'dumpsys',
-                'notification',
-                '--noredact',
-              ]);
-              return parseNotifications(dump.stdout as String, package);
-            },
+            notifications: appNotifications[name]!,
           );
         }
         appClocks[name] = () async {
@@ -877,6 +880,8 @@ Future<void> main(List<String> arguments) async {
                 foreground: (participant) => appForeground[participant.name]!(),
                 stop: (participant) =>
                     run.stop(nodeProcesses[participant.name]!),
+                notifications: (participant) =>
+                    appNotifications[participant.name]!(),
                 evidence: (stage, data) =>
                     File(
                       p.join(logs.path, 'group-public-evidence.jsonl'),
@@ -1076,7 +1081,7 @@ Future<void> main(List<String> arguments) async {
     if (code == 0) {
       stdout.writeln(
         groupScenario
-            ? '$profile M9 PASS: five people in one group, a leave and a removal at once, a text from another member while its sender was off, nothing for the removed one.'
+            ? '$profile M9 PASS: five people in one group, two rival Commits that became one, a text from another member while its sender was off, nothing for the removed one.'
             : queueScenario
             ? '$profile M8 PASS: phone and its other device off line, texts held in their queues, phone got them once with one alert, a qualified mailbox retired its queue.'
             : pushScenario
