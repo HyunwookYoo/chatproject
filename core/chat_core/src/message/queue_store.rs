@@ -754,6 +754,29 @@ fn confirm(
     Ok(Some(!group))
 }
 
+/// The queue that this device announced in the conversation, and since when it has it. One that the
+/// server has not confirmed yet is announced to all devices at once (`confirm`).
+pub(super) fn announced_queue(
+    c: &Connection,
+    conversation: ConversationId,
+    server_url: &str,
+) -> R<Option<(QueueRefBody, u64)>> {
+    c.query_row(
+        "SELECT queue_id,sender_secret,created_at_ms FROM queue_own WHERE conversation=?1 AND state=0 AND server_confirmed=1",
+        params![conversation.0.as_slice()],
+        |r| {
+            let body = QueueRefBody {
+                server_url: server_url.to_owned(),
+                queue_id: bytes(r, 0)?,
+                sender_secret: Zeroizing::new(bytes(r, 1)?),
+            };
+            Ok((body, uint(r, 2)?))
+        },
+    )
+    .optional()
+    .map_err(sql)
+}
+
 /// A group has no `QueueRef`: this device's card names its queue there (M9 spec 6.4).
 fn is_group(c: &Connection, conversation: ConversationId) -> R<bool> {
     c.query_row(
@@ -1120,6 +1143,29 @@ mod tests {
         assert!(take(None, 3_000));
         assert!(!take(Some(body(2)), 2_000));
         assert_eq!(row(&c), Some((None, 3_000)));
+    }
+
+    /// One that the server has not confirmed, and one that this device gives up, are not given to a
+    /// device that is added.
+    #[test]
+    fn only_an_announced_queue_is_given_again() {
+        let c = fresh();
+        let conv = ConversationId([7; 32]);
+        let given = |c: &Connection| {
+            let queue = announced_queue(c, conv, URL).unwrap();
+            queue.map(|(body, at)| (body.server_url, body.queue_id, at))
+        };
+        assert_eq!(given(&c), None);
+        c.execute(
+            "INSERT INTO queue_own VALUES(?1,?2,zeroblob(32),zeroblob(32),5,0,NULL,0,0,NULL,0)",
+            params![[1u8; 32].as_slice(), conv.0.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(given(&c), None);
+        c.execute("UPDATE queue_own SET server_confirmed=1", []).unwrap();
+        assert_eq!(given(&c), Some((URL.into(), [1; 32], 5)));
+        c.execute("UPDATE queue_own SET state=1,delete_at_ms=9", []).unwrap();
+        assert_eq!(given(&c), None);
     }
 
     #[test]

@@ -574,6 +574,178 @@ async fn welcome_to_member_without_session_dials_it() {
     assert!(sent_to(&b1, ia2, "welcome").await >= 1);
 }
 
+/// B1 made the group with A1 alone, and A1 added A2, whose Welcome stays on A1 (A1 cannot reach
+/// A2 here). B1 has the Commit. Returns the Commit's epoch.
+async fn a1_adds_a2(a1: &Fixture, a2: &Fixture, b1: &Fixture, conv: ConversationId) -> u64 {
+    let store = async |f: &Fixture| f.account.storage_test_fixture().messages().await.unwrap();
+    let key_package = store(a2).await.mls_key_package().await.unwrap();
+    let added = store(a1).await;
+    let added = added.mls_commit(conv, b1.peer, vec![key_package], vec![], NOW * 1000).await;
+    let epoch = added.unwrap().expect("an own Commit");
+    settle!([a1, b1], state(b1, conv).await.group_epoch == Some(epoch));
+    epoch
+}
+
+/// `a1_adds_a2`, and A1 went off before the Welcome left it. A2 has a session with B1 only. B's
+/// record lists `b_devices`.
+async fn left_without_a_welcome(
+    b_devices: &[u8],
+) -> (Fixture, Fixture, Arc<Backend>, ConversationId) {
+    let (a1, a2, b1, net, conv) = three_with(b_devices, false).await;
+    a1_adds_a2(&a1, &a2, &b1, conv).await;
+    let ia1 = installation(&a1).await;
+    drop(a1);
+    b1.account.mls_test_close_session(ia1).await.unwrap();
+    a2.account.connect_account(b1.peer).await.unwrap();
+    (a2, b1, net, conv)
+}
+
+/// M9 spec 16: a device that cannot open what comes waits 30 s for the Welcome of whoever added
+/// it. Then it asks another device that has the group.
+#[tokio::test]
+async fn the_adder_dies_before_the_welcome() {
+    let (a2, b1, _net, conv) = left_without_a_welcome(&[B1]).await;
+    let ib1 = installation(&b1).await;
+    let sent = send(&b1, &a2, 1, "to the device added last").await;
+    settle!([&a2, &b1], app_ciphertexts(&b1).await.len() >= 2);
+    idle(&[&a2, &b1], 20).await;
+    assert_eq!(sent_to(&a2, ib1, "group_query").await, 0);
+    assert_eq!(sent_to(&a2, ib1, "join_request").await, 0);
+    settle!(
+        [&a2, &b1],
+        message(&a2, sent.key).await.is_some()
+            && delivery(&b1, sent.key).await == DeliveryState::Delivered
+    );
+    assert_eq!(sent_to(&a2, ib1, "join_request").await, 1);
+    assert!(agreed(&a2, &b1, conv).await);
+    // Both ways, and nothing more is asked or committed.
+    let back = send(&a2, &b1, 2, "back").await;
+    settle!(
+        [&a2, &b1],
+        delivery(&a2, back.key).await == DeliveryState::Delivered
+    );
+    let epoch = state(&b1, conv).await.group_epoch;
+    idle(&[&a2, &b1], 120).await;
+    assert_eq!(state(&b1, conv).await.group_epoch, epoch);
+    assert_eq!(sent_to(&a2, ib1, "join_request").await, 1);
+}
+
+/// B2 has a session with A2 and no group. A2 asks everybody who has the group, and sends its
+/// `JoinRequest` to B1. With B1 gone too it asks nobody to let it in, and it makes no group of its
+/// own.
+#[tokio::test]
+async fn the_join_goes_to_a_device_that_has_the_group() {
+    for b1_stays in [true, false] {
+        let (a2, b1, net, conv) = left_without_a_welcome(&[B1, B2]).await;
+        let b2 = device(B, B2, &record(B, &[B1, B2], 0), &net).await;
+        b2.account.intro_test_hold(true).await.unwrap();
+        link(&b2, &a2).await;
+        befriend(&b2, &a2).await;
+        conversation(&b2, &a2).await;
+        b2.account.connect_account(a2.peer).await.unwrap();
+        let (ib1, ib2) = (installation(&b1).await, installation(&b2).await);
+        let sent = send(&b1, &a2, 1, "to the device added last").await;
+        settle!([&a2, &b1, &b2], app_ciphertexts(&b1).await.len() >= 2);
+        if b1_stays {
+            settle!([&a2, &b1, &b2], message(&a2, sent.key).await.is_some());
+            assert_eq!(sent_to(&a2, ib1, "join_request").await, 1);
+        } else {
+            drop(b1);
+            a2.account.mls_test_close_session(ib1).await.unwrap();
+            settle!([&a2, &b2], sent_to(&a2, ib2, "group_query").await >= 1);
+            idle(&[&a2, &b2], 60).await;
+            assert_eq!(state(&a2, conv).await.group_id, None);
+            assert_eq!(sent_to(&a2, ib2, "key_package_request").await, 0);
+        }
+        assert!(sent_to(&a2, ib2, "group_query").await >= 1);
+        assert_eq!(sent_to(&a2, ib2, "join_request").await, 0);
+    }
+}
+
+/// A2 fetches A1's log, with a text that is older than A2. That is no reason to ask for the group.
+#[tokio::test]
+async fn an_old_text_from_a_log_does_not_make_a_device_ask() {
+    let (a1, a2, b1, _net, conv) = three_with(&[B1], false).await;
+    let old = send(&b1, &a1, 1, "before A2").await;
+    settle!([&a1, &b1], message(&a1, old.key).await.is_some());
+    a1.account.mls_test_hold_delivery(true).await.unwrap();
+    link(&a1, &a2).await;
+    let ia1 = installation(&a1).await;
+    a2.account.connect_account(a2.peer).await.unwrap();
+    a2.account.mailbox_sync_now().await.unwrap();
+    settle!([&a1, &a2, &b1], message(&a2, old.key).await.is_some());
+    idle(&[&a1, &a2, &b1], 60).await;
+    assert_eq!(state(&a2, conv).await.group_id, None);
+    assert_eq!(sent_to(&a2, ia1, "join_request").await, 0);
+}
+
+/// A2 deletes the contact while it waits: it asks nobody for that group any more.
+#[tokio::test]
+async fn a_deleted_contact_ends_the_wait_for_a_welcome() {
+    let (a2, b1, _net, _conv) = left_without_a_welcome(&[B1]).await;
+    let ib1 = installation(&b1).await;
+    send(&b1, &a2, 1, "to the device added last").await;
+    settle!([&a2, &b1], app_ciphertexts(&b1).await.len() >= 2);
+    idle(&[&a2, &b1], 5).await;
+    a2.account.delete_contact(b1.peer).await.unwrap();
+    idle(&[&a2, &b1], 60).await;
+    assert_eq!(sent_to(&a2, ib1, "group_query").await, 0);
+}
+
+/// B1's own Commit (adding B2, which never comes on) stays unacknowledged, so B1 refuses every
+/// `JoinRequest`. A2 waits twice as long after each one, up to 5 min.
+#[tokio::test]
+async fn a_device_that_is_not_let_in_asks_less_and_less() {
+    let (a2, b1, _net, conv) = left_without_a_welcome(&[B1, B2]).await;
+    let store = b1.account.storage_test_fixture().messages().await.unwrap();
+    let b2 = vec![mls_detached_key_package(b1.peer, [B2; 32])];
+    let own = store.mls_commit(conv, a2.peer, b2, vec![], NOW * 1000).await;
+    own.unwrap().expect("an own Commit");
+    let ib1 = installation(&b1).await;
+    send(&b1, &a2, 1, "to a device that B1 refuses").await;
+    settle!([&a2, &b1], sent_to(&a2, ib1, "join_request").await >= 1);
+    idle(&[&a2, &b1], 600).await;
+    let asked = sent_to(&a2, ib1, "join_request").await;
+    assert!((3..=6).contains(&asked), "A2 asked {asked} times");
+    assert_eq!(state(&a2, conv).await.group_id, None);
+}
+
+/// A1 comes back with the first Welcome while B1 lets A2 in. All end in one state, no Commit
+/// follows, and texts arrive.
+#[tokio::test]
+async fn the_adder_comes_back_while_another_device_lets_the_new_one_in() {
+    let (a1, a2, b1, _net, conv) = three_with(&[B1], false).await;
+    a1_adds_a2(&a1, &a2, &b1, conv).await;
+    let ib1 = installation(&b1).await;
+    a1.account.mls_test_hold_delivery(true).await.unwrap();
+    link(&a1, &a2).await;
+    a2.account.connect_account(b1.peer).await.unwrap();
+    let first = send(&b1, &a2, 1, "sealed before").await;
+    let all = [&a1, &a2, &b1];
+    settle!(all, sent_to(&a2, ib1, "join_request").await >= 1);
+    a1.account.mls_test_hold_delivery(false).await.unwrap();
+    a2.account.connect_account(a2.peer).await.unwrap();
+    let texts = [
+        send(&b1, &a2, 2, "from B1").await,
+        send(&a2, &b1, 3, "from A2").await,
+        send(&a1, &b1, 4, "from A1").await,
+    ];
+    settle!(all, {
+        let mut there = message(&a2, first.key).await.is_some();
+        for text in &texts {
+            for f in all {
+                there &= message(f, text.key).await.is_some();
+            }
+        }
+        there && agreed(&a1, &b1, conv).await && agreed(&a2, &b1, conv).await
+    });
+    idle(&all, 60).await;
+    let epoch = state(&b1, conv).await.group_epoch;
+    idle(&all, 120).await;
+    assert_eq!(state(&b1, conv).await.group_epoch, epoch);
+    assert!(agreed(&a1, &b1, conv).await && agreed(&a2, &b1, conv).await);
+}
+
 /// A1 revoked A2 and still has a delivery queued for it: A2 is never dialed. A delivery queued
 /// for B's device B2 (in B's record, never online) is, so the dialing itself runs.
 #[tokio::test]

@@ -13,7 +13,7 @@ pub use crate::message::mailbox_store::{HandoffRow, MailboxPage, MailboxRow, Mai
 use crate::message::mailbox_store::{MailboxDbOp, MailboxDbReply};
 pub use crate::message::mls_store::{MlsOutbox, MlsState};
 pub use crate::message::store::MessageFacts;
-use crate::message::mls_group::{Committed, GroupOp, GroupReply, Outcome};
+use crate::message::mls_group::{Committed, Giving, GroupOp, GroupReply, Outcome};
 use crate::message::store::{FixtureOp, MessageDbOp, MessageDbReply, MessageRepo};
 pub use crate::message::types::*;
 pub use crate::storage::migration::MigrationStage;
@@ -144,7 +144,7 @@ impl Messages {
         remove: Vec<crate::account::InstallationId>,
         now: u64,
     ) -> Result<Option<u64>, CoreError> {
-        let op = MessageDbOp::MlsGroupOp(conversation, GroupOp::Commit { peer, add, remove, now });
+        let op = MessageDbOp::MlsGroupOp(conversation, GroupOp::Commit { peer, add, remove, now, giving: Giving::default() });
         match self.mls(op).await? {
             MessageDbReply::Group(GroupReply::Committed(Committed::Done { epoch })) => Ok(Some(epoch)),
             MessageDbReply::Group(GroupReply::Committed(_)) => Ok(None),
@@ -164,7 +164,7 @@ impl Messages {
     ) -> Result<MlsCommitOutcome, CoreError> {
         let op = MessageDbOp::MlsGroupOp(
             conversation,
-            GroupOp::ApplyCommit { peer, sender_peer, epoch, commit, now },
+            GroupOp::ApplyCommit { peer, sender_peer, epoch, commit, now, giving: Giving::default() },
         );
         match self.mls(op).await? {
             MessageDbReply::Group(GroupReply::Outcome(outcome)) => Ok(MlsCommitOutcome::from(outcome)),
@@ -183,7 +183,7 @@ impl Messages {
     ) -> Result<&'static str, CoreError> {
         let op = MessageDbOp::MlsGroupOp(
             conversation,
-            GroupOp::JoinRequest { peer, sender_peer, key_package, now },
+            GroupOp::JoinRequest { peer, sender_peer, key_package, now, giving: Giving::default() },
         );
         match self.mls(op).await? {
             MessageDbReply::Group(GroupReply::Committed(Committed::Done { .. })) => Ok("done"),

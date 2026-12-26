@@ -4,6 +4,8 @@
 //!   the conversation has a group. If one says yes this device sends it a `JoinRequest` with a
 //!   new KeyPackage and waits for the Welcome; otherwise it collects KeyPackages from those
 //!   devices and creates the group.
+//! * A device that gets a message of a group it is not in waits 30 s for the Welcome of whoever
+//!   added it, and then asks for the group in the same way (`poll_outside`, M9 spec 16).
 //! * `sync_members` keeps the group in step with both accounts' device lists: one own Commit at
 //!   a time, queued in `mls_delivery` for every other member installation (and a Welcome for
 //!   every added one) until each of them acknowledges it.
@@ -26,13 +28,16 @@ use crate::account::{
     connection::{Input, Session},
 };
 use crate::message::mls_group::{
-    Committed, DELIVER_WELCOME, Delivery, DueDelivery, GroupOp, GroupReply, Outcome, OwnWelcome,
+    Committed, DELIVER_WELCOME, Delivery, DueDelivery, Giving, GroupOp, GroupReply, Outcome,
+    OwnWelcome,
 };
 use crate::message::store::{MessageDbOp, MessageDbReply, OpenFrom, conversation_id};
 use crate::message::types::{BlockReason, ConversationId, MessageKey};
 use crate::message::wire::{Frame, RejectReason};
 use crate::mls::{
-    group::{CLASS_FUTURE_EPOCH, CLASS_OTHER, CLASS_OUT_OF_ORDER, inspect_key_package},
+    group::{
+        CLASS_FUTURE_EPOCH, CLASS_NO_GROUP, CLASS_OTHER, CLASS_OUT_OF_ORDER, inspect_key_package,
+    },
     identity::MlsCredential,
     wire::{MlsFrame, MlsReply},
 };
@@ -43,6 +48,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const JOIN_WAIT_MS: u64 = 10_000;
 /// Pause before asking again when no device could help.
 const RETRY_MS: u64 = 2_000;
+/// How long the `Welcome` of whoever added this device may take before it asks another device.
+/// After each `JoinRequest` that brought none it waits twice as long, up to `WELCOME_WAIT_MAX_MS`.
+const WELCOME_WAIT_MS: u64 = 30_000;
+const WELCOME_WAIT_MAX_MS: u64 = 300_000;
 /// Pause between two lookups of one account for the holds waiting on it.
 pub(super) const LOOKUP_RETRY_MS: u64 = 30_000;
 /// Pause before planning again while the own Commit is unacknowledged.
@@ -114,6 +123,16 @@ enum Phase {
     },
 }
 
+/// A conversation from which something came that this device cannot open, as it has no group there:
+/// somebody added it, and the `Welcome` is not here yet.
+struct Outside {
+    peer: PeerId,
+    /// When it asks who has the group (scheduler time).
+    ask_at: u64,
+    /// How many `JoinRequest`s it sent.
+    asks: u32,
+}
+
 /// KeyPackages being collected for one `sync_members` Commit.
 struct Collect {
     peer: PeerId,
@@ -126,6 +145,7 @@ struct Collect {
 pub(crate) struct Runtime {
     /// Conversations that need a group; every poll drives `ensure_group` until it is ready.
     wanted: BTreeMap<ConversationId, PeerId>,
+    outside: BTreeMap<ConversationId, Outside>,
     phases: BTreeMap<ConversationId, Phase>,
     /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation;
     /// each is used for one Welcome from that installation.
@@ -833,12 +853,30 @@ impl Manager {
         op: GroupOp,
         request: Request,
     ) -> Result<GroupReply, CoreError> {
+        let gives = matches!(
+            op,
+            GroupOp::ApplyCommit { .. }
+                | GroupOp::JoinRequest { .. }
+                | GroupOp::Commit { .. }
+                | GroupOp::Reprocess { .. }
+        );
         match self
             .message_db(MessageDbOp::MlsGroupOp(conversation, op), request)
             .await?
         {
-            MessageDbReply::Group(reply) => Ok(reply),
+            MessageDbReply::Group(reply) => {
+                if gives {
+                    self.push_deliver_soon();
+                }
+                Ok(reply)
+            }
             _ => Err(unavailable(ErrorCode::InvalidMessage)),
+        }
+    }
+    fn giving(&self) -> Giving {
+        Giving {
+            queue_url: self.queue_url(),
+            wall: self.services.clock.wall_ms(),
         }
     }
 
@@ -1233,6 +1271,17 @@ impl Manager {
             return Ok(GroupState::Ready);
         }
         self.messages.mls.wanted.insert(conversation, peer);
+        self.look_for_group(conversation, peer, request)
+    }
+
+    /// Asks the present devices of both accounts who has the conversation's group. `queried` joins
+    /// it there, or creates one if none has it and the conversation is `wanted`.
+    fn look_for_group(
+        &mut self,
+        conversation: ConversationId,
+        peer: PeerId,
+        request: Request,
+    ) -> Result<GroupState, CoreError> {
         let now = self.schedule_now();
         match self.messages.mls.phases.get(&conversation) {
             Some(Phase::Joining { since }) if now < since.saturating_add(JOIN_WAIT_MS) => {
@@ -1287,10 +1336,23 @@ impl Manager {
         Ok(GroupState::WaitingForPeer)
     }
 
+    /// The `Welcome`s that did not come in time: whoever has the group is asked for one (M9 spec
+    /// 16). A group is not created for that.
+    fn poll_outside(&mut self, request: Request) -> Result<(), CoreError> {
+        let now = self.schedule_now();
+        let due = self.messages.mls.outside.iter().filter(|(_, o)| o.ask_at <= now);
+        let due: Vec<_> = due.map(|(conversation, o)| (*conversation, o.peer)).collect();
+        for (conversation, peer) in due {
+            self.look_for_group(conversation, peer, request)?;
+        }
+        Ok(())
+    }
+
     /// The conversation stops getting a group: it is not driven again, and answers to the
     /// requests still out find no setup to continue.
     pub(super) fn stop_group_setup(&mut self, conversation: ConversationId) {
         self.messages.mls.wanted.remove(&conversation);
+        self.messages.mls.outside.remove(&conversation);
         self.messages.mls.phases.remove(&conversation);
     }
 
@@ -1393,6 +1455,11 @@ impl Manager {
                 .mls
                 .phases
                 .insert(conversation, Phase::Joining { since });
+            if let Some(outside) = self.messages.mls.outside.get_mut(&conversation) {
+                outside.asks = outside.asks.saturating_add(1);
+                let wait = WELCOME_WAIT_MS << outside.asks.min(4);
+                outside.ask_at = since.saturating_add(wait.min(WELCOME_WAIT_MAX_MS));
+            }
             let body = MlsFrame::JoinRequest {
                 conversation,
                 key_package,
@@ -1402,7 +1469,13 @@ impl Manager {
             self.launch(&session, body, Task::Join { conversation }, request);
             return Ok(());
         }
-        // Nobody has a group: collect KeyPackages from every device that answered and create it.
+        // Nobody has a group. If there is nothing to seal, whatever comes next says whether to ask
+        // once more.
+        if !self.messages.mls.wanted.contains_key(&conversation) {
+            self.messages.mls.outside.remove(&conversation);
+            return Ok(());
+        }
+        // Collect KeyPackages from every device that answered and create it.
         let sessions: Vec<Session> = asked
             .iter()
             .filter_map(|installation| self.mls_session_for(*installation))
@@ -1539,6 +1612,7 @@ impl Manager {
         let mls = &mut self.messages.mls;
         mls.phases.remove(&conversation);
         mls.wanted.remove(&conversation);
+        mls.outside.remove(&conversation);
         mls.rejoins.remove(&conversation);
         mls.sync.insert(conversation, (peer, 0));
         // A conversation with a group gets its queue at the next poll (spec 6.3).
@@ -1653,6 +1727,7 @@ impl Manager {
             add,
             remove,
             now,
+            giving: self.giving(),
         };
         match self.group_db(conversation, op, request).await {
             Ok(GroupReply::Committed(Committed::Busy)) => {
@@ -1863,7 +1938,7 @@ impl Manager {
             lookup,
             drop_unknown,
             now,
-            wall: self.services.clock.wall_ms(),
+            giving: self.giving(),
         };
         let Ok(GroupReply::Reprocessed(settled)) =
             self.group_db(NO_CONVERSATION, op, request).await
@@ -2359,6 +2434,9 @@ impl Manager {
                 return;
             }
         }
+        if self.poll_outside(request).is_err() {
+            return;
+        }
         let now = self.schedule_now();
         let due: Vec<(ConversationId, PeerId)> = self
             .messages
@@ -2739,6 +2817,7 @@ impl Manager {
                     sender_peer: sender,
                     key_package,
                     now,
+                    giving: self.giving(),
                 };
                 match self.group_db(conversation, op, request).await? {
                     GroupReply::Committed(Committed::Done { .. }) => MlsReply::Accepted,
@@ -2772,6 +2851,7 @@ impl Manager {
                     epoch,
                     commit,
                     now,
+                    giving: self.giving(),
                 };
                 let result = match (self.group_db(conversation, op, request).await, logged) {
                     (Err(error), Some(commit)) if error.code == ErrorCode::RecordUnavailable => {
@@ -3075,7 +3155,16 @@ impl Manager {
             self.speaks_mls(carrier);
         }
         match result {
-            Ok(MessageDbReply::Opened(reply)) => Ok(answer(Some(reply))),
+            Ok(MessageDbReply::Opened(reply)) => {
+                let outside = matches!(reply, MlsReply::DecryptFailed { class: CLASS_NO_GROUP, .. });
+                // A log may be older than this device, and may bring the `Welcome` further on.
+                if outside && matches!(via, Via::Direct(_)) {
+                    let ask_at = self.schedule_now().saturating_add(WELCOME_WAIT_MS);
+                    let since = Outside { peer, ask_at, asks: 0 };
+                    self.messages.mls.outside.entry(conversation).or_insert(since);
+                }
+                Ok(answer(Some(reply)))
+            }
             Ok(MessageDbReply::OpenedText(reply, key, new)) => {
                 // The keyed response checkpoint of tests: the Ack that stores this text.
                 #[cfg(all(feature = "test-hooks", debug_assertions))]

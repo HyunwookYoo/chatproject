@@ -949,6 +949,21 @@ fn seal(
     Ok((announced, withdrawn))
 }
 
+/// The handle that this device announced in the conversation, and when it was issued. One that is not
+/// announced yet goes to all devices at once (`seal`).
+pub(super) fn announced_handle(
+    c: &Connection,
+    conversation: ConversationId,
+) -> R<Option<(Vec<u8>, u64)>> {
+    c.query_row(
+        "SELECT handle,issued_at_ms FROM push_tag WHERE conversation=?1 AND announced=1 AND handle IS NOT NULL",
+        params![conversation.0.as_slice()],
+        |r| Ok((r.get(0)?, uint(r, 1)?)),
+    )
+    .optional()
+    .map_err(sql)
+}
+
 /// How the frame `msg_id` of `kind` sent to `recipient` ended: taken (its row goes), or tried
 /// again later with the M4 back-off. A frame replaced meanwhile (a newer one of the same kind)
 /// is another row, left as it is; a row of the other kind is never touched. Returns the rows
@@ -1567,6 +1582,27 @@ pub(super) fn fixture_state(c: &rusqlite::Connection) -> R<PushState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One that is still to be sealed for everybody, and a withdrawal, are not given to a device that
+    /// is added.
+    #[test]
+    fn only_an_announced_handle_is_given_again() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../storage/schema.sql"))
+            .unwrap();
+        let conv = ConversationId([1; 32]);
+        assert_eq!(announced_handle(&c, conv).unwrap(), None);
+        c.execute(
+            "INSERT INTO push_tag VALUES(?1,zeroblob(16),x'07',5,0,0)",
+            [conv.0.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(announced_handle(&c, conv).unwrap(), None);
+        c.execute("UPDATE push_tag SET announced=1", []).unwrap();
+        assert_eq!(announced_handle(&c, conv).unwrap(), Some((vec![7], 5)));
+        c.execute("UPDATE push_tag SET handle=NULL", []).unwrap();
+        assert_eq!(announced_handle(&c, conv).unwrap(), None);
+    }
 
     /// One `PushHandle` and one `QueueRef` frame queued for the same device of a conversation:
     /// its acknowledgement of the `QueueRef` takes that row only, and a retry backs off that

@@ -300,6 +300,8 @@ pub(crate) struct Applied {
     pub self_removed: bool,
     /// The installation whose leaf sent the Commit.
     pub committer: InstallationId,
+    /// Who got a new leaf, also one that had another before.
+    pub added: Vec<InstallationId>,
 }
 
 /// Applies a received Commit. Only Add and Remove proposals are accepted, and `verify` vets the
@@ -329,12 +331,13 @@ pub(crate) fn apply_commit(
     }
     let previous = snapshot(p).map_err(|_| fail(CLASS_OTHER))?;
     match apply_staged(p, &mut group, protocol, verify) {
-        Ok((epoch, self_removed, committer)) => Ok(Applied {
+        Ok((epoch, self_removed, committer, added)) => Ok(Applied {
             epoch,
             commit_hash: Sha256::digest(commit).into(),
             previous,
             self_removed,
             committer,
+            added,
         }),
         Err(failure) => {
             let _ = restore_snapshot(p, &previous);
@@ -348,7 +351,7 @@ fn apply_staged(
     group: &mut MlsGroup,
     protocol: ProtocolMessage,
     verify: LeafVerifier<'_>,
-) -> Result<(u64, bool, InstallationId), OpenFailure> {
+) -> Result<(u64, bool, InstallationId, Vec<InstallationId>), OpenFailure> {
     let (message_epoch, current) = (protocol.epoch().as_u64(), group.epoch().as_u64());
     let processed = group
         .process_message(p, protocol)
@@ -363,9 +366,11 @@ fn apply_staged(
     {
         return Err(fail(CLASS_OTHER));
     }
-    for added in staged.add_proposals() {
-        verify_leaf_node(added.add_proposal().key_package().leaf_node(), verify)
-            .map_err(|_| fail(CLASS_OTHER))?;
+    let mut added = Vec::new();
+    for proposal in staged.add_proposals() {
+        let leaf = proposal.add_proposal().key_package().leaf_node();
+        verify_leaf_node(leaf, verify).map_err(|_| fail(CLASS_OTHER))?;
+        added.push(installation_of(leaf.credential()).ok_or(fail(CLASS_OTHER))?);
     }
     if let Some(leaf) = staged.update_path_leaf_node() {
         verify_leaf_node(leaf, verify).map_err(|_| fail(CLASS_OTHER))?;
@@ -374,7 +379,7 @@ fn apply_staged(
     group
         .merge_staged_commit(p, *staged)
         .map_err(|_| fail(CLASS_OTHER))?;
-    Ok((group.epoch().as_u64(), self_removed, committer))
+    Ok((group.epoch().as_u64(), self_removed, committer, added))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

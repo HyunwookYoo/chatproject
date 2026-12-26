@@ -393,6 +393,126 @@ async fn own_queue_ref_ahead_of_the_welcome_is_sent_again() {
     );
 }
 
+/// M9 spec 16: A1 adds A2 long after everybody's `QueueRef` and `PushHandle` were sealed. Each
+/// device, also one that only applied the Commit, seals its own once more for A2. B1 ends right
+/// after it applied the Commit, before it has a session with A2.
+#[tokio::test]
+async fn a_device_added_later_learns_queue_and_handle_from_everyone() {
+    let ra = week_record(A, &[A1, A2, A3]);
+    let (mut a, b1, net, conv) =
+        accounts_with(&[A1, A3], ra.clone(), week_record(B, &[B1])).await;
+    let (a1, a3) = (a.remove(0), a.remove(0));
+    let (_server, _proxy) = (queue_server(&net), proxy(&net));
+    for f in [&a1, &a3, &b1] {
+        configure(f, QUEUE_URL);
+    }
+    android(&b1, "token-b1").await;
+    android(&a3, "token-a3").await;
+    let (a3_id, b1_id) = (installation(&a3).await, installation(&b1).await);
+    settle!(
+        [&a1, &a3, &b1],
+        peer_handle(&b1, conv, a3_id).await.flatten().is_some()
+            && peer_queue(&b1, conv, &a1).await.flatten().is_some()
+            && peer_queue(&b1, conv, &a3).await.flatten().is_some()
+            && peer_queue(&a1, conv, &b1).await.flatten().is_some()
+            && peer_handle(&a1, conv, b1_id).await.flatten().is_some()
+    );
+
+    // What `f` sealed itself. Its log keeps what its other devices have not fetched.
+    let sealed = async |f: &Fixture| {
+        let id = installation(f).await;
+        let log = f.account.storage_test_fixture().mailbox_state().await.unwrap().entries;
+        log.iter().filter(|row| row.sender_install == id).count()
+    };
+    quiet(&[&a1, &a3, &b1]).await;
+    let a3_before = sealed(&a3).await;
+    let a2 = device(A, A2, &ra, &net).await;
+    a2.account.intro_test_hold(true).await.unwrap();
+    configure(&a2, QUEUE_URL);
+    befriend(&a2, &b1).await;
+    conversation(&a2, &b1).await;
+    link(&a1, &a2).await;
+    a2.account.mailbox_sync_now().await.unwrap();
+    settle!(
+        [&a1, &a2, &a3, &b1],
+        agreed(&a1, &a2, conv).await
+            && agreed(&a1, &a3, conv).await
+            && agreed(&a1, &b1, conv).await
+    );
+    // A1's session with A2 is older than the Commit.
+    settle!(
+        [&a1, &a2, &a3, &b1],
+        peer_queue(&a2, conv, &a1).await.flatten().is_some()
+            && queue_ref_deliveries_to(&a1, &a2).await == 0
+    );
+    // A3 has no session with A2 yet. A2 gets the queue only: nobody pushes to an own device with
+    // the handle of a conversation.
+    let a2_id = installation(&a2).await;
+    let waiting = push_state(&a3).await.deliveries;
+    let waiting = waiting.iter().filter(|d| d.recipient == a2_id).map(|d| d.kind);
+    assert_eq!(waiting.collect::<Vec<_>>(), [2]);
+    // And nothing new for B1, which has all of it.
+    assert_eq!(sealed(&a3).await, a3_before + 1);
+    let queue = active(&b1).await.remove(0).queue_id;
+    let handle = own_tag_handle(&b1, conv).await;
+    let b1 = start_as(B, stop(b1), net.clone()).await;
+    for f in [&a1, &a3] {
+        f.account.mls_test_close_session(b1_id).await.unwrap();
+    }
+    configure(&b1, QUEUE_URL);
+
+    link(&a1, &b1).await;
+    link(&a2, &b1).await;
+    link(&a2, &a3).await;
+    a2.account.connect_account(b1.peer).await.unwrap();
+    a2.account.mailbox_sync_now().await.unwrap();
+    settle!(
+        [&a1, &a2, &a3, &b1],
+        peer_queue(&a2, conv, &a1).await.flatten().is_some()
+            && peer_queue(&a2, conv, &a3).await.flatten().is_some()
+            && peer_queue(&a2, conv, &b1).await.flatten().is_some_and(|q| q.1 == queue)
+            && peer_handle(&a2, conv, b1_id).await == Some(handle.clone())
+    );
+    settle!(
+        [&a1, &a2, &a3, &b1],
+        queue_ref_deliveries_to(&a1, &a2).await == 0
+            && queue_ref_deliveries_to(&a3, &a2).await == 0
+            && queue_ref_deliveries_to(&b1, &a2).await == 0
+    );
+
+    // A2 gets a new leaf: what was sealed for the old one does not open there. B1's session with
+    // A2 is older than this Commit, and nothing else makes B1 look at what it has to send.
+    quiet(&[&a1, &a2, &a3, &b1]).await;
+    let store = async |f: &Fixture| f.account.storage_test_fixture().messages().await.unwrap();
+    let key_package = store(&a2).await.mls_key_package().await.unwrap();
+    let again = store(&a1).await;
+    let again = again.mls_commit(conv, b1.peer, vec![key_package], vec![a2_id], NOW * 1000).await;
+    let epoch = again.unwrap().expect("an own Commit");
+    settle!(
+        [&a1, &a2, &a3, &b1],
+        state(&b1, conv).await.group_epoch == Some(epoch)
+            && agreed(&a2, &b1, conv).await
+            && queue_ref_deliveries_to(&b1, &a2).await == 0
+            && queue_ref_deliveries_to(&a3, &a2).await == 0
+    );
+
+    // A Commit that adds nobody: A1 seals nothing, not even for its own log.
+    let _off = (stop(a2), stop(a3));
+    for f in [&a1, &b1] {
+        for gone in [a2_id, a3_id] {
+            f.account.mls_test_close_session(gone).await.unwrap();
+        }
+    }
+    let before = sealed(&a1).await;
+    let update = store(&b1).await.mls_update(conv, a1.peer, NOW * 1000).await;
+    let epoch = update.unwrap().expect("an own Commit");
+    settle!(
+        [&a1, &b1],
+        state(&a1, conv).await.group_epoch == Some(epoch)
+    );
+    assert_eq!(sealed(&a1).await, before);
+}
+
 /// The job converges: run again (the mode set again, and after a restart) it adds no queue,
 /// no `CREATE` or `DELETE` and no frame.
 #[tokio::test]
