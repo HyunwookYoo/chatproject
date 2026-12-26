@@ -463,27 +463,15 @@ pub(super) fn somebody_is_out(g: &Group<'_>) -> R<()> {
     )?;
     Ok(())
 }
-/// When this device's queue was made.
-fn made_at(g: &Group<'_>) -> R<Option<u64>> {
-    one(
+/// The same for a device that is in now. Its request named its queue to all who were in then, and the
+/// changes that say who that was came in any order.
+pub(super) fn came_in(g: &Group<'_>) -> R<()> {
+    let made = one(
         g.tx,
         "SELECT created_at_ms FROM queue_own WHERE conversation=?1 AND state=0",
         params![g.id.0.as_slice()],
         |r| uint(r, 0),
-    )
-}
-/// The same if this record, which is just here, has a device that is out already.
-pub(super) fn had_more(g: &Group<'_>, record: &SignedRecord) -> R<()> {
-    let made = made_at(g)?;
-    if made.is_some_and(|made| g.facts.had_more(record, &g.now, made)) {
-        somebody_is_out(g)?;
-    }
-    Ok(())
-}
-/// The same for a device that is in now. Its request named its queue to all who were in then, and the
-/// changes that say who that was came in any order.
-pub(super) fn came_in(g: &Group<'_>) -> R<()> {
-    let made = made_at(g)?;
+    )?;
     if made.is_some_and(|made| g.facts.may_have_lost_some(&g.now, made)) {
         somebody_is_out(g)?;
     }

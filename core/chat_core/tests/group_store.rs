@@ -1641,7 +1641,7 @@ async fn a_queue_that_somebody_knows_goes_when_it_may() {
     // It has none, and then one that nobody knows who is out.
     remove(5).await;
     assert_eq!(queue(true, first).await, OwnQueue::Stays);
-    b.group_new_queue(group, 0).await.unwrap();
+    b.group_new_queue(group).await.unwrap();
     assert_eq!(queue(true, first).await, OwnQueue::Stays);
 
     remove(4).await;
@@ -1658,7 +1658,7 @@ async fn a_queue_that_somebody_knows_goes_when_it_may() {
     assert_eq!(queue(true, first).await, OwnQueue::Goes);
     assert_eq!(queue(true, first).await, OwnQueue::Stays);
 
-    b.group_new_queue(group, 0).await.unwrap();
+    b.group_new_queue(group).await.unwrap();
     remove(3).await;
     let later = OwnQueue::Later(first + ms);
     assert_eq!(queue(true, first + ms - 1).await, later);
@@ -1667,42 +1667,35 @@ async fn a_queue_that_somebody_knows_goes_when_it_may() {
     assert_eq!(queue(true, first - ms).await, OwnQueue::Goes);
 
     // It is out itself.
-    b.group_new_queue(group, 0).await.unwrap();
+    b.group_new_queue(group).await.unwrap();
     remove(1).await;
     assert_eq!(queue(true, 2 * first).await, OwnQueue::Stays);
 }
 
-/// Somebody came and went while this device was off, and it hears of the end first. So it is with a device
-/// of somebody who is in.
+/// A removed person still has the right to invite from before, and their other accounts say yes to that. It
+/// looks like somebody who came and went while this device was off.
 #[tokio::test]
-async fn whoever_came_and_went_unseen_costs_one_queue() {
+async fn whoever_is_out_makes_no_member_change_its_queue_again() {
     let team = team(3).await;
     let (group, a, b) = (team.group, team.phones[0].id, &team.phones[1]);
-    let (guest, founder) = (TestPerson::new(9), team.person(0));
-    // The records are from second 1000.
-    let (mut now, mut made) = (1_000_000_000, 0);
+    let (out, stay) = (team.person(2), team.accepts[1].stay);
+    let mut now = 1_000_000_000;
     let mut after = async |change: TestChange| {
         let taken = b.group_take(group, a, &change.entry, 2_000);
         assert!(taken.await.unwrap().fresh);
         now += 600_000;
-        let queue = b.group_own_queue(group, true, now).await.unwrap();
-        if queue == OwnQueue::Goes {
-            made += 1_000_000;
-            b.group_new_queue(group, made).await.unwrap();
-        }
-        queue
+        b.group_own_queue(group, true, now).await.unwrap()
     };
-    b.group_new_queue(group, 0).await.unwrap();
-    let accept = |name| guest.accept(group, name, founder, StayId(group.0), &[]);
-    let removal = founder.remove(group, guest.peer());
-    assert_eq!(after(removal).await, OwnQueue::Stays);
-    assert_eq!(after(accept("guest")).await, OwnQueue::Goes);
-
-    let person = team.person(2);
-    assert_eq!(after(person.record(&[103], 13)).await, OwnQueue::Stays);
-    assert_eq!(after(person.record(&[103, 50], 11)).await, OwnQueue::Goes);
-    // Nobody who is out knows the new queue.
-    assert_eq!(after(person.record(&[103, 50], 12)).await, OwnQueue::Stays);
+    b.group_new_queue(group).await.unwrap();
+    let removal = team.person(0).remove(group, out.peer());
+    assert_eq!(after(removal).await, OwnQueue::Goes);
+    b.group_new_queue(group).await.unwrap();
+    for n in 60..65 {
+        let accept = TestPerson::new(n).accept(group, "nobody", out, stay, &[]);
+        assert_eq!(after(accept).await, OwnQueue::Stays);
+    }
+    let status = b.group_status(group).await.unwrap();
+    assert_eq!(status.roster.people.len(), 2);
 }
 
 /// A device that nobody here knows yet put 65 entries into this device's queue. One more than wait.

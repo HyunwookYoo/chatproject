@@ -98,8 +98,8 @@ pub(crate) enum GroupTestOp {
     Claim(Vec<(u64, CommitHash)>),
     Look,
     Queues,
-    /// This device makes its queue at this time.
-    NewQueue(u64),
+    /// Makes a queue of this device.
+    NewQueue,
     /// This much time has gone by since the queue was whole.
     WholeAgo(u64),
     /// What is left of what groups may put into queues, and when that was so (scheduler time).
@@ -355,13 +355,13 @@ pub(super) fn test_op(
                 )?,
             })
         }
-        GroupTestOp::NewQueue(wall) => {
+        GroupTestOp::NewQueue => {
             let reach = Reach {
                 server: Some("https://queue".into()),
                 wanted: true,
                 ..Reach::default()
             };
-            let made = queue::for_request(&Group::load(tx, group, local, me)?, &reach, wall)?;
+            let made = queue::for_request(&Group::load(tx, group, local, me)?, &reach, 0)?;
             assert!(made.is_some());
             GroupTestReply::Known
         }
@@ -1311,8 +1311,8 @@ impl Fixture {
         answer!(self.group_test(group, GroupTestOp::Queues).await?, GroupTestReply::Queues(look) => look)
     }
     /// Makes a queue of this device for the group, if it has none.
-    pub async fn group_new_queue(&self, group: GroupId, wall: u64) -> R<()> {
-        answer!(self.group_test(group, GroupTestOp::NewQueue(wall)).await?, GroupTestReply::Known => ())
+    pub async fn group_new_queue(&self, group: GroupId) -> R<()> {
+        answer!(self.group_test(group, GroupTestOp::NewQueue).await?, GroupTestReply::Known => ())
     }
     /// The queue is whole since longer than this device believes.
     pub async fn group_whole_ago(&self, group: GroupId, ms: u64) -> R<()> {

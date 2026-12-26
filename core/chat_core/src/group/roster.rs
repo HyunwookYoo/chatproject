@@ -144,38 +144,6 @@ impl ChangeSet {
         })
     }
 
-    /// The stays that are over of people who are not in the group `now`.
-    pub fn over(&self, now: &Roster) -> BTreeSet<StayId> {
-        let Some(stays) = self.stays() else {
-            return BTreeSet::new();
-        };
-        let out = stays.all.iter();
-        let out = out.filter(|(_, stay)| !now.people.contains_key(&stay.owner));
-        let over = out.filter(|(id, _)| stays.end(**id).is_some());
-        over.map(|(id, _)| *id).collect()
-    }
-    /// Whether `record` has a device that is not in the group `now`, and that a newer record from after
-    /// `since`, in milliseconds, was the first to leave out. Its person is in.
-    pub fn had_more(&self, record: &SignedRecord, now: &Roster, since: u64) -> bool {
-        let Some(person) = now.people.get(&signer(record)) else {
-            return false;
-        };
-        let records = self.facts.values().filter_map(|fact| match fact {
-            Fact::Record(other) => Some(other),
-            Fact::Change(_) => None,
-        });
-        let newer = records
-            .filter(|other| signer(other) == signer(record) && position(other) > position(record));
-        let newer: Vec<_> = newer.collect();
-        devices(record).difference(&person.devices).any(|device| {
-            let without = newer
-                .iter()
-                .filter(|other| !devices(other).contains(device));
-            let went = without.map(|other| other.record.issued_at).min();
-            went.is_some_and(|went| went >= since / 1_000)
-        })
-    }
-
     /// The person's newest record.
     pub fn record(&self, person: PeerId) -> Option<&SignedRecord> {
         self.records().remove(&person)
@@ -1466,36 +1434,6 @@ mod tests {
         assert!(lost(&base, &[old, less.clone()]));
         assert!(!lost(&base, &[less]));
         assert!(lost(&base, &[record(&base, 'A', 1, 901, 2, &[1])]));
-    }
-
-    /// The older record comes last.
-    #[test]
-    fn a_device_that_came_and_went_leaves_a_trace() {
-        let mut base = Cast::base();
-        let Fact::Record(more) = record(&base, 'A', 1, 800, 2, &[1, 2]) else {
-            unreachable!()
-        };
-        let first = record(&base, 'A', 1, 700, 1, &[1]);
-        let (less, daily) = (
-            record(&base, 'A', 1, 900, 3, &[1]),
-            record(&base, 'A', 1, 990, 4, &[1]),
-        );
-        let had_more = |c: &Cast, records: &[&Fact], since| {
-            let mut set = c.set();
-            for record in records {
-                set.insert((*record).clone()).unwrap();
-            }
-            set.had_more(&more, &set.roster(), since)
-        };
-        assert!(had_more(&base, &[&first, &less], 900_500));
-        // A queue from after that is not known to the device, whatever is signed every day.
-        assert!(!had_more(&base, &[&first, &less, &daily], 901_000));
-        // The device is in, or the person is not.
-        assert!(!had_more(&base, &[&first], 0));
-        let still = record(&base, 'A', 1, 900, 3, &[1, 2]);
-        assert!(!had_more(&base, &[&still], 0));
-        base.remove("rm", 'A', &[], 'O');
-        assert!(!had_more(&base, &[&less], 0));
     }
 
     #[test]
