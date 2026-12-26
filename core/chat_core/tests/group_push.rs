@@ -118,6 +118,14 @@ impl GroupNet {
         self.go_on(6).await;
         (group, proxy)
     }
+    /// No more than this many seconds go by.
+    async fn just(&self, seconds: usize) {
+        for _ in 0..seconds {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.advance(1_000);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     /// The phone's app ends. The others know it as a phone that has no session.
     async fn asleep(&mut self, n: usize) {
         self.stop(n).await;
@@ -399,6 +407,55 @@ async fn a_text_that_a_session_brings_after_the_app_is_back_is_not_pushed() {
         .await;
         net.go_on(60).await;
         assert_eq!(to(&proxy), [0usize; 0], "killed: {killed}");
+    }
+}
+
+/// The writer has its app open for 4 s at a time, which is shorter than devices get to be linked.
+#[tokio::test]
+async fn a_text_of_an_app_that_is_open_for_seconds_is_pushed() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, proxy) = net.with_phones(&[2]).await;
+    net.asleep(2).await;
+    net.asleep(0).await;
+    for n in 0..4 {
+        net.open(0).await;
+        net.desktops(&[0]);
+        net.link(0, 1).await;
+        if n == 0 {
+            net.text(0, group, 1, "short").await;
+        }
+        net.just(4).await;
+        net.stop(0).await;
+        assert_eq!(to(&proxy), [2], "open {n}");
+    }
+}
+
+/// The app ended before it was clear whether the session brings the text, and the phone is off now.
+#[tokio::test]
+async fn only_a_text_of_the_last_minute_waits_for_the_sessions_after_a_start() {
+    // In the last case the clock was set back, and the text is from later than now.
+    for (ago, back, waits) in [(30_000, false, true), (61_000, false, false), (0, true, true)] {
+        let mut net = GroupNet::new(&[&[0], &[1]]).await;
+        let (group, proxy) = net.with_phones(&[1]).await;
+        let slow = Duration::from_secs(5);
+        net.core(0).account.group_test_slow(slow).await.unwrap();
+        net.text(0, group, 1, "a").await;
+        net.until(async || net.store(0).group_look(group).await.unwrap().own_texts == 1)
+            .await;
+        net.stop(0).await;
+        net.stop(1).await;
+        net.advance(ago);
+        if back {
+            net.start(0).await;
+        } else {
+            net.open(0).await;
+        }
+        net.desktops(&[0]);
+        net.just(3).await;
+        let at_once = if waits { vec![] } else { vec![1] };
+        assert_eq!(to(&proxy), at_once, "{ago} ms ago, back: {back}");
+        net.go_on(6).await;
+        assert_eq!(to(&proxy), [1], "{ago} ms ago, back: {back}");
     }
 }
 

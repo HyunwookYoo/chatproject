@@ -210,7 +210,9 @@ pub(crate) enum GroupDbOp {
         wall: u64,
     },
     /// The groups this device is in or comes into. Of all groups, so the operation's id is zero.
-    List,
+    List {
+        wall: u64,
+    },
     /// How far this device has taken `from`'s log.
     Cursor {
         from: DeviceId,
@@ -322,7 +324,7 @@ impl GroupDbOp {
     pub(crate) fn writes(&self) -> bool {
         match self {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
-            Self::List | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
+            Self::List { .. } | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
             Self::Card { .. } | Self::View { .. } | Self::Mine { .. } | Self::Relay { .. } => false,
             Self::Missed { .. } | Self::Plain { .. } | Self::Held => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -396,7 +398,8 @@ pub(crate) enum GroupDbReply {
     },
     Bodies(Vec<Vec<u8>>),
     /// The second ones are over, and the person's other devices are told so.
-    Groups(Vec<GroupId>, Vec<GroupId>),
+    /// Then what `push::leftover` says of all groups.
+    Groups(Vec<GroupId>, Vec<GroupId>, Unpushed),
     Cursor(u64),
     Relay(Option<String>),
     Missing(Vec<EntryHash>),
@@ -764,9 +767,9 @@ pub(super) fn group_op(
             GroupDbReply::Bodies(serve::bodies(&load()?, to, &hashes)?)
         }
         GroupDbOp::Prune { last, wall } => entries::prune(&mut load()?, last, wall)?,
-        GroupDbOp::List => {
+        GroupDbOp::List { wall } => {
             let (open, over) = serve::list(&tx)?;
-            GroupDbReply::Groups(open, over)
+            GroupDbReply::Groups(open, over, push::leftover(&tx, wall)?)
         }
         GroupDbOp::Cursor { from } => GroupDbReply::Cursor(entries::cursor(&tx, group, from)?),
         GroupDbOp::Saw { devices, wall } => {

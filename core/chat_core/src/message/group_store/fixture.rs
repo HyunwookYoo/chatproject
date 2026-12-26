@@ -1186,7 +1186,7 @@ impl Fixture {
         answer!(self.group(group, op).await?, GroupDbReply::Bodies(bodies) => bodies)
     }
     pub async fn group_list(&self) -> R<Vec<GroupId>> {
-        answer!(self.group(ConversationId([0; 32]), GroupDbOp::List).await?, GroupDbReply::Groups(groups, _) => groups)
+        answer!(self.group(ConversationId([0; 32]), GroupDbOp::List { wall: 0 }).await?, GroupDbReply::Groups(groups, ..) => groups)
     }
     pub async fn group_cursor(&self, group: GroupId, from: DeviceId) -> R<u64> {
         answer!(self.group(group, GroupDbOp::Cursor { from }).await?, GroupDbReply::Cursor(after) => after)

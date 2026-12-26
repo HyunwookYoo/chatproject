@@ -25,6 +25,8 @@ const OLD_TAG_MS: u64 = 604_800_000;
 /// How long after its first sealing a text is still pushed (wall time). An app that was away for longer
 /// has nothing new to tell.
 const PUSH_FOR_MS: u64 = 86_400_000;
+/// A text that was sealed so shortly before a start may still come over a session (`leftover`).
+const LEFTOVER_MS: u64 = 60_000;
 /// How many of those a group has. Each one is a file more for iOS, and a founder can bring about a new one
 /// every ten minutes.
 const OLD_TAGS: u32 = 2;
@@ -150,6 +152,16 @@ pub(super) fn given(g: &Group<'_>, hash: EntryHash, by: DeviceId) -> R<()> {
 }
 /// Texts that devices do not have, as they are sealed now, and that nobody pushed to them.
 pub(crate) type Unpushed = BTreeSet<(EntryHash, DeviceId)>;
+/// Those of all groups that were sealed within the last minute.
+pub(super) fn leftover(tx: &Transaction<'_>, wall: u64) -> R<Unpushed> {
+    let left = rows(
+        tx,
+        "SELECT peer,installation,t.hash FROM group_text t JOIN group_unpushed u USING(conversation,msg_id) WHERE u.made_at_ms>?1 AND t.hash IS NOT NULL",
+        params![integer(wall.saturating_sub(LEFTOVER_MS))?],
+        |r| Ok((EntryHash(bytes(r, 2)?), device(r)?)),
+    )?;
+    Ok(left.into_iter().collect())
+}
 /// Pushes these texts to the devices that do not have them. What is `coming` to a device over a session
 /// waits for its answer, and is returned. The rest is over with this transaction, so nothing is pushed
 /// twice.
@@ -349,6 +361,31 @@ mod tests {
     use super::*;
     use crate::account::InstallationId;
     use push_wire::{PushItem, PushRequest};
+
+    /// At a start one text may wait to be sealed again. It has no hash until then.
+    #[test]
+    fn only_sealed_texts_of_the_last_minute_are_left_over() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../../storage/schema.sql"))
+            .unwrap();
+        let tx = c.transaction().unwrap();
+        for (id, hash, made_at_ms) in [(1u8, true, 40_001), (2, true, 40_000), (3, false, 90_000)] {
+            let hash = hash.then_some([id; 32]);
+            tx.execute(
+                "INSERT INTO group_text VALUES(zeroblob(32),?1,?2,NULL,1,0)",
+                params![[id; 16], hash],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO group_unpushed VALUES(zeroblob(32),?1,zeroblob(32),zeroblob(32),?2)",
+                params![[id; 16], made_at_ms],
+            )
+            .unwrap();
+        }
+        let left = leftover(&tx, 100_000).unwrap();
+        let left = left.into_iter().map(|(hash, _)| hash.0);
+        assert_eq!(left.collect::<Vec<_>>(), [[1; 32]]);
+    }
 
     /// Whatever a card and a text may hold, the proxy takes the request.
     #[test]

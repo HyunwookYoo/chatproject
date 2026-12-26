@@ -746,6 +746,45 @@ async fn the_adder_comes_back_while_another_device_lets_the_new_one_in() {
     assert!(agreed(&a1, &b1, conv).await && agreed(&a2, &b1, conv).await);
 }
 
+/// A2's `JoinRequest` comes to B1 after the `Welcome` of A1 brought A2 in. B1 gives A2 a new leaf, and
+/// texts from before and after that arrive.
+#[tokio::test]
+async fn a_join_request_that_comes_late_loses_nothing() {
+    let (a1, a2, b1, _net, conv) = three_with(&[B1], true).await;
+    let ib1 = installation(&b1).await;
+    link(&a1, &a2).await;
+    a2.account.connect_account(a2.peer).await.unwrap();
+    let all = [&a1, &a2, &b1];
+    let before = state(&b1, conv).await.group_epoch;
+    let early = send(&b1, &a2, 1, "sealed before").await;
+    let messages = a2.account.storage_test_fixture().messages().await.unwrap();
+    let late = MlsFrame::JoinRequest {
+        conversation: conv,
+        key_package: messages.mls_key_package().await.unwrap(),
+    };
+    let reply = a2.account.mls_test_exchange(ib1, late).await.unwrap();
+    assert!(reply == MlsReply::Accepted);
+    let texts = [
+        early,
+        send(&b1, &a2, 2, "from B1").await,
+        send(&a2, &b1, 3, "from A2").await,
+        send(&a1, &b1, 4, "from A1").await,
+    ];
+    settle!(all, {
+        let mut there = true;
+        for text in &texts {
+            for f in all {
+                there &= message(f, text.key).await.is_some();
+            }
+        }
+        there && agreed(&a1, &b1, conv).await && agreed(&a2, &b1, conv).await
+    });
+    let epoch = state(&b1, conv).await.group_epoch;
+    assert!(epoch > before);
+    idle(&all, 120).await;
+    assert_eq!(state(&b1, conv).await.group_epoch, epoch);
+}
+
 /// A1 revoked A2 and still has a delivery queued for it: A2 is never dialed. A delivery queued
 /// for B's device B2 (in B's record, never online) is, so the dialing itself runs.
 #[tokio::test]

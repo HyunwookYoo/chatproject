@@ -10,11 +10,9 @@ use super::sync::{Out, Push};
 use super::*;
 
 impl Manager {
-    /// Pushes the texts that devices do not have and that no session is bringing to them. After a start
-    /// or a resume the devices that are on get the time to be linked first, as in 1:1 the session has the
-    /// first attempt.
+    /// Pushes the texts that devices do not have and that no session is bringing to them.
     pub(super) async fn push_unreached(&mut self, request: Request) {
-        if !self.push_on() || self.schedule_now() < self.messages.group.linked_by {
+        if !self.push_on() {
             return;
         }
         let mut due = Vec::new();
@@ -48,9 +46,13 @@ impl Manager {
         }
     }
     /// What devices with a session are being given of the group. One that did not answer lately is not.
+    /// After a start or a resume the devices that are on get the time to be linked for what is left from
+    /// just before it.
     fn coming(&self, group: GroupId) -> Unpushed {
         let now = self.schedule_now();
-        let links = self.messages.group.links.iter();
+        let runtime = &self.messages.group;
+        let left = (now < runtime.linked_by).then_some(&runtime.leftover);
+        let links = runtime.links.iter();
         let links = links.filter(|(_, link)| link.rest_until <= now);
         links
             .flat_map(|(device, link)| {
@@ -66,6 +68,7 @@ impl Manager {
                     });
                 puts.flatten().map(|hash| (*hash, *device))
             })
+            .chain(left.into_iter().flatten().copied())
             .collect()
     }
 

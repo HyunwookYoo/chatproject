@@ -63,6 +63,9 @@ pub(crate) struct Runtime {
     over: BTreeMap<GroupId, [u8; 32]>,
     /// Until then the devices that are on may still come (scheduler time).
     linked_by: u64,
+    /// What `group_unpushed` had of the last minute at the start. Until `linked_by` a session may still
+    /// bring it.
+    leftover: Unpushed,
     /// One for each session with a device that shares a group.
     links: BTreeMap<DeviceId, Link>,
     /// Which devices take frame kind 19. A dropped link does not change that.
@@ -378,7 +381,7 @@ impl Manager {
     /// Reads the groups, once for each lifecycle.
     pub(super) async fn load_groups(&mut self, request: Request) -> Result<(), CoreError> {
         self.group_me()?;
-        let now = self.schedule_now();
+        let (now, wall) = (self.schedule_now(), self.services.clock.wall_ms());
         let runtime = &mut self.messages.group;
         if runtime.ticket != request.ticket {
             runtime.ticket = request.ticket;
@@ -393,10 +396,11 @@ impl Manager {
         if runtime.groups.is_some() {
             return Ok(());
         }
-        let reply = self.groups_db(NO_GROUP, GroupDbOp::List, request).await?;
-        let GroupDbReply::Groups(open, over) = reply else {
+        let reply = self.groups_db(NO_GROUP, GroupDbOp::List { wall }, request).await?;
+        let GroupDbReply::Groups(open, over, leftover) = reply else {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
+        self.messages.group.leftover = leftover;
         self.messages.group.groups = Some(BTreeMap::new());
         // The app may have ended before it notified what came.
         if !open.is_empty() {

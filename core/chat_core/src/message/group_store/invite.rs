@@ -570,7 +570,7 @@ impl Answer {
     /// has to see somebody come who is gone already.
     ///
     /// The person hears once that somebody accepted: from this message if it is the first one here that
-    /// says so (`is_news`). The later ones only say it again.
+    /// says so (`answer_shows`). The later ones only say it again.
     pub fn put(
         self,
         tx: &Transaction<'_>,
