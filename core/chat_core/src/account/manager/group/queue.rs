@@ -192,8 +192,22 @@ impl Manager {
 
     // This device's own queue and card
 
+    /// When a member's device gave everything it has, for the groups whose queues were not read to their end
+    /// since.
+    pub(in crate::account::manager) fn group_queues_met(&self) -> BTreeMap<GroupId, u64> {
+        let groups = self.messages.group.groups.iter().flatten();
+        groups
+            .filter_map(|(group, known)| Some((*group, known.queue_met?)))
+            .collect()
+    }
+    /// A queue of the group was read to its end, and that is stored.
+    pub(in crate::account::manager) fn group_queue_ended(&mut self, group: GroupId) {
+        if let Some(known) = self.known_group(group) {
+            known.queue_met = None;
+        }
+    }
     /// This device's queue of the group has nothing more in it, and that is all that was put there
-    /// (`whole`). What an earlier end since the start may have missed is not in a later one either.
+    /// (`whole`).
     pub(in crate::account::manager) async fn group_queue_read(
         &mut self,
         group: GroupId,
@@ -203,8 +217,7 @@ impl Manager {
         if self.load_groups(request).await.is_ok()
             && let Some(known) = self.known_group(group)
         {
-            (known.queue_read, known.card_at) = (true, 0);
-            known.queue_gap |= !whole;
+            (known.queue_read, known.queue_whole, known.card_at) = (true, whole, 0);
             self.group_soon();
         }
     }
@@ -218,7 +231,7 @@ impl Manager {
     pub(in crate::account::manager) fn group_queues_unread(&mut self) {
         let groups = self.messages.group.groups.iter_mut();
         for known in groups.flat_map(BTreeMap::values_mut) {
-            (known.queue_read, known.queue_gap) = (false, false);
+            known.queue_read = false;
         }
     }
     /// How this device can be reached may have changed, so its card of this group may be an old one.

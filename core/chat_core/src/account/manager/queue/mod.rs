@@ -24,7 +24,7 @@ use crate::mailbox::PAGE_MAX_ENTRIES;
 use crate::mailbox::verdict::{self, QueueMode, Verdict};
 use crate::message::{
     queue_store::{
-        Fetchable, NewQueue, OwnQueue, QueueDbOp, QueueDbReply, QueueState, Queued, ToSend,
+        Fetchable, NewQueue, OwnQueue, QueueDbOp, QueueDbReply, QueueState, Queued, ToSend, Whole,
         Unreached,
     },
     store::{MessageDbOp, MessageDbReply},

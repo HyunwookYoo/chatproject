@@ -158,8 +158,11 @@ struct Known {
     card_at: u64,
     /// This device has read its queue of the group to the end since the start, or since it came in.
     queue_read: bool,
-    /// Something may have been missing from it at some end since the start, so it does not say who is in.
-    queue_gap: bool,
+    /// Nothing was missing from it then, so it says who is in.
+    queue_whole: bool,
+    /// When a member's device gave everything it has (wall time), if that queue was not read to its end
+    /// since. Together that makes the queue whole again.
+    queue_met: Option<u64>,
     /// Something of the group is another one since the entries that wait (`group_held`) were looked at.
     held: bool,
     /// The devices with a session that said where they stand.
@@ -203,7 +206,8 @@ impl Known {
             queue_at: 0,
             card_at: 0,
             queue_read: false,
-            queue_gap: false,
+            queue_whole: false,
+            queue_met: None,
             held: true,
             stands: BTreeMap::new(),
             pull: None,
@@ -261,14 +265,22 @@ impl Known {
         self.lost && self.is_behind()
     }
     /// This device took everything that `device` gives, and still only a Welcome brings it there
-    /// (`ahead`), or not.
-    fn took_all(&mut self, device: DeviceId, ahead: bool) {
+    /// (`ahead`), or not. Returns whether to read the own queue now: a member that gives everything makes it
+    /// whole again.
+    #[must_use]
+    fn took_all(&mut self, device: DeviceId, ahead: bool, wall: u64) -> bool {
         let stand = self.stands.entry(device).or_default();
+        let first = !stand.gave;
         self.stale |= stand.ahead != ahead;
         (stand.ahead, stand.gave) = (ahead, true);
         if ahead {
             self.look_at = 0;
         }
+        let met = !ahead && self.members.contains(&device);
+        if met {
+            self.queue_met = Some(wall);
+        }
+        met && first && self.queue_read && !self.queue_whole
     }
 }
 /// Where another device and this one stand in a group, as each told the other last.
@@ -952,9 +964,9 @@ mod tests {
     }
 
     /// What a device said once does not count for ever: it may stay silent about what changed.
-    #[test]
-    fn only_a_member_on_another_branch_is_the_winner() {
-        let status = GroupStatus {
+    /// Of device 1 in a group with device 2.
+    fn member_status() -> GroupStatus {
+        GroupStatus {
             tip: Tip {
                 commits: vec![(1, MINE)],
                 leaves: vec![device(1), device(2)],
@@ -975,11 +987,16 @@ mod tests {
             named: None,
             seen: Vec::new(),
             records: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn only_a_member_on_another_branch_is_the_winner() {
+        let status = member_status();
         let winner_here = |from: DeviceId, tip: CommitHash, ahead: bool| {
             let mut known = Known::new(crate::message::ConversationId([3; 32]), &status, device(1));
             known.stands.entry(from).or_default().tip = Some(tip);
-            known.took_all(from, ahead);
+            let _ = known.took_all(from, ahead, 0);
             known.winner_here()
         };
         assert!(winner_here(device(2), OTHER, true));
@@ -987,5 +1004,26 @@ mod tests {
         assert!(!winner_here(device(2), OTHER, false));
         assert!(!winner_here(device(2), MINE, true));
         assert!(!winner_here(device(4), OTHER, true));
+    }
+
+    #[test]
+    fn a_member_that_gives_everything_makes_the_queue_whole_once_it_is_read() {
+        let status = member_status();
+        let met = |from, ahead, read: Option<bool>| {
+            let mut known = Known::new(crate::message::ConversationId([3; 32]), &status, device(1));
+            known.queue_read = read.is_some();
+            known.queue_whole = read == Some(true);
+            let reads = known.took_all(from, ahead, 7);
+            // The same session says it once.
+            assert!(!known.took_all(from, ahead, 7));
+            (known.queue_met, reads)
+        };
+        assert_eq!(met(device(2), false, Some(false)), (Some(7), true));
+        // Nothing has to be read, or that is still to come.
+        assert_eq!(met(device(2), false, Some(true)), (Some(7), false));
+        assert_eq!(met(device(2), false, None), (Some(7), false));
+        // It has what this device cannot take, or it is not in the group.
+        assert_eq!(met(device(2), true, Some(false)), (None, false));
+        assert_eq!(met(device(4), false, Some(false)), (None, false));
     }
 }

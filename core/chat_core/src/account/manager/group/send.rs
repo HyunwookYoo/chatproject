@@ -72,7 +72,7 @@ impl Known {
         let passed = |since: u64, ms| now.checked_sub(since).is_none_or(|passed| passed >= ms);
         let mut stands = self.stands.iter();
         let met = stands.any(|(device, stand)| stand.gave && self.members.contains(device));
-        let met = met || self.queue_read && !self.queue_gap;
+        let met = met || self.queue_read && self.queue_whole;
         let alone = linked_by <= now;
         let texts = self.waiting.text_since;
         if texts.is_some_and(|since| met || alone && passed(since, ALONE_MS)) {

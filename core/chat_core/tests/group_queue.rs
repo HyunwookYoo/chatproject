@@ -86,6 +86,14 @@ impl GroupNet {
         self.advance(300_000);
         self.go_on(5).await;
     }
+    /// `n` meets `whom` anew, now that it has a queue, and reads that to the end.
+    async fn meet_again(&self, n: usize, whom: usize) {
+        self.cut(n, whom).await;
+        self.settle().await;
+        self.link(n, whom).await;
+        self.settle_after(100).await;
+        self.read_queues().await;
+    }
     async fn text(&self, n: usize, group: GroupId, id: u8, body: &str) -> MessageKey {
         let groups = self.core(n).account.groups();
         let view = groups.send_text(group, MessageId([id; 16]), body.into());
@@ -292,7 +300,7 @@ async fn a_phone_that_is_open_for_8_s_sends_its_text() {
     let server = queue_server_with(&net.backend, no_limits());
     let group = net.with_server(&[0, 1, 2, 3]).await;
     let own = net.queue(1, group).await.unwrap();
-    net.read_queues().await;
+    net.meet_again(1, 0).await;
     net.stop(1).await;
     for n in 0..120 {
         net.text(0, group, n, &"a".repeat(16_000)).await;
@@ -351,18 +359,34 @@ struct Removed {
     own: QueueOwnRow,
     /// Core 2's.
     out: QueueOwnRow,
+    /// Core 0's, once core 2 is removed.
+    left: Option<QueueOwnRow>,
 }
 impl Removed {
-    /// Core 0 is on and the others are off. Core 1 has `read` its queue before, when its clock was off by
-    /// this many seconds. Sessions need account records that are good by both clocks, and a device makes a
-    /// new one after 23 hours.
-    async fn before(read: Option<i64>) -> Self {
+    /// Core 0 is on and the others are off. Core 1 has `met` core 0 since it has its queue, when its clock
+    /// was off by this many seconds, or it only read that. Sessions need account records that are good by
+    /// both clocks, and a device makes a new one after 23 hours.
+    async fn before(met: Option<i64>) -> Self {
         let mut net = GroupNet::lasting(&[&[0], &[1], &[2]], 0, 86_400).await;
         let server = queue_server_with(&net.backend, no_limits());
-        let group = net.with_server(&[0, 1, 2]).await;
-        if let Some(off) = read {
-            net.clocks(&[1], off);
-            net.read_queues().await;
+        let group = net.found(&[0, 1, 2]).await;
+        net.link_all().await;
+        net.settle().await;
+        // The queues are newer than what the members gave each other.
+        net.clocks(&[0, 1, 2], 1);
+        net.use_queues(&[0, 1, 2]).await;
+        net.know_queues(group, &[0, 1, 2]).await;
+        match met {
+            Some(off) if off < 0 => {
+                net.meet_again(1, 0).await;
+                let ago = off.unsigned_abs() * 1_000;
+                net.store(1).group_whole_ago(group, ago).await.unwrap();
+            }
+            Some(off) => {
+                net.clocks(&[1], off + 1);
+                net.meet_again(1, 0).await;
+            }
+            None => net.read_queues().await,
         }
         let own = net.queue(1, group).await.unwrap();
         let out = net.queue(2, group).await.unwrap();
@@ -374,6 +398,7 @@ impl Removed {
             server,
             own,
             out,
+            left: None,
         }
     }
     /// Somebody puts this many items into core 1's queue that mean nothing.
@@ -396,6 +421,7 @@ impl Removed {
         })
         .await;
         net.settle_after(500).await;
+        self.left = net.queue(0, group).await;
         self.net.stop(0).await;
     }
     /// Core 1 starts with its clock off by this many seconds. The server has dropped everything.
@@ -422,6 +448,128 @@ impl Removed {
         net.settle_after(500).await;
         assert!(!kinds(&self.server, &self.out).contains(&APP));
     }
+    /// Core 1, which is on, writes, and that goes into the queue of core 0, which is off, before 8 s have
+    /// passed.
+    async fn text_goes(&self) {
+        let (net, group) = (&self.net, self.group);
+        let left = self.left.as_ref().unwrap();
+        let sent = || kinds(&self.server, left).contains(&APP);
+        net.text(1, group, 9, "alone").await;
+        for _ in 0..80 {
+            if !sent() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                net.advance(100);
+            }
+        }
+        assert!(sent());
+        assert!(!kinds(&self.server, &self.out).contains(&APP));
+    }
+    /// Core 1, whose `ACK`s are held, ends when all that it took is gone from the server, and before it can
+    /// ask again.
+    async fn ends_after_ack(&mut self) {
+        let (net, server) = (&mut self.net, &self.server);
+        net.pass_until(async || !server.sent(net.core(1), CommandName::Ack).is_empty())
+            .await;
+        server.hold_recv(true);
+        server.hold_acks(false);
+        net.pass_until(async || {
+            let asked = server.fetches(net.core(1)).len();
+            asked == 2 && server.held(self.own.queue_id) == 0
+        })
+        .await;
+        net.stop(1).await;
+        server.hold_recv(false);
+    }
+    /// Core 1 has read its queue to the end, and nothing is missing from that up to this many seconds after
+    /// `NOW`, or that is not known.
+    async fn has_read(&self, whole_at: Option<u64>) {
+        let (net, server) = (&self.net, &self.server);
+        let whole_at = whole_at.map(|at| (NOW + at) * 1_000);
+        net.until(async || {
+            let asked = server.fetches(net.core(1)).len();
+            let taken = server.sent(net.core(1), CommandName::Ack).len();
+            let look = net.look(1, self.group).await;
+            asked > taken && look.whole_at == whole_at
+        })
+        .await;
+        net.settle_after(100).await;
+    }
+}
+
+/// It met a member once. The second start finds that somebody is out, also if the first one ended before it
+/// could know that it had read everything.
+#[tokio::test]
+async fn a_phone_that_is_opened_twice_a_day_sends_its_text() {
+    for to_the_end in [true, false] {
+        let mut all = Removed::before(Some(0)).await;
+        all.junk(2).await;
+        all.server.hold_acks(!to_the_end);
+        all.net.start_at(1, NOW + 10 * 3_600).await;
+        configure(all.net.core(1), QUEUE_URL);
+        if to_the_end {
+            all.has_read(Some(10 * 3_600)).await;
+            all.net.stop(1).await;
+        } else {
+            all.ends_after_ack().await;
+        }
+        all.remove().await;
+        all.net.start_at(1, NOW + 20 * 3_600).await;
+        configure(all.net.core(1), QUEUE_URL);
+        all.text_goes().await;
+    }
+}
+
+/// After three days the queue has nothing of who is out. To read it once more brings nothing back, only a
+/// member does.
+#[tokio::test]
+async fn a_quick_second_start_says_no_more_than_the_first() {
+    let mut all = Removed::before(Some(-2 * 3_600)).await;
+    all.remove().await;
+    all.open_at(22 * 3_600).await;
+    all.has_read(None).await;
+    all.net.stop(1).await;
+    all.net.start_at(1, NOW + 22 * 3_600).await;
+    configure(all.net.core(1), QUEUE_URL);
+    all.has_read(None).await;
+    all.text_waits().await;
+}
+
+/// Nothing is missing any more once core 0 gave everything, and that is good for the next start.
+#[tokio::test]
+async fn a_member_makes_the_queue_whole_again() {
+    let mut all = Removed::before(Some(-2 * 3_600)).await;
+    all.open_at(22 * 3_600).await;
+    all.has_read(None).await;
+    // It does not wait for the next time to look.
+    all.net.link(0, 1).await;
+    all.has_read(Some(22 * 3_600)).await;
+    all.net.stop(1).await;
+    all.remove().await;
+    all.net.start_at(1, NOW + 22 * 3_600 + 1_000).await;
+    configure(all.net.core(1), QUEUE_URL);
+    all.text_goes().await;
+}
+
+/// Core 0 gave everything, and then the queue had no room for what says that somebody is out.
+#[tokio::test]
+async fn a_queue_that_is_full_after_a_member_was_met_says_nothing() {
+    let mut all = Removed::before(Some(0)).await;
+    all.junk(256).await;
+    all.server.hold_recv(true);
+    all.net.open_queues(1).await;
+    all.net.link(0, 1).await;
+    all.net.settle().await;
+    all.net.cut(0, 1).await;
+    all.remove().await;
+    all.server.hold_recv(false);
+    all.has_read(None).await;
+    let (net, server) = (&all.net, &all.server);
+    let reads = server.fetches(net.core(1)).len();
+    net.core(1).account.push_messages_deleted().await.unwrap();
+    net.until(async || server.fetches(net.core(1)).len() > reads)
+        .await;
+    all.has_read(None).await;
+    all.text_waits().await;
 }
 
 /// The server drops what is older than a day, so the queue is empty although somebody went.
@@ -454,20 +602,8 @@ async fn a_queue_that_was_full_says_nothing_of_who_is_out() {
         all.server.hold_acks(twice);
         all.net.open_queues(1).await;
         if twice {
-            // The app ends when all that was taken is gone from the server, and before it is asked again.
-            let (net, server) = (&mut all.net, &all.server);
-            net.pass_until(async || !server.sent(net.core(1), CommandName::Ack).is_empty())
-                .await;
-            server.hold_recv(true);
-            server.hold_acks(false);
-            net.pass_until(async || {
-                let asked = server.fetches(net.core(1)).len();
-                asked == 2 && server.held(all.own.queue_id) == 0
-            })
-            .await;
-            net.stop(1).await;
-            server.hold_recv(false);
-            net.open_queues(1).await;
+            all.ends_after_ack().await;
+            all.net.open_queues(1).await;
         }
         all.text_waits().await;
     }
@@ -506,9 +642,9 @@ async fn a_text_waits_while_there_is_more_in_the_queue() {
     assert!(!kinds(server, &all.out).contains(&APP));
 }
 
-/// Nothing says that this device was told of everything before it had the queue.
+/// Core 1 met a member only before it had the queue, and has read that to the end since.
 #[tokio::test]
-async fn a_queue_that_was_never_read_says_nothing_of_who_is_out() {
+async fn a_new_queue_says_nothing_of_who_is_out() {
     let mut all = Removed::before(None).await;
     all.remove().await;
     let of = "DELETE FROM entry WHERE queue_id=?1";

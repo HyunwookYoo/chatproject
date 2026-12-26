@@ -31,7 +31,7 @@
 //!   acknowledged, and the queues with nothing left here are asked again when there may be more
 //!   or a fetch is asked for. Which group comes first is another one in each run.
 //! * A group's queue that was read to its end says who is in the group only if nothing can be missing
-//!   (`Read::is_whole`, M9 spec 9.1). When that was is stored for each such queue.
+//!   (`Read::is_whole`, M9 spec 9.1). That is stored for each such queue.
 //! * `gone`: an `Active` queue goes `Retiring` with no withdrawal and the reconcile makes a
 //!   fresh one; a `Retiring` one is dropped.
 //! * The texts a run stored are notified when it ends, every end, in one event (marked when
@@ -137,12 +137,12 @@ struct Read {
     held: Vec<Entry>,
     /// An entry could not be stored: nothing after it is read in this run.
     stopped: bool,
-    /// When the queue was read to its end last (`Fetchable::read_at_ms`).
-    ended_at: Option<u64>,
+    /// What was read of the queue before this run and in it.
+    whole: Whole,
 }
 
 impl Read {
-    fn new(last_seq: u64, ended_at: Option<u64>) -> Self {
+    fn new(last_seq: u64, whole: Whole) -> Self {
         Self {
             since: last_seq,
             acked: last_seq,
@@ -150,7 +150,7 @@ impl Read {
             seqs: Vec::new(),
             held: Vec::new(),
             stopped: false,
-            ended_at,
+            whole,
         }
     }
 
@@ -167,22 +167,23 @@ impl Read {
     fn is_empty(&self) -> bool {
         self.acked == self.since
     }
-    /// Whether this run read everything that was put into the queue since it was read to its end the last
-    /// time, if it ends at `now`. The server may have dropped what is older than `ENTRY_TTL_MS`, and it
-    /// refuses what comes when the queue is full. It answers only a `RECV` whose time is right to
-    /// `TS_SKEW_MS`, so that holds for both times.
-    fn is_whole(&self, now: u64) -> bool {
-        let passed = self.ended_at.and_then(|at| now.checked_sub(at));
-        passed.is_some_and(|passed| passed < ENTRY_TTL_MS - 2 * TS_SKEW_MS)
+    /// Whether this device has everything that was put into the queue, if that ends at `now`. It had
+    /// everything the last time, or a member's device gave all it has since (`met`), and nothing was refused
+    /// because the queue was full.
+    fn is_whole(&self, now: u64, met: bool) -> bool {
+        (met || self.whole.at.is_some_and(|at| holds_all(at, now)))
             && self.is_empty()
-            && self.seqs.len() < MAX_UNACKED
+            && self.whole.taken < MAX_UNACKED as u64
     }
 
     /// Notes what entry `seq` came to: read now, or a held one tried again.
     fn record(&mut self, seq: u64, held: bool) {
         match self.seqs.binary_search_by_key(&seq, |(s, _)| *s) {
             Ok(at) => self.seqs[at].1 = held,
-            Err(at) => self.seqs.insert(at, (seq, held)),
+            Err(at) => {
+                self.seqs.insert(at, (seq, held));
+                self.whole.taken += 1;
+            }
         }
         self.since = self.since.max(seq);
     }
@@ -240,6 +241,13 @@ enum Took {
     Held,
     /// It could not be stored now: the run stops reading that queue, and tries again later.
     Failed,
+}
+
+/// Whether the server still has at `now` what came at `at`. It drops what is older than `ENTRY_TTL_MS`. It
+/// answers only a `RECV` whose time is right to `TS_SKEW_MS`, so the time of an end is wrong by no more.
+fn holds_all(at: u64, now: u64) -> bool {
+    let passed = now.checked_sub(at);
+    passed.is_some_and(|passed| passed < ENTRY_TTL_MS - 2 * TS_SKEW_MS)
 }
 
 /// Whether all queues of a group ended, the old one and the new one, and nothing can be missing from any.
@@ -329,10 +337,17 @@ fn group_entries(held: QueueEntry, group: ConversationId) -> Option<Vec<Vec<u8>>
     }
 }
 
+impl Runtime {
+    /// See `queue_fetch_soon`.
+    pub(in crate::account::manager) fn fetch_soon(&mut self) {
+        self.fetch.asked = true;
+    }
+}
 impl Manager {
-    /// A push's fetch or a full sync asks for a fetch: the next poll starts one.
+    /// A push's fetch, a full sync or a member that gave everything asks for a fetch: the next poll starts
+    /// one.
     pub(in crate::account::manager) fn queue_fetch_soon(&mut self) {
-        self.messages.queue.fetch.asked = true;
+        self.messages.queue.fetch_soon();
     }
 
     /// Whether a fetch run is on its way: the texts it stores are notified when it ends.
@@ -516,6 +531,7 @@ impl Manager {
         if offline {
             return self.queue_fetch_end(false, request).await;
         }
+        let (met, wall) = (self.group_queues_met(), self.services.clock.wall_ms());
         let fetch = &mut self.messages.queue.fetch;
         let Some(run) = fetch.run.as_mut() else {
             return;
@@ -534,7 +550,7 @@ impl Manager {
                     let at = match run.read.iter().position(|(q, _)| *q == id) {
                         Some(at) => at,
                         None => {
-                            run.read.push((id, Read::new(queue.last_seq, queue.read_at_ms)));
+                            run.read.push((id, Read::new(queue.last_seq, queue.whole)));
                             run.read.len() - 1
                         }
                     };
@@ -545,7 +561,11 @@ impl Manager {
                         read_any = true;
                         run.more.push(id);
                     } else {
-                        run.ended.push((id, run.read[at].1.is_whole(run.asked_at)));
+                        let met = met.get(&queue.conversation).is_some_and(|met| {
+                            // It may have been after this was asked.
+                            *met >= queue.created_at_ms && holds_all(*met, wall)
+                        });
+                        run.ended.push((id, run.read[at].1.is_whole(run.asked_at, met)));
                     }
                     if queue.group {
                         let new: VecDeque<_> = new.collect();
@@ -580,7 +600,8 @@ impl Manager {
         fetch.first.extend(limited);
         let now = run.asked_at;
         let asked = run.queues.iter().filter(|q| q.group && answered.contains(&q.id));
-        let (mut read, mut unread, mut empty) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut read, mut unread) = (Vec::new(), Vec::new());
+        let (mut wholes, mut ended) = (Vec::new(), Vec::new());
         for queue in asked {
             if let Some(whole) = all_ended(&run.queues, &run.ended, queue.conversation) {
                 read.push((queue.conversation, whole));
@@ -588,14 +609,19 @@ impl Manager {
             if run.has(&queue.id) {
                 unread.push(queue.conversation);
             } else if let Some((_, read)) = run.read.iter_mut().find(|(id, _)| *id == queue.id)
-                && run.ended.iter().any(|(id, _)| *id == queue.id)
+                && let Some((_, whole)) = run.ended.iter().find(|(id, _)| *id == queue.id)
                 && read.is_empty()
             {
-                read.ended_at = Some(now);
-                empty.push(queue.id);
+                let at = whole.then_some(now);
+                read.whole = Whole { at, taken: 0 };
+                wholes.push((queue.id, read.whole));
+                ended.push(queue.conversation);
             }
         }
-        self.queue_ended_at(empty, Some(now), request).await;
+        self.queue_store_whole(wholes, request).await;
+        for group in ended {
+            self.group_queue_ended(group);
+        }
         for group in unread {
             self.group_queue_unread(group);
         }
@@ -605,13 +631,12 @@ impl Manager {
         self.queue_take_some(request).await;
     }
 
-    /// Stores when these queues of groups were read to their end, `None` while what was taken from them
-    /// goes at the server: if the app ends then, nobody knows any more how much was in them.
-    async fn queue_ended_at(&mut self, queues: Vec<QueueId>, at: Option<u64>, request: Request) {
+    /// Stores what is known of these queues of groups.
+    async fn queue_store_whole(&mut self, queues: Vec<(QueueId, Whole)>, request: Request) {
         if queues.is_empty() {
             return;
         }
-        let stored = self.queue_db(QueueDbOp::ReadToEnd { queues, at }, request).await;
+        let stored = self.queue_db(QueueDbOp::Whole(queues), request).await;
         if let Some(run) = self.messages.queue.fetch.run.as_mut() {
             run.failed |= stored.is_err();
         }
@@ -868,10 +893,15 @@ impl Manager {
         run.turns = 0;
         run.step = Some(Step::Acking);
         let server = run.server.clone();
+        // Before the server drops them, so that it is known how many there were if the app ends then.
         let of_groups = run.queues.iter().filter(|q| q.group);
         let of_groups = of_groups.filter(|q| items.iter().any(|(id, _)| *id == q.id));
-        let of_groups = of_groups.map(|q| q.id).collect();
-        self.queue_ended_at(of_groups, None, request).await;
+        let wholes = of_groups.filter_map(|q| {
+            let (_, read) = run.read.iter().find(|(id, _)| *id == q.id)?;
+            Some((q.id, read.whole))
+        });
+        let wholes = wholes.collect();
+        self.queue_store_whole(wholes, request).await;
         let mailbox = self.auth.send.clone();
         let ticket = request.ticket;
         tokio::spawn(async move {
@@ -984,7 +1014,8 @@ mod tests {
             recipient_secret: Zeroizing::new([5; 32]),
             sender_secret: Zeroizing::new([2; 32]),
             last_seq: 77,
-            read_at_ms: None,
+            created_at_ms: 0,
+            whole: Whole::default(),
             group: false,
         };
         let sig = |s: &str| -> [u8; 64] {
@@ -1014,28 +1045,36 @@ mod tests {
     }
 
     /// The queue of a group says who is in only if everything that was put into it since the last end was
-    /// read now.
+    /// read now, or a member's device gave everything it has.
     #[test]
     fn nothing_is_missing_from_a_queue_that_was_read_a_day_ago_and_had_room() {
         const DAY: u64 = ENTRY_TTL_MS;
-        let read = |ended_at, entries| {
-            let mut read = Read::new(9, ended_at);
+        let read = |at, taken, entries| {
+            let mut read = Read::new(9, Whole { at, taken });
             (0..entries).for_each(|n| read.record(10 + n, false));
             read.acked = read.since;
             read
         };
-        assert!(read(Some(T), 0).is_whole(T) && read(Some(T), 255).is_whole(T + DAY / 2));
-        assert!(!read(None, 0).is_whole(T));
-        assert!(!read(Some(T), 256).is_whole(T));
-        // The clock may have been wrong by ten minutes both times, and still be good for the server.
-        assert!(read(Some(T), 0).is_whole(T + DAY - 1_200_001));
-        assert!(!read(Some(T), 0).is_whole(T + DAY - 1_200_000));
-        assert!(!read(Some(T), 0).is_whole(T - 1));
-        assert!(!read(Some(T), 0).is_whole(0) && !read(Some(0), 0).is_whole(u64::MAX));
+        assert!(read(Some(T), 0, 255).is_whole(T + DAY / 2, false));
+        assert!(!read(None, 0, 0).is_whole(T, false));
+        // Some of them were taken before the app ended the last time.
+        assert!(!read(Some(T), 0, 256).is_whole(T, false));
+        assert!(read(Some(T), 200, 55).is_whole(T, false));
+        assert!(!read(Some(T), 200, 56).is_whole(T, false));
         // The server did not take the last `ACK`, so these still take up room.
-        let mut left = read(Some(T), 2);
+        let mut left = read(Some(T), 0, 2);
         left.acked = 10;
-        assert!(!left.is_whole(T));
+        assert!(!left.is_whole(T, true));
+        for at in [None, Some(T - DAY), Some(T + 1)] {
+            assert!(!read(at, 0, 3).is_whole(T, false));
+            assert!(read(at, 0, 3).is_whole(T, true));
+            assert!(!read(at, 0, 256).is_whole(T, true));
+        }
+
+        // The clock may have been wrong by ten minutes both times, and still be good for the server.
+        assert!(holds_all(T, T) && holds_all(T, T + DAY - 1_200_001));
+        assert!(!holds_all(T, T + DAY - 1_200_000));
+        assert!(!holds_all(T, T - 1) && !holds_all(T, 0) && !holds_all(0, u64::MAX));
     }
 
     #[test]
@@ -1046,7 +1085,8 @@ mod tests {
             recipient_secret: Zeroizing::new([5; 32]),
             sender_secret: Zeroizing::new([2; 32]),
             last_seq: 0,
-            read_at_ms: None,
+            created_at_ms: 0,
+            whole: Whole::default(),
             group: true,
         };
         let queues = [queue(1, 1), queue(2, 1), queue(3, 2)];
@@ -1068,7 +1108,8 @@ mod tests {
             recipient_secret: Zeroizing::new([5; 32]),
             sender_secret: Zeroizing::new([2; 32]),
             last_seq: 0,
-            read_at_ms: None,
+            created_at_ms: 0,
+            whole: Whole::default(),
             group,
         };
         let mut queues = [queue(1, true), queue(2, true), queue(3, true), queue(9, false)];
@@ -1138,7 +1179,7 @@ mod tests {
     /// What an `ACK` may cover: every entry up to it taken, none held.
     #[test]
     fn ack_covers_the_taken_prefix_only() {
-        let mut read = Read::new(10, None);
+        let mut read = Read::new(10, Whole::default());
         assert_eq!(read.upto(), 10);
         read.record(11, false);
         read.record(12, true);

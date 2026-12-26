@@ -764,14 +764,15 @@ impl Manager {
         let op = GroupDbOp::Judge { from, info, now };
         let judged = self.groups_db(group, op, request).await?;
         let ahead = matches!(judged, GroupDbReply::Judged(Judged::Theirs));
-        if let Some(known) = self.known_group(group) {
-            known.took_all(from, ahead);
+        let wall = self.services.clock.wall_ms();
+        let known = self.known_group(group);
+        if known.is_some_and(|known| known.took_all(from, ahead, wall)) {
+            self.queue_fetch_soon();
         }
         if !ahead {
             return Ok(());
         }
         // A Welcome to that branch may be here already.
-        let wall = self.services.clock.wall_ms();
         let op = GroupDbOp::Settle { wall };
         let GroupDbReply::Taken(taken) = self.groups_db(group, op, request).await? else {
             return Err(unavailable(ErrorCode::InvalidMessage));
@@ -1025,6 +1026,7 @@ impl Manager {
         device: DeviceId,
         request: Request,
     ) -> Result<Option<(Out, Question)>, CoreError> {
+        let wall = self.services.clock.wall_ms();
         let runtime = &mut self.messages.group;
         let Some(link) = runtime.links.get(&device) else {
             return Ok(None);
@@ -1058,7 +1060,9 @@ impl Manager {
                 Step::Ask(Ask::State) if apart => return out(GroupFrame::StateInfo { group }),
                 Step::Ask(Ask::State) => {
                     known.pull = None;
-                    known.took_all(device, !known.state);
+                    if known.took_all(device, !known.state, wall) {
+                        self.messages.queue.fetch_soon();
+                    }
                 }
                 Step::Page(page) if !page.has_next() => {
                     page.left.retain(|(seq, hash)| {

@@ -20,9 +20,11 @@ CREATE INDEX conversation_recency ON conversation(change_revision DESC,id DESC);
 ALTER TABLE message ADD COLUMN kind INTEGER NOT NULL DEFAULT 1 CHECK(kind BETWEEN 1 AND 9);
 -- The message to seal (mls/payload.rs). NULL for a text, whose words are in message.body.
 ALTER TABLE outbox ADD COLUMN payload BLOB CHECK(payload IS NULL OR length(payload) BETWEEN 1 AND 60416);
--- When this device read its queue of a group to the end (wall time, M9 spec 9.1). NULL: it did not yet,
--- or an ACK went out since.
-ALTER TABLE queue_own ADD COLUMN read_at_ms INTEGER CHECK(read_at_ms IS NULL OR read_at_ms>=0);
+-- Nothing is missing from a queue of a group up to whole_at_ms (wall time, M9 spec 9.1). NULL: nobody
+-- knows until this device met a member. taken_since: how many entries went at the server since the queue
+-- was read to its end.
+ALTER TABLE queue_own ADD COLUMN whole_at_ms INTEGER CHECK(whole_at_ms IS NULL OR whole_at_ms>=0);
+ALTER TABLE queue_own ADD COLUMN taken_since INTEGER NOT NULL DEFAULT 0 CHECK(taken_since>=0);
 
 -- Group conversations (M9). A device is (peer, installation): two people may use the same
 -- installation id. The keys of a group's current state are in mls_kv under its id.

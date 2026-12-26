@@ -1179,7 +1179,7 @@ mod tests {
     fn queue_own_has_at_most_one_active_queue_per_conversation() {
         let c = fresh();
         let queue = |id: u8, state: u8, delete_at: &str| {
-            format!("INSERT INTO queue_own VALUES({},zeroblob(32),zeroblob(32),zeroblob(32),0,{state},{delete_at},0,0,NULL)", blob(id))
+            format!("INSERT INTO queue_own VALUES({},zeroblob(32),zeroblob(32),zeroblob(32),0,{state},{delete_at},0,0,NULL,0)", blob(id))
         };
         assert!(ok(&c, &queue(1, 0, "NULL")));
         assert!(!ok(&c, &queue(2, 0, "NULL")));

@@ -100,6 +100,8 @@ pub(crate) enum GroupTestOp {
     Queues,
     /// This device makes its queue at this time.
     NewQueue(u64),
+    /// This much time has gone by since the queue was whole.
+    WholeAgo(u64),
     /// What is left of what groups may put into queues, and when that was so (scheduler time).
     Budget(u64, u64),
     Phase(u8),
@@ -131,6 +133,8 @@ pub struct QueueLook {
     /// How many entries wait for this device to know who gave them.
     pub held: usize,
     pub budget: u64,
+    /// Until when nothing is missing from this device's queue (wall time).
+    pub whole_at: Option<u64>,
 }
 pub struct QueuedLook {
     pub rows: Vec<u64>,
@@ -343,6 +347,12 @@ pub(super) fn test_op(
                 .len(),
                 budget: one(tx, "SELECT tokens FROM group_budget", [], |r| uint(r, 0))?
                     .ok_or_else(corrupt)?,
+                whole_at: one(
+                    tx,
+                    "SELECT whole_at_ms FROM queue_own WHERE conversation=?1 AND state=0 AND whole_at_ms IS NOT NULL",
+                    id,
+                    |r| uint(r, 0),
+                )?,
             })
         }
         GroupTestOp::NewQueue(wall) => {
@@ -353,6 +363,14 @@ pub(super) fn test_op(
             };
             let made = queue::for_request(&Group::load(tx, group, local, me)?, &reach, wall)?;
             assert!(made.is_some());
+            GroupTestReply::Known
+        }
+        GroupTestOp::WholeAgo(ms) => {
+            write(
+                tx,
+                "UPDATE queue_own SET whole_at_ms=whole_at_ms-?2 WHERE conversation=?1",
+                params![group.0.as_slice(), integer(ms)?],
+            )?;
             GroupTestReply::Known
         }
         GroupTestOp::Budget(tokens, at) => {
@@ -1295,6 +1313,10 @@ impl Fixture {
     /// Makes a queue of this device for the group, if it has none.
     pub async fn group_new_queue(&self, group: GroupId, wall: u64) -> R<()> {
         answer!(self.group_test(group, GroupTestOp::NewQueue(wall)).await?, GroupTestReply::Known => ())
+    }
+    /// The queue is whole since longer than this device believes.
+    pub async fn group_whole_ago(&self, group: GroupId, ms: u64) -> R<()> {
+        answer!(self.group_test(group, GroupTestOp::WholeAgo(ms)).await?, GroupTestReply::Known => ())
     }
     /// What becomes of that queue now.
     pub async fn group_own_queue(&self, group: GroupId, read: bool, now: u64) -> R<OwnQueue> {
