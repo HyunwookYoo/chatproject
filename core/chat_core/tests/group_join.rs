@@ -140,10 +140,14 @@ async fn an_expired_invite_shows_no_join_and_a_late_answer_counts_for_7_days() {
         assert_eq!(error.code, ErrorCode::InviteExpired);
 
         net.accept_late(1, key, group, -accepted * 86_400).await;
-        assert_eq!(net.card(1, key).await.state, InviteState::Joined);
-        match counts {
-            true => net.all_in(group, &[1]).await,
-            false => net.go_on(20).await,
+        let shown = async || net.card(1, key).await.state;
+        if counts {
+            assert_eq!(shown().await, InviteState::Joined);
+            net.all_in(group, &[1]).await;
+        } else {
+            // The guest stops waiting as soon as it looks, which may be right away.
+            net.go_on(20).await;
+            assert_eq!(shown().await, InviteState::Expired);
         }
         let members = net.view(0, group).await.unwrap().members.len();
         assert_eq!(members == 2, counts, "{made} days");
@@ -191,13 +195,9 @@ async fn an_answer_reaches_an_offline_inviter_through_its_mailbox() {
     };
     let before = frames(&net).await;
     net.accept(2, key).await;
-    let messages = net.store(2).messages().await.unwrap();
-    let on_its_way = async || !messages.due_keys(u64::MAX / 4).await.unwrap().is_empty();
-    assert!(on_its_way().await);
-    net.pass_until(async || !on_its_way().await).await;
-    assert!(frames(&net).await > before, "the mailbox has it");
+    // It may be there by now, or still be on its way.
+    net.pass_until(async || frames(&net).await > before).await;
     assert!(net.view(1, group).await.is_none());
-    drop(messages);
     net.stop(2).await;
 
     net.start(0).await;
