@@ -158,8 +158,9 @@ struct Known {
     card_at: u64,
     /// This device has read its queue of the group to the end since the start, or since it came in.
     queue_read: bool,
-    /// Nothing was missing from it then, so it says who is in.
-    queue_whole: bool,
+    /// When nothing was missing from it (scheduler and wall time). It says who is in until something that
+    /// came since may be gone (`end_old_reads`).
+    queue_whole: Option<(u64, u64)>,
     /// When a member's device gave everything it has (wall time), if that queue was not read to its end
     /// since. Together that makes the queue whole again.
     queue_met: Option<u64>,
@@ -206,7 +207,7 @@ impl Known {
             queue_at: 0,
             card_at: 0,
             queue_read: false,
-            queue_whole: false,
+            queue_whole: None,
             queue_met: None,
             held: true,
             stands: BTreeMap::new(),
@@ -280,7 +281,7 @@ impl Known {
         if met {
             self.queue_met = Some(wall);
         }
-        met && first && self.queue_read && !self.queue_whole
+        met && first && self.queue_read && self.queue_whole.is_none()
     }
 }
 /// Where another device and this one stand in a group, as each told the other last.
@@ -618,6 +619,7 @@ impl Manager {
     }
     async fn group_turn(&mut self, request: Request) -> Result<(), CoreError> {
         self.load_groups(request).await?;
+        self.end_old_reads();
         self.end_sessions(request).await?;
         self.keep_up(request).await?;
         self.follow_records()?;
@@ -1012,7 +1014,7 @@ mod tests {
         let met = |from, ahead, read: Option<bool>| {
             let mut known = Known::new(crate::message::ConversationId([3; 32]), &status, device(1));
             known.queue_read = read.is_some();
-            known.queue_whole = read == Some(true);
+            known.queue_whole = (read == Some(true)).then_some((0, 0));
             let reads = known.took_all(from, ahead, 7);
             // The same session says it once.
             assert!(!known.took_all(from, ahead, 7));

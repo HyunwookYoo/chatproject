@@ -488,6 +488,17 @@ impl Removed {
         net.stop(1).await;
         server.hold_recv(false);
     }
+    /// Core 1, which is on alone, writes. Whether it has sealed that after 5 s, so before it is clear that
+    /// nobody is there.
+    async fn seals(&self) -> bool {
+        self.net.text(1, self.group, 1, "after").await;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.net.advance(100);
+        }
+        let look = self.net.store(1).group_look(self.group).await.unwrap();
+        look.newest_text.is_some()
+    }
     /// Core 1 has read its queue to the end, and nothing is missing from that up to this many seconds after
     /// `NOW`, or that is not known.
     async fn has_read(&self, whole_at: Option<u64>) {
@@ -670,6 +681,82 @@ async fn a_queue_that_is_gone_says_nothing_of_who_is_out() {
     assert_eq!(said.await, ItemResult::Ok);
     all.net.open_queues(1).await;
     all.text_waits().await;
+}
+
+/// The app stays on while the server is down. What comes into the queue meanwhile may be gone before the app
+/// can read it.
+#[tokio::test]
+async fn an_app_that_stays_on_trusts_what_it_read_for_less_than_a_day() {
+    let hours = |n: u32| n * 3_600;
+    for (passed, clock, seals) in [
+        (20, 20, true),
+        (24, 0, false),
+        // The scheduler's time may stand still while the device sleeps.
+        (0, 24, false),
+    ] {
+        let mut all = Removed::before(Some(0)).await;
+        all.net.start_at(1, NOW + 100).await;
+        configure(all.net.core(1), QUEUE_URL);
+        all.has_read(Some(100)).await;
+        all.server.refuse(503);
+        all.net.clocks(&[1], 100 + i64::from(hours(clock)));
+        all.net.advance(u64::from(hours(passed)) * 1_000);
+        assert_eq!(all.seals().await, seals, "{passed} {clock}");
+    }
+}
+
+/// Nobody puts anything into a queue that is off, so it says nothing more, also if the server's last answer
+/// comes later. The same if this device has no server any more.
+#[tokio::test]
+async fn a_queue_that_is_turned_off_says_nothing_of_who_is_out() {
+    for (late, mode) in [(false, true), (true, true), (false, false)] {
+        let mut all = Removed::before(Some(0)).await;
+        all.net.start_at(1, NOW + 100).await;
+        configure(all.net.core(1), QUEUE_URL);
+        all.has_read(Some(100)).await;
+        let (net, server) = (&all.net, &all.server);
+        let account = &net.core(1).account;
+        if late {
+            let reads = server.fetches(net.core(1)).len();
+            server.hold_recv(true);
+            account.push_messages_deleted().await.unwrap();
+            net.until(async || server.fetches(net.core(1)).len() > reads)
+                .await;
+        }
+        if mode {
+            account.set_queue_mode(QueueMode::Never).await.unwrap();
+            net.until(async || active(net.core(1)).await.is_empty())
+                .await;
+        } else {
+            net.core(1).slot.queue_configure(None).unwrap();
+        }
+        server.hold_recv(false);
+        net.settle_after(100).await;
+        assert!(!all.seals().await, "{late} {mode}");
+    }
+}
+
+/// The members do not know the new queue yet when they hear that somebody else is out.
+#[tokio::test]
+async fn a_queue_that_was_changed_says_nothing_of_who_is_out() {
+    let mut all = Removed::before(Some(0)).await;
+    all.net.start_at(1, NOW + 100).await;
+    configure(all.net.core(1), QUEUE_URL);
+    all.has_read(Some(100)).await;
+    let (net, group) = (&all.net, all.group);
+    net.link(0, 1).await;
+    net.settle().await;
+    let reads = all.server.fetches(net.core(1)).len();
+    let groups = net.core(0).account.groups();
+    groups.remove(group, net.id(2).peer).await.unwrap();
+    net.pass_until(async || {
+        let queue = net.queue(1, group).await;
+        queue.is_some_and(|queue| queue.queue_id != all.own.queue_id)
+    })
+    .await;
+    net.cut(0, 1).await;
+    assert!(!all.seals().await);
+    assert_eq!(all.server.fetches(net.core(1)).len(), reads);
 }
 
 /// The queue was read a day ago. The clock was set back since, or was far ahead then.

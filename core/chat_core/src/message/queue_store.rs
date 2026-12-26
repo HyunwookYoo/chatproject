@@ -131,6 +131,8 @@ pub(crate) struct Fetchable {
     pub sender_secret: Zeroizing<[u8; 32]>,
     pub last_seq: u64,
     pub created_at_ms: u64,
+    /// Others know it. A `Retiring` one is only read to its end.
+    pub active: bool,
     pub whole: Whole,
     /// It is a group's, and takes only what goes between a group's devices.
     pub group: bool,
@@ -778,7 +780,7 @@ pub(super) fn mode(c: &Connection) -> R<QueueMode> {
 
 /// Every queue a fetch asks, of a conversation this device has, in one query.
 fn fetchable(c: &Connection) -> R<Vec<Fetchable>> {
-    c.prepare("SELECT q.queue_id,q.conversation,q.recipient_secret,q.sender_secret,q.last_seq,q.created_at_ms,q.whole_at_ms,q.taken_since,v.kind=2 FROM queue_own q JOIN conversation v ON v.id=q.conversation WHERE q.state=1 OR q.server_confirmed=1 ORDER BY q.conversation,q.created_at_ms")
+    c.prepare("SELECT q.queue_id,q.conversation,q.recipient_secret,q.sender_secret,q.last_seq,q.created_at_ms,q.whole_at_ms,q.taken_since,v.kind=2,q.state=0 FROM queue_own q JOIN conversation v ON v.id=q.conversation WHERE q.state=1 OR q.server_confirmed=1 ORDER BY q.conversation,q.created_at_ms")
         .map_err(sql)?
         .query_map([], |r| {
             Ok(Fetchable {
@@ -793,6 +795,7 @@ fn fetchable(c: &Connection) -> R<Vec<Fetchable>> {
                     taken: uint(r, 7)?,
                 },
                 group: r.get(8)?,
+                active: r.get(9)?,
             })
         })
         .map_err(sql)?

@@ -15,6 +15,7 @@ mod put;
 mod reconcile;
 
 use fetch::Fetch;
+pub(super) use fetch::holds_all;
 use put::Put;
 
 use super::mls::{Origin, Via};
@@ -410,6 +411,7 @@ impl Manager {
         queue.server = server;
         queue.quiet_until = 0;
         queue.due = true;
+        self.group_queues_gone();
         self.queue_fetch_soon();
     }
 

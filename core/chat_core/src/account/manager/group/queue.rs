@@ -4,7 +4,7 @@
 //! What still has to go is in the rows (`group_store::queue`). This sends it, one request at a time and
 //! one group in turn, apart from the requests of 1:1 conversations, so neither waits for the other. A
 //! device whose queue is off, or without a server, sends nothing.
-use super::super::queue::Backoff;
+use super::super::queue::{Backoff, holds_all};
 use super::sync::{Fault, in_turn};
 use super::*;
 use crate::account::invite::relay_hint;
@@ -214,10 +214,12 @@ impl Manager {
         whole: bool,
         request: Request,
     ) {
+        let now = (self.schedule_now(), self.services.clock.wall_ms());
         if self.load_groups(request).await.is_ok()
             && let Some(known) = self.known_group(group)
         {
-            (known.queue_read, known.queue_whole, known.card_at) = (true, whole, 0);
+            (known.queue_read, known.card_at) = (true, 0);
+            known.queue_whole = whole.then_some(now);
             self.group_soon();
         }
     }
@@ -232,6 +234,31 @@ impl Manager {
         let groups = self.messages.group.groups.iter_mut();
         for known in groups.flat_map(BTreeMap::values_mut) {
             known.queue_read = false;
+        }
+    }
+    /// This device's queue of the group goes, so the others put nothing more into it. Nor does an answer
+    /// that is on its way say who is in.
+    pub(in crate::account::manager) fn group_queue_gone(&mut self, group: GroupId) {
+        self.messages.queue.queue_gone(group);
+        if let Some(known) = self.known_group(group) {
+            known.queue_whole = None;
+        }
+    }
+    /// The same for all groups.
+    pub(in crate::account::manager) fn group_queues_gone(&mut self) {
+        let groups = self.messages.group.groups.iter().flatten();
+        for group in groups.map(|known| *known.0).collect::<Vec<_>>() {
+            self.group_queue_gone(group);
+        }
+    }
+    /// The app may stay on while the server is down. The scheduler's time may stand still while the device
+    /// sleeps, and the wall clock may be set.
+    pub(super) fn end_old_reads(&mut self) {
+        let (now, wall) = (self.schedule_now(), self.services.clock.wall_ms());
+        let groups = self.messages.group.groups.iter_mut();
+        for known in groups.flat_map(BTreeMap::values_mut) {
+            let whole = known.queue_whole;
+            known.queue_whole = whole.filter(|at| holds_all(at.0, now) && holds_all(at.1, wall));
         }
     }
     /// How this device can be reached may have changed, so its card of this group may be an old one.
@@ -287,7 +314,10 @@ impl Manager {
                 Ok(GroupDbReply::OwnCard(news, queue)) => {
                     match queue {
                         OwnQueue::Stays => {}
-                        OwnQueue::Goes => self.queue_changed(),
+                        OwnQueue::Goes => {
+                            self.group_queue_gone(group);
+                            self.queue_changed();
+                        }
                         OwnQueue::Unread => self.queue_fetch_soon(),
                         OwnQueue::Later(at) => {
                             if let Some(known) = self.known_group(group) {

@@ -245,19 +245,21 @@ enum Took {
 
 /// Whether the server still has at `now` what came at `at`. It drops what is older than `ENTRY_TTL_MS`. It
 /// answers only a `RECV` whose time is right to `TS_SKEW_MS`, so the time of an end is wrong by no more.
-fn holds_all(at: u64, now: u64) -> bool {
+pub(in crate::account::manager) fn holds_all(at: u64, now: u64) -> bool {
     let passed = now.checked_sub(at);
     passed.is_some_and(|passed| passed < ENTRY_TTL_MS - 2 * TS_SKEW_MS)
 }
 
 /// Whether all queues of a group ended, the old one and the new one, and nothing can be missing from any.
+/// That says something only while others put entries into one of them.
 fn all_ended(
     queues: &[Fetchable],
     ended: &[(QueueId, bool)],
     group: ConversationId,
 ) -> Option<bool> {
     let mut of = queues.iter().filter(|q| q.conversation == group);
-    of.try_fold(true, |whole, queue| {
+    let active = of.clone().any(|queue| queue.active);
+    of.try_fold(active, |whole, queue| {
         let ended = ended.iter().find(|(id, _)| *id == queue.id)?;
         Some(whole && ended.1)
     })
@@ -341,6 +343,13 @@ impl Runtime {
     /// See `queue_fetch_soon`.
     pub(in crate::account::manager) fn fetch_soon(&mut self) {
         self.fetch.asked = true;
+    }
+    /// See `group_queue_gone`.
+    pub(in crate::account::manager) fn queue_gone(&mut self, group: ConversationId) {
+        let queues = self.fetch.run.iter_mut().flat_map(|run| &mut run.queues);
+        for queue in queues.filter(|queue| queue.conversation == group) {
+            queue.active = false;
+        }
     }
 }
 impl Manager {
@@ -1015,6 +1024,7 @@ mod tests {
             sender_secret: Zeroizing::new([2; 32]),
             last_seq: 77,
             created_at_ms: 0,
+            active: true,
             whole: Whole::default(),
             group: false,
         };
@@ -1086,18 +1096,24 @@ mod tests {
             sender_secret: Zeroizing::new([2; 32]),
             last_seq: 0,
             created_at_ms: 0,
+            active: true,
             whole: Whole::default(),
             group: true,
         };
-        let queues = [queue(1, 1), queue(2, 1), queue(3, 2)];
-        let ended = |ended: &[(u8, bool)]| {
+        let mut queues = [queue(1, 1), queue(2, 1), queue(3, 2)];
+        let ended = |queues: &[Fetchable], ended: &[(u8, bool)]| {
             let ended: Vec<_> = ended.iter().map(|(n, whole)| ([*n; 32], *whole)).collect();
-            all_ended(&queues, &ended, conv(1))
+            all_ended(queues, &ended, conv(1))
         };
-        assert_eq!(ended(&[(1, true), (3, true)]), None);
-        assert_eq!(ended(&[(1, true), (2, true), (3, false)]), Some(true));
-        assert_eq!(ended(&[(1, true), (2, false)]), Some(false));
-        assert_eq!(ended(&[(1, false), (2, true)]), Some(false));
+        // The old one goes.
+        queues[0].active = false;
+        assert_eq!(ended(&queues, &[(1, true), (3, true)]), None);
+        assert_eq!(ended(&queues, &[(1, true), (2, true), (3, false)]), Some(true));
+        assert_eq!(ended(&queues, &[(1, true), (2, false)]), Some(false));
+        assert_eq!(ended(&queues, &[(1, false), (2, true)]), Some(false));
+        // Nobody writes into either of them.
+        queues[1].active = false;
+        assert_eq!(ended(&queues, &[(1, true), (2, true)]), Some(false));
     }
 
     #[test]
@@ -1109,6 +1125,7 @@ mod tests {
             sender_secret: Zeroizing::new([2; 32]),
             last_seq: 0,
             created_at_ms: 0,
+            active: true,
             whole: Whole::default(),
             group,
         };

@@ -250,6 +250,9 @@ impl Manager {
                 }
                 QueueAction::Retire { queue } => {
                     retire.push((queue, true));
+                    if let Some(q) = row(queue) {
+                        self.group_queue_gone(q.conversation);
+                    }
                     None
                 }
                 QueueAction::Delete { .. } if fetching => {
