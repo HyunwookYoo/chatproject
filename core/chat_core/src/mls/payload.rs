@@ -836,6 +836,11 @@ mod tests {
         assert!(!invite("Trip", vec![String::new()]));
         assert!(!invite("Trip", vec!["a\u{2028}b".into()]));
         assert!(!invite("Trip", vec!["n".into(); 51]));
+        for turn in ['\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}'] {
+            assert!(!invite(&format!("Trip{turn}"), vec![]));
+            assert!(!invite("Trip", vec![format!("{turn}Mina")]));
+        }
+        assert!(invite("Trip\u{200e}", vec!["Mina\u{200f}".into()]));
         let read = |lamport: u64| {
             let sealed = message(Content::GroupRead { lamport }).encode_padded();
             let read = ChatMessage::decode_padded(&padded(|e| {

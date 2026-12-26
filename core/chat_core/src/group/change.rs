@@ -103,12 +103,12 @@ pub(super) fn put_ids<'a>(
     }
 }
 
+/// Whether a name or a title may be shown to others. The direction controls are out, as they turn the
+/// text after them. U+200E and U+200F turn nothing and right-to-left names need them.
 pub(crate) fn shown(text: &str, max: usize) -> bool {
-    text.len() <= max
-        && !text.trim().is_empty()
-        && !text
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    let breaks =
+        |c: char| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.len() <= max && !text.trim().is_empty() && !text.chars().any(breaks)
 }
 
 fn group_id(founder: PeerId, random: &[u8; 32]) -> GroupId {
@@ -602,6 +602,32 @@ mod tests {
         ] {
             let rename = ChangeBody::Rename { number: 1, title };
             assert_eq!(both_take(group, &o, rename), fine);
+        }
+        // Whoever reads a name must see it where it stands, so nothing in it may turn what follows.
+        // The two marks that right-to-left names need turn nothing.
+        for (text, fine) in ('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}')
+            .map(|c| (format!("a{c}b"), false))
+            .chain(
+                ["\u{200e}".to_owned(), "שלום\u{200f}!".into()]
+                    .map(|text| (format!("a{text}"), true)),
+            )
+        {
+            assert_eq!(
+                both_take(group, &m, accept(&small, &text)),
+                fine,
+                "{text:?}"
+            );
+            let found = ChangeBody::Found {
+                random,
+                name: text.clone(),
+            };
+            assert_eq!(both_take(group, &o, found), fine, "{text:?}");
+            let rename = ChangeBody::Rename {
+                number: 1,
+                title: text.clone(),
+            };
+            assert_eq!(both_take(group, &o, rename), fine, "{text:?}");
         }
 
         // The Invite fills most of the change and the name makes up the rest to the byte.
