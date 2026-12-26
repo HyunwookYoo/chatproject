@@ -1938,12 +1938,13 @@ async fn an_invite_without_a_title_says_so() {
 /// word of the inviter.
 #[tokio::test]
 async fn a_guest_that_waits_sees_which_group_it_waits_for() {
-    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
     net.meet(0, 1).await;
-    net.never_commit(0, true).await;
     let group = net.create(0, &[1]).await;
     let key = net.invite_at(1, 0).await;
     assert_eq!(net.card(1, key).await.group, group);
+    // So that nobody tells the guest that it is a member.
+    net.stop(0).await;
     net.accept(1, key).await;
     let view = net.view(1, group).await.unwrap();
     assert_eq!((view.phase, view.connecting), (GroupPhase::Joining, false));
