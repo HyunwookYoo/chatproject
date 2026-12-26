@@ -1547,6 +1547,13 @@ impl Manager {
         result: Result<MlsReply, ErrorCode>,
         request: Request,
     ) -> Result<(), CoreError> {
+        let peer = match self.messages.mls.phases.get(&conversation) {
+            Some(Phase::Collecting { peer, .. }) => *peer,
+            _ => return Ok(()),
+        };
+        // Two KeyPackages of one device would make the whole group fail.
+        let own = matches!(&result, Ok(MlsReply::KeyPackage(bytes))
+            if self.is_key_package_of(bytes, peer, installation));
         let Some(Phase::Collecting {
             waiting,
             key_packages,
@@ -1561,7 +1568,7 @@ impl Manager {
         waiting.remove(&installation);
         let of_peer = peer_devices.contains(&installation);
         match result {
-            Ok(MlsReply::KeyPackage(bytes)) => {
+            Ok(MlsReply::KeyPackage(bytes)) if own => {
                 key_packages.push(bytes);
                 *peer_answered |= of_peer;
             }

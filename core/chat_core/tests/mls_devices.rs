@@ -885,6 +885,38 @@ async fn nonsense_from_one_device_keeps_no_other_out() {
     assert!(!state(&b1, conv).await.members.contains(&ia2));
 }
 
+/// B has two devices, and B2 gives nonsense, or a KeyPackage of B1. A1's first text reaches B1 all
+/// the same, and B2 gets in once it gives one of its own.
+#[tokio::test]
+async fn a_device_without_a_usable_key_package_keeps_no_first_text_back() {
+    for bad in [vec![7; 40], mls_detached_key_package(peer_of(B), [B1; 32])] {
+        let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1, B2], 0));
+        let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+        let a1 = device(A, A1, &ra, &net).await;
+        let b1 = device(B, B1, &rb, &net).await;
+        let b2 = device(B, B2, &rb, &net).await;
+        let all = [&a1, &b1, &b2];
+        for d in all {
+            d.account.intro_test_hold(true).await.unwrap();
+        }
+        let bad = Some(MlsReply::KeyPackage(bad));
+        b2.account.mls_test_answer_key_packages(bad).await.unwrap();
+        befriend(&a1, &b1).await;
+        for b in [&b1, &b2] {
+            link(&a1, b).await;
+            befriend(b, &a1).await;
+            b.account.connect_account(a1.peer).await.unwrap();
+        }
+        let conv = conversation(&a1, &b1).await;
+        settle!(all, a1.account.mls_test_sessions().await.unwrap().1.len() == 2);
+        let text = send(&a1, &b1, 1, "the first text").await;
+        settle!(all, message(&b1, text.key).await.is_some());
+        assert!(asked_for_key(&a1, &b2).await >= 1);
+        b2.account.mls_test_answer_key_packages(None).await.unwrap();
+        settle!(all, agreed(&a1, &b2, conv).await);
+    }
+}
+
 /// A2 is an M4 app, which its answer says. B1 does not ask it again while it goes on to ask A3.
 #[tokio::test]
 async fn an_m4_device_is_not_asked_again_with_the_others() {
