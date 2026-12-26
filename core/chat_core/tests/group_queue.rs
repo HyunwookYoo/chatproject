@@ -47,15 +47,23 @@ impl GroupNet {
         let mut cards = look.cards.into_iter();
         cards.find(|card| card.device == self.id(whom))?.queue
     }
-    /// Until each of them has the others' cards, those name the queues they have, and each knows that the
-    /// others have its entries. What is left when a device goes off would go into its queue.
+    /// Until each of them has the others' cards, those name the queues they have, and the others have its
+    /// entries. What is left when a device goes off would go into its queue.
     async fn know_queues(&self, group: GroupId, cores: &[usize]) {
         self.pass_until(async || {
             for whom in cores {
                 let Some(queue) = self.queue(*whom, group).await else {
                     return false;
                 };
-                if !self.look(*whom, group).await.waiting.is_empty() {
+                for (to, hash, _) in self.look(*whom, group).await.waiting {
+                    // A change or a card stays here if the device took it by itself, or its answer was lost.
+                    // That costs an item more, but not in these tests.
+                    let n = cores.iter().find(|n| self.id(**n) == to).unwrap();
+                    let look = self.store(*n).group_look(group).await.unwrap();
+                    if look.entries.iter().any(|entry| entry.0 == hash) {
+                        let store = self.store(*whom);
+                        store.group_handed(group, &[hash], to).await.unwrap();
+                    }
                     return false;
                 }
                 for n in cores {
@@ -1081,6 +1089,36 @@ async fn a_full_or_limited_queue_is_no_failure() {
     net.open_queues(1).await;
     net.link(0, 1).await;
     net.shows(1, group, &["one", "two"]).await;
+}
+
+/// No queue took the text, and nobody pushes it: core 1 asks for it once it is linked. That the writer gave it
+/// is enough.
+#[tokio::test]
+async fn a_text_that_a_device_took_by_itself_is_sent() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let (group, server) = net.with_queues(&[0, 1]).await;
+    let queue = net.queue(1, group).await.unwrap();
+    net.cut(0, 1).await;
+    net.settle().await;
+    let one_more = async || {
+        let said = server.send_as(queue.queue_id, &queue.sender_secret, &[7; 40]);
+        said.await == ItemResult::Ok
+    };
+    while one_more().await {}
+    let key = net.text(0, group, 1, "hi").await;
+    net.go_on(12).await;
+    let sealed = net.newest_text(0, group).await;
+    assert_eq!(
+        net.look(0, group).await.waiting,
+        [(net.id(1), sealed, false)]
+    );
+    assert!(!net.is_sent(0, key).await);
+
+    net.link(0, 1).await;
+    net.settle().await;
+    assert_eq!(net.texts(1, group).await, ["hi"]);
+    assert!(net.is_sent(0, key).await);
+    assert!(net.look(0, group).await.waiting.is_empty());
 }
 
 /// A member writes into core 1's queue all the time, so that the server takes nothing else for it, and then
