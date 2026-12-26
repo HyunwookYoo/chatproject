@@ -11,7 +11,7 @@ use push_wire::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::mls_group::{Delivery, group_row, signer_of, sql};
-use super::group_store::view::names;
+use super::group_store::view::writers;
 use super::mls_store::{Fault, finish, seal_one};
 use super::store::{Identity, MessageDbReply, bytes, integer, uint};
 use super::types::{ConversationId, MessageId, MessageKey};
@@ -308,8 +308,8 @@ pub(crate) enum PushDbOp {
         texts: Vec<(MessageKey, Vec<InstallationId>)>,
     },
     /// The conversation of a received push's tag, if this device has a current handle with it
-    /// (a withdrawn one, or one of a conversation gone, names none). Replies `Tagged`.
-    Tagged(Tag),
+    /// (a withdrawn one, or one of a conversation gone, names none). `now` is wall time. Replies `Tagged`.
+    Tagged { tag: Tag, now: u64 },
     /// Whether a received text is seen here already (`None`: not stored). Replies `Seen`.
     Seen(MessageKey),
     /// Whether a read clear push's tag is this device's own-device tag with a current handle
@@ -329,7 +329,7 @@ impl PushDbOp {
                 | Self::UnreachableDue { .. }
                 | Self::Status
                 | Self::ReadClear { .. }
-                | Self::Tagged(_)
+                | Self::Tagged { .. }
                 | Self::Seen(_)
                 | Self::OwnTag(_)
         )
@@ -573,7 +573,7 @@ pub(super) fn push_op(
             finish(tx, fault)?;
             PushDbReply::Batches(batches)
         }
-        PushDbOp::Tagged(tag) => {
+        PushDbOp::Tagged { tag, now } => {
             let contact = c
                 .query_row(
                     "SELECT p.conversation,v.peer,m.group_id FROM push_tag p JOIN conversation v ON v.id=p.conversation JOIN mls_conversation m ON m.conversation=p.conversation WHERE p.tag=?1 AND p.handle IS NOT NULL",
@@ -592,8 +592,8 @@ pub(super) fn push_op(
                 .map_err(sql)?;
             let group = || {
                 c.query_row(
-                    &format!("SELECT conversation,title FROM ({GROUP_TAGS}) JOIN group_chat USING(conversation) WHERE live AND tag=?1"),
-                    params![tag.as_slice()],
+                    &format!("SELECT conversation,title FROM ({GROUP_TAGS}) JOIN group_chat USING(conversation) WHERE live AND tag=?1 AND NOT EXISTS(SELECT 1 FROM push_old_tag WHERE tag=?1 AND until_ms<=?2)"),
+                    params![tag.as_slice(), integer(now)?],
                     |r| {
                         Ok(Tagged {
                             conversation: ConversationId(bytes(r, 0)?),
@@ -650,7 +650,8 @@ pub(super) fn push_op(
 }
 
 /// The tags of all groups, also those of a while ago, and whether a push of one names its group now:
-/// this device is in, and the tag has a handle.
+/// this device is in, and the tag has a handle. An old tag has an end, which `Tagged` looks at; its state
+/// file stays until the app looks after the tags again (`renew`), as nothing else can take it away.
 const GROUP_TAGS: &str = "SELECT t.tag,t.conversation,t.has AND g.phase=0 AND g.joined_at_ms IS NOT NULL AS live FROM (SELECT tag,conversation,handle IS NOT NULL AS has FROM push_tag UNION ALL SELECT tag,conversation,1 FROM push_old_tag) t JOIN group_chat g USING(conversation)";
 
 /// No push comes any more for what this device gave out. `issued_at_ms` stays: it is the floor of the
@@ -1346,8 +1347,8 @@ impl ios_state::StateSource for IosStateSource<'_> {
             .ok()?;
         let snapshot = crate::mls::nse::export_snapshot(self.c, ConversationId(conversation)).ok()?;
         let Some(peer) = peer else {
-            let (title, names) = names(self.c, self.local, ConversationId(conversation)).ok()?;
-            return Some(ios_state::encode_group_state(&title, &names, &snapshot));
+            let (title, writers) = writers(self.c, self.local, ConversationId(conversation)).ok()?;
+            return Some(ios_state::encode_group_state(&title, &writers, &snapshot));
         };
         let alias = self
             .local

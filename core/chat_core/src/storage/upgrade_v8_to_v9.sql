@@ -163,18 +163,28 @@ CREATE TABLE group_join (
     PRIMARY KEY(conversation,peer,installation)
 ) STRICT;
 -- This device's own texts. hash is the entry that carries the text (NULL: not sealed yet),
--- commit_hash the state it was sealed in. first_hash is the entry it was sealed in first, and only that
--- one is pushed. written_at_ms is the scheduler's time.
+-- commit_hash the state it was sealed in. sealed: it was at least once, which chose the devices in
+-- group_unpushed. written_at_ms is the scheduler's time.
 CREATE TABLE group_text (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
     hash BLOB CHECK(hash IS NULL OR length(hash)=32),
     commit_hash BLOB CHECK(commit_hash IS NULL OR length(commit_hash)=32),
-    first_hash BLOB CHECK((first_hash IS NOT NULL OR hash IS NULL) AND (first_hash IS NULL OR length(first_hash)=32)),
+    sealed INTEGER NOT NULL CHECK(sealed IN (0,1) AND (sealed=1 OR hash IS NULL)),
     written_at_ms INTEGER NOT NULL CHECK(written_at_ms>=0),
     PRIMARY KEY(conversation,msg_id)
 ) STRICT;
 CREATE INDEX group_text_hash ON group_text(conversation,hash);
+-- The devices of other people that do not have an own text yet as far as this device knows, and were not
+-- pushed to for it. made_at_ms is when it was sealed first (wall time).
+CREATE TABLE group_unpushed (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
+    peer BLOB NOT NULL CHECK(length(peer)=32),
+    installation BLOB NOT NULL CHECK(length(installation)=32),
+    made_at_ms INTEGER NOT NULL CHECK(made_at_ms>=0),
+    PRIMARY KEY(conversation,msg_id,peer,installation)
+) STRICT;
 -- The highest lamport each person has seen on any of their devices. A person who left and is back has
 -- one more row, for what came after the lamport `since`. An older row ends where they left.
 CREATE TABLE group_read (
@@ -219,6 +229,7 @@ CREATE TABLE group_budget (
 ) STRICT;
 INSERT INTO group_budget VALUES(1,16777216,0);
 -- Invites that came with a 1:1 message, also those this account sent. state: 0 open, 1 joined, 2 declined.
+-- accepted_by: the first message that said that somebody accepted it, which is the one that is notified.
 CREATE TABLE group_invite (
     invite BLOB PRIMARY KEY NOT NULL CHECK(length(invite)=32),
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
@@ -231,7 +242,8 @@ CREATE TABLE group_invite (
     count INTEGER NOT NULL CHECK(count>=0),
     body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
     expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>=0),
-    state INTEGER NOT NULL CHECK(state IN (0,1,2))
+    state INTEGER NOT NULL CHECK(state IN (0,1,2)),
+    accepted_by BLOB CHECK(accepted_by IS NULL OR length(accepted_by)=16)
 ) STRICT;
 -- Tags that this device gave up in a group because somebody who knew them went. A push may still name one
 -- until until_ms (wall time), like the new one in push_tag: not everybody has the new card yet.

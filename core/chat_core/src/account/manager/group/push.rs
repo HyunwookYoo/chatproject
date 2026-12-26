@@ -2,67 +2,64 @@
 //! (M9 design 9.4). `group_store::push` says which handles and which entries.
 //!
 //! A text goes once to each device, from the device that wrote it: when it is sealed, or when a session that
-//! seemed to be there does not bring it over. A phone that sleeps keeps its session for a while.
+//! seemed to be there does not bring it over. A phone that sleeps keeps its session for a while. Who still
+//! has to be decided about is in the database (`group_unpushed`), so an app that was suspended or killed in
+//! between goes on where it was.
 use super::super::push::PushOpened;
 use super::sync::{Out, Push};
 use super::*;
 
 impl Manager {
-    /// These were just sealed. Whoever has a session gets them there.
-    pub(super) async fn push_texts(
-        &mut self,
-        group: GroupId,
-        hashes: Vec<EntryHash>,
-        request: Request,
-    ) {
-        let near = self.listeners(group);
-        let Some(known) = self.known_group(group) else {
-            return;
-        };
-        let mut to = known.allowed.clone();
-        to.retain(|device| !near.contains(device));
-        self.push_entries(group, hashes, to, request).await;
-    }
-    async fn push_entries(
-        &mut self,
-        group: GroupId,
-        hashes: Vec<EntryHash>,
-        to: BTreeSet<DeviceId>,
-        request: Request,
-    ) {
-        if to.is_empty() || !self.push_on() {
-            return;
-        }
-        let op = GroupDbOp::Push { hashes, to };
-        // A push that fails is not tried again (M7 6.2).
-        if let Ok(GroupDbReply::Push(batches)) = self.groups_db(group, op, request).await {
-            for batch in batches {
-                self.push_send(batch, request.ticket);
-            }
-        }
-    }
-    /// `device` did not answer `out`, or its session went. Then it has neither what it was asked last nor
-    /// what still waits to go to it.
-    pub(super) fn not_reached(&mut self, device: DeviceId, out: Option<&Out>) {
-        let runtime = &mut self.messages.group;
-        let link = runtime.links.get(&device).into_iter();
-        let waits = link.clone().flat_map(|link| link.pushes.iter());
-        let asked = link.filter_map(|link| link.out.as_ref()).chain(out);
-        let asked = asked.filter_map(|out| match out {
-            Out::Push(push) => Some(push),
-            _ => None,
-        });
-        for push in asked.chain(waits) {
-            if let Push::Put(group, hashes) = push {
-                let missed = runtime.unreached.entry((*group, hashes.clone()));
-                missed.or_default().insert(device);
-            }
-        }
-    }
+    /// Pushes the texts that devices do not have and that no session is bringing to them.
     pub(super) async fn push_unreached(&mut self, request: Request) {
-        for ((group, hashes), to) in std::mem::take(&mut self.messages.group.unreached) {
-            self.push_entries(group, hashes, to, request).await;
+        if !self.push_on() {
+            return;
         }
+        let mut due = Vec::new();
+        for (group, known) in self.messages.group.groups.iter().flatten() {
+            if known.unpushed.as_ref().is_some_and(BTreeSet::is_empty) {
+                continue;
+            }
+            let coming = self.coming(*group);
+            if !(known.unpushed.as_ref()).is_some_and(|open| open.is_subset(&coming)) {
+                due.push((*group, coming));
+            }
+        }
+        let wall = self.services.clock.wall_ms();
+        for (group, coming) in due {
+            let op = GroupDbOp::Push { coming, wall };
+            // A push that fails is not tried again (M7 6.2).
+            if let Ok(GroupDbReply::Push(batches, left)) = self.groups_db(group, op, request).await
+            {
+                for batch in batches {
+                    self.push_send(batch, request.ticket);
+                }
+                if let Some(known) = self.known_group(group) {
+                    known.unpushed = Some(left);
+                }
+            }
+        }
+    }
+    /// What devices with a session are being given of the group. One that did not answer lately is not.
+    fn coming(&self, group: GroupId) -> Unpushed {
+        let now = self.schedule_now();
+        let links = self.messages.group.links.iter();
+        let links = links.filter(|(_, link)| link.rest_until <= now);
+        links
+            .flat_map(|(device, link)| {
+                let asked = link.out.iter().filter_map(|out| match out {
+                    Out::Push(push) => Some(push),
+                    _ => None,
+                });
+                let puts = asked
+                    .chain(&link.pushes)
+                    .filter_map(move |push| match push {
+                        Push::Put(of, hashes) if *of == group => Some(hashes),
+                        _ => None,
+                    });
+                puts.flatten().map(|hash| (*hash, *device))
+            })
+            .collect()
     }
 
     /// Takes a pushed ciphertext. The caller notifies the text in it.

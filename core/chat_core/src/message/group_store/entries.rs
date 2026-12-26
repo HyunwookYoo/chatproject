@@ -57,7 +57,7 @@ const MAX_WAYS: usize = 256;
 pub(super) const LAMPORT_LEAD: u64 = 1_000_000;
 
 /// The detail of the error of an entry that is not its giver's to give.
-pub(super) const REFUSED: &str = "group_entry_refused";
+pub(crate) const REFUSED: &str = "group_entry_refused";
 fn refused() -> CoreError {
     CoreError::new(ErrorCode::AccountRestricted, REFUSED)
 }
@@ -1425,6 +1425,7 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
     }
     for hash in hashes {
         queue::given(g, *hash, by)?;
+        push::given(g, *hash, by)?;
         let commit = one(
             g.tx,
             "SELECT commit_hash FROM group_entry WHERE conversation=?1 AND hash=?2 AND kind=3",

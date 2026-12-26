@@ -150,7 +150,7 @@ pub(in crate::message) fn keep(
     e.encode(names).map_err(|_| corrupt())?;
     write(
         tx,
-        "INSERT INTO group_invite VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        "INSERT INTO group_invite VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL)",
         params![
             invite.id().0.as_slice(),
             key.conversation.0.as_slice(),
@@ -167,6 +167,16 @@ pub(in crate::message) fn keep(
         ],
     )?;
     Ok(())
+}
+/// Whether this message is the first one that says that somebody accepted.
+pub(in crate::message) fn is_news(tx: &Transaction<'_>, key: MessageKey) -> R<bool> {
+    let first = one(
+        tx,
+        "SELECT 1 FROM group_invite WHERE conversation=?1 AND accepted_by=?2",
+        params![key.conversation.0.as_slice(), key.id.0.as_slice()],
+        |_| Ok(()),
+    )?;
+    Ok(first.is_some())
 }
 /// The conversation of the card, if that is here and showed something else. The stay has the
 /// invite's id.
@@ -550,11 +560,15 @@ impl Answer {
     /// somebody else's invite does not come in here, nor one by whom the invite was not for, nor one
     /// that is too late. A `Leave` counts only with an `Accept` that it ends, and goes first: nobody
     /// has to see somebody come who is gone already.
+    ///
+    /// The person hears once that somebody accepted: from this message if it is the first one here that
+    /// says so (`is_news`). The later ones only say it again.
     pub fn put(
         self,
         tx: &Transaction<'_>,
         local: &LocalAccount,
         me: DeviceId,
+        message: MessageId,
         wall: u64,
     ) -> R<Vec<EntryHash>> {
         if matches!(view::phase(tx, self.group)?, None | Some(GroupPhase::Left)) {
@@ -584,6 +598,15 @@ impl Answer {
             _ => None,
         });
         let begun: Vec<_> = begun.collect();
+        if self.join.is_some() {
+            for stay in &begun {
+                write(
+                    tx,
+                    "UPDATE group_invite SET accepted_by=?2 WHERE invite=?1 AND accepted_by IS NULL",
+                    params![stay.0.as_slice(), message.0.as_slice()],
+                )?;
+            }
+        }
         let leaves = self.leaves.into_iter();
         let leaves = leaves.filter(|leave| ends_one(leave, &begun));
         let facts = leaves.chain(accepts).map(Fact::Change).chain([self.record]);

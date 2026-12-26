@@ -17,7 +17,9 @@ use crate::group::{
     MAX_PAGE, UNHEARD_MS,
 };
 use crate::message::group_store::texts::Waiting;
-use crate::message::group_store::{GroupDbOp, GroupDbReply, GroupStatus, NOT_FOUND, Taken};
+use crate::message::group_store::{
+    GroupDbOp, GroupDbReply, GroupStatus, NOT_FOUND, Taken, Unpushed,
+};
 use crate::message::store::{MessageDbOp, MessageDbReply};
 use crate::message::types::GroupPhase;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,8 +77,6 @@ pub(crate) struct Runtime {
     dialing: Dialing,
     refusals: Refusals,
     queues: Queues,
-    /// Entries that a session did not bring over, and to whom.
-    unreached: BTreeMap<(GroupId, Vec<EntryHash>), BTreeSet<DeviceId>>,
     /// When there is work again before the next tick.
     pub(super) turn_at: Option<Instant>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -155,6 +155,9 @@ struct Known {
     waiting: Waiting,
     /// Nothing is sealed before (scheduler time).
     seal_after: u64,
+    /// The texts that devices do not have yet and that were not pushed to them. `None`: only the database
+    /// knows, as at the start and after a text was sealed.
+    unpushed: Option<Unpushed>,
     /// When to look for what goes into queues, and whether this device's card is still right (scheduler
     /// time).
     queue_at: u64,
@@ -207,6 +210,7 @@ impl Known {
             missed: Missed::new(status),
             waiting: Waiting::default(),
             seal_after: 0,
+            unpushed: None,
             queue_at: 0,
             card_at: 0,
             queue_read: false,
@@ -385,7 +389,6 @@ impl Manager {
             runtime.ends.clear();
             runtime.dialing.start_over();
             runtime.queues = Queues::default();
-            runtime.unreached.clear();
         }
         if runtime.groups.is_some() {
             return Ok(());

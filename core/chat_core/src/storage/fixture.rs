@@ -840,6 +840,7 @@ DROP TABLE group_cursor;
 DROP TABLE group_card;
 DROP TABLE group_join;
 DROP TABLE group_text;
+DROP TABLE group_unpushed;
 DROP TABLE group_read;
 DROP TABLE group_queued;
 DROP TABLE group_held;
@@ -1768,7 +1769,7 @@ impl Fixture {
                  INSERT INTO push_tag VALUES({group},{id},NULL,NULL,1,0);
                  INSERT INTO message VALUES({group},{person},{install},{id},4,{group},{group},20,20,'9 am?',0,0,20,NULL,0,0,NULL,NULL,x'',1);
                  INSERT INTO message VALUES({group},{own},{install},{id},5,{group},{group},21,21,'9 am',1,0,NULL,NULL,1,0,NULL,NULL,x'',1);
-                 INSERT INTO group_text VALUES({group},{id},NULL,NULL,NULL,21);
+                 INSERT INTO group_text VALUES({group},{id},NULL,NULL,0,21);
                  INSERT INTO group_read VALUES({group},{person},0,5),({group},{reader},0,7),({group},{behind},0,4),({group},{own},0,9);
                  COMMIT;"
             ))

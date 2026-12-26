@@ -15,8 +15,8 @@ use super::group::{self, CLASS_NO_GROUP, MAX_MLS_MESSAGE_BYTES, OpenFailure, Ope
 use super::kv::{KvStore, storage_error};
 use super::payload::Content;
 use super::push_ct::{self, PushCtError};
-use crate::account::PeerId;
-use crate::message::store::invite_text;
+use crate::group::DeviceId;
+use crate::message::store::{ACCEPTED_TEXT, invite_text};
 use crate::message::types::ConversationId;
 use crate::push::ios_state::StateFile;
 use crate::{CoreError, ErrorCode};
@@ -29,7 +29,7 @@ mod state;
 const PREVIEW_BYTES: usize = crate::message::store::PREVIEW_BYTES;
 
 /// What the notification may show of a message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NsePreview {
     /// Who wrote it in a group, by the name this person knows; `None` in a 1:1 conversation, and for
     /// somebody without a name.
@@ -38,6 +38,14 @@ pub struct NsePreview {
     pub plaintext_len: u32,
     /// The start of the text, at most 48 bytes, cut at a character boundary.
     pub preview: String,
+}
+impl std::fmt::Debug for NsePreview {
+    /// Never prints the name or the text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NsePreview")
+            .field("plaintext_len", &self.plaintext_len)
+            .finish_non_exhaustive()
+    }
 }
 impl NsePreview {
     /// The text of the notification, in a group with the name first, as the app's own are.
@@ -119,7 +127,7 @@ fn direct(content: Content) -> Result<NsePreview, NseError> {
         Content::GroupInvite { title, .. } => Ok(shown(None, &invite_text(&title))),
         Content::GroupAnswer { join, .. } => {
             let took_it = join.is_some();
-            Ok(shown(None, if took_it { ACCEPTED } else { GAVE_UP }))
+            Ok(shown(None, if took_it { ACCEPTED_TEXT } else { GAVE_UP }))
         }
         _ => Err(NseError::NoPreview),
     }
@@ -127,20 +135,21 @@ fn direct(content: Content) -> Result<NsePreview, NseError> {
 /// The same with the state file of a conversation, which for a group says who its people are. The
 /// sender is the one of the MLS leaf, whatever the message says.
 pub fn decrypt_state(state: &StateFile<'_>, ciphertext: &[u8]) -> Result<NsePreview, NseError> {
-    let Some(names) = &state.names else {
+    let Some(writers) = &state.writers else {
         return decrypt_readonly(state.snapshot, ciphertext);
     };
     let (sender, Content::Text { body }) = open(state.snapshot, ciphertext)? else {
         return Err(NseError::NoPreview);
     };
-    // Somebody who is out can still seal for the states from before that.
-    let (_, name) = (names.iter().find(|(person, _)| *person == sender)).ok_or(NseError::NoPreview)?;
-    Ok(shown(Some(*name).filter(|name| !name.is_empty()), &body))
+    // A person or a device that is out can still seal for the states from before that.
+    let mut writers = writers.iter().filter(|writer| writer.person == sender.peer);
+    let writer = writers.find(|writer| writer.devices.contains(&sender.installation));
+    let name = &writer.ok_or(NseError::NoPreview)?.name;
+    Ok(shown(Some(&**name).filter(|name| !name.is_empty()), &body))
 }
 
-/// What a notification says of an answer to a group invite. The app has no notification for one, but
-/// iOS shows one for each push.
-const ACCEPTED: &str = "그룹 초대를 수락했어요";
+/// What a notification says of an answer that takes an acceptance back. The app has none for that, but iOS
+/// shows one for each push.
 const GAVE_UP: &str = "그룹에 들어오지 않기로 했어요";
 
 fn shown(sender: Option<&str>, text: &str) -> NsePreview {
@@ -152,7 +161,7 @@ fn shown(sender: Option<&str>, text: &str) -> NsePreview {
 }
 
 /// Who sent an application message, and what is in it.
-fn open(snapshot: &[u8], ciphertext: &[u8]) -> Result<(PeerId, Content), NseError> {
+fn open(snapshot: &[u8], ciphertext: &[u8]) -> Result<(DeviceId, Content), NseError> {
     let snapshot = state::decode(snapshot).map_err(|e| NseError::BadState(e.0))?;
     if ciphertext.len() > MAX_MLS_MESSAGE_BYTES {
         return Err(NseError::BadCiphertext);
@@ -176,8 +185,10 @@ fn open(snapshot: &[u8], ciphertext: &[u8]) -> Result<(PeerId, Content), NseErro
     let provider = MlsProvider::new(store);
     match group::open(&provider, snapshot.group_id, ciphertext) {
         Ok(Opened::Application {
-            account, message, ..
-        }) => Ok((account, message.content)),
+            account: peer,
+            sender: installation,
+            message,
+        }) => Ok((DeviceId { installation, peer }, message.content)),
         Ok(Opened::Undecodable { .. }) => Err(NseError::NoPreview),
         Ok(Opened::Commit { .. }) => Err(NseError::NotApplication),
         Err(OpenFailure {
@@ -275,7 +286,7 @@ mod tests {
         };
         assert_eq!(of(invite("hiking")).unwrap(), "그룹 초대: hiking");
         assert_eq!(of(invite("")).unwrap(), "그룹 초대");
-        assert_eq!(of(answer(Some(vec![1]))).unwrap(), ACCEPTED);
+        assert_eq!(of(answer(Some(vec![1]))).unwrap(), ACCEPTED_TEXT);
         assert_eq!(of(answer(None)).unwrap(), GAVE_UP);
         assert_eq!(of(Content::GroupRead { lamport: 1 }), Err(NseError::NoPreview));
     }

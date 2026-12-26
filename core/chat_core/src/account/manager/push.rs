@@ -54,6 +54,7 @@ use super::*;
 use super::mls::{Received, Via};
 use crate::account::connection::{Input, Session};
 use crate::message::{
+    group_store::entries::REFUSED,
     mls_group::Delivery,
     push_store::{
         FirstAttempt, FrameKind, Issued, PushBatch, PushDbOp, PushDbReply, PushDue, PushTo,
@@ -238,8 +239,8 @@ pub(crate) enum PushEvent {
     Network { ticket: u64, online: bool },
 }
 
-/// A wake push's conversation peer (`None`: a group), and what tells its fetch is done.
-type Waking = (Option<PeerId>, oneshot::Receiver<()>);
+/// Whose devices can have what a wake push is about, and what tells its fetch is done.
+type Waking = (Whose, oneshot::Receiver<()>);
 
 /// What a received push asks of the actor (`AccountHandle::push_received` and the rest).
 pub(super) enum PushCommand {
@@ -260,10 +261,9 @@ pub(super) enum PushCommand {
         tag: Tag,
         reply: oneshot::Sender<Result<Option<oneshot::Receiver<()>>, CoreError>>,
     },
-    /// Dials the devices of `peer` without a session, or those of the groups, and syncs with my
-    /// devices.
+    /// Dials `whose` devices without a session, and syncs with my devices.
     Fetch {
-        peer: Option<PeerId>,
+        whose: Whose,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     Ingest {
@@ -304,6 +304,16 @@ impl PushCommand {
     }
 }
 
+/// Whose devices a push is about.
+#[derive(Clone, Copy)]
+pub(super) enum Whose {
+    /// This account's own, which every fetch syncs with.
+    Mine,
+    Contact(PeerId),
+    /// Those of the groups' members.
+    Groups,
+}
+
 /// How a received ciphertext opened.
 pub(super) enum PushOpened {
     /// A text, stored just now or not.
@@ -312,6 +322,16 @@ pub(super) enum PushOpened {
     Other,
     /// It could not be opened or taken.
     Failed,
+}
+
+/// What an error says of a pushed ciphertext. Whoever sealed it chose the bytes, so only what is wrong
+/// with the account itself may stop the ones behind it. That a group refuses an entry is not.
+fn unopened(error: CoreError) -> Result<PushOpened, CoreError> {
+    match error.code {
+        _ if error.detail == REFUSED => Ok(PushOpened::Failed),
+        ErrorCode::AccountRestricted | ErrorCode::StorageLocked => Err(error),
+        _ => Ok(PushOpened::Failed),
+    }
 }
 
 impl AccountHandle {
@@ -348,13 +368,13 @@ impl AccountHandle {
             }
             ReceivedPush::Wake { tag } => {
                 // The generic notification first: the fetch may not end in time.
-                let Some((peer, fetched)) = self
+                let Some((whose, fetched)) = self
                     .send(|reply| Command::Push(PushCommand::Wake { tag, reply }))
                     .await?
                 else {
                     return Ok(PushOutcome::UnknownTag);
                 };
-                self.push_fetch(peer, fetched, until).await;
+                self.push_fetch(whose, fetched, until).await;
                 Ok(PushOutcome::Notified)
             }
             ReceivedPush::ReadClear { tag } => {
@@ -364,7 +384,7 @@ impl AccountHandle {
                 else {
                     return Ok(PushOutcome::UnknownTag);
                 };
-                Ok(if self.push_fetch(None, synced, until).await {
+                Ok(if self.push_fetch(Whose::Mine, synced, until).await {
                     PushOutcome::Updated
                 } else {
                     PushOutcome::Nothing
@@ -392,12 +412,12 @@ impl AccountHandle {
     }
 
     /// Fetches for a received push until `done` is told or `until`: starts the network if it is
-    /// off, dials `peer`'s devices and syncs with my devices, and stops the network again if it
+    /// off, dials `whose` devices and syncs with my devices, and stops the network again if it
     /// started it (and no other push still fetches). True when `done` was told in time; the
     /// network then stays up `FETCH_LINGER` longer (within `until`) for the answers on their way.
     async fn push_fetch(
         &self,
-        peer: Option<PeerId>,
+        whose: Whose,
         done: oneshot::Receiver<()>,
         until: tokio::time::Instant,
     ) -> bool {
@@ -405,7 +425,7 @@ impl AccountHandle {
         let online = lease.online(until).await;
         if online {
             let _ = self
-                .send(|reply| Command::Push(PushCommand::Fetch { peer, reply }))
+                .send(|reply| Command::Push(PushCommand::Fetch { whose, reply }))
                 .await;
         }
         let fetched = matches!(tokio::time::timeout_at(until, done).await, Ok(Ok(())));
@@ -1367,8 +1387,8 @@ impl Manager {
                 let result = self.push_read_clear_received(tag).await;
                 let _ = reply.send(result);
             }
-            PushCommand::Fetch { peer, reply } => {
-                let result = self.push_fetch_now(peer).await;
+            PushCommand::Fetch { whose, reply } => {
+                let result = self.push_fetch_now(whose).await;
                 let _ = reply.send(result);
             }
             PushCommand::Ingest { entries, reply } => {
@@ -1397,8 +1417,9 @@ impl Manager {
     /// The conversation of a received push's tag: one of this device's current handles, in a
     /// conversation with a contact or in a group.
     async fn push_tagged(&mut self, tag: Tag, request: Request) -> Result<Option<Tagged>, CoreError> {
-        let PushDbReply::Tagged(tagged) = self.push_db(PushDbOp::Tagged(tag), request).await?
-        else {
+        let now = self.services.clock.wall_ms();
+        let op = PushDbOp::Tagged { tag, now };
+        let PushDbReply::Tagged(tagged) = self.push_db(op, request).await? else {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
         Ok(tagged.filter(|t| match t.of {
@@ -1421,7 +1442,8 @@ impl Manager {
         let (peer, group_id) = match &tagged.of {
             TaggedOf::Contact { peer, group_id } => (*peer, group_id),
             TaggedOf::Group { .. } => {
-                return self.group_pushed(tagged.conversation, ciphertext, request).await;
+                let opened = self.group_pushed(tagged.conversation, ciphertext, request);
+                return opened.await.or_else(unopened);
             }
         };
         let ciphertext = match restore_group_id(&ciphertext, group_id) {
@@ -1452,15 +1474,7 @@ impl Manager {
                 ..
             }) => Ok(PushOpened::Other),
             Ok(_) => Ok(PushOpened::Failed),
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::AccountRestricted | ErrorCode::StorageLocked
-                ) =>
-            {
-                Err(error)
-            }
-            Err(_) => Ok(PushOpened::Failed),
+            Err(error) => unopened(error),
         }
     }
 
@@ -1506,13 +1520,13 @@ impl Manager {
         match (seen, new) {
             // Read on another device already: no notification (M6 user decision, spec 5.3).
             // Stored just now, it still ends a generic notification of the conversation, which
-            // is then cleared or updated (Ruling R13).
-            (Some(true), new) => {
-                if new {
-                    self.push_notify(vec![key], Vec::new(), request).await;
-                }
-                Some(PushOutcome::Nothing)
-            }
+            // is then cleared or updated (Ruling R13). An accepted invite alerts, though it is no
+            // message to read.
+            (Some(true), true) => match self.push_notify(vec![key], Vec::new(), request).await {
+                Some(true) => Some(PushOutcome::Notified),
+                _ => Some(PushOutcome::Nothing),
+            },
+            (Some(true), false) => Some(PushOutcome::Nothing),
             // Silent when a generic notification of the conversation alerted already (R13).
             (Some(false), true) => self
                 .push_notify(vec![key], Vec::new(), request)
@@ -1602,24 +1616,24 @@ impl Manager {
             return Ok(None);
         };
         let conversation = tagged.conversation;
-        let peer = match tagged.of {
-            TaggedOf::Contact { peer, .. } => Some(peer),
-            TaggedOf::Group { .. } => None,
+        let whose = match tagged.of {
+            TaggedOf::Contact { peer, .. } => Whose::Contact(peer),
+            TaggedOf::Group { .. } => Whose::Groups,
         };
         let (unread, _) = self.push_generic(tagged, request).await;
         let (tell, told) = oneshot::channel();
         self.messages.push.waking.insert(conversation, (tell, unread));
-        Ok(Some((peer, told)))
+        Ok(Some((whose, told)))
     }
 
-    /// Dials `peer`'s devices without a session (`None`: those of the groups), fetches this
-    /// device's server queues (M8 spec 6.4) and syncs with my devices; the dials and the fetch
-    /// run in spawned tasks.
-    async fn push_fetch_now(&mut self, peer: Option<PeerId>) -> Result<(), CoreError> {
+    /// Dials `whose` devices without a session, fetches this device's server queues (M8 spec 6.4)
+    /// and syncs with my devices; the dials and the fetch run in spawned tasks.
+    async fn push_fetch_now(&mut self, whose: Whose) -> Result<(), CoreError> {
         let request = self.ready()?;
-        match peer {
-            Some(peer) => self.push_dial_devices(peer, request),
-            None => self.group_look_around(),
+        match whose {
+            Whose::Mine => {}
+            Whose::Contact(peer) => self.push_dial_devices(peer, request),
+            Whose::Groups => self.group_look_around(),
         }
         self.queue_fetch_soon();
         self.mailbox_sync_now().await
@@ -1836,4 +1850,19 @@ fn push_launch(
             }))
             .await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_errors_of_the_account_stop_an_inbox() {
+        let stops = |code, detail| unopened(CoreError::new(code, detail)).is_err();
+        assert!(stops(ErrorCode::StorageLocked, ""));
+        assert!(stops(ErrorCode::AccountRestricted, ""));
+        assert!(!stops(ErrorCode::AccountRestricted, REFUSED));
+        assert!(!stops(ErrorCode::InvalidMessage, ""));
+        assert!(!stops(ErrorCode::StorageCorrupt, ""));
+    }
 }

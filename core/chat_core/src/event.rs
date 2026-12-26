@@ -55,7 +55,8 @@ pub struct NotifyItem {
     pub conversation: crate::message::ConversationId,
     /// `None` for a group.
     pub peer: Option<crate::account::PeerId>,
-    /// Messages from the other account stored by this processing and still unread at its end.
+    /// Messages from the other account stored by this processing and still unread at its end. That the
+    /// person accepted an invite to a group counts as one, here and in `unread`.
     pub new_messages: u32,
     /// The conversation's unread count; with `new_messages == 0` the app only updates (or, at 0,
     /// clears) the conversation's notification.

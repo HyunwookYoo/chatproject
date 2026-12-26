@@ -249,6 +249,7 @@ fn schema_enforces_version_one_bounds() {
             "group_read",
             "group_state",
             "group_text",
+            "group_unpushed",
             "mailbox_cursor",
             "mailbox_device",
             "mailbox_handoff",

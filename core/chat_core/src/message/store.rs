@@ -130,7 +130,10 @@ impl MessageDbOp {
     pub(crate) fn has_more(&self) -> bool {
         match self {
             Self::Observed(op) => op.has_more(),
-            Self::Group(_, op) => matches!(op, super::group_store::GroupDbOp::Take { .. }),
+            Self::Group(_, op) => {
+                use super::group_store::GroupDbOp::{Take, TakeQueued};
+                matches!(op, Take { .. } | TakeQueued { .. })
+            }
             _ => false,
         }
     }
@@ -1613,6 +1616,8 @@ pub(super) fn notify_items(
     let keys: std::collections::BTreeSet<MessageKey> = keys.iter().copied().collect();
     let mut counts: std::collections::BTreeMap<ConversationId, u32> =
         read.iter().map(|id| (*id, 0)).collect();
+    // How many of them say that somebody accepted an invite. They are no unread messages.
+    let mut accepts = std::collections::BTreeMap::<ConversationId, u32>::new();
     let mut received = std::collections::BTreeSet::new();
     for k in keys {
         let seen: Option<bool> = tx
@@ -1625,6 +1630,10 @@ pub(super) fn notify_items(
             .map_err(sql_error)?;
         match seen {
             Some(false) => *counts.entry(k.conversation).or_default() += 1,
+            Some(true) if super::group_store::invite::is_news(tx, k)? => {
+                *counts.entry(k.conversation).or_default() += 1;
+                *accepts.entry(k.conversation).or_default() += 1;
+            }
             Some(true) => {}
             None => continue,
         }
@@ -1648,7 +1657,13 @@ pub(super) fn notify_items(
                 )
                 .map_err(sql_error)?;
             let silenced = new_messages > 0 && ended.contains(&conversation);
+            let accepts = accepts.get(&conversation).copied().unwrap_or_default();
+            let unread = unread.saturating_add(accepts.into());
             let (title, preview) = match peer {
+                Some(_) if accepts > 0 => {
+                    let more = u32::try_from(unread - 1).unwrap_or(u32::MAX);
+                    (String::new(), Some(preview_text(ACCEPTED_TEXT, more)))
+                }
                 // The alias is the actor's (`publish_notify`).
                 Some(_) => (String::new(), last_unread_preview(tx, conversation, unread)?),
                 None => super::group_store::view::notice(tx, contacts, conversation, unread)?,
@@ -1693,6 +1708,8 @@ pub(crate) fn invite_text(title: &str) -> String {
         title => format!("그룹 초대: {title}"),
     }
 }
+/// What a notification shows of the first answer that accepts an invite.
+pub(crate) const ACCEPTED_TEXT: &str = "그룹 초대를 수락했어요";
 /// `preview_text` of the conversation's last unread text from the other account, the other
 /// unread ones counted; `None` with nothing unread.
 fn last_unread_preview(c: &Connection, conversation: ConversationId, unread: u64) -> R<Option<String>> {

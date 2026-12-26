@@ -119,9 +119,15 @@ impl Manager {
     }
     async fn seal_due(&mut self, group: GroupId, due: Due, request: Request) {
         let (now, wall) = (self.schedule_now(), self.services.clock.wall_ms());
+        let push = self.push_on();
         let (mut sealed, mut removed) = (Vec::new(), false);
         let done = loop {
-            let op = GroupDbOp::Seal { due, now, wall };
+            let op = GroupDbOp::Seal {
+                due,
+                push,
+                now,
+                wall,
+            };
             match self.groups_db(group, op, request).await {
                 Ok(GroupDbReply::Sealed {
                     entry: Some(hash),
@@ -148,9 +154,9 @@ impl Manager {
             known.stale = true;
         }
         if !sealed.is_empty() {
-            self.group_spread(group, sealed.clone(), request).await;
-            if due == Due::Text {
-                self.push_texts(group, sealed, request).await;
+            self.group_spread(group, sealed, request).await;
+            if due == Due::Text && let Some(known) = self.known_group(group) {
+                known.unpushed = None;
             }
         }
     }

@@ -505,7 +505,7 @@ fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
     )?;
     write(
         g.tx,
-        "INSERT INTO group_text VALUES(?1,?2,?3,?4,?3,1)",
+        "INSERT INTO group_text VALUES(?1,?2,?3,?4,1,1)",
         params![
             g.id.0.as_slice(),
             msg_id.0.as_slice(),
@@ -1254,6 +1254,7 @@ impl Fixture {
     pub async fn group_seal_next(&self, group: GroupId) -> R<Option<EntryHash>> {
         let op = GroupDbOp::Seal {
             due: super::texts::Due::Text,
+            push: true,
             now: 2_000,
             wall: 2_000,
         };

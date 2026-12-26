@@ -1122,7 +1122,7 @@ pub(super) fn open_app(
                         own,
                     )?;
                     if matches!(stored, Stored::New) && !own {
-                        let put = answer.put(&tx, local, identity.into(), now as u64)?;
+                        let put = answer.put(&tx, local, identity.into(), message.msg_id, now as u64)?;
                         answered = (!put.is_empty()).then_some((*group, put));
                     }
                     stored

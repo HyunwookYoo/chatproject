@@ -17,11 +17,14 @@ use super::*;
 use crate::mls::push_ct::{restore_group_id, strip_group_id};
 use crate::push::ios_state;
 use push_wire::{BASE64URL_NOPAD, MAX_BODY, MAX_ITEMS, PushItemKind, Tag};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How long a push that names a tag from before still shows. Until then this device may have ended before
 /// the others got its new card.
 const OLD_TAG_MS: u64 = 604_800_000;
+/// How long after its first sealing a text is still pushed (wall time). An app that was away for longer
+/// has nothing new to tell.
+const PUSH_FOR_MS: u64 = 86_400_000;
 /// How many of those a group has. Each one is a file more for iOS, and a founder can bring about a new one
 /// every ten minutes.
 const OLD_TAGS: u32 = 2;
@@ -106,66 +109,130 @@ pub(super) fn forget(tx: &Transaction<'_>, group: GroupId) -> R<()> {
         )?;
         tags.into_iter().for_each(ios_state::gone);
     }
+    write(
+        tx,
+        "DELETE FROM group_unpushed WHERE conversation=?1",
+        params![group.0.as_slice()],
+    )?;
     Ok(())
 }
 
 // Sending
 
-/// The pushes for these entries of this device to the devices of `to` that are other people's now. Only a
-/// text is pushed, and only as it was sealed first: whoever gets it sealed anew has seen it.
-pub(super) fn batches(
-    g: &Group<'_>,
-    hashes: &[EntryHash],
-    to: &BTreeSet<DeviceId>,
-) -> R<Vec<PushBatch>> {
-    let mut batches = Vec::new();
-    if !load_local(g.tx)?.enabled {
-        return Ok(batches);
-    }
-    let targets = targets(g, to)?;
-    if targets.is_empty() {
-        return Ok(batches);
-    }
-    for hash in hashes {
-        let body = one(
-            g.tx,
-            "SELECT e.body FROM group_text t JOIN group_entry e ON e.conversation=t.conversation AND e.hash=t.hash WHERE t.conversation=?1 AND t.hash=?2 AND t.first_hash=?2",
-            params![g.id.0.as_slice(), hash.0.as_slice()],
-            |r| r.get::<_, Vec<u8>>(0),
-        )?;
-        let Some(body) = body else { continue };
-        let Entry::App { ciphertext, .. } = Entry::decode(g.id, &body)? else {
-            return Err(corrupt());
-        };
-        let kind = item_kind(&strip_group_id(&ciphertext).map_err(|_| corrupt())?);
-        for targets in in_requests(&kind, targets.clone()) {
+/// A text was just sealed for the first time. Until `decide` pushes it to these devices of other people, or
+/// they say that they have it (`given`), it still has to reach them.
+pub(super) fn wait_for(g: &Group<'_>, text: MessageId, wall: u64) -> R<()> {
+    write(
+        g.tx,
+        "INSERT INTO group_unpushed SELECT conversation,?2,peer,installation,?4 FROM group_card WHERE conversation=?1 AND peer<>?3 AND push_gone=0",
+        params![
+            g.id.0.as_slice(),
+            text.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            integer(wall)?
+        ],
+    )?;
+    Ok(())
+}
+/// `by` has this entry.
+pub(super) fn given(g: &Group<'_>, hash: EntryHash, by: DeviceId) -> R<()> {
+    write(
+        g.tx,
+        "DELETE FROM group_unpushed WHERE conversation=?1 AND msg_id=(SELECT msg_id FROM group_text WHERE conversation=?1 AND hash=?2) AND peer=?3 AND installation=?4",
+        params![
+            g.id.0.as_slice(),
+            hash.0.as_slice(),
+            by.peer.0.as_slice(),
+            by.installation.0.as_slice()
+        ],
+    )?;
+    Ok(())
+}
+/// Texts that devices do not have, as they are sealed now, and that nobody pushed to them.
+pub(crate) type Unpushed = BTreeSet<(EntryHash, DeviceId)>;
+/// Pushes these texts to the devices that do not have them. What is `coming` to a device over a session
+/// waits for its answer, and is returned. The rest is over with this transaction, so nothing is pushed
+/// twice.
+pub(super) fn decide(g: &Group<'_>, coming: &Unpushed, wall: u64) -> R<(Vec<PushBatch>, Unpushed)> {
+    write(
+        g.tx,
+        "DELETE FROM group_unpushed WHERE conversation=?1 AND made_at_ms<?2",
+        params![
+            g.id.0.as_slice(),
+            integer(wall.saturating_sub(PUSH_FOR_MS))?
+        ],
+    )?;
+    let open = rows(
+        g.tx,
+        "SELECT peer,installation,t.hash FROM group_text t JOIN group_unpushed u USING(conversation,msg_id) WHERE t.conversation=?1 AND t.hash IS NOT NULL ORDER BY t.rowid",
+        params![g.id.0.as_slice()],
+        |r| Ok((EntryHash(bytes(r, 2)?), device(r)?)),
+    )?;
+    let (mut batches, mut left) = (Vec::new(), Unpushed::new());
+    let phones = if open.iter().all(|one| coming.contains(one)) {
+        BTreeMap::new()
+    } else {
+        phones(g)?
+    };
+    for text in open.chunk_by(|one, next| one.0 == next.0) {
+        let hash = text[0].0;
+        // A member can put anybody's handle on its own card. Whoever has it gets one push.
+        let mut targets = BTreeMap::new();
+        for one in text.iter().filter(|one| !coming.contains(one)) {
+            if let Some(handle) = phones.get(&one.1) {
+                targets.insert(handle, one.1.installation);
+            }
+        }
+        for one in text {
+            let handle = phones.get(&one.1);
+            if coming.contains(one) && !handle.is_some_and(|h| targets.contains_key(h)) {
+                left.insert(*one);
+            } else {
+                given(g, hash, one.1)?;
+            }
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        let kind = item_kind(&sealed(g, hash)?);
+        let targets = targets.into_iter().map(|(handle, to)| (to, handle.clone()));
+        for targets in in_requests(&kind, targets.collect()) {
             batches.push(batch(PushTo::Group(g.id), targets, kind.clone()));
         }
     }
-    Ok(batches)
+    Ok((batches, left))
 }
-type Target = (crate::account::InstallationId, Vec<u8>);
-/// A handle that is on two cards gets one push: a member can put anybody's on its own.
-fn targets(g: &Group<'_>, to: &BTreeSet<DeviceId>) -> R<Vec<Target>> {
+/// The ciphertext of an entry as it is pushed.
+fn sealed(g: &Group<'_>, hash: EntryHash) -> R<Vec<u8>> {
+    let body = one(
+        g.tx,
+        "SELECT body FROM group_entry WHERE conversation=?1 AND hash=?2",
+        params![g.id.0.as_slice(), hash.0.as_slice()],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    let Entry::App { ciphertext, .. } = Entry::decode(g.id, &body.ok_or_else(corrupt)?)? else {
+        return Err(corrupt());
+    };
+    strip_group_id(&ciphertext).map_err(|_| corrupt())
+}
+/// The handles that can be pushed to now, by their devices.
+fn phones(g: &Group<'_>) -> R<BTreeMap<DeviceId, Vec<u8>>> {
+    if !load_local(g.tx)?.enabled {
+        return Ok(BTreeMap::new());
+    }
     let gone = rows(
         g.tx,
         "SELECT peer,installation FROM group_card WHERE conversation=?1 AND push_gone=1",
         params![g.id.0.as_slice()],
         device,
     )?;
-    let (mut targets, mut seen) = (Vec::new(), BTreeSet::new());
-    for card in queue::cards(g)? {
-        let wanted = card.device.peer != g.me.peer && to.contains(&card.device);
-        if let Some(handle) = card.push
-            && wanted
-            && !gone.contains(&card.device)
-            && seen.insert(handle.clone())
-        {
-            targets.push((card.device.installation, handle));
-        }
-    }
-    Ok(targets)
+    let cards = queue::cards(g)?.into_iter();
+    let phones = cards.filter_map(|card| Some((card.device, card.push?)));
+    Ok(phones
+        .filter(|(device, _)| !gone.contains(device))
+        .collect())
 }
+type Target = (crate::account::InstallationId, Vec<u8>);
 /// The proxy takes only so many items at once, and so many bytes.
 fn in_requests(kind: &PushItemKind, targets: Vec<Target>) -> Vec<Vec<Target>> {
     let ciphertext = match kind {
@@ -244,7 +311,8 @@ pub(super) fn take(g: &mut Group<'_>, ciphertext: &[u8], wall: u64) -> R<Option<
         },
     )?;
     let (maker, state, text) = found.ok_or_else(corrupt)?;
-    let maker = maker.filter(|maker| g.now.allows(*maker));
+    // Somebody who is out by now may have written what this device already had.
+    let maker = maker.filter(|maker| !taken.fresh || g.now.allows(*maker));
     let text = match (state, maker, text) {
         (DROPPED, ..) => None,
         (DONE | UNREADABLE, Some(_), None) => None,

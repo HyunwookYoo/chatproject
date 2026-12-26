@@ -10,6 +10,7 @@ use crate::account::{PeerId, contacts::Contact};
 use crate::group::change::ChangeBody;
 use crate::group::roster::ChangeSet;
 use crate::group::service::{GroupMember, GroupView};
+use crate::push::ios_state::Writer;
 use rusqlite::{Connection, OptionalExtension, params};
 
 pub(in crate::message) fn summary(
@@ -71,19 +72,20 @@ fn alias(contacts: &[Contact], person: PeerId) -> Option<String> {
     Some(contact.alias.clone())
 }
 /// The title of a group, and the other people who are in it now with the names that `notice` has for them.
-pub(in crate::message) fn names(
+pub(in crate::message) fn writers(
     c: &Connection,
     local: &LocalAccount,
     group: ConversationId,
-) -> Result<(String, Vec<(PeerId, String)>), CoreError> {
+) -> Result<(String, Vec<Writer<'static>>), CoreError> {
     let title = summary(c, group)?.title;
     let (people, me) = (facts(c, group)?.roster().people, local.keys.peer_id());
     let others = people.into_iter().filter(|(person, _)| *person != me);
-    let names = others.map(|(person, known)| {
-        let name = alias(&local.contacts, person).unwrap_or(known.name);
-        (person, name)
+    let writers = others.map(|(person, known)| Writer {
+        person,
+        name: alias(&local.contacts, person).unwrap_or(known.name).into(),
+        devices: known.devices.into_iter().collect(),
     });
-    Ok((title, names.collect()))
+    Ok((title, writers.collect()))
 }
 
 /// Also of somebody who is out by now.

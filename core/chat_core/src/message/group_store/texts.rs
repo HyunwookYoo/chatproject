@@ -98,7 +98,7 @@ pub(super) fn write_text(
     )?;
     write(
         g.tx,
-        "INSERT INTO group_text VALUES(?1,?2,NULL,NULL,NULL,?3)",
+        "INSERT INTO group_text VALUES(?1,?2,NULL,NULL,0,?3)",
         params![g.id.0.as_slice(), id.0.as_slice(), integer(now)?],
     )?;
     g.changed()?;
@@ -107,7 +107,12 @@ pub(super) fn write_text(
 
 /// Seals what is due in the current state and keeps the entry. `Busy`: somebody who has to go could
 /// read it. That is judged here, where it is sealed, and nothing is.
-pub(super) fn seal(g: &Group<'_>, due: Due, now: u64, wall: u64) -> R<GroupDbReply> {
+pub(super) fn seal(
+    g: &Group<'_>,
+    due: Due,
+    push: bool,
+    (now, wall): (u64, u64),
+) -> R<GroupDbReply> {
     let nothing = GroupDbReply::Sealed {
         entry: None,
         more: false,
@@ -149,9 +154,18 @@ pub(super) fn seal(g: &Group<'_>, due: Due, now: u64, wall: u64) -> R<GroupDbRep
         _ => {
             queue::add(g, &[hash], &queue::with_queue(g)?, wall)?;
             entries::carries(g, hash, g.me, message.msg_id)?;
+            // The devices that a push told of the text need no other one when it is sealed again.
+            let first = write(
+                g.tx,
+                "UPDATE group_text SET sealed=1 WHERE conversation=?1 AND msg_id=?2 AND sealed=0",
+                params![g.id.0.as_slice(), message.msg_id.0.as_slice()],
+            )?;
+            if first > 0 && push {
+                super::push::wait_for(g, message.msg_id, wall)?;
+            }
             write(
                 g.tx,
-                "UPDATE group_text SET hash=?3,commit_hash=?4,first_hash=coalesce(first_hash,?3) WHERE conversation=?1 AND msg_id=?2",
+                "UPDATE group_text SET hash=?3,commit_hash=?4 WHERE conversation=?1 AND msg_id=?2",
                 params![
                     g.id.0.as_slice(),
                     message.msg_id.0.as_slice(),

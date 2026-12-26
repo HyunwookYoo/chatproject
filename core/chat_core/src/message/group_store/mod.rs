@@ -42,10 +42,11 @@ use join::Times;
 pub(crate) use missed::Carried;
 use openmls_traits::OpenMlsProvider as _;
 use push::Pushed;
+pub(crate) use push::Unpushed;
 use queue::{NotTaken, OwnQueue, Reach, ToQueue};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
 pub use states::Judged;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use texts::{Due, Waiting};
 
 type R<T> = Result<T, CoreError>;
@@ -164,8 +165,10 @@ pub(crate) enum GroupDbOp {
         now: u64,
         wall: u64,
     },
+    /// `push`: this device pushes its texts.
     Seal {
         due: Due,
+        push: bool,
         now: u64,
         wall: u64,
     },
@@ -267,10 +270,11 @@ pub(crate) enum GroupDbOp {
         now: u64,
         wall: u64,
     },
-    /// The pushes for this device's texts among these entries, to those of these devices that may have one.
+    /// Decides about this device's texts that devices do not have. Those that are `coming` to them over
+    /// sessions wait.
     Push {
-        hashes: Vec<EntryHash>,
-        to: BTreeSet<DeviceId>,
+        coming: Unpushed,
+        wall: u64,
     },
     /// The proxy does not take these handles any more.
     PushGone {
@@ -320,7 +324,7 @@ impl GroupDbOp {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
             Self::Card { .. } | Self::View { .. } | Self::Mine { .. } | Self::Relay { .. } => false,
-            Self::Missed { .. } | Self::Plain { .. } | Self::Push { .. } | Self::Held => false,
+            Self::Missed { .. } | Self::Plain { .. } | Self::Held => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -373,7 +377,8 @@ pub(crate) enum GroupDbReply {
     Busy,
     /// The notification that `Read` changed.
     Read(Vec<crate::event::NotifyItem>),
-    Push(Vec<super::push_store::PushBatch>),
+    /// The pushes, and what still waits for a session's answer.
+    Push(Vec<super::push_store::PushBatch>, Unpushed),
     /// After `TakePushed`. `None`: it does not open, and nothing of it was kept.
     Pushed(Option<Box<Pushed>>),
     ToQueue(ToQueue),
@@ -734,7 +739,12 @@ pub(super) fn group_op(
             now,
             wall,
         } => GroupDbReply::Written(texts::write_text(&load()?, id, body, now, wall)?),
-        GroupDbOp::Seal { due, now, wall } => texts::seal(&load()?, due, now, wall)?,
+        GroupDbOp::Seal {
+            due,
+            push,
+            now,
+            wall,
+        } => texts::seal(&load()?, due, push, (now, wall))?,
         GroupDbOp::Unopened {
             from,
             after,
@@ -806,8 +816,9 @@ pub(super) fn group_op(
                 handle,
             }
         }
-        GroupDbOp::Push { hashes, to } => {
-            GroupDbReply::Push(push::batches(&load()?, &hashes, &to)?)
+        GroupDbOp::Push { coming, wall } => {
+            let (batches, left) = push::decide(&load()?, &coming, wall)?;
+            GroupDbReply::Push(batches, left)
         }
         GroupDbOp::PushGone { handles } => {
             push::gone(&load()?, &handles)?;

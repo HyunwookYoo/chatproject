@@ -4,9 +4,9 @@
 //! of this device can name, in `<snapshot_dir>/push/<hex(tag)>.state`, formatted
 //! `b"CNP1" | alias_len u16be | alias UTF-8 | export_snapshot bytes`. The extension reads it
 //! (`decode_state`) and decrypts one pushed ciphertext against the snapshot. A group (M9 9.4) has the
-//! same front part with its title, then the names of its people:
-//! `b"CNP2" | title_len u16be | title | count u16be | count * (account id 32 | name_len u16be | name)
-//! | export_snapshot bytes`.
+//! same front part with its title, then its people and the devices they have now:
+//! `b"CNP2" | title_len u16be | title | count u16be | count * (account id 32 | name_len u16be | name |
+//! devices u16be | devices * installation id 32) | export_snapshot bytes`.
 //!
 //! * A file exists exactly for the conversations a received push's tag names (the current
 //!   handle is set and the group exists, as `PushDbOp::Tagged` looks them up), and only while
@@ -32,6 +32,7 @@
 //!   directory, which Dart does not pass when that fails (no file is written then).
 //! * A failed write keeps the old file (or none); it never fails the database operation, which
 //!   is committed already.
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
@@ -41,7 +42,7 @@ use std::path::Path;
 use data_encoding::HEXLOWER;
 use push_wire::Tag;
 
-use crate::account::PeerId;
+use crate::account::{InstallationId, PeerId};
 
 /// First bytes of a state file.
 pub const STATE_MAGIC: [u8; 4] = *b"CNP1";
@@ -58,14 +59,30 @@ pub fn state_file_name(tag: &Tag) -> String {
     format!("{}{STATE_SUFFIX}", HEXLOWER.encode(tag))
 }
 
+/// One of the other people in a group. Only a text of these devices is shown with the name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Writer<'a> {
+    pub person: PeerId,
+    /// As this person knows them, empty without a name.
+    pub name: Cow<'a, str>,
+    pub devices: Vec<InstallationId>,
+}
+impl std::fmt::Debug for Writer<'_> {
+    /// Never prints an id or a name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writer")
+            .field("devices", &self.devices.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// One state file's contents.
 #[derive(PartialEq, Eq)]
 pub struct StateFile<'a> {
     /// The contact's alias or the group's title; empty without one.
     pub alias: &'a str,
-    /// Of a group: the other people in it, as this person knows them. An empty name is that of a person
-    /// without one; whoever is not here may not write there.
-    pub names: Option<Vec<(PeerId, &'a str)>>,
+    /// Of a group: the other people in it. Whoever is not here may not write there.
+    pub writers: Option<Vec<Writer<'a>>>,
     /// `mls::nse::export_snapshot` of the conversation.
     pub snapshot: &'a [u8],
 }
@@ -73,7 +90,7 @@ impl std::fmt::Debug for StateFile<'_> {
     /// Never prints an id, a name or a key.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StateFile")
-            .field("names", &self.names.as_ref().map(Vec::len))
+            .field("writers", &self.writers.as_ref().map(Vec::len))
             .field("snapshot", &self.snapshot.len())
             .finish_non_exhaustive()
     }
@@ -87,19 +104,26 @@ pub fn encode_state(alias: &str, snapshot: &[u8]) -> Vec<u8> {
     out.extend_from_slice(snapshot);
     out
 }
-/// The same for a group. Its people are far fewer than `u16::MAX`.
-pub fn encode_group_state(title: &str, names: &[(PeerId, String)], snapshot: &[u8]) -> Vec<u8> {
-    let names = &names[..names.len().min(usize::from(u16::MAX))];
-    let mut out = Vec::with_capacity(8 + title.len() + names.len() * 64 + snapshot.len());
+/// The same for a group. Its people and their devices are far fewer than `u16::MAX`.
+pub fn encode_group_state(title: &str, writers: &[Writer<'_>], snapshot: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + title.len() + writers.len() * 96 + snapshot.len());
     out.extend_from_slice(&GROUP_MAGIC);
     put_text(&mut out, title);
-    out.extend_from_slice(&(names.len() as u16).to_be_bytes());
-    for (person, name) in names {
-        out.extend_from_slice(&person.0);
-        put_text(&mut out, name);
+    for writer in put_count(&mut out, writers) {
+        out.extend_from_slice(&writer.person.0);
+        put_text(&mut out, &writer.name);
+        for device in put_count(&mut out, &writer.devices) {
+            out.extend_from_slice(&device.0);
+        }
     }
     out.extend_from_slice(snapshot);
     out
+}
+/// Writes how many follow, and returns those.
+fn put_count<'a, T>(out: &mut Vec<u8>, all: &'a [T]) -> &'a [T] {
+    let count = u16::try_from(all.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&count.to_be_bytes());
+    &all[..usize::from(count)]
 }
 fn put_text(out: &mut Vec<u8>, text: &str) {
     let mut end = text.len().min(usize::from(u16::MAX));
@@ -114,23 +138,30 @@ fn put_text(out: &mut Vec<u8>, text: &str) {
 pub fn decode_state(bytes: &[u8]) -> Option<StateFile<'_>> {
     let (magic, mut rest) = bytes.split_first_chunk::<4>()?;
     let alias = take_text(&mut rest)?;
-    let names = match *magic {
+    let writers = match *magic {
         STATE_MAGIC => None,
         GROUP_MAGIC => {
             // A file torn by a power loss may say any count, so nothing is set aside for it.
-            let mut names = Vec::new();
+            let mut writers = Vec::new();
             for _ in 0..take_u16(&mut rest)? {
-                let (person, after) = rest.split_first_chunk::<32>()?;
-                rest = after;
-                names.push((PeerId(*person), take_text(&mut rest)?));
+                let (person, name) = (PeerId(take_id(&mut rest)?), take_text(&mut rest)?);
+                let mut devices = Vec::new();
+                for _ in 0..take_u16(&mut rest)? {
+                    devices.push(InstallationId(take_id(&mut rest)?));
+                }
+                writers.push(Writer {
+                    person,
+                    name: name.into(),
+                    devices,
+                });
             }
-            Some(names)
+            Some(writers)
         }
         _ => return None,
     };
     Some(StateFile {
         alias,
-        names,
+        writers,
         snapshot: rest,
     })
 }
@@ -138,6 +169,11 @@ fn take_u16(rest: &mut &[u8]) -> Option<u16> {
     let (number, after) = rest.split_first_chunk::<2>()?;
     *rest = after;
     Some(u16::from_be_bytes(*number))
+}
+fn take_id(rest: &mut &[u8]) -> Option<[u8; 32]> {
+    let (id, after) = rest.split_first_chunk::<32>()?;
+    *rest = after;
+    Some(*id)
 }
 fn take_text<'a>(rest: &mut &'a [u8]) -> Option<&'a str> {
     let length = usize::from(take_u16(rest)?);
@@ -310,7 +346,7 @@ mod tests {
             decode_state(&bytes),
             Some(StateFile {
                 alias: "앨리스",
-                names: None,
+                writers: None,
                 snapshot: b"snapshot"
             })
         );
@@ -333,23 +369,24 @@ mod tests {
     }
 
     #[test]
-    fn a_group_file_has_its_peoples_names() {
-        let people = [
-            (PeerId([1; 32]), "민수".to_owned()),
-            (PeerId([2; 32]), String::new()),
-            (PeerId([3; 32]), "가".repeat(30_000)),
-        ];
+    fn a_group_file_has_its_peoples_names_and_devices() {
+        let of = |n: u8, name: &str, devices: &[u8]| Writer {
+            person: PeerId([n; 32]),
+            name: name.to_owned().into(),
+            devices: devices.iter().map(|n| InstallationId([*n; 32])).collect(),
+        };
+        let long = "가".repeat(30_000);
+        let people = [of(1, "민수", &[4]), of(2, "", &[]), of(3, &long, &[5, 6])];
         let bytes = encode_group_state("주말 등산", &people, b"snapshot");
         assert_eq!(&bytes[..4], b"CNP2");
         let state = decode_state(&bytes).unwrap();
         assert_eq!((state.alias, state.snapshot), ("주말 등산", &b"snapshot"[..]));
-        let cut = "가".repeat(21_845);
-        let names = [(people[0].0, "민수"), (people[1].0, ""), (people[2].0, &cut)];
-        assert_eq!(state.names.as_deref(), Some(&names[..]));
-        let said = format!("{state:?}");
+        let cut = [&people[..2], &[of(3, &"가".repeat(21_845), &[5, 6])]].concat();
+        assert_eq!(state.writers.as_ref(), Some(&cut));
+        let said = format!("{state:?} {people:?}");
         assert!(!said.contains("민수") && !said.contains("등산"), "{said}");
         let nobody = encode_group_state("", &[], b"");
-        assert_eq!(decode_state(&nobody).unwrap().names, Some(Vec::new()));
+        assert_eq!(decode_state(&nobody).unwrap().writers, Some(Vec::new()));
 
         // Torn anywhere before its snapshot, or with zeros from there on, as after a power loss.
         let people = &people[..2];
@@ -363,9 +400,11 @@ mod tests {
         }
         // A count or a length that says more than there is, or a name that is no text.
         let count = 4 + 2 + "등산".len();
-        for (at, wrong) in [(count, 0xFF), (4, 0xFF), (count + 2 + 32, 0xFF), (count + 2 + 34, 0xFF)] {
+        let name = count + 2 + 32;
+        let devices = name + 2 + "민수".len();
+        for at in [count, 4, name, name + 2, devices] {
             let mut bad = bytes.clone();
-            bad[at] = wrong;
+            bad[at] = 0xFF;
             assert_eq!(decode_state(&bad), None, "{at}");
         }
     }

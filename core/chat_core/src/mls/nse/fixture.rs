@@ -13,7 +13,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use rusqlite::{Connection, params};
 
 use super::export_snapshot;
-use crate::account::{PeerId, Secret32, derive_device};
+use crate::account::{DeviceKeys, InstallationId, PeerId, Secret32, derive_device};
 use crate::message::types::{ConversationId, MessageId};
 use crate::mls::MlsProvider;
 use crate::mls::group::{self, Opened};
@@ -29,6 +29,12 @@ const ADD_BATCH: usize = 50;
 /// Text bodies are this long, so a sealed message is one 1 KiB bucket.
 const BODY_BYTES: usize = 800;
 
+/// The seed of S.
+const SENDER: u8 = 1;
+fn keys(seed: u8) -> DeviceKeys {
+    derive_device(Secret32::from([seed; 32])).expect("device keys")
+}
+
 struct Party {
     provider: MlsProvider,
     signer: SignatureKeyPair,
@@ -37,7 +43,7 @@ struct Party {
 
 impl Party {
     fn new(seed: u8, store: KvStore) -> Self {
-        let device = derive_device(Secret32::from([seed; 32])).expect("device keys");
+        let device = keys(seed);
         Self {
             provider: MlsProvider::new(store),
             signer: mls_signer(&device),
@@ -111,16 +117,13 @@ pub(super) struct Built {
     /// A message sealed in the epoch after that Commit.
     pub next: Vec<u8>,
 }
-/// Who S is, which its leaf says.
-const SENDER: PeerId = PeerId([1; 32]);
-
 pub(super) fn build_parties(n: usize, k: usize, credential_bytes: usize) -> Built {
     assert!(n >= 2, "a group needs S and R");
     let conn = Connection::open_in_memory().expect("in-memory database");
     conn.execute_batch(include_str!("../../storage/schema.sql"))
         .expect("schema");
     let s = Party::new(
-        1,
+        SENDER,
         KvStore::from_rows(std::iter::empty()).expect("empty store"),
     );
     let r = Party::new(
@@ -236,8 +239,8 @@ pub struct Fixture {
     pub commit: Vec<u8>,
     /// A message from the epoch after that Commit, which `snapshot` has not reached.
     pub next: Vec<u8>,
-    /// Who sent all of these.
-    pub sender: PeerId,
+    /// Who sent all of these, as its leaf says.
+    pub sender: (PeerId, InstallationId),
 }
 
 /// A group of `n` members, R's snapshot and `k` ciphertexts from S that the snapshot has not
@@ -251,7 +254,7 @@ pub fn build_full(n: usize, k: usize, credential_bytes: usize) -> Fixture {
         stale: built.stale,
         commit: built.commit,
         next: built.next,
-        sender: SENDER,
+        sender: (PeerId([SENDER; 32]), keys(SENDER).installation_id()),
     }
 }
 

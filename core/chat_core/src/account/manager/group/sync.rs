@@ -427,17 +427,12 @@ impl Manager {
     pub(super) fn link_sessions(&mut self) {
         let (sessions, now) = (self.group_sessions(), self.schedule_now());
         let Ok(me) = self.group_me() else { return };
-        let up = |device: &DeviceId, conn: usize| {
-            (sessions.get(device)).is_some_and(|session| session.conn.stable_id() == conn)
-        };
-        let links = self.messages.group.links.iter();
-        let lost = links.filter(|(device, link)| !up(device, link.conn));
-        for device in lost.map(|link| *link.0).collect::<Vec<_>>() {
-            self.not_reached(device, None);
-        }
         let runtime = &mut self.messages.group;
         let Some(groups) = &mut runtime.groups else {
             return;
+        };
+        let up = |device: &DeviceId, conn: usize| {
+            (sessions.get(device)).is_some_and(|session| session.conn.stable_id() == conn)
         };
         let mut gone = BTreeSet::new();
         runtime.links.retain(|device, link| {
@@ -1222,16 +1217,8 @@ impl Manager {
         };
         self.group_soon();
         match (event.answer, out) {
-            (Answer::Version(reply), _) => {
-                if reply.is_err() {
-                    self.not_reached(device, None);
-                }
-                self.version_told(device, reply);
-            }
-            (Answer::Group(reply @ (Err(_) | Ok(GroupReply::Busy))), out) => {
-                if reply.is_err() {
-                    self.not_reached(device, Some(&out));
-                }
+            (Answer::Version(reply), _) => self.version_told(device, reply),
+            (Answer::Group(Err(_) | Ok(GroupReply::Busy)), out) => {
                 let about = match out {
                     Out::Hello(groups) => groups,
                     Out::Push(Push::Put(group, _) | Push::News(group, _)) => vec![group],
@@ -1297,6 +1284,9 @@ impl Manager {
                 }
             }
             (Out::Push(Push::Put(group, hashes)), GroupReply::Ok) => {
+                if let Some(open) = self.known_group(group).and_then(|k| k.unpushed.as_mut()) {
+                    open.retain(|(hash, by)| *by != device || !hashes.contains(hash));
+                }
                 let op = GroupDbOp::Handed {
                     hashes,
                     by: device,
