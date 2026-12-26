@@ -70,6 +70,11 @@ runs it on 127.0.0.1:8788 with a fresh file under the run's logs (reversed to
 the emulator, `--queue-url` for the nodes), and reads how many entries each
 queue holds with `queue_server --harness-counts` (counts only).
 
+`--profile android --scenario m9` (M9 groups) uses both emulators and three
+nodes, one person each, with neither a queue server nor a push proxy: what a
+device missed can only come from another member. `node` is the founder and is
+stopped in the middle.
+
 Ports 3340/47000 must be free. Existing AVDs and reverse mappings are preserved;
 an already running target test AVD fails before install/launch. Only emulators
 newly launched by this run receive the test APK. Handled Ctrl+C, stage failure,

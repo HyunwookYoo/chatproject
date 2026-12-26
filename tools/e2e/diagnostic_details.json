@@ -43,6 +43,27 @@
     "Forbidden replay or retry event observed",
     "Foreground participant is not owned",
     "Future not completed",
+    "Group scenario deadline: all_in",
+    "Group scenario deadline: created",
+    "Group scenario deadline: first_text",
+    "Group scenario deadline: initial_account",
+    "Group scenario deadline: invited",
+    "Group scenario deadline: keeper_has_text",
+    "Group scenario deadline: linked",
+    "Group scenario deadline: out",
+    "Group scenario deadline: phone_alerted",
+    "Group scenario deadline: phone_off",
+    "Group scenario deadline: phone_received",
+    "Group scenario deadline: removed_reachable",
+    "Group scenario deadline: three_left",
+    "Group scenario deadline: ticket",
+    "Group scenario: no_push",
+    "Group scenario: no_queue",
+    "Group scenario: one_alert",
+    "Group scenario: phone_isolated",
+    "Group scenario: phone_once",
+    "Group scenario: removed_got_nothing",
+    "Group scenario: strangers",
     "Invalid Android build tool selection",
     "Invalid owned clock sample",
     "Invalid repository root",
@@ -283,7 +304,9 @@
     "windows-1",
     "windows-2",
     "node",
-    "mailbox"
+    "mailbox",
+    "node-2",
+    "node-3"
   ],
   "android": {
     "screen": [
@@ -2726,6 +2749,431 @@
       "w0",
       "w1",
       "w2plus",
+      "unknown"
+    ],
+    "m9_network_founder": [
+      "Stopped",
+      "Starting",
+      "Online",
+      "Failed",
+      "unknown"
+    ],
+    "m9_phase_founder": [
+      "Joining",
+      "Member",
+      "Leaving",
+      "Left",
+      "unknown"
+    ],
+    "m9_members_founder": [
+      "p0",
+      "p1",
+      "p2",
+      "p3",
+      "p4",
+      "p5",
+      "p6plus",
+      "unknown"
+    ],
+    "m9_devices_founder": [
+      "d0",
+      "d1",
+      "d2",
+      "d3",
+      "d4",
+      "d5",
+      "d6plus",
+      "unknown"
+    ],
+    "m9_tip_founder": [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "none",
+      "unknown"
+    ],
+    "m9_epoch_founder": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3",
+      "e4",
+      "e5",
+      "e6",
+      "e7",
+      "e8",
+      "e9plus",
+      "unknown"
+    ],
+    "m9_links_founder": [
+      "l0",
+      "l1",
+      "l2",
+      "l3",
+      "l4",
+      "l5plus",
+      "unknown"
+    ],
+    "m9_waiting_founder": [
+      "w0",
+      "w1",
+      "w2",
+      "w3plus",
+      "unknown"
+    ],
+    "m9_lost_founder": [
+      "yes",
+      "no",
+      "unknown"
+    ],
+    "m9_texts_founder": [
+      "t0",
+      "t1",
+      "t2",
+      "t3plus",
+      "unknown"
+    ],
+    "m9_network_keeper": [
+      "Stopped",
+      "Starting",
+      "Online",
+      "Failed",
+      "unknown"
+    ],
+    "m9_phase_keeper": [
+      "Joining",
+      "Member",
+      "Leaving",
+      "Left",
+      "unknown"
+    ],
+    "m9_members_keeper": [
+      "p0",
+      "p1",
+      "p2",
+      "p3",
+      "p4",
+      "p5",
+      "p6plus",
+      "unknown"
+    ],
+    "m9_devices_keeper": [
+      "d0",
+      "d1",
+      "d2",
+      "d3",
+      "d4",
+      "d5",
+      "d6plus",
+      "unknown"
+    ],
+    "m9_tip_keeper": [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "none",
+      "unknown"
+    ],
+    "m9_epoch_keeper": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3",
+      "e4",
+      "e5",
+      "e6",
+      "e7",
+      "e8",
+      "e9plus",
+      "unknown"
+    ],
+    "m9_links_keeper": [
+      "l0",
+      "l1",
+      "l2",
+      "l3",
+      "l4",
+      "l5plus",
+      "unknown"
+    ],
+    "m9_waiting_keeper": [
+      "w0",
+      "w1",
+      "w2",
+      "w3plus",
+      "unknown"
+    ],
+    "m9_lost_keeper": [
+      "yes",
+      "no",
+      "unknown"
+    ],
+    "m9_texts_keeper": [
+      "t0",
+      "t1",
+      "t2",
+      "t3plus",
+      "unknown"
+    ],
+    "m9_network_leaver": [
+      "Stopped",
+      "Starting",
+      "Online",
+      "Failed",
+      "unknown"
+    ],
+    "m9_phase_leaver": [
+      "Joining",
+      "Member",
+      "Leaving",
+      "Left",
+      "unknown"
+    ],
+    "m9_members_leaver": [
+      "p0",
+      "p1",
+      "p2",
+      "p3",
+      "p4",
+      "p5",
+      "p6plus",
+      "unknown"
+    ],
+    "m9_devices_leaver": [
+      "d0",
+      "d1",
+      "d2",
+      "d3",
+      "d4",
+      "d5",
+      "d6plus",
+      "unknown"
+    ],
+    "m9_tip_leaver": [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "none",
+      "unknown"
+    ],
+    "m9_epoch_leaver": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3",
+      "e4",
+      "e5",
+      "e6",
+      "e7",
+      "e8",
+      "e9plus",
+      "unknown"
+    ],
+    "m9_links_leaver": [
+      "l0",
+      "l1",
+      "l2",
+      "l3",
+      "l4",
+      "l5plus",
+      "unknown"
+    ],
+    "m9_waiting_leaver": [
+      "w0",
+      "w1",
+      "w2",
+      "w3plus",
+      "unknown"
+    ],
+    "m9_lost_leaver": [
+      "yes",
+      "no",
+      "unknown"
+    ],
+    "m9_texts_leaver": [
+      "t0",
+      "t1",
+      "t2",
+      "t3plus",
+      "unknown"
+    ],
+    "m9_network_phone": [
+      "Stopped",
+      "Starting",
+      "Online",
+      "Failed",
+      "unknown"
+    ],
+    "m9_phase_phone": [
+      "Joining",
+      "Member",
+      "Leaving",
+      "Left",
+      "unknown"
+    ],
+    "m9_members_phone": [
+      "p0",
+      "p1",
+      "p2",
+      "p3",
+      "p4",
+      "p5",
+      "p6plus",
+      "unknown"
+    ],
+    "m9_devices_phone": [
+      "d0",
+      "d1",
+      "d2",
+      "d3",
+      "d4",
+      "d5",
+      "d6plus",
+      "unknown"
+    ],
+    "m9_tip_phone": [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "none",
+      "unknown"
+    ],
+    "m9_epoch_phone": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3",
+      "e4",
+      "e5",
+      "e6",
+      "e7",
+      "e8",
+      "e9plus",
+      "unknown"
+    ],
+    "m9_links_phone": [
+      "l0",
+      "l1",
+      "l2",
+      "l3",
+      "l4",
+      "l5plus",
+      "unknown"
+    ],
+    "m9_waiting_phone": [
+      "w0",
+      "w1",
+      "w2",
+      "w3plus",
+      "unknown"
+    ],
+    "m9_lost_phone": [
+      "yes",
+      "no",
+      "unknown"
+    ],
+    "m9_texts_phone": [
+      "t0",
+      "t1",
+      "t2",
+      "t3plus",
+      "unknown"
+    ],
+    "m9_network_removed": [
+      "Stopped",
+      "Starting",
+      "Online",
+      "Failed",
+      "unknown"
+    ],
+    "m9_phase_removed": [
+      "Joining",
+      "Member",
+      "Leaving",
+      "Left",
+      "unknown"
+    ],
+    "m9_members_removed": [
+      "p0",
+      "p1",
+      "p2",
+      "p3",
+      "p4",
+      "p5",
+      "p6plus",
+      "unknown"
+    ],
+    "m9_devices_removed": [
+      "d0",
+      "d1",
+      "d2",
+      "d3",
+      "d4",
+      "d5",
+      "d6plus",
+      "unknown"
+    ],
+    "m9_tip_removed": [
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "none",
+      "unknown"
+    ],
+    "m9_epoch_removed": [
+      "none",
+      "e0",
+      "e1",
+      "e2",
+      "e3",
+      "e4",
+      "e5",
+      "e6",
+      "e7",
+      "e8",
+      "e9plus",
+      "unknown"
+    ],
+    "m9_links_removed": [
+      "l0",
+      "l1",
+      "l2",
+      "l3",
+      "l4",
+      "l5plus",
+      "unknown"
+    ],
+    "m9_waiting_removed": [
+      "w0",
+      "w1",
+      "w2",
+      "w3plus",
+      "unknown"
+    ],
+    "m9_lost_removed": [
+      "yes",
+      "no",
+      "unknown"
+    ],
+    "m9_texts_removed": [
+      "t0",
+      "t1",
+      "t2",
+      "t3plus",
       "unknown"
     ]
   },
