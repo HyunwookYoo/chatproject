@@ -5,7 +5,7 @@
 //! |---|---|---|---|
 //! | Joining, Member | see `join` | everything | every stay of the person that is known here is over (`follow`) |
 //! | Leaving | a `Leave` of any own device, or a `Remove` | everything, but takes no text | a Commit takes the person out, nobody else is in, `KEEP_MS` went by, or this device has no state and an own one is done (`finish`) |
-//! | Left | `finish`, or a guest gave up | the conversation, the title and the person's own `Leave`s | the person accepts another invite (`join::come_in`) |
+//! | Left | `finish`, or a guest gave up | the conversation, the title, the names of who wrote in it and the person's own `Leave`s | the person accepts another invite (`join::come_in`) |
 //!
 //! A `Leaving` that turns out to have a living stay goes back. All of this is worked out from the
 //! rows, so it goes on after a crash or with another link. The own devices tell each other their
@@ -179,7 +179,7 @@ pub(super) fn unheard_for(g: &Group<'_>, wall: u64) -> R<u64> {
     Ok(wall.saturating_sub(since))
 }
 /// This device is done with the group, and forgets it with all its keys. The conversation stays with
-/// the title it had, and the person's own `Leave`s: with them an own device that was away brings
+/// the title and the names it had, and the person's own `Leave`s: with them an own device that was away brings
 /// nobody back with an old `Accept`. After a `Remove` there is none, so this signs one, which only
 /// the own devices hear of. Returns the conversations whose cards show that now.
 pub(super) fn finish(g: &mut Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
@@ -202,6 +202,7 @@ pub(super) fn finish(g: &mut Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
     )?;
     let (title, joined_at) = shown.ok_or_else(corrupt)?;
+    view::keep_names(g)?;
     let cards = start_over(g.tx, (g.local, g.me), g.id, GroupPhase::Left, left, wall)?;
     write(
         g.tx,

@@ -1071,7 +1071,8 @@ async fn a_text_of_my_other_device_is_mine() {
         assert_eq!(taken.stored.len(), 1);
     }
     let look = tablet.group_look(group).await.unwrap();
-    assert_eq!(look.messages[1], (TEXT, "from my phone".into(), false));
+    let mine = (TEXT, "from my phone".to_owned(), false);
+    assert!(look.messages.contains(&mine));
     assert_eq!((look.messages.len(), look.unread), (3, 1));
     let messages = tablet.messages().await.unwrap();
     let page = messages.load_messages(group, None, 50).await.unwrap();
@@ -1891,6 +1892,50 @@ async fn change_lines_appear_once() {
         .items;
     let summary = summary[0].group.clone().unwrap();
     assert_eq!((summary.title.as_str(), summary.members), ("climbing", 2));
+}
+
+/// The first name of a group is no news either.
+#[tokio::test]
+async fn a_new_group_has_no_lines() {
+    let team = team(1).await;
+    let look = team.phones[0].group_look(team.group).await.unwrap();
+    assert_eq!(look.messages, []);
+}
+
+/// The app reads a conversation again when its revision has changed.
+#[tokio::test]
+async fn a_change_of_what_is_shown_has_a_new_revision() {
+    let team = team(2).await;
+    let group = team.group;
+    let a = &team.phones[0];
+    let (_, guest, entries, _) = team.guest(10).await;
+    for entry in &entries {
+        a.group_take(group, a.id, entry, 2_000).await.unwrap();
+    }
+    a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    let shown = async || {
+        let messages = guest.messages().await.unwrap();
+        let page = messages.list_conversations(None, 50).await.unwrap();
+        let shown = page.items.into_iter().find(|shown| shown.id == group);
+        let shown = shown.unwrap();
+        let summary = shown.group.unwrap();
+        let what = (summary.title, summary.members, summary.phase, shown.unread);
+        (what, shown.change_revision)
+    };
+    let hashes = a.group_facts(group, guest.id).await.unwrap();
+    let heads = a.group_heads(group, guest.id).await.unwrap();
+    let heads = heads.into_iter().map(|(_, hash)| hash);
+    let mut before = shown().await;
+    assert_eq!(before.0.2, GroupPhase::Joining);
+    for hash in hashes.into_iter().chain(heads) {
+        for entry in a.group_bodies(group, guest.id, &[hash]).await.unwrap() {
+            guest.group_take(group, a.id, &entry, 2_000).await.unwrap();
+            let after = shown().await;
+            assert!(before.0 == after.0 || before.1 != after.1);
+            before = after;
+        }
+    }
+    assert_eq!(before.0.2, GroupPhase::Member);
 }
 
 #[tokio::test]

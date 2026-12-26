@@ -103,6 +103,13 @@ pub struct MessageView {
     /// where `state` says it.
     pub read_by: u32,
 }
+impl MessageView {
+    /// Whether this is an invite to a group without a title. What `body` says of it then is not the
+    /// inviter's.
+    pub fn is_untitled_invite(&self) -> bool {
+        self.kind == MessageKind::Invite && self.body == super::group_store::invite::NO_TITLE
+    }
+}
 impl fmt::Debug for MessageView {
     /// Never prints the key: its conversation may be a group.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

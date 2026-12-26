@@ -712,7 +712,9 @@ fn lines(g: &Group<'_>, before: &Roster, fact: &Fact, wall: u64) -> R<()> {
             line(g, kind, *peer, change.id(), &person.name, wall)?;
         }
     }
-    if matches!(change.body, ChangeBody::Rename { .. }) && g.now.title != before.title {
+    // The first title is no change.
+    let renamed = !before.title.is_empty() && g.now.title != before.title;
+    if matches!(change.body, ChangeBody::Rename { .. }) && renamed {
         line(
             g,
             RENAMED_LINE,
@@ -1177,6 +1179,7 @@ fn take_welcome(
             reached(g, hash, commit.epoch)?;
             if g.phase == GroupPhase::Joining {
                 start(g, pass.wall)?;
+                g.changed()?;
             }
             pass.states = true;
             pass.taken.moved = true;

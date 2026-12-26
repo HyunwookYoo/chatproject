@@ -209,6 +209,19 @@ impl ChangeSet {
             .filter(move |c| c.signer == person && matches!(c.body, ChangeBody::Accept { .. }))
     }
 
+    /// What everybody goes by who is in the group, was in it or wanted in.
+    pub fn names(&self) -> BTreeMap<PeerId, String> {
+        let mut names = BTreeMap::new();
+        for (_, change) in self.changes() {
+            if let ChangeBody::Found { name, .. } | ChangeBody::Accept { name, .. } = &change.body {
+                names.insert(change.signer, name.clone());
+            }
+        }
+        let people = self.roster().people.into_iter();
+        names.extend(people.map(|(peer, person)| (peer, person.name)));
+        names
+    }
+
     /// The `Leave`s of a person.
     pub fn leaves(&self, person: PeerId) -> impl Iterator<Item = &Change> {
         self.changes()

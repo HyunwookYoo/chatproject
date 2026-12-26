@@ -1832,6 +1832,52 @@ async fn an_invite_that_is_not_its_senders_shows_no_card() {
     }
 }
 
+/// The app shows the card, so nothing of the row in the conversation may pass for what somebody wrote.
+#[tokio::test]
+async fn an_invite_without_a_title_says_so() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    net.meet(0, 1).await;
+    let direct = net.direct(0, 1).await;
+    let (inviter, guest) = (net.person(0), net.person(1).peer());
+    for (n, title) in (1..).zip(["", "hiking"]) {
+        let invite = inviter.invite(ConversationId([n + 6; 32]), guest);
+        assert!(
+            net.invite_comes((0, 1), direct, &invite, title, n.into())
+                .await
+        );
+    }
+    let shown = page(net.core(1), direct).await;
+    let untitled = shown.iter().filter(|message| message.is_untitled_invite());
+    assert_eq!((shown.len(), untitled.count()), (2, 1));
+    for message in shown {
+        let card = net.card(1, message.key).await;
+        assert_eq!(card.title.is_empty(), message.is_untitled_invite());
+    }
+}
+
+/// A group tells a device what it is called when it lets the device in. Until then the guest has the
+/// word of the inviter.
+#[tokio::test]
+async fn a_guest_that_waits_sees_which_group_it_waits_for() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    net.meet(0, 1).await;
+    net.never_commit(0, true).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    assert_eq!(net.card(1, key).await.group, group);
+    net.accept(1, key).await;
+    let view = net.view(1, group).await.unwrap();
+    assert_eq!((view.phase, view.connecting), (GroupPhase::Joining, false));
+    let messages = net.core(1).account.messages();
+    let page = messages.list_conversations(None, 50).await.unwrap();
+    let mut listed = page.items.into_iter();
+    let listed = listed.find(|shown| shown.id == group).unwrap();
+    assert_eq!(
+        (view.title, listed.group.unwrap().title),
+        ("hiking".to_owned(), "hiking".to_owned())
+    );
+}
+
 /// One inviter is gone for good, with the answer to it still on its way. The other one
 /// got its answer when it could do nothing with that.
 #[tokio::test]

@@ -965,6 +965,56 @@ async fn someone_who_left_comes_back_in_the_same_conversation() {
     assert_eq!(net.members(1, group).await, net.members(0, group).await);
 }
 
+/// Whoever wrote something keeps the name it had in the group, also when it or this person goes.
+#[tokio::test]
+async fn what_is_shown_keeps_the_names_of_its_writers() {
+    let (net, group) = GroupNet::team(&[&[0], &[1], &[2], &[3]]).await;
+    let named = async |out: &[usize], left: bool| {
+        let view = net.view(1, group).await.unwrap();
+        assert_eq!(view.phase == GroupPhase::Left, left);
+        let members = view.members.into_iter().map(|m| (m.peer, m.name));
+        let members = BTreeMap::from_iter(members);
+        let former = view.former.into_iter().map(|f| (f.peer, f.name));
+        let former = BTreeMap::from_iter(former);
+        for n in out {
+            assert_eq!(former.get(&net.id(*n).peer), Some(&net.name(*n)));
+            assert!(!members.contains_key(&net.id(*n).peer));
+        }
+        assert!(!former.contains_key(&net.id(1).peer));
+        // Nobody else is named, and no line or text is without a name.
+        let mut writers = BTreeSet::new();
+        for message in page(net.core(1), group).await {
+            writers.insert(message.key.sender);
+        }
+        writers.remove(&net.id(1).peer);
+        assert!(former.keys().all(|person| writers.contains(person)));
+        let known = |person: &PeerId| former.contains_key(person) || members.contains_key(person);
+        assert!(writers.iter().all(known));
+    };
+    // Once the founder is out, nobody brings the news of the others.
+    for n in [2, 3] {
+        net.link(1, n).await;
+    }
+    for n in [0, 2] {
+        net.say(n, group, "hello").await;
+    }
+    net.settle_after(500).await;
+    named(&[], false).await;
+    // The founder's name is in no answer to an invite.
+    for n in [0, 2] {
+        net.leave(n, group).await;
+        net.pass_until(async || {
+            let members = net.members(1, group).await.into_iter();
+            members.map(|m| m.0).all(|person| person != net.id(n).peer)
+        })
+        .await;
+    }
+    named(&[0, 2], false).await;
+    net.leave(1, group).await;
+    net.all_at(group, GroupPhase::Left, &[1]).await;
+    named(&[0, 2], true).await;
+}
+
 /// The person accepts another invite before anybody made the Commit that takes it out.
 #[tokio::test]
 async fn someone_who_is_leaving_can_change_their_mind() {

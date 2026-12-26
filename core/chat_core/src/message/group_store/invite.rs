@@ -287,7 +287,7 @@ struct Row {
 fn row(tx: &Transaction<'_>, key: MessageKey, wall: u64) -> R<Row> {
     let found = one(
         tx,
-        "SELECT body,inviter,title,names,count,expires_at_ms,state FROM group_invite WHERE conversation=?1 AND msg_id=?2 AND inviter=?3 AND sender_install=?4",
+        "SELECT body,inviter,title,names,count,expires_at_ms,state,group_id FROM group_invite WHERE conversation=?1 AND msg_id=?2 AND inviter=?3 AND sender_install=?4",
         params![
             key.conversation.0.as_slice(),
             key.id.0.as_slice(),
@@ -300,6 +300,7 @@ fn row(tx: &Transaction<'_>, key: MessageKey, wall: u64) -> R<Row> {
                 r.get::<_, Vec<u8>>(3)?,
                 r.get::<_, u8>(6)?,
                 InviteCard {
+                    group: ConversationId(bytes(r, 7)?),
                     inviter: PeerId(bytes(r, 1)?),
                     title: r.get(2)?,
                     names: Vec::new(),

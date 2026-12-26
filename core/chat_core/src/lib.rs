@@ -45,7 +45,9 @@ pub mod group_fixture {
 }
 
 pub use group::GroupId;
-pub use group::service::{GroupHandle, GroupMember, GroupView, InviteCard, InviteState};
+pub use group::service::{
+    FormerMember, GroupHandle, GroupMember, GroupView, InviteCard, InviteState,
+};
 pub use message::{
     BlockReason, ConversationCursor, ConversationId, ConversationPage, ConversationView,
     DeliveryState, GroupPhase, GroupSummary, MessageCursor, MessageHandle, MessageId, MessageKey,

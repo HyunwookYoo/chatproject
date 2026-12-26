@@ -38,6 +38,7 @@ pub(crate) enum GroupResponse {
 /// An invite as its message shows it. All of it is what the inviter says.
 #[derive(Clone, PartialEq, Eq)]
 pub struct InviteCard {
+    pub group: GroupId,
     pub inviter: PeerId,
     /// Empty when the group has no name yet.
     pub title: String,
@@ -62,6 +63,13 @@ pub struct GroupMember {
     pub me: bool,
     pub contact: bool,
 }
+/// Somebody who is not in the group, and of whom the conversation still shows something.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FormerMember {
+    pub peer: PeerId,
+    /// What the person went by in the group.
+    pub name: String,
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct GroupView {
     pub id: GroupId,
@@ -71,6 +79,7 @@ pub struct GroupView {
     pub connecting: bool,
     pub i_am_owner: bool,
     pub members: Vec<GroupMember>,
+    pub former: Vec<FormerMember>,
     /// Whom this account invited and who can still accept. No other member knows of them.
     pub invited: Vec<PeerId>,
     /// There is no place for another person.
@@ -89,6 +98,12 @@ impl fmt::Debug for GroupMember {
     /// Never prints the id or the name.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("GroupMember")
+    }
+}
+impl fmt::Debug for FormerMember {
+    /// Never prints the id or the name.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FormerMember")
     }
 }
 impl fmt::Debug for GroupView {

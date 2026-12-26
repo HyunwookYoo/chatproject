@@ -162,6 +162,13 @@ CREATE TABLE group_join (
     body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
     PRIMARY KEY(conversation,peer,installation)
 ) STRICT;
+-- What the people went by whose messages are still here after this device forgot the group.
+CREATE TABLE group_name (
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    person BLOB NOT NULL CHECK(length(person)=32),
+    name TEXT NOT NULL CHECK(length(CAST(name AS BLOB))<=64),
+    PRIMARY KEY(conversation,person)
+) STRICT;
 -- This device's own texts. hash is the entry that carries the text (NULL: not sealed yet),
 -- commit_hash the state it was sealed in. sealed: it was at least once, which chose the devices in
 -- group_unpushed. written_at_ms is the scheduler's time.

@@ -3,33 +3,45 @@ use super::super::{
     store::{bytes, invalid, preview_text, sql_error},
     types::{ConversationId, GroupPhase, GroupSummary},
 };
-use super::{Group, facts, invite, one, states};
+use super::{Group, facts, invite, one, rows, states, write};
 use crate::CoreError;
 use crate::account::storage::schema::LocalAccount;
 use crate::account::{PeerId, contacts::Contact};
-use crate::group::change::ChangeBody;
-use crate::group::roster::ChangeSet;
-use crate::group::service::{GroupMember, GroupView};
+use crate::group::service::{FormerMember, GroupMember, GroupView};
 use crate::push::ios_state::Writer;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
 
 pub(in crate::message) fn summary(
     c: &Connection,
     group: ConversationId,
 ) -> Result<GroupSummary, CoreError> {
     let phase = phase(c, group)?.ok_or_else(invalid)?;
-    let (title, members) = c
+    let (mut title, members) = c
         .query_row(
             "SELECT title,members FROM group_chat WHERE conversation=?1",
             params![group.0.as_slice()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(sql_error)?;
+    if String::is_empty(&title) {
+        title = invited_to(c, group)?;
+    }
     Ok(GroupSummary {
         title,
         members,
         phase,
     })
+}
+/// What the inviter called a group that has not told this device its title yet.
+fn invited_to(c: &Connection, group: ConversationId) -> Result<String, CoreError> {
+    let title = one(
+        c,
+        "SELECT title FROM group_invite WHERE group_id=?1 ORDER BY state=1 DESC,expires_at_ms DESC LIMIT 1",
+        params![group.0.as_slice()],
+        |r| r.get(0),
+    )?;
+    Ok(title.unwrap_or_default())
 }
 
 /// The title and the text of a notification for the group. The text is that of the last unread
@@ -55,7 +67,7 @@ pub(in crate::message) fn notice(
     let text = preview_text(&body, more);
     let name = match alias(contacts, sender) {
         Some(alias) => Some(alias),
-        None => name(&facts(c, group)?, sender),
+        None => facts(c, group)?.names().remove(&sender),
     };
     Ok((
         title,
@@ -88,16 +100,41 @@ pub(in crate::message) fn writers(
     Ok((title, writers.collect()))
 }
 
-/// Also of somebody who is out by now.
-fn name(facts: &ChangeSet, person: PeerId) -> Option<String> {
-    if let Some(person) = facts.roster().people.remove(&person) {
-        return Some(person.name);
+/// The names of the other people of whom the conversation shows a message or a line.
+fn writers_names(g: &Group<'_>) -> Result<Vec<FormerMember>, CoreError> {
+    let kept = rows(
+        g.tx,
+        "SELECT person,name FROM group_name WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+        |r| Ok((PeerId(bytes(r, 0)?), r.get(1)?)),
+    )?;
+    let mut names: BTreeMap<PeerId, String> = kept.into_iter().collect();
+    names.extend(g.facts.names());
+    names.remove(&g.me.peer);
+    let mut writers = Vec::new();
+    for (peer, name) in names {
+        let wrote = one(
+            g.tx,
+            "SELECT 1 FROM message WHERE conversation=?1 AND sender_peer=?2 LIMIT 1",
+            params![g.id.0.as_slice(), peer.0.as_slice()],
+            |_| Ok(()),
+        )?;
+        if wrote.is_some() {
+            writers.push(FormerMember { peer, name });
+        }
     }
-    let last = facts.all_accepts(person).last()?;
-    match &last.body {
-        ChangeBody::Accept { name, .. } => Some(name.clone()),
-        _ => None,
+    Ok(writers)
+}
+/// Before the changes go, which are what has the names.
+pub(super) fn keep_names(g: &Group<'_>) -> Result<(), CoreError> {
+    for FormerMember { peer, name } in writers_names(g)? {
+        write(
+            g.tx,
+            "INSERT OR REPLACE INTO group_name VALUES(?1,?2,?3)",
+            params![g.id.0.as_slice(), peer.0.as_slice(), name],
+        )?;
     }
+    Ok(())
 }
 
 /// The group as this person sees it.
@@ -109,18 +146,16 @@ pub(super) fn view(g: &Group<'_>, wall: u64) -> Result<GroupView, CoreError> {
         me: *peer == g.me.peer,
         contact: invite::is_contact(g, *peer),
     });
-    let title = match g.phase {
-        // The changes are gone.
-        GroupPhase::Left => summary(g.tx, g.id)?.title,
-        _ => g.now.title.clone(),
-    };
+    let mut former = writers_names(g)?;
+    former.retain(|person| !g.now.people.contains_key(&person.peer));
     Ok(GroupView {
         id: g.id,
-        title,
+        title: summary(g.tx, g.id)?.title,
         phase: g.phase,
         connecting: g.now.people.contains_key(&g.me.peer) && states::current(g)?.is_none(),
         i_am_owner: g.now.owner == Some(g.me.peer),
         members: members.collect(),
+        former,
         invited: invite::invited(g, wall)?,
         full: invite::is_full(g),
     })

@@ -245,6 +245,7 @@ fn schema_enforces_version_one_bounds() {
             "group_held",
             "group_invite",
             "group_join",
+            "group_name",
             "group_queued",
             "group_read",
             "group_state",
