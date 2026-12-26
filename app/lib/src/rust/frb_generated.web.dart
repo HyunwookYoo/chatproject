@@ -8,6 +8,7 @@
 
 import 'api/account.dart';
 import 'api/chat.dart';
+import 'api/group.dart';
 import 'api/mailbox.dart';
 import 'api/message.dart';
 import 'api/push.dart';
@@ -131,16 +132,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ErrorCode dco_decode_error_code(dynamic raw);
 
   @protected
+  FormerMember dco_decode_former_member(dynamic raw);
+
+  @protected
+  GroupMember dco_decode_group_member(dynamic raw);
+
+  @protected
   GroupPhase dco_decode_group_phase(dynamic raw);
 
   @protected
   GroupSummary dco_decode_group_summary(dynamic raw);
 
   @protected
+  GroupView dco_decode_group_view(dynamic raw);
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
+  InviteCard dco_decode_invite_card(dynamic raw);
+
+  @protected
   InvitePreview dco_decode_invite_preview(dynamic raw);
+
+  @protected
+  InviteState dco_decode_invite_state(dynamic raw);
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
@@ -153,6 +169,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DeviceView> dco_decode_list_device_view(dynamic raw);
+
+  @protected
+  List<FormerMember> dco_decode_list_former_member(dynamic raw);
+
+  @protected
+  List<GroupMember> dco_decode_list_group_member(dynamic raw);
 
   @protected
   List<Uint8List> dco_decode_list_list_prim_u_8_strict(dynamic raw);
@@ -462,16 +484,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ErrorCode sse_decode_error_code(SseDeserializer deserializer);
 
   @protected
+  FormerMember sse_decode_former_member(SseDeserializer deserializer);
+
+  @protected
+  GroupMember sse_decode_group_member(SseDeserializer deserializer);
+
+  @protected
   GroupPhase sse_decode_group_phase(SseDeserializer deserializer);
 
   @protected
   GroupSummary sse_decode_group_summary(SseDeserializer deserializer);
 
   @protected
+  GroupView sse_decode_group_view(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
+  InviteCard sse_decode_invite_card(SseDeserializer deserializer);
+
+  @protected
   InvitePreview sse_decode_invite_preview(SseDeserializer deserializer);
+
+  @protected
+  InviteState sse_decode_invite_state(SseDeserializer deserializer);
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
@@ -486,6 +523,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DeviceView> sse_decode_list_device_view(SseDeserializer deserializer);
+
+  @protected
+  List<FormerMember> sse_decode_list_former_member(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<GroupMember> sse_decode_list_group_member(SseDeserializer deserializer);
 
   @protected
   List<Uint8List> sse_decode_list_list_prim_u_8_strict(
@@ -866,16 +911,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_error_code(ErrorCode self, SseSerializer serializer);
 
   @protected
+  void sse_encode_former_member(FormerMember self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_group_member(GroupMember self, SseSerializer serializer);
+
+  @protected
   void sse_encode_group_phase(GroupPhase self, SseSerializer serializer);
 
   @protected
   void sse_encode_group_summary(GroupSummary self, SseSerializer serializer);
 
   @protected
+  void sse_encode_group_view(GroupView self, SseSerializer serializer);
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_invite_card(InviteCard self, SseSerializer serializer);
+
+  @protected
   void sse_encode_invite_preview(InvitePreview self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_invite_state(InviteState self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
@@ -895,6 +955,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_device_view(
     List<DeviceView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_former_member(
+    List<FormerMember> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_group_member(
+    List<GroupMember> self,
     SseSerializer serializer,
   );
 

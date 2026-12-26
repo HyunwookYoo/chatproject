@@ -538,13 +538,14 @@ fileprivate struct FfiConverterString: FfiConverter {
  */
 public struct NseNotice: Equatable, Hashable {
     /**
-     * The contact's alias, or "새 메시지" without one. Empty with `body`: show nothing.
+     * The contact's alias or the group's name, or "새 메시지" without one. Empty with `body`: show
+     * nothing.
      */
     public var title: String
     /**
-     * The start of the text (at most 48 bytes, whole characters), or "새 메시지". Empty: the
-     * tag names no conversation of this device (withdrawn, or the conversation is gone), and
-     * nothing is shown.
+     * The start of the text (at most 48 bytes, whole characters), in a group after the name of who
+     * wrote it, or "새 메시지". Empty: the tag names no conversation of this device (withdrawn, or
+     * the conversation is gone), and nothing is shown.
      */
     public var body: String
     /**
@@ -556,12 +557,13 @@ public struct NseNotice: Equatable, Hashable {
     // declare one manually.
     public init(
         /**
-         * The contact's alias, or "새 메시지" without one. Empty with `body`: show nothing.
+         * The contact's alias or the group's name, or "새 메시지" without one. Empty with `body`: show
+         * nothing.
          */title: String, 
         /**
-         * The start of the text (at most 48 bytes, whole characters), or "새 메시지". Empty: the
-         * tag names no conversation of this device (withdrawn, or the conversation is gone), and
-         * nothing is shown.
+         * The start of the text (at most 48 bytes, whole characters), in a group after the name of who
+         * wrote it, or "새 메시지". Empty: the tag names no conversation of this device (withdrawn, or
+         * the conversation is gone), and nothing is shown.
          */body: String, 
         /**
          * The body is the text.
@@ -621,9 +623,9 @@ public func FfiConverterTypeNseNotice_lower(_ value: NseNotice) -> RustBuffer {
  * * No state file for the tag: nothing is shown (`title` and `body` empty).
  * * A bad tag, a state file that cannot be read (before the first unlock, for one) or
  * decoded, no `e`, or a ciphertext that does not open against the state (the state is older
- * than the message, or it is not a text): "새 메시지", with the alias as the title if the
- * file has one.
- * * Otherwise the alias and the start of the text.
+ * than the message or on another branch of the group, it is not a text, or its sender's device is not in
+ * the group): "새 메시지", with the alias or the group's name as the title if the file has one.
+ * * Otherwise that title and the start of the text, in a group as "name: text" like the app's.
  *
  * Reads one file, writes nothing, and never fails: a panic inside is caught and shows the
  * generic notice ("새 메시지").
@@ -654,7 +656,7 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_chat_nse_checksum_func_nse_open() != 49635) {
+    if (uniffi_chat_nse_checksum_func_nse_open() != 2271) {
         return InitializationResult.apiChecksumMismatch
     }
 

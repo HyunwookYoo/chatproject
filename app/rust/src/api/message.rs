@@ -22,11 +22,19 @@ pub enum MessageKind {
     /// What came before this device joined is not shown.
     Start,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MessageCursor {
     pub lamport: u64,
     pub installation: Vec<u8>,
     pub id: Vec<u8>,
+}
+impl std::fmt::Debug for MessageCursor {
+    /// Never prints the ids.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageCursor")
+            .field("lamport", &self.lamport)
+            .finish_non_exhaustive()
+    }
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConversationCursor {
@@ -47,13 +55,17 @@ pub struct MessageView {
     pub key: MessageKey,
     pub lamport: u64,
     pub sent_at_ms: u64,
+    /// Of an `Invite` the group's title, empty without one: `group_invite_card` has the rest. Of
+    /// `Renamed` the new title, and of the other lines the name in the group of `key.sender`, whom
+    /// the line is about.
     pub body: String,
     pub outgoing: bool,
     pub state: DeliveryState,
     pub cancel_requested: bool,
     pub block: Option<BlockReason>,
     pub kind: MessageKind,
-    /// People other than the sender who have read this far. Always 0 in a 1:1 conversation.
+    /// People other than the sender who have read this far. Always 0 in a 1:1 conversation. It is
+    /// there for the texts of others too, but it is to be shown on own ones only.
     pub read_by: u32,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -204,6 +216,12 @@ mod tests {
                 .expect("invalid page accepted");
             assert_eq!(error.code, ErrorCode::InvalidMessage);
         }
+    }
+    /// The app opens a conversation with it, which ends the notification of an answer to an invite.
+    #[tokio::test]
+    async fn no_keys_are_fine_to_mark_read() {
+        let error = mark_read(vec![1; 32], Vec::new()).await.err();
+        assert_ne!(error.map(|e| e.code), Some(ErrorCode::InvalidMessage));
     }
     #[test]
     fn cursor_integer_bounds_are_checked_without_truncation() {

@@ -236,6 +236,10 @@ class MessageView {
   final MessageKey key;
   final BigInt lamport;
   final BigInt sentAtMs;
+
+  /// Of an `Invite` the group's title, empty without one: `group_invite_card` has the rest. Of
+  /// `Renamed` the new title, and of the other lines the name in the group of `key.sender`, whom
+  /// the line is about.
   final String body;
   final bool outgoing;
   final DeliveryState state;
@@ -243,7 +247,8 @@ class MessageView {
   final BlockReason? block;
   final MessageKind kind;
 
-  /// People other than the sender who have read this far. Always 0 in a 1:1 conversation.
+  /// People other than the sender who have read this far. Always 0 in a 1:1 conversation. It is
+  /// there for the texts of others too, but it is to be shown on own ones only.
   final int readBy;
 
   const MessageView({

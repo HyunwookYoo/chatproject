@@ -817,6 +817,35 @@ impl From<chat_core::GroupPhase> for crate::api::message::GroupPhase {
         match v { P::Joining => Self::Joining, P::Member => Self::Member, P::Leaving => Self::Leaving, P::Left => Self::Left }
     }
 }
+impl From<chat_core::InviteState> for crate::api::group::InviteState {
+    fn from(v: chat_core::InviteState) -> Self {
+        use chat_core::InviteState as S;
+        match v { S::Open => Self::Open, S::Expired => Self::Expired, S::Joined => Self::Joined, S::Declined => Self::Declined }
+    }
+}
+impl From<chat_core::InviteCard> for crate::api::group::InviteCard {
+    fn from(v: chat_core::InviteCard) -> Self {
+        Self { group: v.group.0.to_vec(), inviter: v.inviter.0.to_vec(), title: v.title, names: v.names, count: v.count, expires_at_ms: v.expires_at_ms, state: v.state.into() }
+    }
+}
+impl From<chat_core::GroupView> for crate::api::group::GroupView {
+    fn from(v: chat_core::GroupView) -> Self {
+        use crate::api::group::{FormerMember, GroupMember};
+        let member = |m: chat_core::GroupMember| GroupMember { peer: m.peer.0.to_vec(), name: m.name, owner: m.owner, me: m.me, contact: m.contact };
+        let former = |m: chat_core::FormerMember| FormerMember { peer: m.peer.0.to_vec(), name: m.name };
+        Self {
+            id: v.id.0.to_vec(),
+            title: v.title,
+            phase: v.phase.into(),
+            connecting: v.connecting,
+            i_am_owner: v.i_am_owner,
+            members: v.members.into_iter().map(member).collect(),
+            former: v.former.into_iter().map(former).collect(),
+            invited: v.invited.into_iter().map(|p| p.0.to_vec()).collect(),
+            full: v.full,
+        }
+    }
+}
 impl From<chat_core::GroupSummary> for crate::api::message::GroupSummary {
     fn from(v: chat_core::GroupSummary) -> Self {
         Self { title: v.title, members: v.members, phase: v.phase.into() }
@@ -824,7 +853,9 @@ impl From<chat_core::GroupSummary> for crate::api::message::GroupSummary {
 }
 impl From<chat_core::MessageView> for crate::api::message::MessageView {
     fn from(v: chat_core::MessageView) -> Self {
-        Self { key: v.key.into(), lamport: v.lamport, sent_at_ms: v.sent_at_ms, body: v.body, outgoing: v.outgoing, state: v.state.into(), cancel_requested: v.cancel_requested, block: v.block.map(Into::into), kind: v.kind.into(), read_by: v.read_by }
+        // The app words an invite without a title itself.
+        let body = if v.is_untitled_invite() { String::new() } else { v.body };
+        Self { key: v.key.into(), lamport: v.lamport, sent_at_ms: v.sent_at_ms, body, outgoing: v.outgoing, state: v.state.into(), cancel_requested: v.cancel_requested, block: v.block.map(Into::into), kind: v.kind.into(), read_by: v.read_by }
     }
 }
 impl From<chat_core::MessagePage> for crate::api::message::MessagePage {
