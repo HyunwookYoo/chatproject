@@ -637,7 +637,6 @@ impl Manager {
         self.refresh_stale(request).await?;
         self.take_held(request).await?;
         self.seal_texts(request).await;
-        self.push_unreached(request).await;
         self.notify_group(request).await?;
         self.tell_apart();
         self.ask_to_get_in(request).await?;
@@ -646,7 +645,10 @@ impl Manager {
         self.make_cards(request).await;
         self.fill_queues(request).await;
         self.spread_news(request).await?;
-        self.ask(request).await
+        self.ask(request).await?;
+        // It writes, and whoever is on does not wait for that.
+        self.push_unreached(request).await;
+        Ok(())
     }
     /// There is work now.
     pub(super) fn group_soon(&mut self) {
@@ -728,6 +730,8 @@ pub struct GroupTrace {
     pub turns: Vec<usize>,
     /// How often its turn to commit came.
     pub tries: usize,
+    /// How many requests it had sent when it decided about pushes, each time.
+    pub pushes: Vec<usize>,
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) enum GroupTest {

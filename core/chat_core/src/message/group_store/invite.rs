@@ -150,7 +150,7 @@ pub(in crate::message) fn keep(
     e.encode(names).map_err(|_| corrupt())?;
     write(
         tx,
-        "INSERT INTO group_invite VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL)",
+        "INSERT INTO group_invite VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,0)",
         params![
             invite.id().0.as_slice(),
             key.conversation.0.as_slice(),
@@ -168,15 +168,23 @@ pub(in crate::message) fn keep(
     )?;
     Ok(())
 }
-/// Whether this message is the first one that says that somebody accepted.
-pub(in crate::message) fn is_news(tx: &Transaction<'_>, key: MessageKey) -> R<bool> {
-    let first = one(
+/// Whether this message is the first one that says that somebody accepted. The caller notifies that.
+pub(in crate::message) fn answer_shows(tx: &Transaction<'_>, key: MessageKey) -> R<bool> {
+    let first = write(
         tx,
-        "SELECT 1 FROM group_invite WHERE conversation=?1 AND accepted_by=?2",
+        "UPDATE group_invite SET accept_shown=1 WHERE conversation=?1 AND accepted_by=?2",
         params![key.conversation.0.as_slice(), key.id.0.as_slice()],
-        |_| Ok(()),
     )?;
-    Ok(first.is_some())
+    Ok(first > 0)
+}
+/// `push_store::read_up` for the notification of an answer, which is no unread message.
+pub(in crate::message) fn answer_read(tx: &Transaction<'_>, conversation: ConversationId) -> R<bool> {
+    let ended = write(
+        tx,
+        "UPDATE group_invite SET accept_shown=0 WHERE conversation=?1 AND accept_shown=1 AND (SELECT unread FROM conversation WHERE id=?1)=0",
+        params![conversation.0.as_slice()],
+    )?;
+    Ok(ended > 0)
 }
 /// The conversation of the card, if that is here and showed something else. The stay has the
 /// invite's id.

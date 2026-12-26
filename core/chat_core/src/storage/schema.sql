@@ -573,6 +573,7 @@ CREATE TABLE group_budget (
 INSERT INTO group_budget VALUES(1,16777216,0);
 -- Invites that came with a 1:1 message, also those this account sent. state: 0 open, 1 joined, 2 declined.
 -- accepted_by: the first message that said that somebody accepted it, which is the one that is notified.
+-- accept_shown: that notification may still show. It ends when the person opens the conversation.
 CREATE TABLE group_invite (
     invite BLOB PRIMARY KEY NOT NULL CHECK(length(invite)=32),
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
@@ -586,7 +587,8 @@ CREATE TABLE group_invite (
     body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
     expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>=0),
     state INTEGER NOT NULL CHECK(state IN (0,1,2)),
-    accepted_by BLOB CHECK(accepted_by IS NULL OR length(accepted_by)=16)
+    accepted_by BLOB CHECK(accepted_by IS NULL OR length(accepted_by)=16),
+    accept_shown INTEGER NOT NULL DEFAULT 0 CHECK(accept_shown IN (0,1))
 ) STRICT;
 -- Tags that this device gave up in a group because somebody who knew them went. A push may still name one
 -- until until_ms (wall time), like the new one in push_tag: not everybody has the new card yet.

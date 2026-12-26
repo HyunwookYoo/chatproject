@@ -1630,7 +1630,7 @@ pub(super) fn notify_items(
             .map_err(sql_error)?;
         match seen {
             Some(false) => *counts.entry(k.conversation).or_default() += 1,
-            Some(true) if super::group_store::invite::is_news(tx, k)? => {
+            Some(true) if super::group_store::invite::answer_shows(tx, k)? => {
                 *counts.entry(k.conversation).or_default() += 1;
                 *accepts.entry(k.conversation).or_default() += 1;
             }

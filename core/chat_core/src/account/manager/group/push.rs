@@ -10,9 +10,11 @@ use super::sync::{Out, Push};
 use super::*;
 
 impl Manager {
-    /// Pushes the texts that devices do not have and that no session is bringing to them.
+    /// Pushes the texts that devices do not have and that no session is bringing to them. After a start
+    /// or a resume the devices that are on get the time to be linked first, as in 1:1 the session has the
+    /// first attempt.
     pub(super) async fn push_unreached(&mut self, request: Request) {
-        if !self.push_on() {
+        if !self.push_on() || self.schedule_now() < self.messages.group.linked_by {
             return;
         }
         let mut due = Vec::new();
@@ -26,6 +28,11 @@ impl Manager {
             }
         }
         let wall = self.services.clock.wall_ms();
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if !due.is_empty() {
+            let trace = &mut self.messages.group.trace;
+            trace.pushes.push(trace.sent.len());
+        }
         for (group, coming) in due {
             let op = GroupDbOp::Push { coming, wall };
             // A push that fails is not tried again (M7 6.2).

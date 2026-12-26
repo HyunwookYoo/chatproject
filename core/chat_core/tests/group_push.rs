@@ -114,6 +114,8 @@ impl GroupNet {
         self.phones(phones).await;
         self.link_all().await;
         self.know_phones(group, &all, phones).await;
+        // No device waits any more for others to be linked after its start.
+        self.go_on(6).await;
         (group, proxy)
     }
     /// The phone's app ends. The others know it as a phone that has no session.
@@ -347,6 +349,56 @@ async fn a_text_that_nobody_answered_for_is_pushed_after_the_app_is_back() {
         assert_eq!(to(&proxy), [1], "killed: {killed}");
         net.go_on(10).await;
         assert_eq!(to(&proxy), [1], "killed: {killed}");
+    }
+}
+
+/// The write for the pushes does not keep the text from whoever is on.
+#[tokio::test]
+async fn a_text_goes_to_whoever_is_on_before_pushes_are_decided() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let (group, proxy) = net.with_phones(&[2]).await;
+    net.asleep(2).await;
+    let before = net.trace(0).await.sent.len();
+    net.text(0, group, 1, "a").await;
+    net.pass_until(async || !pushed(&proxy).is_empty()).await;
+    let trace = net.trace(0).await;
+    assert!(*trace.pushes.last().unwrap() > before, "{:?}", trace.pushes);
+}
+
+/// The phone is there again when the writer's app is.
+#[tokio::test]
+async fn a_text_that_a_session_brings_after_the_app_is_back_is_not_pushed() {
+    for killed in [true, false] {
+        let mut net = GroupNet::new(&[&[0], &[1]]).await;
+        let (group, proxy) = net.with_phones(&[1]).await;
+        let slow = Duration::from_secs(5);
+        net.core(0).account.group_test_slow(slow).await.unwrap();
+        net.text(0, group, 1, "a").await;
+        net.until(async || net.store(0).group_look(group).await.unwrap().own_texts == 1)
+            .await;
+        if killed {
+            net.stop(0).await;
+            net.open(0).await;
+            net.desktops(&[0]);
+        } else {
+            let account = net.core(0).account.clone();
+            account.request_suspend();
+            net.until(async || account.lifecycle_status() != 1).await;
+            account.request_resume();
+            net.until(async || account.lifecycle_status() != 1).await;
+            online(net.core(0)).await;
+            let gone = net.id(0).installation;
+            net.core(1).account.mls_test_close_session(gone).await.unwrap();
+            net.core(0).account.group_test_slow(Duration::ZERO).await.unwrap();
+        }
+        net.link(0, 1).await;
+        net.until(async || {
+            net.advance(20);
+            net.texts(1, group).await == ["a"]
+        })
+        .await;
+        net.go_on(60).await;
+        assert_eq!(to(&proxy), [0usize; 0], "killed: {killed}");
     }
 }
 
@@ -1208,6 +1260,41 @@ async fn only_the_first_answer_that_accepts_alerts() {
     net.link(0, 1).await;
     net.go_on(30).await;
     assert_eq!(net.alerts(0, direct), 0);
+}
+
+/// The answer is no unread message, so nothing is read when the person opens the conversation.
+#[tokio::test]
+async fn opening_the_conversation_clears_the_notice_of_an_answer_once() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    net.meet(0, 1).await;
+    let direct = net.direct(0, 1).await;
+    let opened = async |net: &GroupNet| {
+        let messages = net.core(0).account.messages();
+        messages.mark_read(direct, Vec::new()).await.unwrap();
+    };
+    opened(&net).await;
+    assert!(net.notices(0, direct).is_empty());
+    net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.pass_until(async || net.alerts(0, direct) == 1).await;
+    // The app may have ended in between.
+    net.stop(0).await;
+    net.open(0).await;
+    opened(&net).await;
+    net.until(async || !net.notices(0, direct).is_empty()).await;
+    let notices = net.notices(0, direct);
+    assert_eq!(notices.len(), 1);
+    assert_eq!((notices[0].unread, notices[0].new_messages), (0, 0));
+    opened(&net).await;
+    net.go_on(5).await;
+    assert_eq!(net.notices(0, direct).len(), 1);
+    // It never kept a new message quiet.
+    let messages = net.core(1).account.messages();
+    let me = net.id(0).peer;
+    messages.send_text(me, MessageId([7; 16]), "hi".into()).await.unwrap();
+    net.link(0, 1).await;
+    net.pass_until(async || net.alerts(0, direct) == 1).await;
 }
 
 #[tokio::test]

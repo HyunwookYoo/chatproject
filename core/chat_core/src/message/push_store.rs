@@ -1257,9 +1257,9 @@ pub(super) fn end_generic(tx: &Transaction<'_>, conversation: ConversationId) ->
 
 /// In the transaction of a read of the conversation (here, or synced from another of my devices
 /// with a text not here yet, which may be the one the generic notification stood for): once
-/// nothing is unread, the generic push notification ends (Ruling R13). A wake's generic
-/// notification shows before its text is stored, while `unread` may still be 0. Whether it
-/// ended one (its notification is then cancelled, Ruling R21).
+/// nothing is unread, the generic push notification ends (Ruling R13), and that of an accepted
+/// invite. A wake's generic notification shows before its text is stored, while `unread` may still
+/// be 0. Whether it ended one (its notification is then cancelled, Ruling R21).
 pub(super) fn read_up(tx: &Transaction<'_>, conversation: ConversationId) -> R<bool> {
     let ended = tx
         .execute(
@@ -1267,7 +1267,8 @@ pub(super) fn read_up(tx: &Transaction<'_>, conversation: ConversationId) -> R<b
             params![conversation.0.as_slice()],
         )
         .map_err(sql)?;
-    Ok(ended > 0)
+    let answer = super::group_store::invite::answer_read(tx, conversation)?;
+    Ok(ended > 0 || answer)
 }
 
 /// What the iOS state files (`push::ios_state`) read: a tag names a conversation exactly as
