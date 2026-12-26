@@ -71,13 +71,14 @@ pub(super) fn accept(
     if state == InviteState::Joined {
         return Ok((group, News::default()));
     }
-    let invite = Box::new(invite);
+    let (invite, inviter) = (Box::new(invite), key.sender);
     let accept = Change::sign(group, &local.keys, ChangeBody::Accept { invite, name })?;
     let entry = Entry::Fact(Fact::Change(accept.clone())).encode();
     let phase = view::phase(tx, group)?;
     let news = come_in(tx, (local, me), group, Some(accept), at, reach)?;
     // Who is in already asks nobody, and the others hear of it like of any change.
     let g = Group::load(tx, group, local, me)?;
+    invite::tell(&g, inviter)?;
     queue::add(&g, &[Entry::hash(&entry)], &queue::with_queue(&g)?, at.wall)?;
     // Whoever knew of the leave comes back with this, so the leave does not end it (`leave::end_rest`).
     if !matches!(phase, Some(GroupPhase::Leaving | GroupPhase::Left)) {
@@ -236,6 +237,7 @@ pub(in crate::message) fn drop_false(tx: &Transaction<'_>, id: ConversationId) -
 fn drop_rows(tx: &Transaction<'_>, group: GroupId, me: Option<(DeviceId, &LocalAccount)>) -> R<()> {
     forget_keys(tx, &asked(tx, group, me)?)?;
     queue::give_up_queues(tx, group)?;
+    push::forget(tx, group)?;
     for table in [
         "group_change",
         "group_state",
@@ -268,9 +270,11 @@ fn ask(g: &mut Group<'_>, new: bool, reach: &Reach, wall: u64, news: &mut News) 
     provider.storage().flush(g.tx, GLOBAL)?;
     let queue = queue::for_request(g, reach, wall)?;
     let last = queue::own_card(g)?;
-    let serial = last.map_or(0, |card| card.serial.saturating_add(1));
+    let (serial, said) = last.map_or((0, None), |card| {
+        (card.serial.saturating_add(1), card.push)
+    });
     let serial = serial.max(join_at);
-    let (push, relay) = (reach.push.clone(), reach.relay.clone());
+    let (push, relay) = (push::own(g, said)?.handle, reach.relay.clone());
     let card = DeviceCard::sign(g.id, g.me, serial, queue, push, relay, &signer)?;
     let join = DeviceJoin::sign(key_package, join_at, card, &signer)?;
     write(

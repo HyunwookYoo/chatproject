@@ -5,6 +5,7 @@ use super::super::{
 };
 use super::{Group, facts, invite, one, states};
 use crate::CoreError;
+use crate::account::storage::schema::LocalAccount;
 use crate::account::{PeerId, contacts::Contact};
 use crate::group::change::ChangeBody;
 use crate::group::roster::ChangeSet;
@@ -51,8 +52,8 @@ pub(in crate::message) fn notice(
     };
     let more = u32::try_from(unread.saturating_sub(1)).unwrap_or(u32::MAX);
     let text = preview_text(&body, more);
-    let name = match contacts.iter().find(|contact| contact.peer == sender) {
-        Some(contact) => Some(contact.alias.clone()),
+    let name = match alias(contacts, sender) {
+        Some(alias) => Some(alias),
         None => name(&facts(c, group)?, sender),
     };
     Ok((
@@ -63,6 +64,26 @@ pub(in crate::message) fn notice(
             None => text,
         }),
     ))
+}
+
+fn alias(contacts: &[Contact], person: PeerId) -> Option<String> {
+    let contact = contacts.iter().find(|contact| contact.peer == person)?;
+    Some(contact.alias.clone())
+}
+/// The title of a group, and the other people who are in it now with the names that `notice` has for them.
+pub(in crate::message) fn names(
+    c: &Connection,
+    local: &LocalAccount,
+    group: ConversationId,
+) -> Result<(String, Vec<(PeerId, String)>), CoreError> {
+    let title = summary(c, group)?.title;
+    let (people, me) = (facts(c, group)?.roster().people, local.keys.peer_id());
+    let others = people.into_iter().filter(|(person, _)| *person != me);
+    let names = others.map(|(person, known)| {
+        let name = alias(&local.contacts, person).unwrap_or(known.name);
+        (person, name)
+    });
+    Ok((title, names.collect()))
 }
 
 /// Also of somebody who is out by now.

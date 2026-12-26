@@ -111,6 +111,8 @@ pub(super) struct Built {
     /// A message sealed in the epoch after that Commit.
     pub next: Vec<u8>,
 }
+/// Who S is, which its leaf says.
+const SENDER: PeerId = PeerId([1; 32]);
 
 pub(super) fn build_parties(n: usize, k: usize, credential_bytes: usize) -> Built {
     assert!(n >= 2, "a group needs S and R");
@@ -234,6 +236,8 @@ pub struct Fixture {
     pub commit: Vec<u8>,
     /// A message from the epoch after that Commit, which `snapshot` has not reached.
     pub next: Vec<u8>,
+    /// Who sent all of these.
+    pub sender: PeerId,
 }
 
 /// A group of `n` members, R's snapshot and `k` ciphertexts from S that the snapshot has not
@@ -247,6 +251,7 @@ pub fn build_full(n: usize, k: usize, credential_bytes: usize) -> Fixture {
         stale: built.stale,
         commit: built.commit,
         next: built.next,
+        sender: SENDER,
     }
 }
 

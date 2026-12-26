@@ -60,7 +60,6 @@ pub(crate) struct Reach {
     pub server: Option<String>,
     /// The verdict asks for a queue when the mode is `Auto`.
     pub wanted: bool,
-    pub push: Option<Vec<u8>>,
     /// `None`: not known now, so the last one stays on the card.
     pub relay: Option<String>,
 }
@@ -505,9 +504,14 @@ pub(super) fn came_in(g: &Group<'_>) -> R<()> {
     }
     Ok(())
 }
-/// Gives up this device's queue if somebody knows it who is out. While this device has to come in again, its
-/// Welcome may be there, and while it leaves, what ends that.
-pub(super) fn leave_known(g: &Group<'_>, read: bool, now: u64) -> R<OwnQueue> {
+/// Gives up this device's queue if somebody knows it who is out, and with it the tag that its pushes name.
+/// While this device has to come in again, its Welcome may be there, and while it leaves, what ends that.
+/// `now` is the scheduler's.
+pub(super) fn leave_known(
+    g: &Group<'_>,
+    read: bool,
+    (now, wall): (u64, u64),
+) -> R<OwnQueue> {
     let last = one(
         g.tx,
         "SELECT queue_out_ms FROM group_chat WHERE conversation=?1 AND queue_out=1",
@@ -520,19 +524,22 @@ pub(super) fn leave_known(g: &Group<'_>, read: bool, now: u64) -> R<OwnQueue> {
     if !g.now.allows(g.me) || states::lost(g)?.is_some() {
         return Ok(OwnQueue::Stays);
     }
-    let has = active(g, "")?.is_some();
+    let (has, tag) = (active(g, "")?.is_some(), push::is_known(g)?);
     // A time ahead of now comes from a clock that was wrong.
-    if has && now.abs_diff(last) < CHANGE_MS {
+    if (has || tag) && now.abs_diff(last) < CHANGE_MS {
         return Ok(OwnQueue::Later(last + CHANGE_MS));
     }
     if has && !read {
         return Ok(OwnQueue::Unread);
     }
     give_up_queues(g.tx, g.id)?;
+    if tag {
+        push::change_tag(g, wall)?;
+    }
     write(
         g.tx,
         "UPDATE group_chat SET queue_out=0,queue_out_ms=iif(?2,?3,queue_out_ms) WHERE conversation=?1",
-        params![g.id.0.as_slice(), has, integer(now)?],
+        params![g.id.0.as_slice(), has || tag, integer(now)?],
     )?;
     Ok(if has { OwnQueue::Goes } else { OwnQueue::Stays })
 }
@@ -593,11 +600,12 @@ pub(super) fn own_card(g: &Group<'_>) -> R<Option<DeviceCard>> {
     )?;
     body.map(|body| read_card(g, &body)).transpose()
 }
-/// Makes a new card if the last one does not say any more how this device can be reached.
-pub(super) fn renew_card(g: &mut Group<'_>, reach: Reach, wall: u64) -> R<News> {
+/// Makes a new card if the last one does not say any more how this device can be reached. Whether it lacks a
+/// push handle for that too.
+pub(super) fn renew_card(g: &mut Group<'_>, reach: Reach, wall: u64) -> R<(News, bool)> {
     let mut news = News::default();
     if states::current(g)?.is_none() || !g.now.allows(g.me) {
-        return Ok(news);
+        return Ok((news, false));
     }
     let last = own_card(g)?;
     let said = last.as_ref().and_then(|card| card.queue.clone());
@@ -609,6 +617,7 @@ pub(super) fn renew_card(g: &mut Group<'_>, reach: Reach, wall: u64) -> R<News> 
             _ => said,
         },
     };
+    let push = push::own(g, last.as_ref().and_then(|card| card.push.clone()))?;
     let (said, relay) = match &last {
         Some(card) => (
             (card.queue.as_ref(), card.push.as_ref(), card.relay.as_ref()),
@@ -616,13 +625,13 @@ pub(super) fn renew_card(g: &mut Group<'_>, reach: Reach, wall: u64) -> R<News> 
         ),
         None => ((None, None, None), reach.relay),
     };
-    if said == (queue.as_ref(), reach.push.as_ref(), relay.as_ref()) {
-        return Ok(news);
+    if said == (queue.as_ref(), push.handle.as_ref(), relay.as_ref()) {
+        return Ok((news, push.wanted));
     }
     let serial = last.map_or(0, |card| card.serial.saturating_add(1));
     let (signer, _) = signer_of(g.local);
     let serial = serial.max(wall);
-    let card = DeviceCard::sign(g.id, g.me, serial, queue, reach.push, relay, &signer)?;
+    let card = DeviceCard::sign(g.id, g.me, serial, queue, push.handle, relay, &signer)?;
     entries::make(g, &Entry::Card(card), wall, &mut news)?;
-    Ok(news)
+    Ok((news, push.wanted))
 }

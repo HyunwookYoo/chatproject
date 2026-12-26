@@ -16,7 +16,7 @@ use minicbor::{Decoder, Encoder};
 use std::collections::BTreeSet;
 
 /// What the 1:1 conversation shows of an invite to a group that has no name yet.
-const NO_TITLE: &str = "그룹";
+pub(in crate::message) const NO_TITLE: &str = "그룹";
 /// `group_invite.state`.
 const OPEN: u8 = 0;
 const JOINED: u8 = 1;
@@ -402,6 +402,7 @@ fn put_answer(
     wall: u64,
 ) -> R<()> {
     let key = new_key(g, inviter)?;
+    let told = is_told(g, key)?;
     cancel_answers(g, key, wall)?;
     let record = g.facts.record(g.me.peer).ok_or_else(corrupt)?.clone();
     let encoded = |change: &&Change| Fact::Change((*change).clone()).encode();
@@ -413,7 +414,46 @@ fn put_answer(
     };
     count_write()?;
     let (body, now) = (g.id.to_string(), integer(wall)?);
-    enqueue(g.tx, key, inviter, ANSWER_KIND, body, Some(content), now)
+    enqueue(g.tx, key, inviter, ANSWER_KIND, body, Some(content), now)?;
+    set_told(g, key, told)
+}
+/// Whether the inviter's phones need no push for an answer that follows those before. An iPhone shows each
+/// push, so there is one for all answers after the person accepted, from the device where that was.
+fn is_told(g: &Group<'_>, key: MessageKey) -> R<bool> {
+    let waits = one(
+        g.tx,
+        "SELECT min(o.pushed) FROM outbox o JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE o.conversation=?1 AND o.sender_install=?2 AND m.kind=?3 AND m.body=?4",
+        params![
+            key.conversation.0.as_slice(),
+            key.installation.0.as_slice(),
+            ANSWER_KIND,
+            g.id.to_string()
+        ],
+        |r| r.get::<_, Option<bool>>(0),
+    )?;
+    Ok(waits.flatten() != Some(false))
+}
+fn set_told(g: &Group<'_>, key: MessageKey, told: bool) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE outbox SET pushed=?5 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
+        params![
+            key.conversation.0.as_slice(),
+            key.sender.0.as_slice(),
+            key.installation.0.as_slice(),
+            key.id.0.as_slice(),
+            told
+        ],
+    )?;
+    Ok(())
+}
+/// The person accepted the invite of `inviter` here just now, and its phones are to show that.
+pub(super) fn tell(g: &Group<'_>, inviter: PeerId) -> R<()> {
+    let key = new_key(g, inviter)?;
+    for id in on_the_way(g, key.conversation)? {
+        set_told(g, MessageKey { id, ..key }, false)?;
+    }
+    Ok(())
 }
 /// The contacts whose invites these `Accept`s are for, each with its own.
 fn inviters<'a>(g: &Group<'_>, accepts: Vec<&'a Change>) -> BTreeMap<PeerId, Vec<&'a Change>> {

@@ -262,8 +262,7 @@ impl Manager {
         }
     }
     /// How this device can be reached may have changed, so its card of this group may be an old one.
-    #[allow(dead_code)] // The push handles ask for it.
-    pub(super) fn group_card_soon(&mut self, group: GroupId) {
+    pub(in crate::account::manager) fn group_card_soon(&mut self, group: GroupId) {
         if let Some(known) = self.known_group(group) {
             known.card_at = 0;
             self.group_soon();
@@ -283,7 +282,6 @@ impl Manager {
         Reach {
             server: self.queue_url().map(|url| url.to_string()),
             wanted: verdict.is_some_and(|verdict| wants_queue(QueueMode::Auto, &verdict)),
-            push: None,
             relay: relay_hint(self.shared.network.home_relay()),
         }
     }
@@ -311,7 +309,14 @@ impl Manager {
                 wall,
             };
             match self.groups_db(group, op, request).await {
-                Ok(GroupDbReply::OwnCard(news, queue)) => {
+                Ok(GroupDbReply::OwnCard {
+                    news,
+                    queue,
+                    handle,
+                }) => {
+                    if handle {
+                        self.push_renew_soon();
+                    }
                     match queue {
                         OwnQueue::Stays => {}
                         OwnQueue::Goes => {

@@ -27,6 +27,7 @@ mod commit;
 mod connect;
 mod join;
 mod missed;
+mod push;
 pub(super) mod queue;
 mod refusal;
 mod send;
@@ -74,6 +75,8 @@ pub(crate) struct Runtime {
     dialing: Dialing,
     refusals: Refusals,
     queues: Queues,
+    /// Entries that a session did not bring over, and to whom.
+    unreached: BTreeMap<(GroupId, Vec<EntryHash>), BTreeSet<DeviceId>>,
     /// When there is work again before the next tick.
     pub(super) turn_at: Option<Instant>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -382,6 +385,7 @@ impl Manager {
             runtime.ends.clear();
             runtime.dialing.start_over();
             runtime.queues = Queues::default();
+            runtime.unreached.clear();
         }
         if runtime.groups.is_some() {
             return Ok(());
@@ -630,6 +634,7 @@ impl Manager {
         self.refresh_stale(request).await?;
         self.take_held(request).await?;
         self.seal_texts(request).await;
+        self.push_unreached(request).await;
         self.notify_group(request).await?;
         self.tell_apart();
         self.ask_to_get_in(request).await?;
@@ -741,6 +746,8 @@ pub(crate) enum GroupTest {
     Keep(Vec<pkarr::SignedPacket>),
     SendAway(DeviceId),
     LookUp(PeerId),
+    /// An entry comes by this device's queue, from this device as it says.
+    Queued(GroupId, DeviceId, Vec<u8>),
     /// Sends an account envelope of any kind.
     Exchange(DeviceId, Vec<u8>),
     Idle,
@@ -841,6 +848,16 @@ impl AccountHandle {
     pub async fn group_test_look_up(&self, peer: PeerId) -> Result<(), CoreError> {
         self.group_test(GroupTest::LookUp(peer)).await.map(|_| ())
     }
+    /// This core reads an entry from its queue of the group, which `from` put in.
+    pub async fn group_test_queued(
+        &self,
+        group: GroupId,
+        from: DeviceId,
+        entry: Vec<u8>,
+    ) -> Result<(), CoreError> {
+        let test = GroupTest::Queued(group, from, entry);
+        self.group_test(test).await.map(|_| ())
+    }
     /// The answer to any account envelope, as it came.
     pub async fn group_test_exchange(
         &self,
@@ -931,6 +948,10 @@ impl Manager {
             }
             GroupTest::LookUp(peer) => {
                 self.start_lookup(peer, request);
+                GroupTestReply::Done
+            }
+            GroupTest::Queued(group, from, entry) => {
+                assert!(self.group_from_queue(group, from, entry, request).await);
                 GroupTestReply::Done
             }
             GroupTest::Exchange(device, body) => {

@@ -269,6 +269,7 @@ fn schema_enforces_version_one_bounds() {
             "processed_ct",
             "push_delivery",
             "push_local",
+            "push_old_tag",
             "push_own",
             "push_peer",
             "push_tag",

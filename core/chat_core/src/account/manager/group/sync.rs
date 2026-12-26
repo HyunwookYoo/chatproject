@@ -50,7 +50,7 @@ pub(super) struct Link {
     /// What is asked now. One question at a time, or a slow device would fill its streams.
     pub(super) out: Option<Out>,
     /// New entries for it, oldest first.
-    pushes: VecDeque<Push>,
+    pub(super) pushes: VecDeque<Push>,
     /// Groups to say `Hello` for.
     say: BTreeSet<GroupId>,
     /// What it gave and this device cannot read, and what it named and did not give. It is not asked
@@ -427,12 +427,17 @@ impl Manager {
     pub(super) fn link_sessions(&mut self) {
         let (sessions, now) = (self.group_sessions(), self.schedule_now());
         let Ok(me) = self.group_me() else { return };
+        let up = |device: &DeviceId, conn: usize| {
+            (sessions.get(device)).is_some_and(|session| session.conn.stable_id() == conn)
+        };
+        let links = self.messages.group.links.iter();
+        let lost = links.filter(|(device, link)| !up(device, link.conn));
+        for device in lost.map(|link| *link.0).collect::<Vec<_>>() {
+            self.not_reached(device, None);
+        }
         let runtime = &mut self.messages.group;
         let Some(groups) = &mut runtime.groups else {
             return;
-        };
-        let up = |device: &DeviceId, conn: usize| {
-            (sessions.get(device)).is_some_and(|session| session.conn.stable_id() == conn)
         };
         let mut gone = BTreeSet::new();
         runtime.links.retain(|device, link| {
@@ -696,15 +701,26 @@ impl Manager {
         op: GroupDbOp,
         request: Request,
     ) -> Result<bool, Fault> {
-        let me = self.group_me().map_err(Fault::Mine)?;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.messages.group.trace.taken.push(hash);
         let reply = self.groups_db(group, op, request).await.map_err(fault)?;
         let GroupDbReply::Taken(taken) = reply else {
             return Err(Fault::Mine(unavailable(ErrorCode::InvalidMessage)));
         };
+        self.took(group, (from, now), hash, &taken);
+        Ok(taken.fresh && waits(&taken))
+    }
+    /// The store took an entry that came from a device at a time.
+    pub(super) fn took(
+        &mut self,
+        group: GroupId,
+        (from, now): (DeviceId, Instant),
+        hash: EntryHash,
+        taken: &Taken,
+    ) {
+        let me = self.group_me().ok();
         let Some(known) = self.known_group(group) else {
-            return Ok(false);
+            return;
         };
         if taken.fresh {
             known.stale = true;
@@ -713,7 +729,7 @@ impl Manager {
             heard.by.insert(from);
         }
         for own in taken.asking.iter().chain(&taken.made) {
-            known.heard(*own, me, now);
+            me.iter().for_each(|me| known.heard(*own, *me, now));
         }
         // The pull that this starts brings the Commit before it, unless that one took this device out
         // and its giver does not show it. Then only the giver's state tells where it stands.
@@ -729,7 +745,6 @@ impl Manager {
                 link.say(group);
             }
         }
-        Ok(taken.fresh && waits(&taken))
     }
 
     /// Tells the devices that stand apart where this one stands now. They cannot follow its Commits,
@@ -1207,8 +1222,16 @@ impl Manager {
         };
         self.group_soon();
         match (event.answer, out) {
-            (Answer::Version(reply), _) => self.version_told(device, reply),
-            (Answer::Group(Err(_) | Ok(GroupReply::Busy)), out) => {
+            (Answer::Version(reply), _) => {
+                if reply.is_err() {
+                    self.not_reached(device, None);
+                }
+                self.version_told(device, reply);
+            }
+            (Answer::Group(reply @ (Err(_) | Ok(GroupReply::Busy))), out) => {
+                if reply.is_err() {
+                    self.not_reached(device, Some(&out));
+                }
                 let about = match out {
                     Out::Hello(groups) => groups,
                     Out::Push(Push::Put(group, _) | Push::News(group, _)) => vec![group],

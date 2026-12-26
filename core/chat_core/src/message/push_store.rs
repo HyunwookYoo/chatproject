@@ -11,6 +11,7 @@ use push_wire::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::mls_group::{Delivery, group_row, signer_of, sql};
+use super::group_store::view::names;
 use super::mls_store::{Fault, finish, seal_one};
 use super::store::{Identity, MessageDbReply, bytes, integer, uint};
 use super::types::{ConversationId, MessageId, MessageKey};
@@ -109,19 +110,32 @@ pub(crate) struct FirstAttempt {
     pub batch: Option<PushBatch>,
 }
 
-/// The conversation a received push's tag names (spec 5.3): one with a group, whose current
-/// handle carries that tag.
+/// The conversation a received push's tag names (spec 5.3): one with an MLS group, whose current
+/// handle carries that tag, or a group this device is in, which one of a while ago may name too.
 pub(crate) struct Tagged {
     pub conversation: ConversationId,
-    pub peer: PeerId,
-    pub group_id: Vec<u8>,
+    pub of: TaggedOf,
+}
+pub(crate) enum TaggedOf {
+    Contact { peer: PeerId, group_id: Vec<u8> },
+    Group { title: String },
+}
+
+/// Whose handles a `/push` carries, so where a `gone` one is withdrawn.
+#[derive(Clone, Copy)]
+pub(crate) enum PushTo {
+    /// The peers' of this conversation (`push_peer`).
+    Peer(ConversationId),
+    /// My own devices' (`push_own`).
+    Own,
+    /// Those on the cards of this group (`group_card`).
+    Group(ConversationId),
 }
 
 /// One `/push` request, and for each of its items (same order) whose handle it carries, so a
-/// `gone` result withdraws exactly that handle. `conversation`: the peers' handles of that
-/// conversation (`push_peer`); `None`: my own devices' handles (`push_own`).
+/// `gone` result withdraws exactly that handle.
 pub(crate) struct PushBatch {
-    pub conversation: Option<ConversationId>,
+    pub to: PushTo,
     pub targets: Vec<(InstallationId, Vec<u8>)>,
     pub request: PushRequest,
 }
@@ -179,15 +193,18 @@ impl FirstAttempt {
         if targets.is_empty() {
             return Ok(());
         }
-        let kind = if stripped.len() <= PUSH_CIPHER_MAX {
-            PushItemKind::Cipher {
-                e: BASE64URL_NOPAD.encode(&stripped),
-            }
-        } else {
-            PushItemKind::Wake
-        };
-        self.batch = Some(batch(Some(key.conversation), targets, kind));
+        self.batch = Some(batch(PushTo::Peer(key.conversation), targets, item_kind(&stripped)));
         Ok(())
+    }
+}
+/// The ciphertext without its group id, or only the word that there is one if it is too long.
+pub(super) fn item_kind(stripped: &[u8]) -> PushItemKind {
+    if stripped.len() <= PUSH_CIPHER_MAX {
+        PushItemKind::Cipher {
+            e: BASE64URL_NOPAD.encode(stripped),
+        }
+    } else {
+        PushItemKind::Wake
     }
 }
 
@@ -201,8 +218,8 @@ fn stripped_ciphertext(wire: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// One request with an item of `kind` for each target's handle.
-fn batch(
-    conversation: Option<ConversationId>,
+pub(super) fn batch(
+    to: PushTo,
     targets: Vec<(InstallationId, Vec<u8>)>,
     kind: PushItemKind,
 ) -> PushBatch {
@@ -214,7 +231,7 @@ fn batch(
         })
         .collect();
     PushBatch {
-        conversation,
+        to,
         targets,
         request: PushRequest { items },
     }
@@ -278,7 +295,7 @@ pub(crate) enum PushDbOp {
     ReadClear { offline: Vec<InstallationId> },
     /// The proxy answered `gone` for these handles: a peer's (of `conversation`) becomes a
     /// withdrawal that keeps its send time (Ruling R10), my own device's goes. A handle replaced
-    /// meanwhile stays.
+    /// meanwhile stays. Those of a group are the group's (`GroupDbOp::PushGone`).
     Gone {
         conversation: Option<ConversationId>,
         gone: Vec<(InstallationId, Vec<u8>)>,
@@ -373,8 +390,7 @@ pub(super) fn push_op(
                 params![platform.map(Platform::to_byte)],
             )
             .map_err(sql)?;
-            tx.execute("UPDATE push_tag SET handle=NULL", []).map_err(sql)?;
-            ios_state::changed_all();
+            drop_handles(&tx)?;
             finish(tx, fault)?;
             PushDbReply::Count(1)
         }
@@ -395,9 +411,7 @@ pub(super) fn push_op(
                 params![platform.to_byte(), token],
             )
             .map_err(sql)?;
-            // `issued_at_ms` stays: it is the floor of the next frame time (Ruling R11).
-            tx.execute("UPDATE push_tag SET handle=NULL", []).map_err(sql)?;
-            ios_state::changed_all();
+            drop_handles(&tx)?;
             finish(tx, fault)?;
             PushDbReply::Count(1)
         }
@@ -424,7 +438,7 @@ pub(super) fn push_op(
                         params![integer(now)?],
                     )
                     .map_err(sql)?;
-                ios_state::changed_all();
+                drop_handles(&tx)?;
             }
             finish(tx, fault)?;
             PushDbReply::Count(withdrawn as u64)
@@ -478,10 +492,11 @@ pub(super) fn push_op(
         PushDbOp::HandOff { own } => PushDbReply::Handoff(hand_off(c, &own, fault)?),
         PushDbOp::Prune { own, peers } => {
             prune(c, &own, &peers, fault)?;
-            // A state not sealed for want of a known device may be sealed now.
+            // A state not sealed for want of a known device may be sealed now. A group's handle is on
+            // this device's card and never sealed.
             let unsealed = c
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM push_tag WHERE announced=0)",
+                    "SELECT EXISTS(SELECT 1 FROM push_tag WHERE announced=0 AND conversation NOT IN (SELECT conversation FROM group_chat))",
                     [],
                     |r| r.get(0),
                 )
@@ -521,7 +536,7 @@ pub(super) fn push_op(
                 .filter(|(i, _)| offline.contains(i))
                 .collect();
             PushDbReply::Batch(
-                (!targets.is_empty()).then(|| batch(None, targets, PushItemKind::Read)),
+                (!targets.is_empty()).then(|| batch(PushTo::Own, targets, PushItemKind::Read)),
             )
         }
         PushDbOp::Gone { conversation, gone } => {
@@ -558,21 +573,42 @@ pub(super) fn push_op(
             finish(tx, fault)?;
             PushDbReply::Batches(batches)
         }
-        PushDbOp::Tagged(tag) => PushDbReply::Tagged(
-            c.query_row(
-                "SELECT p.conversation,v.peer,m.group_id FROM push_tag p JOIN conversation v ON v.id=p.conversation JOIN mls_conversation m ON m.conversation=p.conversation WHERE p.tag=?1 AND p.handle IS NOT NULL",
-                params![tag.as_slice()],
-                |r| {
-                    Ok(Tagged {
-                        conversation: ConversationId(bytes(r, 0)?),
-                        peer: PeerId(bytes(r, 1)?),
-                        group_id: r.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(sql)?,
-        ),
+        PushDbOp::Tagged(tag) => {
+            let contact = c
+                .query_row(
+                    "SELECT p.conversation,v.peer,m.group_id FROM push_tag p JOIN conversation v ON v.id=p.conversation JOIN mls_conversation m ON m.conversation=p.conversation WHERE p.tag=?1 AND p.handle IS NOT NULL",
+                    params![tag.as_slice()],
+                    |r| {
+                        Ok(Tagged {
+                            conversation: ConversationId(bytes(r, 0)?),
+                            of: TaggedOf::Contact {
+                                peer: PeerId(bytes(r, 1)?),
+                                group_id: r.get(2)?,
+                            },
+                        })
+                    },
+                )
+                .optional()
+                .map_err(sql)?;
+            let group = || {
+                c.query_row(
+                    &format!("SELECT conversation,title FROM ({GROUP_TAGS}) JOIN group_chat USING(conversation) WHERE live AND tag=?1"),
+                    params![tag.as_slice()],
+                    |r| {
+                        Ok(Tagged {
+                            conversation: ConversationId(bytes(r, 0)?),
+                            of: TaggedOf::Group { title: r.get(1)? },
+                        })
+                    },
+                )
+                .optional()
+                .map_err(sql)
+            };
+            PushDbReply::Tagged(match contact {
+                Some(contact) => Some(contact),
+                None => group()?,
+            })
+        }
         PushDbOp::Seen(key) => PushDbReply::Seen(
             c.query_row(
                 "SELECT seen_local FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
@@ -613,7 +649,26 @@ pub(super) fn push_op(
     Ok(MessageDbReply::Push(reply))
 }
 
-fn load_local(c: &Connection) -> R<PushLocal> {
+/// The tags of all groups, also those of a while ago, and whether a push of one names its group now:
+/// this device is in, and the tag has a handle.
+const GROUP_TAGS: &str = "SELECT t.tag,t.conversation,t.has AND g.phase=0 AND g.joined_at_ms IS NOT NULL AS live FROM (SELECT tag,conversation,handle IS NOT NULL AS has FROM push_tag UNION ALL SELECT tag,conversation,1 FROM push_old_tag) t JOIN group_chat g USING(conversation)";
+
+/// No push comes any more for what this device gave out. `issued_at_ms` stays: it is the floor of the
+/// next frame time (Ruling R11).
+fn drop_handles(tx: &Transaction<'_>) -> R<()> {
+    tx.execute("UPDATE push_tag SET handle=NULL", []).map_err(sql)?;
+    tx.execute("DELETE FROM push_old_tag", []).map_err(sql)?;
+    ios_state::changed_all();
+    Ok(())
+}
+
+pub(super) fn new_tag() -> R<Tag> {
+    let mut tag: Tag = [0; 16];
+    getrandom::fill(&mut tag).map_err(|_| CoreError::new(ErrorCode::NotAvailable, "push_tag"))?;
+    Ok(tag)
+}
+
+pub(super) fn load_local(c: &Connection) -> R<PushLocal> {
     c.query_row(
         "SELECT enabled,platform,token,own_handle FROM push_local WHERE id=1",
         [],
@@ -637,10 +692,19 @@ fn renew(c: &mut Connection, now: u64, own: bool, fault: Fault) -> R<Option<Rene
     let (true, Some(platform), Some(token)) = (local.enabled, local.platform, local.token) else {
         return Ok(None);
     };
-    // Spec 5.1: every conversation with a group gets a tag of its own (never announced yet).
+    let old: Vec<Tag> = tx
+        .prepare("DELETE FROM push_old_tag WHERE until_ms<=?1 RETURNING tag")
+        .map_err(sql)?
+        .query_map(params![integer(now)?], |r| bytes::<16>(r, 0))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    old.into_iter().for_each(ios_state::gone);
+    // Spec 5.1: every conversation with a group gets a tag of its own (never announced yet), and so does
+    // every group that this device is in.
     let untagged: Vec<[u8; 32]> = {
         let mut q = tx
-            .prepare("SELECT m.conversation FROM mls_conversation m WHERE NOT EXISTS(SELECT 1 FROM push_tag p WHERE p.conversation=m.conversation)")
+            .prepare("SELECT m.conversation FROM (SELECT conversation FROM mls_conversation UNION SELECT conversation FROM group_chat WHERE phase=0 AND joined_at_ms IS NOT NULL) m WHERE NOT EXISTS(SELECT 1 FROM push_tag p WHERE p.conversation=m.conversation)")
             .map_err(sql)?;
         q.query_map([], |r| bytes::<32>(r, 0))
             .map_err(sql)?
@@ -648,11 +712,9 @@ fn renew(c: &mut Connection, now: u64, own: bool, fault: Fault) -> R<Option<Rene
             .map_err(sql)?
     };
     for conversation in untagged {
-        let mut tag: Tag = [0; 16];
-        getrandom::fill(&mut tag).map_err(|_| CoreError::new(ErrorCode::NotAvailable, "push_tag"))?;
         tx.execute(
             "INSERT INTO push_tag VALUES(?1,?2,NULL,NULL,1,0)",
-            params![conversation.as_slice(), tag.as_slice()],
+            params![conversation.as_slice(), new_tag()?.as_slice()],
         )
         .map_err(sql)?;
     }
@@ -662,9 +724,10 @@ fn renew(c: &mut Connection, now: u64, own: bool, fault: Fault) -> R<Option<Rene
         .map(integer)
         .transpose()?
         .unwrap_or(-1);
+    // The proxy takes only so many of these in a minute, so many groups come after the 1:1 conversations.
     let due = {
         let mut q = tx
-            .prepare("SELECT p.conversation,p.tag FROM push_tag p JOIN mls_conversation m ON m.conversation=p.conversation WHERE p.handle IS NULL OR p.issued_at_ms IS NULL OR p.issued_at_ms<=?1 ORDER BY p.conversation")
+            .prepare("SELECT p.conversation,p.tag FROM push_tag p LEFT JOIN mls_conversation m USING(conversation) LEFT JOIN group_chat g ON g.conversation=p.conversation AND g.phase=0 AND g.joined_at_ms IS NOT NULL WHERE (m.conversation IS NOT NULL OR g.conversation IS NOT NULL) AND (p.handle IS NULL OR p.issued_at_ms IS NULL OR p.issued_at_ms<=?1) ORDER BY g.conversation IS NOT NULL,p.conversation")
             .map_err(sql)?;
         q.query_map(params![renew_at], |r| {
             Ok((ConversationId(bytes(r, 0)?), bytes::<16>(r, 1)?))
@@ -1208,30 +1271,63 @@ pub(super) fn read_up(tx: &Transaction<'_>, conversation: ConversationId) -> R<b
 
 /// What the iOS state files (`push::ios_state`) read: a tag names a conversation exactly as
 /// `PushDbOp::Tagged` finds it (a current handle, a group, the conversation), and the file holds
-/// the contact's alias from `local` with the conversation's `export_snapshot`. A read that fails
-/// is `None`: no file is written or removed for it.
+/// the contact's alias from `local` with the conversation's `export_snapshot`, or a group's title and
+/// the names of its people with the group's. A read that fails is `None`: no file is written or removed
+/// for it. A device that was removed from its account has no tag that names anything.
 pub(crate) struct IosStateSource<'a> {
     pub c: &'a Connection,
     pub local: &'a LocalAccount,
 }
+/// Whether this device was removed from its account: the newest record found in the network does not list
+/// it. Nobody tells the device itself.
+fn is_out(local: &LocalAccount) -> bool {
+    let records = &local.records;
+    let found = records.accepted.iter().chain(&records.conflict).max_by_key(|found| found.seq);
+    let me = local.device.installation_id();
+    found.is_some_and(|found| found.record.devices.iter().all(|device| device.installation_id != me))
+}
+impl IosStateSource<'_> {
+    /// What changes with the account, which was `before`: all files go when this device is out, and come
+    /// when it is in again, and those of the groups have the names that this person gave to contacts.
+    pub(crate) fn after_account(&self, before: Option<&LocalAccount>) -> ios_state::Changes {
+        let names = |local: &LocalAccount| -> Vec<_> {
+            let contacts = local.contacts.iter();
+            contacts.map(|c| (c.peer, c.alias.clone())).collect()
+        };
+        let mut changes = ios_state::Changes {
+            all: before.is_some_and(|before| is_out(before) != is_out(self.local)),
+            ..Default::default()
+        };
+        if !changes.all && before.is_some_and(|before| names(before) != names(self.local)) {
+            let groups = || -> rusqlite::Result<_> {
+                let mut q = self.c.prepare("SELECT conversation FROM group_chat WHERE phase=0")?;
+                q.query_map([], |r| bytes::<32>(r, 0))?.collect()
+            };
+            changes.conversations = groups().unwrap_or_default();
+        }
+        changes
+    }
+}
 
 impl ios_state::StateSource for IosStateSource<'_> {
-    fn target(&self, conversation: [u8; 32]) -> Option<(Tag, bool)> {
-        self.c
-            .query_row(
-                "SELECT p.tag,p.handle IS NOT NULL AND EXISTS(SELECT 1 FROM mls_conversation m WHERE m.conversation=p.conversation) AND EXISTS(SELECT 1 FROM conversation v WHERE v.id=p.conversation) FROM push_tag p WHERE p.conversation=?1",
-                params![conversation.as_slice()],
-                |r| Ok((bytes::<16>(r, 0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()
+    fn targets(&self, conversation: [u8; 32]) -> Vec<(Tag, bool)> {
+        let read = || -> rusqlite::Result<Vec<(Tag, bool)>> {
+            let mut q = self.c.prepare_cached(&format!("SELECT tag,live FROM ({GROUP_TAGS}) WHERE conversation=?1 UNION ALL SELECT p.tag,p.handle IS NOT NULL AND EXISTS(SELECT 1 FROM mls_conversation m WHERE m.conversation=p.conversation) AND EXISTS(SELECT 1 FROM conversation v WHERE v.id=p.conversation) FROM push_tag p WHERE p.conversation=?1 AND NOT EXISTS(SELECT 1 FROM group_chat g WHERE g.conversation=p.conversation)"))?;
+            q.query_map(params![conversation.as_slice()], |r| {
+                Ok((bytes::<16>(r, 0)?, r.get::<_, bool>(1)? && !is_out(self.local)))
+            })?
+            .collect()
+        };
+        read().unwrap_or_default()
     }
 
     fn live(&self) -> Option<Vec<([u8; 32], Tag)>> {
+        if is_out(self.local) {
+            return Some(Vec::new());
+        }
         let mut q = self
             .c
-            .prepare("SELECT p.conversation,p.tag FROM push_tag p JOIN conversation v ON v.id=p.conversation JOIN mls_conversation m ON m.conversation=p.conversation WHERE p.handle IS NOT NULL")
+            .prepare(&format!("SELECT p.conversation,p.tag FROM push_tag p JOIN conversation v ON v.id=p.conversation JOIN mls_conversation m ON m.conversation=p.conversation WHERE p.handle IS NOT NULL UNION ALL SELECT conversation,tag FROM ({GROUP_TAGS}) WHERE live"))
             .ok()?;
         q.query_map([], |r| Ok((bytes::<32>(r, 0)?, bytes::<16>(r, 1)?)))
             .ok()?
@@ -1240,15 +1336,19 @@ impl ios_state::StateSource for IosStateSource<'_> {
     }
 
     fn contents(&self, conversation: [u8; 32]) -> Option<Vec<u8>> {
-        let peer: [u8; 32] = self
+        let peer: Option<[u8; 32]> = self
             .c
             .query_row(
                 "SELECT peer FROM conversation WHERE id=?1",
                 params![conversation.as_slice()],
-                |r| bytes::<32>(r, 0),
+                |r| r.get(0),
             )
             .ok()?;
         let snapshot = crate::mls::nse::export_snapshot(self.c, ConversationId(conversation)).ok()?;
+        let Some(peer) = peer else {
+            let (title, names) = names(self.c, self.local, ConversationId(conversation)).ok()?;
+            return Some(ios_state::encode_group_state(&title, &names, &snapshot));
+        };
         let alias = self
             .local
             .contacts
@@ -1385,6 +1485,8 @@ pub struct PushState {
     pub own_issued_at_ms: Option<u64>,
     /// By conversation.
     pub tags: Vec<PushTagRow>,
+    /// `push_old_tag`: the group, the tag and until when (wall time).
+    pub old_tags: Vec<(ConversationId, Tag, u64)>,
     /// `push_own`, by installation.
     pub own: Vec<(InstallationId, Vec<u8>)>,
     /// By conversation, recipient and kind.
@@ -1413,6 +1515,13 @@ pub(super) fn fixture_state(c: &rusqlite::Connection) -> R<PushState> {
                 announced: r.get(4)?,
             })
         })
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    let old_tags = c
+        .prepare("SELECT conversation,tag,until_ms FROM push_old_tag ORDER BY conversation,until_ms")
+        .map_err(sql)?
+        .query_map([], |r| Ok((ConversationId(bytes(r, 0)?), bytes(r, 1)?, uint(r, 2)?)))
         .map_err(sql)?
         .collect::<Result<_, _>>()
         .map_err(sql)?;
@@ -1447,6 +1556,7 @@ pub(super) fn fixture_state(c: &rusqlite::Connection) -> R<PushState> {
         own_handle: local.own_handle,
         own_issued_at_ms: own_issued_at_ms.map(|at| at as u64),
         tags,
+        old_tags,
         own,
         deliveries,
     })

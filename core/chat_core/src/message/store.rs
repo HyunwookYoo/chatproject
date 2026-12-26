@@ -124,6 +124,17 @@ pub(crate) enum MessageDbOp {
     RelaySeen([u8; 32], String),
 }
 
+impl MessageDbOp {
+    /// Whether another operation follows at once, so that what is made of the result can wait for it. After
+    /// the last entry that a turn takes, that is the one that reads the group again.
+    pub(crate) fn has_more(&self) -> bool {
+        match self {
+            Self::Observed(op) => op.has_more(),
+            Self::Group(_, op) => matches!(op, super::group_store::GroupDbOp::Take { .. }),
+            _ => false,
+        }
+    }
+}
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 impl MessageDbOp {
     /// The operation's name, for the worker's timing counters.
@@ -1675,22 +1686,32 @@ pub fn preview_text(body: &str, more: u32) -> String {
         format!("{prefix} 외 {more}개")
     }
 }
+/// What a notification shows of an invite to a group with this title, if it has one.
+pub(crate) fn invite_text(title: &str) -> String {
+    match title {
+        "" | super::group_store::invite::NO_TITLE => "그룹 초대".to_owned(),
+        title => format!("그룹 초대: {title}"),
+    }
+}
 /// `preview_text` of the conversation's last unread text from the other account, the other
 /// unread ones counted; `None` with nothing unread.
 fn last_unread_preview(c: &Connection, conversation: ConversationId, unread: u64) -> R<Option<String>> {
     if unread == 0 {
         return Ok(None);
     }
-    let body: Option<String> = c
+    let last: Option<(String, u8)> = c
         .query_row(
-            "SELECT body FROM message WHERE conversation=?1 AND outgoing=0 AND seen_local=0 ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT 1",
+            "SELECT body,kind FROM message WHERE conversation=?1 AND outgoing=0 AND seen_local=0 ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT 1",
             params![conversation.0.as_slice()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(sql_error)?;
     let more = u32::try_from(unread - 1).unwrap_or(u32::MAX);
-    Ok(body.map(|body| preview_text(&body, more)))
+    Ok(last.map(|(body, kind)| match kind {
+        INVITE_KIND => preview_text(&invite_text(&body), more),
+        _ => preview_text(&body, more),
+    }))
 }
 impl MessageRepo {
     pub(crate) async fn operation(&self, op: MessageDbOp) -> R<MessageDbReply> {

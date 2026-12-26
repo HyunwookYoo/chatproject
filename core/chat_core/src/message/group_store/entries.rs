@@ -41,7 +41,7 @@ pub(super) const DROPPED: u8 = 3;
 pub(super) const MISSED: u8 = 4;
 /// It opened, but this version cannot tell what is in it, or cannot keep the text, or the person was
 /// leaving. It does not need to be sealed again.
-const UNREADABLE: u8 = 5;
+pub(super) const UNREADABLE: u8 = 5;
 /// The holder of a group text's `mailbox_notify` row. No device has this id.
 pub(crate) const NOTIFIER: InstallationId = InstallationId([0; 32]);
 /// `message.kind` of the lines a change makes.
@@ -909,7 +909,7 @@ fn put_card(g: &Group<'_>, card: &DeviceCard) -> R<()> {
     if newer(g, CARDS, card.device, card.serial, Entry::hash(&body))? {
         write(
             g.tx,
-            "INSERT OR REPLACE INTO group_card VALUES(?1,?2,?3,?4,?5)",
+            "INSERT OR REPLACE INTO group_card VALUES(?1,?2,?3,?4,?5,0)",
             params![
                 g.id.0.as_slice(),
                 card.device.peer.0.as_slice(),

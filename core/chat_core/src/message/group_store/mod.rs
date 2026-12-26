@@ -5,7 +5,7 @@
 //! `missed` keeps track of the texts that went by while this device was out of the group's branch.
 //! `invite` has the invites and answers, which go from person to person, and `join` brings this
 //! device into a group and `leave` out of it. `texts` has what the people write and have read, `queue`
-//! what goes into other devices' queues.
+//! what goes into other devices' queues, `push` what goes to their phones.
 //! The rules they apply are in `crate::group`.
 pub(crate) mod entries;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -15,6 +15,7 @@ pub(super) mod invite;
 pub(crate) mod join;
 mod leave;
 mod missed;
+pub(crate) mod push;
 pub(crate) mod queue;
 mod serve;
 mod states;
@@ -26,7 +27,7 @@ use super::store::{Identity, MessageDbReply, bump, integer, sql_error};
 use super::types::{ConversationId, GroupPhase, MessageId, MessageKey, MessageView};
 use crate::account::storage::schema::LocalAccount;
 use crate::account::{PeerId, SignedRecord};
-use crate::group::card::{DeviceCard, StateInfo};
+use crate::group::card::StateInfo;
 use crate::group::change::Fact;
 use crate::group::choose::Tip;
 use crate::group::mls::Leaf;
@@ -40,10 +41,11 @@ use crate::{CoreError, ErrorCode};
 use join::Times;
 pub(crate) use missed::Carried;
 use openmls_traits::OpenMlsProvider as _;
+use push::Pushed;
 use queue::{NotTaken, OwnQueue, Reach, ToQueue};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, params};
 pub use states::Judged;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use texts::{Due, Waiting};
 
 type R<T> = Result<T, CoreError>;
@@ -265,9 +267,20 @@ pub(crate) enum GroupDbOp {
         now: u64,
         wall: u64,
     },
-    /// The cards of the other devices of members.
-    #[allow(dead_code)] // The push for a text asks for them.
-    Cards,
+    /// The pushes for this device's texts among these entries, to those of these devices that may have one.
+    Push {
+        hashes: Vec<EntryHash>,
+        to: BTreeSet<DeviceId>,
+    },
+    /// The proxy does not take these handles any more.
+    PushGone {
+        handles: Vec<Vec<u8>>,
+    },
+    /// Takes a ciphertext that came by push, as it came.
+    TakePushed {
+        ciphertext: Vec<u8>,
+        wall: u64,
+    },
     /// What goes into queues now. The devices that are `near` have a session. `now` is the scheduler's,
     /// and `first` says that this is the first look since the app started.
     ToQueue {
@@ -307,7 +320,7 @@ impl GroupDbOp {
             Self::Status | Self::Facts { .. } | Self::Heads { .. } | Self::Bodies { .. } => false,
             Self::List | Self::Cursor { .. } | Self::Shown { .. } | Self::Info { .. } => false,
             Self::Card { .. } | Self::View { .. } | Self::Mine { .. } | Self::Relay { .. } => false,
-            Self::Missed { .. } | Self::Plain { .. } | Self::Cards | Self::Held => false,
+            Self::Missed { .. } | Self::Plain { .. } | Self::Push { .. } | Self::Held => false,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::Test(_) => false,
             _ => true,
@@ -331,7 +344,12 @@ pub(crate) enum GroupDbReply {
     Mine(Vec<MyGroup>),
     /// After `Learn`, `Records` and `AskIn`, and what this person changed.
     Mended(News),
-    OwnCard(News, OwnQueue),
+    /// `handle`: this device needs a push handle for the group.
+    OwnCard {
+        news: News,
+        queue: OwnQueue,
+        handle: bool,
+    },
     /// After `AskIn`: it is too early, and then (scheduler time) it is not.
     Later(u64),
     /// After `AskIn`: nobody let this person in, and no answer counts any more. After `Prune`: this
@@ -355,7 +373,9 @@ pub(crate) enum GroupDbReply {
     Busy,
     /// The notification that `Read` changed.
     Read(Vec<crate::event::NotifyItem>),
-    Cards(Vec<DeviceCard>),
+    Push(Vec<super::push_store::PushBatch>),
+    /// After `TakePushed`. `None`: it does not open, and nothing of it was kept.
+    Pushed(Option<Box<Pushed>>),
     ToQueue(ToQueue),
     /// The texts that went from queued to sent, also after `Fetched` and `Queued`.
     Handed(Vec<MessageKey>),
@@ -398,6 +418,7 @@ impl GroupDbReply {
             Self::Mended(news) => news.cards.clone(),
             Self::Stopped(invites) => invites.clone(),
             Self::Taken(taken) => taken.cards.clone(),
+            Self::Pushed(Some(pushed)) => pushed.taken.cards.clone(),
             _ => Vec::new(),
         }
     }
@@ -542,6 +563,8 @@ impl<'a> Group<'a> {
                 self.now.people.len() as i64
             ],
         )?;
+        // The names in the extension's file may be other ones.
+        crate::push::ios_state::changed(self.id.0);
         self.changed()
     }
     fn changed(&self) -> R<()> {
@@ -775,10 +798,28 @@ pub(super) fn group_op(
             wall,
         } => {
             let mut g = load()?;
-            let queue = queue::leave_known(&g, read, now)?;
-            GroupDbReply::OwnCard(queue::renew_card(&mut g, reach, wall)?, queue)
+            let queue = queue::leave_known(&g, read, (now, wall))?;
+            let (news, handle) = queue::renew_card(&mut g, reach, wall)?;
+            GroupDbReply::OwnCard {
+                news,
+                queue,
+                handle,
+            }
         }
-        GroupDbOp::Cards => GroupDbReply::Cards(queue::cards(&load()?)?),
+        GroupDbOp::Push { hashes, to } => {
+            GroupDbReply::Push(push::batches(&load()?, &hashes, &to)?)
+        }
+        GroupDbOp::PushGone { handles } => {
+            push::gone(&load()?, &handles)?;
+            GroupDbReply::Done
+        }
+        GroupDbOp::TakePushed { ciphertext, wall } => {
+            match push::take(&mut load()?, &ciphertext, wall)? {
+                // The transaction ends here, and with it what the entry changed.
+                None => return Ok(MessageDbReply::GroupDb(GroupDbReply::Pushed(None))),
+                pushed => GroupDbReply::Pushed(pushed.map(Box::new)),
+            }
+        }
         GroupDbOp::ToQueue {
             near,
             server,

@@ -34,11 +34,12 @@ const GENERIC: &str = "새 메시지";
 /// What the notification of one push shows.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NseNotice {
-    /// The contact's alias, or "새 메시지" without one. Empty with `body`: show nothing.
+    /// The contact's alias or the group's name, or "새 메시지" without one. Empty with `body`: show
+    /// nothing.
     pub title: String,
-    /// The start of the text (at most 48 bytes, whole characters), or "새 메시지". Empty: the
-    /// tag names no conversation of this device (withdrawn, or the conversation is gone), and
-    /// nothing is shown.
+    /// The start of the text (at most 48 bytes, whole characters), in a group after the name of who
+    /// wrote it, or "새 메시지". Empty: the tag names no conversation of this device (withdrawn, or
+    /// the conversation is gone), and nothing is shown.
     pub body: String,
     /// The body is the text.
     pub decrypted: bool,
@@ -91,9 +92,9 @@ fn read_state(path: &Path) -> std::io::Result<Vec<u8>> {
 /// * No state file for the tag: nothing is shown (`title` and `body` empty).
 /// * A bad tag, a state file that cannot be read (before the first unlock, for one) or
 ///   decoded, no `e`, or a ciphertext that does not open against the state (the state is older
-///   than the message, or it is not a text): "새 메시지", with the alias as the title if the
-///   file has one.
-/// * Otherwise the alias and the start of the text.
+///   than the message or on another branch of the group, it is not a text, or its sender is not in
+///   the group): "새 메시지", with the alias or the group's name as the title if the file has one.
+/// * Otherwise that title and the start of the text, in a group as "name: text" like the app's.
 ///
 /// Reads one file, writes nothing, and never fails: a panic inside is caught and shows the
 /// generic notice ("새 메시지").
@@ -130,10 +131,10 @@ fn open(push_dir: &str, tag_b64: &str, stripped_b64: &str) -> NseNotice {
         }
         _ => return NseNotice::generic(state.alias),
     };
-    match nse::decrypt_readonly(state.snapshot, &ciphertext) {
+    match nse::decrypt_state(&state, &ciphertext) {
         Ok(preview) => NseNotice {
             title: title_of(state.alias),
-            body: preview.preview,
+            body: preview.body(),
             decrypted: true,
         },
         Err(_) => NseNotice::generic(state.alias),
@@ -144,7 +145,8 @@ fn open(push_dir: &str, tag_b64: &str, stripped_b64: &str) -> NseNotice {
 mod tests {
     use super::*;
     use chat_core::mls::nse::fixture::{Fixture, build_full, stripped};
-    use chat_core::push::ios_state::encode_state;
+    use chat_core::account::PeerId;
+    use chat_core::push::ios_state::{encode_group_state, encode_state};
 
     const TAG: Tag = [3; 16];
 
@@ -180,6 +182,45 @@ mod tests {
         let notice = nse_open(push, b64(&TAG), b64(&stripped(&fixture.ciphertexts[0])));
         assert!(notice.decrypted);
         assert_eq!(notice.title, GENERIC);
+    }
+
+    /// What an app before the groups wrote, byte by byte.
+    #[test]
+    fn a_cnp1_file_still_opens() {
+        let fixture = fixture();
+        let old = [b"CNP1\x00\x06".as_slice(), "민수".as_bytes(), &fixture.snapshot].concat();
+        let (_dir, push) = folder(&old);
+        let notice = nse_open(push, b64(&TAG), b64(&stripped(&fixture.ciphertexts[0])));
+        assert!(notice.decrypted);
+        assert_eq!(notice.title, "민수");
+        assert!(notice.body.starts_with("M1b probe message 0 "));
+    }
+
+    /// The same state as a group's, with these names of the one who writes in the fixture.
+    fn group_folder(fixture: &Fixture, names: &[(PeerId, String)]) -> (tempfile::TempDir, String) {
+        folder(&encode_group_state("주말 등산", names, &fixture.snapshot))
+    }
+
+    #[test]
+    fn a_group_shows_who_wrote_the_text() {
+        let fixture = fixture();
+        let e = b64(&stripped(&fixture.ciphertexts[0]));
+        let names = [(PeerId([9; 32]), "지영".into()), (fixture.sender, "민수".into())];
+        let (_dir, push) = group_folder(&fixture, &names);
+        let notice = nse_open(push.clone(), b64(&TAG), e.clone());
+        assert!(notice.decrypted);
+        assert_eq!(notice.title, "주말 등산");
+        assert!(notice.body.starts_with("민수: M1b probe message 0 "), "{notice:?}");
+        // Another epoch, or no text at all.
+        for e in [b64(&stripped(&fixture.next)), String::new()] {
+            assert_eq!(nse_open(push.clone(), b64(&TAG), e), NseNotice::generic("주말 등산"));
+        }
+        // Somebody without a name, and somebody who is not in the group.
+        let (_dir, push) = group_folder(&fixture, &[(fixture.sender, String::new())]);
+        let notice = nse_open(push, b64(&TAG), e.clone());
+        assert!(notice.decrypted && notice.body.starts_with("M1b probe message 0 "));
+        let (_dir, push) = group_folder(&fixture, &names[..1]);
+        assert_eq!(nse_open(push, b64(&TAG), e), NseNotice::generic("주말 등산"));
     }
 
     #[test]

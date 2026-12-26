@@ -148,7 +148,10 @@ impl Manager {
             known.stale = true;
         }
         if !sealed.is_empty() {
-            self.group_spread(group, sealed, request).await;
+            self.group_spread(group, sealed.clone(), request).await;
+            if due == Due::Text {
+                self.push_texts(group, sealed, request).await;
+            }
         }
     }
 

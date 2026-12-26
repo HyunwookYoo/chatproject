@@ -18,6 +18,7 @@ use crate::group::{CONTEXT_EXTENSION, LEAF_EXTENSION, StayId, mls};
 use crate::mls::identity::{MlsCredential, binding_message, mls_signer};
 use crate::mls::kv::KvStore;
 use crate::mls::payload::{ChatMessage, Content, QueueRefBody};
+use crate::push::ios_state::StateSource;
 use crate::storage_fixture::Fixture;
 use ed25519_dalek::{Signer, SigningKey};
 use openmls::prelude::{Capabilities, ExtensionType, KeyPackage, KeyPackageBuilder, Lifetime};
@@ -65,6 +66,7 @@ pub(crate) enum GroupTestOp {
         serial: u64,
         relay: Option<String>,
         queue: Option<TestQueue>,
+        push: Option<Vec<u8>>,
     },
     Seal {
         content: Content,
@@ -98,6 +100,8 @@ pub(crate) enum GroupTestOp {
     Claim(Vec<(u64, CommitHash)>),
     Look,
     Queues,
+    /// What the notification extension has of the group.
+    StateFile,
     /// Makes a queue of this device.
     NewQueue,
     /// This much time has gone by since the queue was whole.
@@ -152,6 +156,7 @@ pub struct CardLook {
     pub device: DeviceId,
     pub serial: u64,
     pub queue: Option<[u8; 32]>,
+    pub push: Option<Vec<u8>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateLook {
@@ -198,10 +203,11 @@ pub(super) fn test_op(
             serial,
             relay,
             queue,
+            push,
         } => {
             let signer = super::super::mls_group::signer_of(local).0;
             let queue = queue.map(named);
-            let card = DeviceCard::sign(group, me, serial, queue, None, relay, &signer)?;
+            let card = DeviceCard::sign(group, me, serial, queue, push, relay, &signer)?;
             GroupTestReply::Entry(Entry::Card(card).encode())
         }
         GroupTestOp::Ask { wall, queue } => {
@@ -320,6 +326,11 @@ pub(super) fn test_op(
             GroupTestReply::Known
         }
         GroupTestOp::Look => GroupTestReply::Look(Box::new(look(tx, group, me)?)),
+        GroupTestOp::StateFile => {
+            let source = super::super::push_store::IosStateSource { c: tx, local };
+            let file = StateSource::contents(&source, group.0).ok_or_else(corrupt)?;
+            GroupTestReply::Entry(file)
+        }
         GroupTestOp::Queues => {
             let g = Group::load(tx, group, local, me)?;
             let own = queue::own_card(&g)?;
@@ -330,6 +341,7 @@ pub(super) fn test_op(
                         device: card.device,
                         serial: card.serial,
                         queue: card.queue.map(|queue| queue.queue_id),
+                        push: card.push,
                     })
                     .collect(),
                 waiting: rows(
@@ -493,7 +505,7 @@ fn seal(g: &Group<'_>, content: Content) -> R<Vec<u8>> {
     )?;
     write(
         g.tx,
-        "INSERT INTO group_text VALUES(?1,?2,?3,?4,1)",
+        "INSERT INTO group_text VALUES(?1,?2,?3,?4,?3,1)",
         params![
             g.id.0.as_slice(),
             msg_id.0.as_slice(),
@@ -880,6 +892,14 @@ impl Rogue {
         };
         mls::join(&self.provider, &welcome, &|_, _| Ok(())).unwrap();
     }
+    /// Goes along with a `Commit` entry.
+    pub fn follow(&self, commit: &[u8]) {
+        let Entry::Commit { commit, .. } = Entry::decode(self.group, commit).unwrap() else {
+            panic!("not a commit")
+        };
+        let applied = mls::apply(&self.provider, self.group, &commit, &|_, _| Ok(()));
+        assert!(matches!(applied, mls::Applied::Moved { .. }));
+    }
     /// An `App` entry with a text that says of itself what it likes.
     pub fn seal(&self, id: MessageId, lamport: u64, body: &str) -> Vec<u8> {
         let message = ChatMessage {
@@ -981,6 +1001,17 @@ pub fn is_found(group: GroupId, entry: &[u8]) -> bool {
 }
 pub fn entry_hash(entry: &[u8]) -> EntryHash {
     Entry::hash(entry)
+}
+/// The MLS message of a text, a read position or a Commit, as a push carries it.
+pub fn pushed_form(group: GroupId, entry: &[u8]) -> Vec<u8> {
+    let (Entry::App { ciphertext, .. }
+    | Entry::Commit {
+        commit: ciphertext, ..
+    }) = Entry::decode(group, entry).unwrap()
+    else {
+        panic!("no MLS message")
+    };
+    crate::mls::push_ct::strip_group_id(&ciphertext).unwrap()
 }
 
 macro_rules! answer {
@@ -1290,6 +1321,7 @@ impl Fixture {
             serial,
             relay: Some(relay.into()),
             queue: None,
+            push: None,
         };
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry)
     }
@@ -1304,11 +1336,25 @@ impl Fixture {
             serial,
             relay: None,
             queue: Some(queue),
+            push: None,
+        };
+        answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry)
+    }
+    /// The same with any bytes as this device's push handle.
+    pub async fn group_push_card(&self, group: GroupId, serial: u64, push: &[u8]) -> R<Vec<u8>> {
+        let op = GroupTestOp::Card {
+            serial,
+            relay: None,
+            queue: None,
+            push: Some(push.into()),
         };
         answer!(self.group_test(group, op).await?, GroupTestReply::Entry(entry) => entry)
     }
     pub async fn group_queues(&self, group: GroupId) -> R<QueueLook> {
         answer!(self.group_test(group, GroupTestOp::Queues).await?, GroupTestReply::Queues(look) => look)
+    }
+    pub async fn group_state_file(&self, group: GroupId) -> R<Vec<u8>> {
+        answer!(self.group_test(group, GroupTestOp::StateFile).await?, GroupTestReply::Entry(file) => file)
     }
     /// Makes a queue of this device for the group, if it has none.
     pub async fn group_new_queue(&self, group: GroupId) -> R<()> {
@@ -1326,7 +1372,7 @@ impl Fixture {
             now,
             wall: now,
         };
-        answer!(self.group(group, op).await?, GroupDbReply::OwnCard(_, queue) => queue)
+        answer!(self.group(group, op).await?, GroupDbReply::OwnCard { queue, .. } => queue)
     }
     /// Sets the budget as it was at `at`, in the scheduler's time.
     pub async fn group_set_budget(&self, tokens: u64, at: u64) -> R<()> {

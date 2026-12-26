@@ -15,7 +15,10 @@ use super::group::{self, CLASS_NO_GROUP, MAX_MLS_MESSAGE_BYTES, OpenFailure, Ope
 use super::kv::{KvStore, storage_error};
 use super::payload::Content;
 use super::push_ct::{self, PushCtError};
+use crate::account::PeerId;
+use crate::message::store::invite_text;
 use crate::message::types::ConversationId;
+use crate::push::ios_state::StateFile;
 use crate::{CoreError, ErrorCode};
 
 #[cfg(any(test, feature = "nse-fixture"))]
@@ -28,10 +31,22 @@ const PREVIEW_BYTES: usize = crate::message::store::PREVIEW_BYTES;
 /// What the notification may show of a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NsePreview {
+    /// Who wrote it in a group, by the name this person knows; `None` in a 1:1 conversation, and for
+    /// somebody without a name.
+    pub sender: Option<String>,
     /// Bytes of the message text.
     pub plaintext_len: u32,
     /// The start of the text, at most 48 bytes, cut at a character boundary.
     pub preview: String,
+}
+impl NsePreview {
+    /// The text of the notification, in a group with the name first, as the app's own are.
+    pub fn body(self) -> String {
+        match self.sender {
+            Some(sender) => format!("{sender}: {}", self.preview),
+            None => self.preview,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -54,7 +69,7 @@ pub enum NseError {
     #[error("not an application message")]
     NotApplication,
     /// Authenticated, but not a text message (a receipt, an unknown kind or an undecodable
-    /// payload): there is nothing to show.
+    /// payload), or a group's text from somebody who is not in it: there is nothing to show.
     #[error("nothing to show")]
     NoPreview,
 }
@@ -72,9 +87,10 @@ pub enum NseError {
 /// Call it when no write to the MLS state is in flight (inside the writer's turn or a read
 /// transaction), so the group id and the rows belong to one state.
 pub fn export_snapshot(c: &Connection, conversation: ConversationId) -> Result<Vec<u8>, CoreError> {
+    // The MLS group of a group conversation has the conversation's own id.
     let group_id: Vec<u8> = c
         .query_row(
-            "SELECT group_id FROM mls_conversation WHERE conversation=?1",
+            "SELECT group_id FROM mls_conversation WHERE conversation=?1 UNION ALL SELECT conversation FROM group_chat WHERE conversation=?1",
             params![conversation.0.as_slice()],
             |r| r.get(0),
         )
@@ -94,6 +110,49 @@ pub fn export_snapshot(c: &Connection, conversation: ConversationId) -> Result<V
 /// A push carries the ciphertext with its group id taken out (M7 spec 5.3,
 /// `push_ct::strip_group_id`); such a ciphertext gets the snapshot's group id back first.
 pub fn decrypt_readonly(snapshot: &[u8], ciphertext: &[u8]) -> Result<NsePreview, NseError> {
+    direct(open(snapshot, ciphertext)?.1)
+}
+/// What a 1:1 conversation shows of a message.
+fn direct(content: Content) -> Result<NsePreview, NseError> {
+    match content {
+        Content::Text { body } => Ok(shown(None, &body)),
+        Content::GroupInvite { title, .. } => Ok(shown(None, &invite_text(&title))),
+        Content::GroupAnswer { join, .. } => {
+            let took_it = join.is_some();
+            Ok(shown(None, if took_it { ACCEPTED } else { GAVE_UP }))
+        }
+        _ => Err(NseError::NoPreview),
+    }
+}
+/// The same with the state file of a conversation, which for a group says who its people are. The
+/// sender is the one of the MLS leaf, whatever the message says.
+pub fn decrypt_state(state: &StateFile<'_>, ciphertext: &[u8]) -> Result<NsePreview, NseError> {
+    let Some(names) = &state.names else {
+        return decrypt_readonly(state.snapshot, ciphertext);
+    };
+    let (sender, Content::Text { body }) = open(state.snapshot, ciphertext)? else {
+        return Err(NseError::NoPreview);
+    };
+    // Somebody who is out can still seal for the states from before that.
+    let (_, name) = (names.iter().find(|(person, _)| *person == sender)).ok_or(NseError::NoPreview)?;
+    Ok(shown(Some(*name).filter(|name| !name.is_empty()), &body))
+}
+
+/// What a notification says of an answer to a group invite. The app has no notification for one, but
+/// iOS shows one for each push.
+const ACCEPTED: &str = "그룹 초대를 수락했어요";
+const GAVE_UP: &str = "그룹에 들어오지 않기로 했어요";
+
+fn shown(sender: Option<&str>, text: &str) -> NsePreview {
+    NsePreview {
+        sender: sender.map(str::to_owned),
+        plaintext_len: u32::try_from(text.len()).unwrap_or(u32::MAX),
+        preview: preview_of(text),
+    }
+}
+
+/// Who sent an application message, and what is in it.
+fn open(snapshot: &[u8], ciphertext: &[u8]) -> Result<(PeerId, Content), NseError> {
     let snapshot = state::decode(snapshot).map_err(|e| NseError::BadState(e.0))?;
     if ciphertext.len() > MAX_MLS_MESSAGE_BYTES {
         return Err(NseError::BadCiphertext);
@@ -116,13 +175,9 @@ pub fn decrypt_readonly(snapshot: &[u8], ciphertext: &[u8]) -> Result<NsePreview
         .map_err(|_| NseError::BadState("invalid stored value"))?;
     let provider = MlsProvider::new(store);
     match group::open(&provider, snapshot.group_id, ciphertext) {
-        Ok(Opened::Application { message, .. }) => match message.content {
-            Content::Text { body } => Ok(NsePreview {
-                plaintext_len: u32::try_from(body.len()).unwrap_or(u32::MAX),
-                preview: preview_of(&body),
-            }),
-            _ => Err(NseError::NoPreview),
-        },
+        Ok(Opened::Application {
+            account, message, ..
+        }) => Ok((account, message.content)),
         Ok(Opened::Undecodable { .. }) => Err(NseError::NoPreview),
         Ok(Opened::Commit { .. }) => Err(NseError::NotApplication),
         Err(OpenFailure {
@@ -201,6 +256,28 @@ mod tests {
             .collect();
         f(&mut group_id, &mut rows);
         state::encode(&group_id, &rows).unwrap()
+    }
+
+    #[test]
+    fn an_invite_and_its_answer_say_what_they_are() {
+        let of = |content| direct(content).map(|shown| shown.body());
+        let invite = |title: &str| Content::GroupInvite {
+            invite: vec![1],
+            title: title.into(),
+            names: vec!["ann".into()],
+            count: 1,
+        };
+        let answer = |join| Content::GroupAnswer {
+            group: ConversationId([1; 32]),
+            changes: Vec::new(),
+            record: Vec::new(),
+            join,
+        };
+        assert_eq!(of(invite("hiking")).unwrap(), "그룹 초대: hiking");
+        assert_eq!(of(invite("")).unwrap(), "그룹 초대");
+        assert_eq!(of(answer(Some(vec![1]))).unwrap(), ACCEPTED);
+        assert_eq!(of(answer(None)).unwrap(), GAVE_UP);
+        assert_eq!(of(Content::GroupRead { lamport: 1 }), Err(NseError::NoPreview));
     }
 
     #[test]

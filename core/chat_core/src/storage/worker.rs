@@ -44,6 +44,9 @@ pub(crate) struct Counts {
     /// took there, and the part of those spent reading and validating the account.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub messages: Mutex<std::collections::BTreeMap<&'static str, [u64; 3]>>,
+    /// How often the notification extension's files were brought up to date after an operation.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub push_files: std::sync::atomic::AtomicUsize,
 }
 impl Counts {
     fn opened(&self) {
@@ -73,6 +76,8 @@ struct Worker {
     /// `<snapshot_dir>/push` while the device receives APNs pushes (`push_configure`): the
     /// notification extension's state files are kept there (`push::ios_state`).
     push_dir: Option<Arc<Path>>,
+    /// What still has to go into those files.
+    push_late: ios_state::Changes,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     hook: Option<(usize, CommitAction)>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -107,6 +112,22 @@ impl Worker {
             Ok(())
         })
     }
+    /// Writes the files that `message` left for later.
+    fn write_push_late(&mut self) {
+        let changes = std::mem::take(&mut self.push_late);
+        let (Some(dir), id) = (self.push_dir.clone(), self.id) else {
+            return;
+        };
+        if changes == ios_state::Changes::default() {
+            return;
+        }
+        let _ = self.operation(|c| {
+            if let Some((_, AccountState::Active(local))) = migration::load_validated(c, &id)? {
+                ios_state::refresh(&IosStateSource { c, local: &local }, &dir, &changes);
+            }
+            Ok(())
+        });
+    }
     fn message(&mut self, identity: Identity, op: MessageDbOp) -> R<MessageDbReply> {
         let key = op.pending(identity)?;
         let db_id = self.id;
@@ -134,6 +155,9 @@ impl Worker {
         #[cfg(all(feature="test-hooks",debug_assertions))]
         let clock=if key.is_some() || op.opens_app() {self.message_clock.take()} else {None};
         let push_dir = self.push_dir.clone();
+        let (mut late, more) = (std::mem::take(&mut self.push_late), op.has_more());
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let counts = self.counts.clone();
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         let (kind, started, mut validate_ns) = (op.kind(), std::time::Instant::now(), 0);
         let mut validated = self.validated.take();
@@ -177,14 +201,21 @@ impl Worker {
                 )
             });
             // What committed is read back; an uncertain connection is not read.
-            if let Some(dir) = &push_dir
-                && !result.as_ref().is_err_and(|e| e.code == ErrorCode::StorageUncertain)
-            {
-                ios_state::refresh(&IosStateSource { c, local }, dir, &changes);
+            if let Some(dir) = &push_dir {
+                late.add(changes);
+                if !more && !result.as_ref().is_err_and(|e| e.code == ErrorCode::StorageUncertain) {
+                    let changes = std::mem::take(&mut late);
+                    ios_state::refresh(&IosStateSource { c, local }, dir, &changes);
+                    #[cfg(all(feature = "test-hooks", debug_assertions))]
+                    if changes != ios_state::Changes::default() {
+                        counts.push_files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
             }
             result
         });
         self.validated = validated;
+        self.push_late = late;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         if let Ok(mut kinds) = self.counts.messages.lock() {
             let entry = kinds.entry(kind).or_default();
@@ -338,8 +369,10 @@ impl Worker {
             _ => None,
         };
         let id = self.id;
+        let push_dir = self.push_dir.clone();
         let result = self.operation(|conn| {
-            if load(conn, &id)?.is_some() {
+            let before = migration::load_validated(conn, &id)?;
+            if before.is_some() {
                 // load just validated this binding against the full old snapshot.
                 // Same owned connection: no await or intervening write/other writer.
                 let previous: Vec<u8> = conn
@@ -384,6 +417,14 @@ impl Worker {
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             if fault == Some(CommitFault::AfterCommit) {
                 return Err(uncertain());
+            }
+            if let (Some(dir), Some(local)) = (&push_dir, local) {
+                let before = match &before {
+                    Some((_, AccountState::Active(before))) => Some(&**before),
+                    _ => None,
+                };
+                let source = IosStateSource { c: conn, local };
+                ios_state::refresh(&source, dir, &source.after_account(before));
             }
             Ok(())
         });
@@ -493,6 +534,7 @@ impl StorageHandle {
             pending_message: None,
             counts: counts.clone(),
             push_dir: None,
+            push_late: ios_state::Changes::default(),
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             hook: None,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -670,6 +712,7 @@ fn run(mut w: Worker, mut rx: mpsc::Receiver<Request>, fence: Arc<Mutex<Fence>>)
                 let _ = reply.send(if valid() { result } else { Err(locked()) });
             }
             DbOp::Suspend(reply) => {
+                w.write_push_late();
                 w.close(false);
                 w.ownership.suspend();
                 let _ = reply.send(if valid() { Ok(()) } else { Err(locked()) });

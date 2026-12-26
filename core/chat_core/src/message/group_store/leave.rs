@@ -118,6 +118,8 @@ pub(super) fn follow(g: &mut Group<'_>, wall: u64) -> R<()> {
         params![g.id.0.as_slice(), phase, integer(wall)?],
     )?;
     g.phase = view::phase(g.tx, g.id)?.ok_or_else(corrupt)?;
+    // Only a member's device shows pushes.
+    crate::push::ios_state::changed(g.id.0);
     if out {
         texts::cancel(g.tx, g.id, true)?;
     }

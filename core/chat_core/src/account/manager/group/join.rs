@@ -92,6 +92,9 @@ impl Manager {
             }
             GroupDbReply::Read(items) => {
                 self.group_has_more(group);
+                if !items.is_empty() {
+                    self.push_read_clear();
+                }
                 self.publish_notify(items);
                 GroupResponse::Done
             }

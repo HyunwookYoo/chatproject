@@ -98,7 +98,7 @@ pub(super) fn write_text(
     )?;
     write(
         g.tx,
-        "INSERT INTO group_text VALUES(?1,?2,NULL,NULL,?3)",
+        "INSERT INTO group_text VALUES(?1,?2,NULL,NULL,NULL,?3)",
         params![g.id.0.as_slice(), id.0.as_slice(), integer(now)?],
     )?;
     g.changed()?;
@@ -151,7 +151,7 @@ pub(super) fn seal(g: &Group<'_>, due: Due, now: u64, wall: u64) -> R<GroupDbRep
             entries::carries(g, hash, g.me, message.msg_id)?;
             write(
                 g.tx,
-                "UPDATE group_text SET hash=?3,commit_hash=?4 WHERE conversation=?1 AND msg_id=?2",
+                "UPDATE group_text SET hash=?3,commit_hash=?4,first_hash=coalesce(first_hash,?3) WHERE conversation=?1 AND msg_id=?2",
                 params![
                     g.id.0.as_slice(),
                     message.msg_id.0.as_slice(),

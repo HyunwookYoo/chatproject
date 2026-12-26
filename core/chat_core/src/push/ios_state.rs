@@ -3,16 +3,21 @@
 //! The extension never writes group state. The app keeps one file per conversation that a push
 //! of this device can name, in `<snapshot_dir>/push/<hex(tag)>.state`, formatted
 //! `b"CNP1" | alias_len u16be | alias UTF-8 | export_snapshot bytes`. The extension reads it
-//! (`decode_state`) and decrypts one pushed ciphertext against the snapshot.
+//! (`decode_state`) and decrypts one pushed ciphertext against the snapshot. A group (M9 9.4) has the
+//! same front part with its title, then the names of its people:
+//! `b"CNP2" | title_len u16be | title | count u16be | count * (account id 32 | name_len u16be | name)
+//! | export_snapshot bytes`.
 //!
 //! * A file exists exactly for the conversations a received push's tag names (the current
 //!   handle is set and the group exists, as `PushDbOp::Tagged` looks them up), and only while
-//!   the configured platform is APNs with a snapshot directory.
+//!   the configured platform is APNs with a snapshot directory. A tag that a group gave up a while
+//!   ago (`push_old_tag`) has the same file as the one it has now.
 //! * The storage writer records which conversations an operation changed: `KvStore::flush`
 //!   (`changed`) for the MLS state, the group being dropped, a handle being stored, and
 //!   `changed_all` when every handle went at once (push off, a token or platform change). After
 //!   the operation it rewrites or removes those files (`refresh`). No file is written for an
-//!   operation that changed no conversation's state.
+//!   operation that changed no conversation's state. The file of a large group is some 300 KB, so the
+//!   writer waits with it while entries come one after the other (`MessageDbOp::has_more`).
 //! * At every start (`push_configure` with a snapshot directory) files of tags that are not
 //!   current are removed, and a current tag without a file gets one (`sync_all`).
 //! * A file is replaced atomically (a temporary file, then a rename), so the extension reads the
@@ -36,8 +41,12 @@ use std::path::Path;
 use data_encoding::HEXLOWER;
 use push_wire::Tag;
 
+use crate::account::PeerId;
+
 /// First bytes of a state file.
 pub const STATE_MAGIC: [u8; 4] = *b"CNP1";
+/// First bytes of a group's.
+pub const GROUP_MAGIC: [u8; 4] = *b"CNP2";
 /// The folder under the snapshot directory (the App Group container) with the state files and
 /// the extension's inbox (`inbox.jsonl`).
 pub const PUSH_DIR: &str = "push";
@@ -50,47 +59,108 @@ pub fn state_file_name(tag: &Tag) -> String {
 }
 
 /// One state file's contents.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct StateFile<'a> {
-    /// The contact's alias; empty without one.
+    /// The contact's alias or the group's title; empty without one.
     pub alias: &'a str,
+    /// Of a group: the other people in it, as this person knows them. An empty name is that of a person
+    /// without one; whoever is not here may not write there.
+    pub names: Option<Vec<(PeerId, &'a str)>>,
     /// `mls::nse::export_snapshot` of the conversation.
     pub snapshot: &'a [u8],
+}
+impl std::fmt::Debug for StateFile<'_> {
+    /// Never prints an id, a name or a key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateFile")
+            .field("names", &self.names.as_ref().map(Vec::len))
+            .field("snapshot", &self.snapshot.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The state file bytes. An alias longer than `u16::MAX` bytes is cut at a character boundary.
 pub fn encode_state(alias: &str, snapshot: &[u8]) -> Vec<u8> {
-    let mut end = alias.len().min(usize::from(u16::MAX));
-    while !alias.is_char_boundary(end) {
-        end -= 1;
-    }
-    let alias = &alias[..end];
     let mut out = Vec::with_capacity(6 + alias.len() + snapshot.len());
     out.extend_from_slice(&STATE_MAGIC);
-    out.extend_from_slice(&(alias.len() as u16).to_be_bytes());
-    out.extend_from_slice(alias.as_bytes());
+    put_text(&mut out, alias);
     out.extend_from_slice(snapshot);
     out
+}
+/// The same for a group. Its people are far fewer than `u16::MAX`.
+pub fn encode_group_state(title: &str, names: &[(PeerId, String)], snapshot: &[u8]) -> Vec<u8> {
+    let names = &names[..names.len().min(usize::from(u16::MAX))];
+    let mut out = Vec::with_capacity(8 + title.len() + names.len() * 64 + snapshot.len());
+    out.extend_from_slice(&GROUP_MAGIC);
+    put_text(&mut out, title);
+    out.extend_from_slice(&(names.len() as u16).to_be_bytes());
+    for (person, name) in names {
+        out.extend_from_slice(&person.0);
+        put_text(&mut out, name);
+    }
+    out.extend_from_slice(snapshot);
+    out
+}
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    let mut end = text.len().min(usize::from(u16::MAX));
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.extend_from_slice(&(end as u16).to_be_bytes());
+    out.extend_from_slice(&text.as_bytes()[..end]);
 }
 
 /// The parts of a state file; `None` for anything that is not one.
 pub fn decode_state(bytes: &[u8]) -> Option<StateFile<'_>> {
-    let rest = bytes.strip_prefix(STATE_MAGIC.as_slice())?;
-    let (length, rest) = rest.split_first_chunk::<2>()?;
-    let length = usize::from(u16::from_be_bytes(*length));
-    let alias = std::str::from_utf8(rest.get(..length)?).ok()?;
+    let (magic, mut rest) = bytes.split_first_chunk::<4>()?;
+    let alias = take_text(&mut rest)?;
+    let names = match *magic {
+        STATE_MAGIC => None,
+        GROUP_MAGIC => {
+            // A file torn by a power loss may say any count, so nothing is set aside for it.
+            let mut names = Vec::new();
+            for _ in 0..take_u16(&mut rest)? {
+                let (person, after) = rest.split_first_chunk::<32>()?;
+                rest = after;
+                names.push((PeerId(*person), take_text(&mut rest)?));
+            }
+            Some(names)
+        }
+        _ => return None,
+    };
     Some(StateFile {
         alias,
-        snapshot: rest.get(length..)?,
+        names,
+        snapshot: rest,
     })
+}
+fn take_u16(rest: &mut &[u8]) -> Option<u16> {
+    let (number, after) = rest.split_first_chunk::<2>()?;
+    *rest = after;
+    Some(u16::from_be_bytes(*number))
+}
+fn take_text<'a>(rest: &mut &'a [u8]) -> Option<&'a str> {
+    let length = usize::from(take_u16(rest)?);
+    let (text, after) = rest.split_at_checked(length)?;
+    *rest = after;
+    std::str::from_utf8(text).ok()
 }
 
 /// The conversations one storage operation changed, as far as the state files go.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Changes {
     pub conversations: BTreeSet<[u8; 32]>,
+    /// Tags that name nothing any more.
+    pub gone: BTreeSet<Tag>,
     /// Every handle may have changed.
     pub all: bool,
+}
+impl Changes {
+    pub fn add(&mut self, more: Changes) {
+        self.conversations.extend(more.conversations);
+        self.gone.extend(more.gone);
+        self.all |= more.all;
+    }
 }
 
 thread_local! {
@@ -103,6 +173,15 @@ pub(crate) fn changed(conversation: [u8; 32]) {
     CHANGES.with(|changes| {
         if let Some(changes) = changes.borrow_mut().as_mut() {
             changes.conversations.insert(conversation);
+        }
+    });
+}
+
+/// The tag names nothing any more. Recorded only inside `recording`.
+pub(crate) fn gone(tag: Tag) {
+    CHANGES.with(|changes| {
+        if let Some(changes) = changes.borrow_mut().as_mut() {
+            changes.gone.insert(tag);
         }
     });
 }
@@ -136,9 +215,8 @@ pub(crate) fn recording<T>(operation: impl FnOnce() -> T) -> (T, Changes) {
 
 /// What a state file needs from the database and the account (the SQL is in `push_store`).
 pub(crate) trait StateSource {
-    /// The conversation's tag, and whether a push of it names the conversation now (`None`: the
-    /// conversation has no tag).
-    fn target(&self, conversation: [u8; 32]) -> Option<(Tag, bool)>;
+    /// The conversation's tags, each with whether a push of it names the conversation now.
+    fn targets(&self, conversation: [u8; 32]) -> Vec<(Tag, bool)>;
     /// Every tag a push can name now, with its conversation.
     fn live(&self) -> Option<Vec<([u8; 32], Tag)>>;
     /// The state file bytes of the conversation (alias and snapshot).
@@ -150,15 +228,19 @@ pub(crate) fn refresh(source: &dyn StateSource, dir: &Path, changes: &Changes) {
     if changes.all {
         sync_all(source, dir);
     }
+    for tag in &changes.gone {
+        remove_state(dir, tag);
+    }
     for conversation in &changes.conversations {
-        match source.target(*conversation) {
-            Some((tag, true)) => {
-                if let Some(bytes) = source.contents(*conversation) {
-                    let _ = write_state(dir, &tag, &bytes);
-                }
+        let mut contents = None;
+        for (tag, live) in source.targets(*conversation) {
+            if !live {
+                remove_state(dir, &tag);
+            } else if let Some(bytes) =
+                contents.get_or_insert_with(|| source.contents(*conversation))
+            {
+                let _ = write_state(dir, &tag, bytes);
             }
-            Some((tag, false)) => remove_state(dir, &tag),
-            None => {}
         }
     }
 }
@@ -228,6 +310,7 @@ mod tests {
             decode_state(&bytes),
             Some(StateFile {
                 alias: "앨리스",
+                names: None,
                 snapshot: b"snapshot"
             })
         );
@@ -247,6 +330,44 @@ mod tests {
         let decoded = decode_state(&cut).unwrap();
         assert_eq!(decoded.alias, "가".repeat(21_845));
         assert_eq!(decoded.snapshot, b"s");
+    }
+
+    #[test]
+    fn a_group_file_has_its_peoples_names() {
+        let people = [
+            (PeerId([1; 32]), "민수".to_owned()),
+            (PeerId([2; 32]), String::new()),
+            (PeerId([3; 32]), "가".repeat(30_000)),
+        ];
+        let bytes = encode_group_state("주말 등산", &people, b"snapshot");
+        assert_eq!(&bytes[..4], b"CNP2");
+        let state = decode_state(&bytes).unwrap();
+        assert_eq!((state.alias, state.snapshot), ("주말 등산", &b"snapshot"[..]));
+        let cut = "가".repeat(21_845);
+        let names = [(people[0].0, "민수"), (people[1].0, ""), (people[2].0, &cut)];
+        assert_eq!(state.names.as_deref(), Some(&names[..]));
+        let said = format!("{state:?}");
+        assert!(!said.contains("민수") && !said.contains("등산"), "{said}");
+        let nobody = encode_group_state("", &[], b"");
+        assert_eq!(decode_state(&nobody).unwrap().names, Some(Vec::new()));
+
+        // Torn anywhere before its snapshot, or with zeros from there on, as after a power loss.
+        let people = &people[..2];
+        let bytes = encode_group_state("등산", people, b"snapshot");
+        let front = bytes.len() - b"snapshot".len();
+        for at in 0..front {
+            assert_eq!(decode_state(&bytes[..at]), None, "{at}");
+            let mut torn = bytes.clone();
+            torn[at..].fill(0);
+            let _ = decode_state(&torn);
+        }
+        // A count or a length that says more than there is, or a name that is no text.
+        let count = 4 + 2 + "등산".len();
+        for (at, wrong) in [(count, 0xFF), (4, 0xFF), (count + 2 + 32, 0xFF), (count + 2 + 34, 0xFF)] {
+            let mut bad = bytes.clone();
+            bad[at] = wrong;
+            assert_eq!(decode_state(&bad), None, "{at}");
+        }
     }
 
     #[test]
@@ -281,8 +402,8 @@ mod tests {
         tags: BTreeMap<[u8; 32], (Tag, bool)>,
     }
     impl StateSource for Source {
-        fn target(&self, conversation: [u8; 32]) -> Option<(Tag, bool)> {
-            self.tags.get(&conversation).copied()
+        fn targets(&self, conversation: [u8; 32]) -> Vec<(Tag, bool)> {
+            self.tags.get(&conversation).copied().into_iter().collect()
         }
         fn live(&self) -> Option<Vec<([u8; 32], Tag)>> {
             Some(
@@ -305,15 +426,20 @@ mod tests {
         let mut source = Source {
             tags: BTreeMap::from([([1; 32], ([1; 16], true)), ([2; 32], ([2; 16], false))]),
         };
-        let changes = Changes {
+        let mut changes = Changes {
             conversations: BTreeSet::from([[1; 32], [2; 32], [3; 32]]),
-            all: false,
+            ..Changes::default()
         };
         refresh(&source, &push, &changes);
         let one = push.join(state_file_name(&[1; 16]));
         assert_eq!(fs::read(&one).unwrap(), encode_state("a", &[1; 32]));
         assert!(!push.join(state_file_name(&[2; 16])).exists());
         source.tags.insert([1; 32], ([1; 16], false));
+        refresh(&source, &push, &changes);
+        assert!(!one.exists());
+        // The tag of a conversation that is not there any more.
+        fs::write(&one, b"x").unwrap();
+        (changes.conversations, changes.gone) = (BTreeSet::new(), BTreeSet::from([[1; 16]]));
         refresh(&source, &push, &changes);
         assert!(!one.exists());
     }

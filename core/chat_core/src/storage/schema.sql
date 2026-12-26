@@ -385,8 +385,8 @@ INSERT INTO service_local VALUES(1,1,1,1,0);
 -- state this device sealed that in (NULL: another own device did), read_at_ms when (scheduler time).
 -- ahead_from to ahead_to: the person read these on another device before they came here. Texts after
 -- the first lamport and up to the second one come in read.
--- queue_out: 1 while somebody who is out knows this device's queue of the group. queue_out_ms is when
--- it gave one up for that last (scheduler time), 0 if it never did.
+-- queue_out: 1 while somebody who is out knows this device's queue of the group and the handle that its
+-- pushes go to. queue_out_ms is when it gave them up for that last (scheduler time), 0 if it never did.
 CREATE TABLE group_chat (
     conversation BLOB PRIMARY KEY NOT NULL CHECK(length(conversation)=32),
     tip BLOB NOT NULL CHECK(length(tip)=32),
@@ -487,12 +487,14 @@ CREATE TABLE group_cursor (
     seen_at_ms INTEGER NOT NULL CHECK(seen_at_ms>=0),
     PRIMARY KEY(conversation,peer,installation)
 ) STRICT;
+-- The newest card of each device. push_gone: the push proxy does not take the handle on it any more.
 CREATE TABLE group_card (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     peer BLOB NOT NULL CHECK(length(peer)=32),
     installation BLOB NOT NULL CHECK(length(installation)=32),
     serial INTEGER NOT NULL CHECK(serial>=0),
     body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
+    push_gone INTEGER NOT NULL CHECK(push_gone IN (0,1)),
     PRIMARY KEY(conversation,peer,installation)
 ) STRICT;
 CREATE TABLE group_join (
@@ -504,12 +506,14 @@ CREATE TABLE group_join (
     PRIMARY KEY(conversation,peer,installation)
 ) STRICT;
 -- This device's own texts. hash is the entry that carries the text (NULL: not sealed yet),
--- commit_hash the state it was sealed in. written_at_ms is the scheduler's time.
+-- commit_hash the state it was sealed in. first_hash is the entry it was sealed in first, and only that
+-- one is pushed. written_at_ms is the scheduler's time.
 CREATE TABLE group_text (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
     hash BLOB CHECK(hash IS NULL OR length(hash)=32),
     commit_hash BLOB CHECK(commit_hash IS NULL OR length(commit_hash)=32),
+    first_hash BLOB CHECK((first_hash IS NOT NULL OR hash IS NULL) AND (first_hash IS NULL OR length(first_hash)=32)),
     written_at_ms INTEGER NOT NULL CHECK(written_at_ms>=0),
     PRIMARY KEY(conversation,msg_id)
 ) STRICT;
@@ -571,4 +575,11 @@ CREATE TABLE group_invite (
     body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
     expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>=0),
     state INTEGER NOT NULL CHECK(state IN (0,1,2))
+) STRICT;
+-- Tags that this device gave up in a group because somebody who knew them went. A push may still name one
+-- until until_ms (wall time), like the new one in push_tag: not everybody has the new card yet.
+CREATE TABLE push_old_tag (
+    tag BLOB PRIMARY KEY NOT NULL CHECK(length(tag)=16),
+    conversation BLOB NOT NULL CHECK(length(conversation)=32),
+    until_ms INTEGER NOT NULL CHECK(until_ms>=0)
 ) STRICT;

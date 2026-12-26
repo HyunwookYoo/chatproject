@@ -6,7 +6,7 @@ pub use crate::message::group_store::{
     GroupStatus, Judged, MadeCommit, Taken, queue::OwnQueue,
     fixture::{
         CardLook, GroupLook, QueueLook, QueueSaid, QueuedLook, Rogue, StateLook, TestChange, TestPerson, TestQueue, carry, change_bytes, entry_hash, fact_id, is_found, reflected_by,
-        reflected_entry, with_commits, with_ids, with_join_at, with_parent,
+        pushed_form, reflected_entry, with_commits, with_ids, with_join_at, with_parent,
     },
 };
 pub use crate::message::mailbox_store::{HandoffRow, MailboxPage, MailboxRow, MailboxState};
@@ -845,6 +845,7 @@ DROP TABLE group_queued;
 DROP TABLE group_held;
 DROP TABLE group_budget;
 DROP TABLE group_invite;
+DROP TABLE push_old_tag;
 ALTER TABLE message DROP COLUMN kind;
 ALTER TABLE outbox DROP COLUMN payload;
 ALTER TABLE queue_own DROP COLUMN whole_at_ms;
@@ -1018,7 +1019,8 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
         Vec::new()
     };
     let mut v4_rows = Vec::new();
-    for table in tables.iter().filter(|t| t.starts_with("mailbox_") || t.starts_with("push_")) {
+    let since_v9 = |table: &str| table == "push_old_tag";
+    for table in tables.iter().filter(|t| (t.starts_with("mailbox_") || t.starts_with("push_")) && !since_v9(t)) {
         let later = |column: &String| {
             (table == "mailbox_device" && (column == "qualified" || column == "last_seen_ms"))
                 || (table == "push_delivery" && column == "kind")
@@ -1766,7 +1768,7 @@ impl Fixture {
                  INSERT INTO push_tag VALUES({group},{id},NULL,NULL,1,0);
                  INSERT INTO message VALUES({group},{person},{install},{id},4,{group},{group},20,20,'9 am?',0,0,20,NULL,0,0,NULL,NULL,x'',1);
                  INSERT INTO message VALUES({group},{own},{install},{id},5,{group},{group},21,21,'9 am',1,0,NULL,NULL,1,0,NULL,NULL,x'',1);
-                 INSERT INTO group_text VALUES({group},{id},NULL,NULL,21);
+                 INSERT INTO group_text VALUES({group},{id},NULL,NULL,NULL,21);
                  INSERT INTO group_read VALUES({group},{person},0,5),({group},{reader},0,7),({group},{behind},0,4),({group},{own},0,9);
                  COMMIT;"
             ))
@@ -1987,6 +1989,10 @@ impl Fixture {
     pub fn message_timing(&self) -> std::collections::BTreeMap<&'static str, [u64; 3]> {
         self.handle.0.counts.messages.lock().unwrap().clone()
     }
+    /// How often an operation wrote the files of the notification extension.
+    pub fn push_files(&self) -> usize {
+        self.handle.0.counts.push_files.load(Ordering::SeqCst)
+    }
     pub fn remaining_capacity(&self) -> usize {
         self.handle.0.capacity()
     }
@@ -2054,12 +2060,12 @@ pub use crate::mailbox::wire::{
     EntryBody, HandoffEntry, LogEntry, MailboxFrame, MailboxReply, PlainRecord,
 };
 /// The notification extension's decrypt of one pushed ciphertext against an iOS state file
-/// (`push::ios_state`): the text's preview, or `None` for what the extension cannot show.
+/// (`push::ios_state`): the text the notification shows, or `None` for what the extension cannot show.
 pub fn nse_preview(state_file: &[u8], ciphertext: &[u8]) -> Option<String> {
     let state = crate::push::ios_state::decode_state(state_file)?;
-    crate::mls::nse::decrypt_readonly(state.snapshot, ciphertext)
+    crate::mls::nse::decrypt_state(&state, ciphertext)
         .ok()
-        .map(|preview| preview.preview)
+        .map(|preview| preview.body())
 }
 pub const MAILBOX_MAX_ENTRY_BODY: usize = crate::mailbox::wire::MAX_ENTRY_BODY;
 pub fn mailbox_page(entries: impl Iterator<Item = LogEntry>) -> (Vec<LogEntry>, bool) {

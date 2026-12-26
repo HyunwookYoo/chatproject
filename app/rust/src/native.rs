@@ -771,6 +771,21 @@ mod tests {
         let id = items[0].id.to_string();
         assert!(!["hiking", "9 am", "238", &id].iter().any(|text| printed.contains(text)), "{printed}");
     }
+    /// The core gives a group's name as the title and says who wrote in the preview.
+    #[test]
+    fn a_group_shows_its_name_and_the_sender() {
+        let group = |preview| chat_core::NotifyItem {
+            peer: None,
+            ..item([0, 0, 0, 8], 1, 2, "주말 등산", preview)
+        };
+        let items = native_items(vec![group(Some("민수: 9시에 봐요")), group(None)], None);
+        let shown: Vec<_> = items.iter().map(|item| (&item.title[..], &item.body[..])).collect();
+        assert_eq!(shown, [("주말 등산", "민수: 9시에 봐요"), ("주말 등산", "새 메시지 2개")]);
+        // The open one shows nothing, and once it was read its notification goes.
+        assert!(native_items(vec![group(None)], Some(8)).is_empty());
+        let read = chat_core::NotifyItem { unread: 0, ..group(None) };
+        assert!(native_items(vec![read], Some(8))[0].cancel);
+    }
     fn recording() -> (Forwarder, mpsc::Receiver<Vec<NativeNotifyItem>>) {
         let forwarder = Forwarder::new();
         let (sender, received) = mpsc::channel();
