@@ -3559,7 +3559,7 @@ async fn no_clock_opens_or_locks_the_budget() {
     assert_eq!(left(now + HOUR, true).await, BUDGET);
 }
 
-/// What the server did not keep comes back to the budget. What finds no room in it goes into no queue.
+/// What the server did not keep comes back to the budget.
 #[tokio::test]
 async fn the_budget_counts_what_the_server_keeps() {
     let team = team(1).await;
@@ -3616,12 +3616,6 @@ async fn the_budget_counts_what_the_server_keeps() {
     assert!(look(hour).await.0.is_empty());
     let said = founder.group_queue_said(group, &items[0].rows, QueueSaid::Ok, 0, hour);
     assert!(said.await.unwrap().is_empty());
-    // No room.
-    founder.group_rename(group, "two", 2_000).await.unwrap();
-    founder.group_set_budget(size - 1, hour).await.unwrap();
-    assert!(look(hour).await.0.is_empty());
-    let look = founder.group_queues(group).await.unwrap();
-    assert_eq!((look.waiting.len(), look.budget), (0, size - 1));
 }
 
 /// A member may write into a queue all the time, so that the server takes nothing else for it. That keeps a
@@ -3664,6 +3658,55 @@ async fn a_commit_and_a_change_are_tried_for_a_day_at_a_limited_queue() {
     assert_eq!(change[..10], first);
     assert!(change[9..].windows(2).all(|two| two[1] - two[0] == 300_000));
     assert!((DAY - 300_000..=DAY).contains(change.last().unwrap()));
+}
+
+/// A text that finds no room in the budget goes into no queue. What says who is in the group waits for room,
+/// for a day at most, and holds up nothing smaller.
+#[tokio::test]
+async fn a_commit_and_a_change_wait_for_room_in_the_budget() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    has_queue(group, b, &[a]).await;
+    let mut now = 1_000 * DAY;
+    let look = async |budget, now| {
+        a.group_set_budget(budget, now).await.unwrap();
+        let found = a.group_to_queue(group, &[], SERVER, (now, false));
+        found.await.unwrap()
+    };
+    let kinds = |items: &[QueuedLook]| -> Vec<u8> {
+        let entries = items.iter().flat_map(entries_in);
+        entries.map(|entry| entry[2]).collect()
+    };
+    let rename = async |title| a.group_rename(group, title, 2_000).await.unwrap();
+    let waits = async || a.group_queues(group).await.unwrap().waiting.len();
+
+    step(a, group).await;
+    rename("one").await;
+    let (items, _) = look(1 << 20, now).await;
+    assert_eq!(kinds(&items), [3, 1]);
+    // Only the change, which comes last, has room.
+    let (items, _) = look(items[1].ct.len() as u64, now).await;
+    assert_eq!(kinds(&items), [1]);
+    let said = a.group_queue_said(group, &items[0].rows, QueueSaid::Ok, 0, now);
+    said.await.unwrap();
+
+    now += 1_000;
+    rename("two").await;
+    a.group_write(group, 1, "hi").await.unwrap();
+    a.group_seal_next(group).await.unwrap().unwrap();
+    let (none, next) = look(0, now).await;
+    assert_eq!((none.len(), next), (0, Some(now + 1_000)));
+    assert_eq!(waits().await, 2);
+    assert_eq!(kinds(&look(1 << 20, now + 2_000).await.0), [3, 1]);
+
+    let begun = now;
+    while let (_, Some(next)) = look(0, now).await {
+        assert!(next > now && next <= begun + DAY);
+        now = next;
+    }
+    assert_eq!(waits().await, 0);
+    assert!((DAY - 300_000..=DAY).contains(&(now - begun)));
 }
 
 /// The log keeps an entry for 30 days, and whoever comes in later needs the change as well.

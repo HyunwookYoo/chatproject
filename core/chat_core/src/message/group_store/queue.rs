@@ -7,8 +7,9 @@
 //! |---|---|
 //! | is written | with the entry, one for each other device whose card names a queue then (`add`) |
 //! | goes | the queue took it, or the device got it over a session first (`entries::handed`, `given`) |
-//! | goes | the device may not have it, its card names no queue on this server, or the budget is over |
-//! | goes | the queue said no too often (`LIMITED_TRIES`, `GONE_TRIES`), or the mode is "never" |
+//! | goes | the device may not have it, its card names no queue on this server, or the mode is "never" |
+//! | goes | the queue said no too often (`LIMITED_TRIES`, `GONE_TRIES`) |
+//! | goes | the budget has no room. A `Commit` or a `Change` waits for that (`WHO_IS_IN_TRIES`) |
 //!
 //! So an entry goes in once, also after a restart and after the server dropped it: others have it too.
 //! If the app ends between the server's yes and `queued`, the same bytes go again and the server keeps
@@ -38,9 +39,9 @@ const HOUR_MS: u64 = 3_600_000;
 /// How often an item is tried that its queue has no room for now. The pause doubles from a second, so
 /// this takes two minutes and the queue takes 120 other items meanwhile.
 const LIMITED_TRIES: u32 = 8;
-/// The same for what says who is in the group (`Commit` and `Change`). A member that writes into a queue all
-/// the time must not keep that out, so this takes a day. By then the queue is full, and its device does not
-/// trust it.
+/// The same for what says who is in the group (`Commit` and `Change`), at its queue or because the budget has
+/// no room. This takes a day, so a member that fills a queue for less does not keep it out. One that does it
+/// all day does, and the queue's device cannot tell.
 const WHO_IS_IN_TRIES: u32 = 296;
 /// The same for a queue that the server does not know. It may be about to be made.
 const GONE_TRIES: u32 = 3;
@@ -357,7 +358,13 @@ pub(super) fn to_queue(
             break;
         }
         let Some(rest) = left.checked_sub(ct.len() as u64) else {
-            over.extend(parcel.rows);
+            for n in parcel.rows {
+                if !says_who_is_in(g, n)? {
+                    over.push(n);
+                } else if let Some(at) = again(g, n, WHO_IS_IN_TRIES, now)? {
+                    found.next = Some(found.next.map_or(at, |next| next.min(at)));
+                }
+            }
             continue;
         };
         (left, body) = (rest, body + size);
@@ -387,6 +394,35 @@ fn says_who_is_in(g: &Group<'_>, n: u64) -> R<bool> {
         |_| Ok(()),
     )?;
     Ok(found.is_some())
+}
+/// A row that did not go waits for a while, and longer each time. After so many tries it goes away. Returns
+/// when to try it again.
+fn again(g: &Group<'_>, n: u64, most: u32, now: u64) -> R<Option<u64>> {
+    let row = params![g.id.0.as_slice(), integer(n)?];
+    let tried = one(
+        g.tx,
+        "SELECT tries FROM group_queued WHERE conversation=?1 AND n=?2",
+        row,
+        |r| r.get::<_, u32>(0),
+    )?;
+    let Some(tried) = tried else {
+        return Ok(None);
+    };
+    if tried + 1 >= most {
+        write(
+            g.tx,
+            "DELETE FROM group_queued WHERE conversation=?1 AND n=?2",
+            row,
+        )?;
+        return Ok(None);
+    }
+    let at = now.saturating_add((PAUSE_MS << tried.min(9)).min(MAX_PAUSE_MS));
+    write(
+        g.tx,
+        "UPDATE group_queued SET tries=?3,after_ms=?4 WHERE conversation=?1 AND n=?2",
+        params![g.id.0.as_slice(), integer(n)?, tried + 1, integer(at)?],
+    )?;
+    Ok(Some(at))
 }
 /// What came of a `SEND`. The server counts no bytes that it did not keep, so they come `back`. Returns the
 /// texts that are sent with this.
@@ -429,22 +465,7 @@ pub(super) fn queued(
             NotTaken::Gone => GONE_TRIES,
             NotTaken::Refused => 0,
         };
-        write(
-            g.tx,
-            "UPDATE group_queued SET tries=tries+1,after_ms=?3+min(?4<<min(tries,9),?5) WHERE conversation=?1 AND n=?2",
-            params![
-                g.id.0.as_slice(),
-                integer(*n)?,
-                integer(now)?,
-                integer(PAUSE_MS)?,
-                integer(MAX_PAUSE_MS)?
-            ],
-        )?;
-        write(
-            g.tx,
-            "DELETE FROM group_queued WHERE conversation=?1 AND n=?2 AND tries>=?3",
-            params![g.id.0.as_slice(), integer(*n)?, most],
-        )?;
+        again(g, *n, most, now)?;
     }
     if !sent.is_empty() {
         g.changed()?;
