@@ -4279,6 +4279,9 @@ impl Manager {
             self.observe_remote(peer, signed, request, durable).await
         }
     }
+    /// Takes what a device showed of this account's record. A list with a device that this account
+    /// revoked is no news: the lost device can sign its old list again and dial with it at any
+    /// time, and must not close this account's other sessions by that.
     async fn apply_record_change(
         &mut self,
         signed: &super::publication::SignedRecord,
@@ -4292,6 +4295,7 @@ impl Manager {
         let result = if records.conflict.is_none() && signed.hash == previous.hash
             || records.is_stale_renewal(signed)
             || records.accept_own(signed, self.services.clock.unix_seconds())
+            || records.lists_revoked(&signed.record)
         {
             Ok(())
         } else {

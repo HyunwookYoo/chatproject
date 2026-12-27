@@ -371,13 +371,15 @@ impl RecordState {
         })
     }
     pub(crate) fn can_publish(&self, record: &IdentityRecord, local: &LocalAccount) -> bool {
-        self.owns(record, local)
-            && !record.devices.iter().any(|d| {
-                self.tombstones.iter().any(|t| {
-                    t.target_installation == d.installation_id
-                        || t.target_transport == d.transport_public_key
-                })
+        self.owns(record, local) && !self.lists_revoked(record)
+    }
+    pub(crate) fn lists_revoked(&self, record: &IdentityRecord) -> bool {
+        record.devices.iter().any(|d| {
+            self.tombstones.iter().any(|t| {
+                t.target_installation == d.installation_id
+                    || t.target_transport == d.transport_public_key
             })
+        })
     }
     pub(crate) fn restrict_pending(&mut self, local: &LocalAccount) {
         let mut held = false;

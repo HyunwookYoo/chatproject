@@ -1029,6 +1029,53 @@ async fn expired_session_accepts_public_record_sync_without_mutation_or_grant() 
     a.account.connect_account(peer).await.unwrap();
 }
 
+/// A lost phone found no record of its account, so it signed the list from before the revoke again.
+/// It dials the PC with that, which has a session with the tablet.
+#[tokio::test]
+async fn an_own_record_with_a_revoked_device_is_no_conflict() {
+    let network = |signed: &SignedPacket| {
+        let peer = PeerId(signed.as_bytes()[..32].try_into().unwrap());
+        Arc::new(Backend {
+            packets: Mutex::new(BTreeMap::from([(peer, signed.clone())])),
+            ..Default::default()
+        })
+    };
+    let all = packet(4, &[31, 32, 33], 4, NOW, NOW + 600, NOW * 1_000_000);
+    let backend = network(&all);
+    let pc = Fixture::new(4, 31, &all, backend.clone()).await;
+    let tablet = Fixture::new(4, 32, &all, backend).await;
+    let (peer, target) = (pc.peer, derive_device(Secret32::from([33; 32])).unwrap());
+    pc.route(&tablet).await;
+    tablet.route(&pc).await;
+    pc.account.connect_account(peer).await.unwrap();
+    pc.account.revoke_device(target.installation_id()).await.unwrap();
+    pc.account.refresh_record(peer).await.unwrap();
+    pc.account.connect_account(peer).await.unwrap();
+    let before = pc.view().await.publication;
+    let tablet_id = tablet.view().await.installation.unwrap();
+    let sessions = async || {
+        let (_, sessions) = pc.account.mls_test_sessions().await.unwrap();
+        sessions.into_iter().map(|session| session.0).collect::<Vec<_>>()
+    };
+    assert_eq!(sessions().await, [tablet_id]);
+
+    let dial = async |device: u8, devices: &[u8], later: u64| {
+        let at = NOW + later;
+        let signed = packet(4, devices, 4, at, at + 600, at * 1_000_000);
+        shows(&pc, 4, device, &signed).await;
+        pc.view().await.publication
+    };
+    for later in 100..103 {
+        let after = dial(33, &[31, 32, 33], later).await;
+        assert!(after == before, "the PC took the old list for news");
+        assert_eq!(sessions().await, [tablet_id]);
+    }
+    // Nobody revoked this one. Whose it is, only the user can tell.
+    let after = dial(34, &[31, 32, 34], 110).await;
+    assert_eq!(after.state, chat_core::account::PublicationState::Conflict);
+    assert!(after.conflict_hash.is_some() && after.observed_seq > before.observed_seq);
+}
+
 #[tokio::test]
 async fn receiver_store_failure_keeps_real_notification_pending_and_never_publishes() {
     let signed = packet(5, &[41, 42, 43], 5, NOW, NOW + 600, NOW * 1_000_000);
@@ -1110,6 +1157,41 @@ async fn future_remote_observation_never_becomes_cache_authority_after_clock_cat
     assert!(a.account.refresh_record(b.peer).await.is_err());
 }
 
+/// A device dials with this record, and stays until it is refused.
+async fn shows(to: &Fixture, seed: u8, device_seed: u8, signed: &SignedPacket) {
+    let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
+    let device = derive_device(Secret32::from([device_seed; 32])).unwrap();
+    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
+    let record = chat_core::account::parse_record(signed, keys.peer_id(), NOW).unwrap();
+    let (_endpoint, conn) = silent_from(to, device_seed).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = raw_hello(keys.peer_id(), record.generation, &cert, &[88; 32]);
+    send_control(&mut send, &control(0, &hello)).await;
+    read_control(&mut recv).await;
+    send_control(&mut send, &control(2, signed.as_bytes())).await;
+    let end = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await;
+    assert!(closed_by_peer(&end.expect("it was not refused")));
+}
+fn raw_hello(
+    peer: PeerId,
+    generation: Generation,
+    cert: &chat_core::account::InstallationCert,
+    nonce: &[u8; 32],
+) -> Vec<u8> {
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.array(5)
+        .unwrap()
+        .u8(1)
+        .unwrap()
+        .bytes(&peer.0)
+        .unwrap()
+        .bytes(&generation.0)
+        .unwrap();
+    let mut hello = e.into_writer();
+    hello.extend(cert.to_bytes());
+    minicbor::Encoder::new(&mut hello).bytes(nonce).unwrap();
+    hello
+}
 // A separately owned loopback installation performs the actual exporter proof,
 // then can exercise controls a normal revoked target is deliberately not sent.
 async fn raw_peer(
@@ -1163,18 +1245,7 @@ async fn raw_peer(
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
         let remote = hello_parts(&read_control(&mut recv).await);
         let nonce = [87; 32];
-        let mut e = minicbor::Encoder::new(Vec::new());
-        e.array(5)
-            .unwrap()
-            .u8(1)
-            .unwrap()
-            .bytes(&peer.0)
-            .unwrap()
-            .bytes(&record.generation.0)
-            .unwrap();
-        let mut hello = e.into_writer();
-        hello.extend(cert.to_bytes());
-        minicbor::Encoder::new(&mut hello).bytes(&nonce).unwrap();
+        let hello = raw_hello(peer, record.generation, &cert, &nonce);
         send_control(&mut send, &control(0, &hello)).await;
         let _ = read_control(&mut recv).await;
         send_control(&mut send, &control(2, signed.as_bytes())).await;
