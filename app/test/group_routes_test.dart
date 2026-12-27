@@ -136,7 +136,7 @@ void main() {
     await t.pumpWidget(const SizedBox());
   }, variant: windows);
 
-  testWidgets('joining from a card opens the group instead of the chat', (
+  testWidgets('joining from a card opens the group on top of the chat', (
     t,
   ) async {
     final app = await _open(t, [conversation(1)]);
@@ -158,20 +158,23 @@ void main() {
       app.groups.card.group,
     );
     expect(find.text('참여를 기다리는 중'), findsOneWidget);
-    // The chat that went is not the one on the screen any more, the group is.
+    // The chat below is not the one on the screen any more, the group is.
     app.messages.controller.add(_notify(30));
     expect(app.os.notifications, isEmpty);
     app.messages.controller.add(_notify(1, peer: 2));
     expect(app.os.notifications, hasLength(1));
-    // Giving up leads back to the list.
+    // Giving up leads back to the chat, which is the quiet one again.
     await t.tap(find.text('취소'));
     await t.pumpAndSettle();
     expect(app.groups.calls.last, 'leave');
-    expect(find.byTooltip('새 그룹'), findsOneWidget);
-    // And another conversation opens.
-    await t.tap(find.text(isolatedName('민수')));
+    expect(_peer(t), bytes(2));
+    app.messages.controller.add(_notify(1, peer: 2));
+    expect(app.os.notifications, hasLength(1));
+    app.messages.controller.add(_notify(30));
+    expect(app.os.notifications, hasLength(2));
+    await t.pageBack();
     await t.pumpAndSettle();
-    expect(find.byType(ConversationScreen), findsOneWidget);
+    expect(find.byTooltip('새 그룹'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   }, variant: windows);
 
@@ -375,6 +378,106 @@ void main() {
     TargetPlatform.windows,
     TargetPlatform.android,
   });
+
+  for (final button in ['그룹 열기', '참여']) {
+    testWidgets('back from the group of a card returns to the typed text, '
+        '$button', (t) async {
+      final app = await _open(t, [conversation(1)]);
+      app.messages.rows = [groupMessage(1, kind: MessageKind.invite)];
+      if (button == '그룹 열기') {
+        app.groups.card = inviteCard(state: InviteState.joined);
+      }
+      await t.tap(find.text(isolatedName('민수')));
+      await t.pumpAndSettle();
+      if (button == '참여') {
+        await t.enterText(find.widgetWithText(TextField, '그룹에서 쓸 이름'), '철수');
+      }
+      await t.enterText(_composer, '쓰던 글');
+      await t.pump();
+      await t.ensureVisible(find.text(button));
+      await t.tap(find.text(button));
+      await t.pumpAndSettle();
+      expect(find.byType(GroupScreen), findsOneWidget);
+      expect(_draft(t), isEmpty);
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect(_peer(t), bytes(2));
+      expect(_draft(t), '쓰던 글');
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect(find.byTooltip('새 그룹'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    }, variant: both);
+  }
+
+  testWidgets('the chat under the group of a card stays unread and a tap for '
+      'it goes back to it', (t) async {
+    final app = await _open(t, [conversation(1)]);
+    app.messages.rows = [groupMessage(1, kind: MessageKind.invite)];
+    app.groups.card = inviteCard(state: InviteState.joined);
+    await t.tap(find.text(isolatedName('민수')));
+    await t.pumpAndSettle();
+    await t.enterText(_composer, '쓰던 글');
+    await t.tap(find.text('그룹 열기'));
+    await t.pumpAndSettle();
+    app.messages.reads.clear();
+    app.messages.rows = [...app.messages.rows, groupMessage(2, body: '새 글')];
+    app.messages.changed(2);
+    await t.pumpAndSettle();
+    expect(app.messages.reads, isEmpty);
+    app.os.onOpenConversation!(_number(1));
+    await t.pumpAndSettle();
+    expect(find.byType(GroupScreen, skipOffstage: false), findsNothing);
+    expect(_draft(t), '쓰던 글');
+    expect(find.text('새 글'), findsOneWidget);
+    expect(app.messages.reads, hasLength(1));
+    // It was one room all the time.
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(find.byTooltip('새 그룹'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  }, variant: both);
+
+  testWidgets('leaving the group of a card leads back to the typed text', (
+    t,
+  ) async {
+    final app = await _open(t, [conversation(1)]);
+    app.messages.rows = [groupMessage(1, kind: MessageKind.invite)];
+    app.groups.card = inviteCard(state: InviteState.joined);
+    await t.tap(find.text(isolatedName('민수')));
+    await t.pumpAndSettle();
+    await t.enterText(_composer, '쓰던 글');
+    await t.tap(find.text('그룹 열기'));
+    await t.pumpAndSettle();
+    await t.tap(find.byTooltip('그룹 정보'));
+    await t.pumpAndSettle();
+    app.groups.before = () {
+      app.groups.view = groupNow(phase: GroupPhase.leaving, members: []);
+      app.groups.card = inviteCard(state: InviteState.declined);
+      app.messages.rows = [groupMessage(1, kind: MessageKind.invite)];
+      // The core tells of the group and of the chat with the card.
+      for (final conversation in [30, 1]) {
+        app.messages.controller.add(
+          rust.ChatEvent.messagesChanged(
+            revision: app.messages.revision += BigInt.one,
+            conversation: bytes(conversation),
+          ),
+        );
+      }
+    };
+    await t.tap(find.text('그룹 나가기'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('나가기'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('나간 그룹이에요'), findsOneWidget);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(_peer(t), bytes(2));
+    expect(_draft(t), '쓰던 글');
+    expect(find.text('그룹 열기'), findsNothing);
+    expect(find.textContaining('거절했거나 그만둔 초대예요'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  }, variant: both);
 
   testWidgets('a tapped notification opens on top and back returns to the '
       'typed text', (t) async {

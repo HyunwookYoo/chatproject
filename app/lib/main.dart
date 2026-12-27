@@ -173,8 +173,7 @@ class _ChatAppState extends State<ChatApp> {
             open.shown = conversation;
             _roomsChanged();
           },
-          onOpenGroup: (group) =>
-              unawaited(_open(context, GroupRoom(group), replace: true)),
+          onOpenGroup: (group) => unawaited(_open(context, GroupRoom(group))),
         ),
       ),
     );
