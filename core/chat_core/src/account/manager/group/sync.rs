@@ -179,6 +179,8 @@ pub(super) struct Pull {
     facts: bool,
     /// Since which epoch it was asked for what the Commits name. Each page has to be one of the same list.
     epoch: u64,
+    /// What `Known.waits` was when the changes were asked for.
+    asked: u64,
     /// Everything the device has for this one, not only what it named.
     whole: bool,
     /// Something it gave waits for something else.
@@ -279,7 +281,7 @@ impl Known {
             self.pull = Some(pull);
             return;
         } else if pull.facts {
-            self.compared.insert(pull.from, self.waits);
+            self.compared.insert(pull.from, pull.asked);
         }
         if pull.whole {
             pull.step = Step::Ask(Ask::State);
@@ -549,6 +551,7 @@ impl Manager {
                 since: now,
                 facts,
                 epoch: 0,
+                asked: 0,
                 whole,
                 waits: false,
                 again: false,
@@ -1095,6 +1098,7 @@ impl Manager {
             let apart = known.is_apart(device);
             // The Commits that lead away from any state this device still has.
             let epoch = known.epoch.saturating_sub(KEEP_BACK);
+            let waits = known.waits;
             let Some(pull) = known.pull.as_mut().filter(|pull| pull.from == device) else {
                 continue;
             };
@@ -1103,7 +1107,7 @@ impl Manager {
             match &mut pull.step {
                 Step::Ask(Ask::Facts { skip }) => {
                     if *skip == 0 {
-                        pull.epoch = epoch;
+                        (pull.epoch, pull.asked) = (epoch, waits);
                     }
                     return out(GroupFrame::Facts {
                         group,
@@ -1904,6 +1908,32 @@ mod tests {
         assert!(in_frames(Vec::new()) == [Vec::new()]);
     }
 
+    /// A Commit that another device put in while this one pulled was not asked about.
+    #[test]
+    fn a_giver_was_asked_only_for_what_waited_then() {
+        let (me, from) = (InstallationId([1; 32]), InstallationId([2; 32]));
+        let [me, from] = [me, from].map(|installation| DeviceId {
+            installation,
+            peer: PeerId(installation.0),
+        });
+        let mut known = Known::new(ASKED, &super::super::tests::member_status(), me);
+        known.waits = 7;
+        known.pull = Some(Pull {
+            number: 1,
+            from,
+            since: 0,
+            facts: true,
+            epoch: 0,
+            asked: 3,
+            whole: false,
+            waits: false,
+            again: false,
+            held: false,
+            step: Step::Ask(Ask::Heads { after: None }),
+        });
+        known.end_pull(false);
+        assert_eq!(known.compared[&from], 3);
+    }
     #[test]
     fn a_reply_about_another_group_is_no_answer() {
         let device = derive_device(Secret32::from([3; 32])).unwrap();

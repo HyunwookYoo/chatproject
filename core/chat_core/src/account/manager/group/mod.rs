@@ -147,7 +147,7 @@ struct Known {
     revoked: Revoked,
     /// See `GroupStatus`.
     waits: u64,
-    /// What this was when a device had given all its changes: more of them do not help.
+    /// What this was when a device was asked for all its changes, which it gave: more of them do not help.
     compared: BTreeMap<DeviceId, u64>,
     /// Who was in `members` since the start. The database decides what one of them still gets.
     seen: BTreeSet<DeviceId>,
@@ -1137,7 +1137,7 @@ mod tests {
 
     /// What a device said once does not count for ever: it may stay silent about what changed.
     /// Of device 1 in a group with device 2.
-    fn member_status() -> GroupStatus {
+    pub(super) fn member_status() -> GroupStatus {
         GroupStatus {
             tip: Tip {
                 commits: vec![(1, MINE)],
