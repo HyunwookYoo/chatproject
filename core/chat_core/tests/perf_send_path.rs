@@ -288,3 +288,51 @@ async fn measure_group_text() {
     assert_eq!(net.texts(4, group).await.len(), sends as usize + 10);
     assert_eq!(delivery(net.core(0), last[1].unwrap()).await, DeliveryState::SentDirect);
 }
+
+/// A group text over 0, 1 and 2 devices that pass it on: four people in a row, each linked to the next.
+/// From the call to the notification. The number of texts is `PERF_SENDS`.
+#[tokio::test]
+#[ignore = "measurement"]
+async fn measure_group_hops() {
+    let sends = setting("PERF_SENDS", 200);
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    for n in 0..3 {
+        net.link(n, n + 1).await;
+    }
+    net.settle().await;
+    let events: Vec<_> = (0..4)
+        .map(|n| {
+            let events = Arc::new(Timed::default());
+            net.core(n).bus.subscribe(events.clone());
+            events
+        })
+        .collect();
+    let groups = net.core(0).account.groups();
+    let mut phase = 0x2545_f491_4f6c_dd1d_u64;
+    let mut times: [Vec<Duration>; 3] = Default::default();
+    // The first ten are not counted.
+    for sent in 1..=sends + 10 {
+        think(&mut phase).await;
+        let mut id = [0; 16];
+        id[..4].copy_from_slice(&sent.to_be_bytes());
+        let called = Instant::now();
+        let sending = groups.send_text(group, MessageId(id), format!("text {sent}"));
+        sending.await.unwrap();
+        for (events, times) in events[1..].iter().zip(&mut times) {
+            let came = |e: &CoreEvent| stored(e, group, u64::from(sent));
+            let came = events.first(called, came).await - called;
+            if sent > 10 {
+                times.push(came);
+            }
+        }
+    }
+    for (hops, times) in times.iter_mut().enumerate() {
+        println!("E hops={hops} sends={sends} notified_us {}", spread(times));
+    }
+    // It went the long way, once.
+    for (a, b) in [(0, 2), (0, 3), (1, 3)] {
+        assert!(!net.linked(a, b).await);
+    }
+    assert_eq!(net.texts(3, group).await.len(), sends as usize + 10);
+}
