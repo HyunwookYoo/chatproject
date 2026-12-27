@@ -3838,6 +3838,11 @@ impl Manager {
         grant: super::auth::AuthGrant,
         proof_owner: Option<(crate::message::types::MessageKey, u64, InstallationId)>,
     ) -> Result<(), CoreError> {
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if self.messages.mls.barred.contains(&grant.installation) {
+            conn.close(0u32.into(), b"test close");
+            return Err(unavailable(ErrorCode::TransportFailed));
+        }
         if let Err(error) = self.check_message_proof(proof_owner) {
             conn.close(0u32.into(), b"stale message proof");
             return Err(error);

@@ -369,7 +369,7 @@ async fn a_device_that_does_not_answer_rests_longer() {
     net.core(0).route(net.core(1)).await;
     net.pass_until(async || net.linked(0, 1).await).await;
     let before = dials();
-    net.cut(0, 1).await;
+    net.lose(0, 1).await;
     net.leap(40, 1).await;
     assert_eq!(dials(), before + 1);
 }
@@ -1115,7 +1115,7 @@ async fn a_change_is_told_also_when_the_group_knows_a_newer_one() {
     // From here on the device may show the change by itself.
     publish(&net.backend, 2, &record(2, &[101, 150], 1));
     net.renew(1).await;
-    net.cut(0, 1).await;
+    net.lose(0, 1).await;
     let to = net.id(0);
     let account = &net.core(1).account;
     let dialed = account.mls_test_dial(to.peer, to.installation);

@@ -17,6 +17,7 @@ impl GroupNet {
     /// The two people have each other as contacts on all their devices that are on, and the first
     /// devices hold a session.
     async fn meet(&self, a: usize, b: usize) {
+        self.mend(a, b).await;
         let of = |n: usize| {
             let account = self.cores[n].account;
             let own = move |core: &&Core| core.account == account;

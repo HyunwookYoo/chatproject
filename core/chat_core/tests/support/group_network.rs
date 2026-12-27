@@ -24,6 +24,8 @@ struct GroupNet {
     records: BTreeMap<u8, SignedPacket>,
     /// How far the schedulers' time went on.
     passed: std::cell::Cell<u64>,
+    /// The pairs that `cut` keeps apart, the smaller one first.
+    cuts: std::cell::RefCell<BTreeSet<(usize, usize)>>,
 }
 
 /// A record of `account` with the devices of these seeds; `step` makes a newer one. Its generation is
@@ -47,6 +49,7 @@ impl GroupNet {
             backend: Arc::new(Backend::default()),
             records: BTreeMap::new(),
             passed: Default::default(),
+            cuts: Default::default(),
         };
         let mut seeds = Vec::new();
         for (account, cores) in (1u8..).zip(devices) {
@@ -141,6 +144,7 @@ impl GroupNet {
 
     /// The first device dials the second.
     async fn link(&self, a: usize, b: usize) {
+        self.mend(a, b).await;
         link(self.core(a), self.core(b)).await;
         let to = self.id(b);
         let dialed = self.core(a).account.mls_test_dial(to.peer, to.installation);
@@ -163,23 +167,45 @@ impl GroupNet {
         let to = self.id(b).installation;
         sessions.iter().any(|session| session.0 == to)
     }
+    /// The two have no session until the test links them again. Without that, whichever has 1:1 work
+    /// for the other dials it, as it should.
     async fn cut(&self, a: usize, b: usize) {
-        let to = self.id(b).installation;
-        self.core(a)
-            .account
-            .mls_test_close_session(to)
-            .await
-            .unwrap();
+        self.cuts.borrow_mut().insert((a.min(b), a.max(b)));
+        self.bar(a, b, true).await;
+        self.bar(b, a, true).await;
+        self.lose(a, b).await;
         self.until(async || !self.sees(a, b).await && !self.sees(b, a).await)
             .await;
     }
-    /// The core goes, and the others notice.
+    /// Their session ends, and either may dial the other at once.
+    async fn lose(&self, a: usize, b: usize) {
+        let (account, to) = (&self.core(a).account, self.id(b).installation);
+        account.mls_test_close_session(to).await.unwrap();
+    }
+    /// The two may have a session again.
+    async fn mend(&self, a: usize, b: usize) {
+        if self.cuts.borrow_mut().remove(&(a.min(b), a.max(b))) {
+            self.bar(a, b, false).await;
+            self.bar(b, a, false).await;
+        }
+    }
+    /// Whether `n` makes no session with `other`, if it is on.
+    async fn bar(&self, n: usize, other: usize, bar: bool) {
+        if let Some(core) = &self.cores[n].on {
+            let other = self.id(other).installation;
+            core.account.mls_test_bar(other, bar).await.unwrap();
+        }
+    }
+    /// The core goes, and the others notice. A connection that it had nearly made is no session any
+    /// more, which they would take for one until it times out.
     async fn stop(&mut self, n: usize) {
         let core = &mut self.cores[n];
         core.dir = Some(stop(core.on.take().unwrap()));
-        let gone = core.id.installation;
-        for other in self.cores.iter().filter_map(|core| core.on.as_ref()) {
-            other.account.mls_test_close_session(gone).await.unwrap();
+        for other in 0..self.cores.len() {
+            self.bar(other, n, true).await;
+            if self.cores[other].on.is_some() {
+                self.lose(other, n).await;
+            }
         }
     }
     async fn start(&mut self, n: usize) {
@@ -220,6 +246,11 @@ impl GroupNet {
         let core = &mut self.cores[n];
         let dir = core.dir.take().unwrap();
         core.on = Some(start_as_at(core.account, dir, backend, unix_seconds).await);
+        for other in 0..self.cores.len() {
+            let cut = self.cuts.borrow().contains(&(n.min(other), n.max(other)));
+            self.bar(n, other, cut).await;
+            self.bar(other, n, cut).await;
+        }
     }
 
     fn on(&self) -> impl Iterator<Item = &Fixture> {

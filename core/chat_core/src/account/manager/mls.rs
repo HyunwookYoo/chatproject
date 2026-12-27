@@ -242,6 +242,9 @@ pub(crate) struct Runtime {
     /// While true, the dials `start_dial` spawns wait before they connect.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     dial_hold: tokio::sync::watch::Sender<bool>,
+    /// Whom `mls_test_bar` keeps out.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(super) barred: BTreeSet<InstallationId>,
     /// How many connections this actor finished with: results of the dials `start_dial`
     /// spawned, and accepted ones.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -504,6 +507,7 @@ pub(crate) enum MlsTest {
     Sent,
     SentTo(InstallationId),
     CloseSession(InstallationId),
+    Bar(InstallationId, bool),
     Held,
     Rejoined,
     Recovered,
@@ -608,6 +612,17 @@ impl AccountHandle {
         installation: InstallationId,
     ) -> Result<(), CoreError> {
         self.mls_test(MlsTest::CloseSession(installation))
+            .await
+            .map(|_| ())
+    }
+    /// While `bar`, no connection with `installation` becomes a session, whoever dialed it and
+    /// however far it is by now. Sessions that are there stay.
+    pub async fn mls_test_bar(
+        &self,
+        installation: InstallationId,
+        bar: bool,
+    ) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::Bar(installation, bar))
             .await
             .map(|_| ())
     }
@@ -794,6 +809,15 @@ impl Manager {
                     .map(|(_, label)| label.clone())
                     .collect(),
             ),
+            MlsTest::Bar(installation, bar) => {
+                let barred = &mut self.messages.mls.barred;
+                if bar {
+                    barred.insert(installation);
+                } else {
+                    barred.remove(&installation);
+                }
+                MlsTestReply::Done
+            }
             MlsTest::CloseSession(installation) => {
                 for session in self.auth.registry.0.lock().unwrap().iter() {
                     if session.grant.installation == installation {

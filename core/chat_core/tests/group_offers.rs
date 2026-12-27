@@ -23,6 +23,7 @@ impl GroupNet {
         if self.id(a).peer == self.id(b).peer {
             return self.link(a, b).await;
         }
+        self.mend(a, b).await;
         link(self.core(a), self.core(b)).await;
         let devices = |n: usize| {
             let own = self
