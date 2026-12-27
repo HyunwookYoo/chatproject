@@ -1664,18 +1664,35 @@ impl Lost {
     async fn meets(&self, n: usize) {
         let account = &self.net.core(n).account;
         let person = self.net.id(2).peer;
-        // A contact whose record changed is an error here.
-        let _ = account.refresh_record(person).await;
+        let shown = self.net.backend.packets.lock().unwrap()[&person].clone();
+        let old = self.net.lists(&shown, 2);
+        // What it finds is a conflict for a contact, whose user has to look at it. For the others it
+        // is one record more.
+        let looked = account.refresh_record(person).await;
+        assert_eq!(looked.is_err(), old && n == 0);
+        if n == 0 && old {
+            let mut records = self.net.core(n).view().await.remote_records.into_iter();
+            let held = records.find(|record| record.peer == person).unwrap();
+            let hash = chat_core::account::record_hash(&shown);
+            assert_eq!(held.conflict_hash, Some(hash));
+        }
         for (a, b) in [(2, n), (n, 2)] {
             link(self.net.core(a), self.net.core(b)).await;
             let to = self.net.id(b);
+            let ended = async || account.mls_test_sessions().await.unwrap().0;
+            let before = ended().await;
             let dialed = self
                 .net
                 .core(a)
                 .account
                 .mls_test_dial(to.peer, to.installation);
-            let _ = dialed.await.unwrap();
+            // The phone dials unless it found out that it is revoked. Nobody dials the phone.
+            assert_eq!(dialed.await.unwrap(), old && a == 2, "{a} dials {b}");
+            if old && a == 2 {
+                self.net.until(async || ended().await > before).await;
+            }
             self.settle().await;
+            assert!(!self.net.sees(n, 2).await, "{n} took the old list");
         }
     }
     /// `n` writes to both groups, and the phone reads none of it.
@@ -1748,6 +1765,10 @@ async fn a_revoked_phone_stays_out_through_a_member_who_came_later() {
     lost.net.stop(0).await;
     lost.net.stop(3).await;
     lost.starts_again(false).await;
+    // The phone knows whom to dial.
+    let record = lost.net.records[&lost.net.cores[4].account].clone();
+    let phone = &lost.net.core(2).account;
+    phone.group_test_keep(vec![record]).await.unwrap();
     lost.meets(4).await;
     lost.is_out(&[4]).await;
     lost.keeps_secret(4).await;
