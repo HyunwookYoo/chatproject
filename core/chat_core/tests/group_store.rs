@@ -1425,6 +1425,46 @@ async fn a_device_that_was_off_follows_a_commit_that_names_what_counts_no_more()
     assert_eq!(tip(b, group).await.0, 21);
 }
 
+/// A Commit names 40 guests of somebody who is removed then. A phone hears of all that, but the session
+/// ends before it can ask for those guests once more, and it comes back two days later.
+#[tokio::test]
+async fn a_commit_that_waited_for_days_still_gets_what_it_names() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, b, c] = &team.phones[..] else {
+        panic!()
+    };
+    let (removed, stay) = (team.person(2), team.accepts[1].stay);
+    let mut ids = Vec::new();
+    for seed in 40..80 {
+        let accept = TestPerson::new(seed).accept(group, "guest", removed, stay, &[]);
+        a.group_take(group, a.id, &accept.entry, 2_000).await.unwrap();
+        ids.push(accept.id);
+    }
+    let guests = a.group_make(group, None, &[], &[], &sorted(ids), 2_000).await.unwrap();
+    a.group_handed(group, &guests.entries, c.id).await.unwrap();
+    let removal = team.person(0).remove(group, removed.peer());
+    a.group_take(group, a.id, &removal.entry, 2_000).await.unwrap();
+    let made = a.group_commit(group, false, 2_000).await.unwrap().unwrap();
+    a.group_handed(group, &made.entries, c.id).await.unwrap();
+
+    for hash in a.group_facts_since(group, b.id, 0).await.unwrap() {
+        for entry in a.group_bodies(group, b.id, &[hash]).await.unwrap() {
+            b.group_take(group, a.id, &entry, 2_000).await.unwrap();
+        }
+    }
+    for made in [&guests, &made] {
+        let commit = body(a, group, made).await;
+        b.group_take(group, a.id, &commit, 2_000).await.unwrap();
+    }
+    assert_eq!(tip(b, group).await.0, 1);
+
+    let later = 2_000 + 2 * DAY;
+    b.group_prune(group, later).await.unwrap();
+    carry(group, a, b, later).await.unwrap();
+    assert_eq!(tip(b, group).await, (3, made.commit));
+}
+
 /// A sync gives the changes before the Commits, so what names an old account record comes last.
 #[tokio::test]
 async fn an_old_account_record_waits_for_the_commit_that_names_it() {
