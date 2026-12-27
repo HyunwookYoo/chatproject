@@ -209,9 +209,14 @@ class _InviteCardViewState extends State<InviteCardView>
 
   List<Widget> _open() {
     final name = nameOf(_name, nameBytes);
+    // The answer goes to the inviter, and only to a contact. Without one the wait would not end.
+    final reachable = widget.peer != null;
     return [
-      const Text('참여하면 멤버와 직접 연결돼요. 멤버는 내 IP 주소와 켜져 있는 때를 알 수 있어요'),
-      NameField(controller: _name, label: '그룹에서 쓸 이름', maxBytes: nameBytes),
+      if (reachable) ...[
+        const Text('참여하면 멤버와 직접 연결돼요. 멤버는 내 IP 주소와 켜져 있는 때를 알 수 있어요'),
+        NameField(controller: _name, label: '그룹에서 쓸 이름', maxBytes: nameBytes),
+      ] else
+        const Text('초대한 사람이 연락처에 없어서 참여할 수 없어요'),
       const SizedBox(height: 8),
       Align(
         alignment: Alignment.centerRight,
@@ -222,10 +227,11 @@ class _InviteCardViewState extends State<InviteCardView>
               onPressed: _busy ? null : _decline,
               child: const Text('거절'),
             ),
-            FilledButton(
-              onPressed: _busy || name == null ? null : () => _join(name),
-              child: const Text('참여'),
-            ),
+            if (reachable)
+              FilledButton(
+                onPressed: _busy || name == null ? null : () => _join(name),
+                child: const Text('참여'),
+              ),
           ],
         ),
       ),

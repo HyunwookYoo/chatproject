@@ -108,6 +108,60 @@ void main() {
     expect(find.textContaining('거절했거나 그만둔 초대예요'), findsOneWidget);
   });
 
+  testWidgets('a card of somebody who is no contact can only be declined', (
+    t,
+  ) async {
+    await f.open();
+    await show(t);
+    await t.enterText(name(), '철수');
+    await t.pump();
+    const missing = '초대한 사람이 연락처에 없어서 참여할 수 없어요';
+    expect(find.text(missing), findsNothing);
+    f.contacts([groupContact(3, '지영')]);
+    await t.pumpAndSettle();
+    expect(find.text(missing), findsOneWidget);
+    expect(find.text('참여'), findsNothing);
+    // Back in the contacts, the card is as it was.
+    f.contacts([groupContact(2, '민수'), groupContact(3, '지영')]);
+    await t.pumpAndSettle();
+    expect(find.text(missing), findsNothing);
+    expect(t.widget<TextField>(name()).controller!.text, '철수');
+    expect(
+      t.widget<FilledButton>(find.widgetWithText(FilledButton, '참여')).enabled,
+      isTrue,
+    );
+    f.contacts([]);
+    await t.pumpAndSettle();
+    f.groups.before = () =>
+        f.groups.card = inviteCard(state: InviteState.declined);
+    await t.ensureVisible(find.text('거절'));
+    await t.tap(find.text('거절'));
+    await t.pumpAndSettle();
+    expect(f.groups.calls, ['decline']);
+    expect(find.text(missing), findsNothing);
+  });
+
+  testWidgets('only an open invite to me asks for the contact', (t) async {
+    await f.open();
+    f.contacts([]);
+    const missing = '초대한 사람이 연락처에 없어서 참여할 수 없어요';
+    for (final state in InviteState.values) {
+      f.groups.card = inviteCard(state: state);
+      await show(t);
+      expect(
+        find.text(missing),
+        state == InviteState.open ? findsOneWidget : findsNothing,
+        reason: '$state',
+      );
+      await t.pumpWidget(const SizedBox());
+    }
+    f.client.rows = [groupMessage(1, sender: me, kind: MessageKind.invite)];
+    f.groups.card = inviteCard();
+    await show(t);
+    expect(find.text('아직 답을 기다리고 있어요'), findsOneWidget);
+    expect(find.text(missing), findsNothing);
+  });
+
   testWidgets('an expired card has no join button', (t) async {
     await f.open();
     f.groups.card = inviteCard(state: InviteState.expired);
