@@ -126,6 +126,40 @@ async fn an_entry_reaches_who_has_no_session_with_its_maker() {
     assert_eq!(count(&net.trace(2).await.came, hash), 1);
 }
 
+/// `1` was off while somebody's devices changed 21 times. It hears of the records before it has the
+/// Commits that name them, and cannot keep so many that count for nothing. The one device that gives is
+/// asked for them once more.
+#[tokio::test]
+async fn one_giver_is_enough_for_commits_that_name_what_counts_no_more() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    let (store, wall) = (net.store(0), NOW * 1_000);
+    let somebody = TestPerson::new(60);
+    let accept = somebody.accept(group, "s", &net.person(0), StayId(group.0), &[]);
+    net.change(0, group, &accept.entry).await;
+    let mut ids = vec![accept.id];
+    // They come in the order of their ids. The one that the first Commit names is among those that go.
+    let first = (60..=255).map(|seed| somebody.record(&[seed], 19));
+    let first = first.min_by_key(|record| record.id).unwrap();
+    let others = (20..40).map(|seq| somebody.record(&[seq as u8], seq));
+    for record in std::iter::once(first).chain(others) {
+        net.change(0, group, &record.entry).await;
+        ids.push(record.id);
+        ids.sort();
+        store
+            .group_make(group, None, &[], &[], &ids, wall)
+            .await
+            .unwrap();
+        ids.clear();
+    }
+    net.reread(group, &[0]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    let tip = async |n| net.store(n).group_status(group).await.unwrap().tip.commits.pop();
+    assert_eq!(tip(1).await.unwrap().0, 22);
+    assert_eq!(tip(1).await, tip(0).await);
+}
+
 #[tokio::test]
 async fn changes_come_before_messages() {
     let net = GroupNet::new(&[&[0], &[1]]).await;
@@ -708,8 +742,8 @@ async fn a_contacts_record_always_fits() {
 }
 
 /// A member makes up 200 people. Their records take no place in the account, but for those who ask for a
-/// leaf, and these are no more than a group can have. Whoever has a leaf takes the place of one who
-/// only asks.
+/// leaf, and these are no more than a group can have, also when others ask later. Whoever has a leaf takes
+/// the place of one who only asks.
 #[tokio::test]
 async fn made_up_people_take_no_place_from_members() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
@@ -724,7 +758,7 @@ async fn made_up_people_take_no_place_from_members() {
         let device = person.rogue(group, seed, person.device(seed).installation, seed);
         made_up.push(person.accept(group, "made up", &hostile, stay, &[]).entry);
         made_up.push(person.record(&[seed], 10).entry);
-        asks.push(device.ask(1_000, 3_600));
+        asks.push((person.peer(), device.ask(1_000, 3_600)));
     }
     net.store(0).group_know(group, &made_up).await.unwrap();
     net.reread(group, &[0]).await;
@@ -733,13 +767,17 @@ async fn made_up_people_take_no_place_from_members() {
     assert_eq!(recorded(&net, 0).await, BTreeSet::from([member]));
 
     account.group_test_never_commit(true).await.unwrap();
-    for ask in &asks {
-        net.change(0, group, ask).await;
+    // The later ones go before the others.
+    asks.sort_by_key(|ask| std::cmp::Reverse(ask.0));
+    for some in asks.chunks(100) {
+        for (_, ask) in some {
+            net.change(0, group, ask).await;
+        }
+        net.reread(group, &[0]).await;
+        net.settle().await;
+        // With this device's own person that makes 50.
+        assert_eq!(recorded(&net, 0).await.len(), 49);
     }
-    net.reread(group, &[0]).await;
-    net.settle().await;
-    // With this device's own person that makes 50.
-    assert_eq!(recorded(&net, 0).await.len(), 49);
     let records = (0..951u32).map(somebody);
     account.group_test_keep(records.collect()).await.unwrap();
     assert_eq!(recorded(&net, 0).await.len(), 1_000);
@@ -764,6 +802,30 @@ async fn made_up_people_take_no_place_from_members() {
     let kept = recorded(&net, 0).await;
     assert_eq!(kept.len(), 1_000);
     assert!(kept.contains(&member) && kept.contains(&net.core(2).peer));
+}
+
+/// Somebody has a leaf in one group and none in another, which is read first at a start. The account keeps
+/// the record, also when the other group cannot be read after that.
+#[tokio::test]
+async fn a_start_keeps_the_record_of_whoever_has_a_leaf_in_a_later_group() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    let first = loop {
+        let first = net.found(&[0]).await;
+        if first < group {
+            break first;
+        }
+    };
+    let member = net.person(1);
+    let accept = member.accept(first, "1", &net.person(0), StayId(first.0), &[]);
+    net.change(0, first, &accept.entry).await;
+    net.reread(first, &[0]).await;
+    assert!(recorded(&net, 0).await.contains(&member.peer()));
+    net.store(0).group_spoil(group).await.unwrap();
+    net.stop(0).await;
+    net.start(0).await;
+    net.turn(0).await;
+    assert!(recorded(&net, 0).await.contains(&member.peer()));
 }
 
 /// A group whose changes cannot be read does not keep a contact.

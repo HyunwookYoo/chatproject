@@ -457,6 +457,8 @@ impl Sim {
         found.clone()
     }
 
+    /// A real device hears of the changes before it has the Commits that name them, and may forget some at
+    /// once. It asks for them again when it has the Commits, so it ends as if all came together.
     fn learn(&mut self, i: usize, new: &Set) {
         self.devices[i].known.add(new);
         let known = self.devices[i].known;
@@ -502,7 +504,7 @@ impl Sim {
         self.devices[i].counts = counts;
     }
     /// What a device gives: of the changes only those that count and those its state reflects, and on
-    /// request what a Commit names that the other one cannot follow yet.
+    /// request what a Commit names that it followed and the other one cannot follow yet.
     fn given(&self, i: usize, items: &Set, to: usize) -> Set {
         let (from, to) = (&self.devices[i], &self.devices[to]);
         let state = self.commit(from.head).changes;
@@ -510,6 +512,7 @@ impl Sim {
         given.keep(|item| !self.is_change(item) || from.counts.has(item) || state.has(item));
         let mut commits = given;
         commits.add(&to.known);
+        commits.keep(|item| from.usable.has(item));
         for item in commits.without(&to.usable).iter() {
             if let Item::Commit(commit) = &self.items[item] {
                 let here = commit.named.without(&from.known);

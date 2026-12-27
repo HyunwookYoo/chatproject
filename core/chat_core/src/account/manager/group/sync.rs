@@ -181,6 +181,8 @@ pub(super) struct Pull {
     whole: bool,
     /// Something it gave waits for something else.
     waits: bool,
+    /// The changes are compared once more after the log.
+    again: bool,
     /// An entry of the log was left out, so the cursor stays before it.
     held: bool,
     step: Step,
@@ -258,7 +260,8 @@ impl Known {
         )
     }
     /// There are no more entries. What the pull left waiting may be among the changes, if those were
-    /// not compared. Otherwise only the giver's state is left to ask about.
+    /// not compared, or if so many came that count for nothing that some went before the Commits came
+    /// that name them. Otherwise only the giver's state is left to ask about.
     fn end_pull(&mut self, refused: bool) {
         let Some(mut pull) = self.pull.take() else {
             return;
@@ -267,6 +270,11 @@ impl Known {
             self.refused.insert(pull.from);
         } else if pull.waits && !pull.facts {
             self.want(pull.from, Want::All { facts: true });
+            return;
+        } else if pull.waits && !pull.again {
+            pull.again = true;
+            pull.step = Step::Ask(Ask::Facts { skip: 0 });
+            self.pull = Some(pull);
             return;
         }
         if pull.whole {
@@ -538,6 +546,7 @@ impl Manager {
                 facts,
                 whole,
                 waits: false,
+                again: false,
                 held: false,
                 step: Step::Ask(ask),
             });

@@ -3449,6 +3449,22 @@ impl Manager {
         self.restrict_grants();
         result
     }
+    /// The same after the records in `left` lost their places. A session with those people goes on under
+    /// their records in memory, so these are there before the sessions are looked at.
+    async fn commit_remote_without(
+        &mut self,
+        left: impl IntoIterator<Item = super::connection::RemoteRecord>,
+        remote: Vec<super::connection::RemoteRecord>,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let before = self.auth.strangers.len();
+        self.auth.strangers.extend(left);
+        let result = self.commit_remote(remote, request).await;
+        if result.is_err() {
+            self.auth.strangers.truncate(before);
+        }
+        result
+    }
     /// Observes `signed` for `peer` (another account) in account state, or, unless `durable` or
     /// the account holds `peer`'s record already, in memory (`strangers`): what a connection
     /// that came in shows of an account that is not known is not written.
@@ -3483,6 +3499,7 @@ impl Manager {
         let now = self.services.clock.unix_seconds();
         let mut remote = self.local()?.remote.clone();
         let stranger = self.auth.strangers.iter().position(|r| r.peer == peer);
+        let mut left = None;
         let result = if let Some(existing) = remote.iter_mut().find(|r| r.peer == peer) {
             existing.observe(signed, now)
         } else if !durable {
@@ -3507,13 +3524,11 @@ impl Manager {
                 }
                 None => (super::connection::RemoteRecord::first(peer, signed, now), Ok(())),
             };
-            // A session with whoever gives way goes on under its record in memory.
             let contact = self.is_contact(peer);
-            let left = self.give_place(&mut remote, entry, contact)?;
-            self.auth.strangers.extend(left);
+            left = self.give_place(&mut remote, entry, contact)?;
             result
         };
-        self.commit_remote(remote, request).await?;
+        self.commit_remote_without(left, remote, request).await?;
         self.auth.strangers.retain(|r| r.peer != peer);
         result
     }
@@ -4537,10 +4552,9 @@ impl Manager {
         let held = self.auth.strangers.iter().find(|r| r.peer == peer).cloned();
         let held = held.filter(|_| remote.iter().all(|r| r.peer != peer));
         let moved = held.is_some();
+        let mut left = None;
         if let Some(record) = held {
-            // As in `observe_remote`.
-            let left = self.give_place(&mut remote, record, true)?;
-            self.auth.strangers.extend(left);
+            left = self.give_place(&mut remote, record, true)?;
         }
         self.commit_local(request, |l| {
             if let Some(nonce) = claim {
@@ -4551,6 +4565,8 @@ impl Manager {
             l.remote = remote;
         })
         .await?;
+        // As in `commit_remote_without`.
+        self.auth.strangers.extend(left);
         if moved {
             self.auth.strangers.retain(|r| r.peer != peer);
         }
