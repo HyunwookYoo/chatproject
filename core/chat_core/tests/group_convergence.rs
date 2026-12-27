@@ -113,6 +113,8 @@ impl Set {
 
 /// What the devices pass on to each other. An item's number is its place in `Sim::items`, so a
 /// Commit has a larger number than its parent.
+// Memory does not matter in this test, and a Box would only add code.
+#[allow(clippy::large_enum_variant)]
 enum Item {
     /// The people of the first state, who are never invited.
     First(Vec<DeviceId>),
@@ -147,6 +149,8 @@ impl Commit {
     }
 }
 
+// As for `Item`. A Box would also cost an allocation for each `Receive`.
+#[allow(clippy::large_enum_variant)]
 enum Event {
     Flip(usize),
     /// The first finds the second on line.
@@ -201,6 +205,9 @@ struct Device {
     rejoins: Vec<u64>,
 }
 
+/// The devices of the person with the lost phone, and the `Item::Signed` that count.
+type SignedDevices = (BTreeSet<InstallationId>, Vec<usize>);
+
 struct Sim {
     rng: Rng,
     now: u64,
@@ -218,7 +225,7 @@ struct Sim {
     /// The person with the lost phone, in the scene that has one.
     owner: Option<TestPerson>,
     /// The devices of that person by the known `Item::Signed`, and which of those count.
-    signed: RefCell<BTreeMap<Vec<usize>, (BTreeSet<InstallationId>, Vec<usize>)>>,
+    signed: RefCell<BTreeMap<Vec<usize>, SignedDevices>>,
     old_lists: usize,
     made_up: u16,
     /// Moves from a state without the attacker back to one with it, by a device that knows of the
@@ -434,7 +441,7 @@ impl Sim {
         roster
     }
 
-    fn devices_by(&self, signed: Vec<usize>) -> (BTreeSet<InstallationId>, Vec<usize>) {
+    fn devices_by(&self, signed: Vec<usize>) -> SignedDevices {
         if signed.is_empty() {
             return Default::default();
         }
@@ -824,7 +831,7 @@ impl Sim {
     /// count.
     fn flood(&mut self) {
         let (mut by, mut items) = (self.devices[ATTACKER].id.peer, Vec::new());
-        let asks = self.made_up % 36 == 0;
+        let asks = self.made_up.is_multiple_of(36);
         for n in 0..3 {
             self.made_up += 1;
             let mut peer = [1; 32];
