@@ -1588,8 +1588,6 @@ async fn heads_start_at_the_join_and_stop_at_the_removal() {
     assert_eq!(status.phase, GroupPhase::Left);
 }
 
-/// It gets what the Commits up to its removal reflect, however long ago that was, and nothing that
-/// was changed later. When it is invited again it gets everything.
 /// The lost phone holds the keys of its account, so it can sign its old list again at any time. The
 /// devices of the group may have heard of the revoke only, not of the shorter list.
 #[tokio::test]
@@ -1664,6 +1662,8 @@ async fn a_revoked_device_does_not_come_back_by_its_old_list() {
     }
 }
 
+/// It gets what the Commits up to its removal reflect, however long ago that was, and nothing that
+/// was changed later. When it is invited again it gets everything.
 #[tokio::test]
 async fn a_removed_device_gets_no_change_from_after_its_time() {
     for later in [0, 8] {

@@ -57,35 +57,52 @@ async fn a_missed_entry_comes_from_any_member() {
     assert_eq!(net.texts(2, group).await, ["for everyone"]);
 }
 
+/// The others name the entries only when the maker's are there. They hold each question for some
+/// seconds. If the entries took longer than that on this computer, the run says nothing, and there is
+/// another one with more time.
 #[tokio::test]
 async fn entries_pushed_live_are_downloaded_once() {
-    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
-    let group = net.found(&[0, 1, 2, 3]).await;
-    net.link_all().await;
-    net.settle().await;
-    // The others name the entries only when the maker's are there, however slow this computer is.
-    for n in 1..4 {
-        let account = &net.core(n).account;
-        let slow = Duration::from_secs(1);
-        account.group_test_slow(slow).await.unwrap();
+    for seconds in [1, 4, 16, 64] {
+        let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+        let group = net.found(&[0, 1, 2, 3]).await;
+        net.link_all().await;
+        net.settle().await;
+        let slow = Duration::from_secs(seconds);
+        for n in 1..4 {
+            net.core(n).account.group_test_slow(slow).await.unwrap();
+        }
+        let start = tokio::time::Instant::now();
+        let mut hashes = Vec::new();
+        for n in 0..5 {
+            hashes.push(net.say(0, group, &format!("text {n}")).await);
+        }
+        net.until(async || {
+            let mut all = true;
+            for n in 1..4 {
+                all &= net.texts(n, group).await.len() == 5;
+            }
+            all
+        })
+        .await;
+        if start.elapsed() >= slow {
+            continue;
+        }
+        net.settle().await;
+        assert!(net.trace(0).await.came.is_empty(), "the maker got it back");
+        for n in 1..4 {
+            let news = |frame: &&GroupFrame| matches!(frame, GroupFrame::News { .. });
+            let back = net.asked(n, 0).await;
+            assert_eq!(back.iter().filter(news).count(), 0, "it has them");
+        }
+        for n in 1..4 {
+            assert_eq!(net.texts(n, group).await.len(), 5);
+            let came = net.trace(n).await.came;
+            let counts: Vec<_> = hashes.iter().map(|hash| count(&came, *hash)).collect();
+            assert_eq!(counts, [1; 5], "{n}");
+        }
+        return;
     }
-    let mut hashes = Vec::new();
-    for n in 0..5 {
-        hashes.push(net.say(0, group, &format!("text {n}")).await);
-    }
-    net.settle().await;
-    assert!(net.trace(0).await.came.is_empty(), "the maker got it back");
-    for n in 1..4 {
-        let news = |frame: &&GroupFrame| matches!(frame, GroupFrame::News { .. });
-        let back = net.asked(n, 0).await;
-        assert_eq!(back.iter().filter(news).count(), 0, "it has them");
-    }
-    for n in 1..4 {
-        assert_eq!(net.texts(n, group).await.len(), 5);
-        let came = net.trace(n).await.came;
-        let counts: Vec<_> = hashes.iter().map(|hash| count(&came, *hash)).collect();
-        assert_eq!(counts, [1; 5], "{n}");
-    }
+    panic!("the maker's entries took more than a minute");
 }
 
 /// `2` is only connected to `1`, which names what came together in one frame.

@@ -372,7 +372,12 @@ async fn a_device_that_does_not_answer_rests_longer() {
     assert!((9..=11).contains(&before), "{before} dials");
     let network = net.core(0).slot.network().unwrap();
     network.simulate_address_change();
-    net.pass_until(async || dials() > before).await;
+    // At once: the clock stands still, and by itself the next dial would come within 10 minutes.
+    net.until(async || {
+        net.turn(0).await;
+        dials() > before
+    })
+    .await;
     net.leap(120, 2).await;
     assert!((3..=4).contains(&(dials() - before)));
 

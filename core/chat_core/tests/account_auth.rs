@@ -1076,6 +1076,44 @@ async fn an_own_record_with_a_revoked_device_is_no_conflict() {
     assert!(after.conflict_hash.is_some() && after.observed_seq > before.observed_seq);
 }
 
+/// The tablet has a session with the PC and did not get the revoke of the phone. So it renews the
+/// long list, and sends that on the session.
+#[tokio::test]
+async fn a_renewed_list_from_a_device_that_missed_the_revoke_is_no_conflict() {
+    let all = packet(4, &[31, 32, 33], 4, NOW, NOW + 600, NOW * 1_000_000);
+    let peer = derive_account(&Secret32::from([4; 32])).unwrap().peer_id();
+    let backend = Arc::new(Backend {
+        packets: Mutex::new(BTreeMap::from([(peer, all.clone())])),
+        ..Default::default()
+    });
+    let pc = Fixture::new(4, 31, &all, backend).await;
+    let (_tablet, conn) = raw_peer(&pc, 4, 32, all.clone()).await;
+    let phone = derive_device(Secret32::from([33; 32])).unwrap().installation_id();
+    let revoke = async {
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        // It is lost on the way: nobody answers.
+        read_control(&mut recv).await;
+    };
+    let (revoked, ()) = tokio::join!(pc.account.revoke_device(phone), revoke);
+    assert!(revoked.is_err());
+    let before = pc.view().await.publication;
+    let tombstones = durable_tombstones(&pc.account.storage_test_fixture().handle).await;
+    assert_eq!(tombstones[0].target_installation, phone);
+    let (_, sessions) = pc.account.mls_test_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 1);
+
+    let renewed = packet(4, &[31, 32, 33], 4, NOW + 100, NOW + 700, (NOW + 100) * 1_000_000);
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send_control(&mut send, &control(2, renewed.as_bytes())).await;
+    // It gets the PC's own record for it.
+    let accepted = control(2, all.as_bytes());
+    let answer = tokio::time::timeout(Duration::from_secs(10), read_control(&mut recv)).await;
+    assert_eq!(answer.unwrap(), accepted);
+    assert!(pc.view().await.publication == before, "the PC took the long list for news");
+    assert_eq!(pc.account.mls_test_sessions().await.unwrap().1, sessions);
+    assert!(conn.close_reason().is_none());
+}
+
 #[tokio::test]
 async fn receiver_store_failure_keeps_real_notification_pending_and_never_publishes() {
     let signed = packet(5, &[41, 42, 43], 5, NOW, NOW + 600, NOW * 1_000_000);
