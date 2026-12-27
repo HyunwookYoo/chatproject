@@ -649,18 +649,19 @@ pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
     Ok(())
 }
 /// Finds what counts of `all`, which has at least everything that did and what is new. Returns whether
-/// there is something now that does not.
-pub(super) fn count(g: &mut Group<'_>, all: &ChangeSet) -> R<bool> {
+/// there is something now that does not, and what counts now and did not.
+pub(super) fn count(g: &mut Group<'_>, all: &ChangeSet) -> R<(bool, Vec<ChangeId>)> {
     let kept = all.kept_by(g.me.peer);
     let before = std::mem::replace(
         &mut g.facts,
         all.pick(&Vec::from_iter(kept.iter().copied()))
             .map_err(|_| corrupt())?,
     );
-    let mut idle = false;
+    let (mut idle, mut began) = (false, Vec::new());
     for id in all.ids() {
         let counts = kept.contains(&id);
         idle |= !counts;
+        began.extend((counts && !before.contains(id)).then_some(id));
         if counts != before.contains(id) {
             write(
                 g.tx,
@@ -669,7 +670,7 @@ pub(super) fn count(g: &mut Group<'_>, all: &ChangeSet) -> R<bool> {
             )?;
         }
     }
-    Ok(idle)
+    Ok((idle, began))
 }
 /// Drops what does not count, or anybody could fill the disk, but for what a kept state or entry names
 /// and the newest others. In a `prune` at that time old records are not among those, as a person's devices
@@ -737,8 +738,16 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
     };
     all.insert(fact.clone())?;
     // While this device comes in, everything may come before its ground.
-    if count(g, &all)? && states::current(g)?.is_some() {
-        trim(g, None)?;
+    let (idle, began) = count(g, &all)?;
+    if states::current(g)?.is_some() {
+        // Nobody was given these while they did not count, and this device may be the only one with them.
+        for id in began.into_iter().filter(|id| *id != fact.id()) {
+            let body = g.body(id)?.ok_or_else(corrupt)?;
+            taken.made.push(Entry::hash(&body));
+        }
+        if idle {
+            trim(g, None)?;
+        }
     }
     if let Fact::Change(Change {
         body: ChangeBody::Accept {

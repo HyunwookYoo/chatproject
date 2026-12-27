@@ -930,6 +930,87 @@ async fn whoever_is_told_that_it_is_out_told_of_its_last_stay_before() {
         .await;
 }
 
+/// 2 invited 3, who leaves while it is alone. 0 removes 2 and does not know of 3, so 3's stay and its leave
+/// count no more, and 3 hears of that before anybody has the leave. The founder's other device 1 keeps
+/// the stay with its own removal of 2, and the leave has to count by then. 4 takes the leaf of 3 out
+/// before, or 0, whose state never had it, says that 3 is out.
+#[tokio::test]
+async fn a_leave_that_does_not_count_is_told_before_the_device_is_done() {
+    for by_commit in [false, true] {
+        let net = GroupNet::new(&[&[0, 1], &[2], &[3], &[4]]).await;
+        net.link(0, 1).await;
+        let teller = if by_commit { 4 } else { 0 };
+        for (a, b) in [(0, 2), (0, 3), (0, 4), (2, 3), (3, 4)] {
+            net.meet(a, b).await;
+        }
+        net.direct(0, 2).await;
+        net.direct(0, 4).await;
+        let group = net.create(0, &[2, 4]).await;
+        for n in [2, 4] {
+            let key = net.invite_at(n, 0).await;
+            net.accept(n, key).await;
+        }
+        net.settled_in(group, &[0, 1, 2, 4]).await;
+        for n in 1..5 {
+            net.cut(0, n).await;
+        }
+        net.link(1, 2).await;
+        net.link(2, 4).await;
+        net.invite(2, group, 3).await;
+        let key = net.invite_at(3, 2).await;
+        net.accept(3, key).await;
+        net.settled_in(group, &[1, 2, 3, 4]).await;
+        assert_eq!(net.members(0, group).await.len(), 3);
+
+        for n in 0..5 {
+            net.never_commit(n, true).await;
+        }
+        // Also those that dialed each other for 1:1.
+        for (a, b) in (1..5).flat_map(|b| (0..b).map(move |a| (a, b))) {
+            net.cut(a, b).await;
+        }
+        net.leave(3, group).await;
+        net.remove(0, group, 2).await;
+        net.remove(1, group, 2).await;
+        // Only this way: 0 hears that 3 came in, and is not to follow the Commit that let it in.
+        let (first, giver, store) = (net.store(0), net.store(4), net.store(3));
+        carry(group, &first, &giver, WALL).await.unwrap();
+        let known = giver.group_facts(group, net.id(0)).await.unwrap();
+        for entry in giver.group_bodies(group, net.id(0), &known).await.unwrap() {
+            let from = net.id(4);
+            first.group_take(group, from, &entry, WALL).await.unwrap();
+        }
+        if by_commit {
+            let made = giver.group_commit(group, false, WALL).await;
+            assert!(made.unwrap().is_some());
+        }
+        carry(group, &giver, &store, WALL).await.unwrap();
+        net.reread(group, &[0, 3, 4]).await;
+        net.settle().await;
+        net.link(teller, 3).await;
+        net.clocks(&[3], 60);
+        net.go_on(70).await;
+        assert_eq!(net.phase(3, group).await, Some(GroupPhase::Left));
+
+        net.cut(teller, 3).await;
+        net.link(teller, 1).await;
+        net.go_on(5).await;
+        for n in [1, teller] {
+            assert_eq!(net.members(n, group).await.len(), 2, "{by_commit} {n}");
+        }
+        // That leave does not end a later stay.
+        net.link(teller, 3).await;
+        net.never_commit(teller, false).await;
+        let key = net.invited_again(teller, group, 3).await;
+        net.accept(3, key).await;
+        net.all_in(group, &[3]).await;
+        net.settle_after(500).await;
+        for n in [1, 3, teller] {
+            assert_eq!(net.members(n, group).await.len(), 3, "{by_commit} {n}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn whoever_has_more_stays_than_one_change_names_leaves_them_all() {
     let (net, group) = GroupNet::team(&[&[0], &[1]]).await;

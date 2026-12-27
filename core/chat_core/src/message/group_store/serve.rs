@@ -154,7 +154,8 @@ pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
         return Ok(kind == FACT || from == g.me || g.now.allows(from));
     }
     Ok(match standing(g, from)? {
-        Standing::Stranger => false,
+        // Whoever was in on another branch may have a `Leave` that nobody else has.
+        Standing::Stranger => kind == FACT && !g.everything()?.ends(from).is_empty(),
         // One that is on a branch that wins has what brings this device there.
         Standing::Waiting => matches!(kind, FACT | JOIN) || states::lost(g)?.is_some(),
         Standing::Leaf { .. } | Standing::Leaving { .. } => true,
@@ -267,7 +268,7 @@ fn reflected_by(
     Ok(ids.into_iter().collect())
 }
 fn facts_for(g: &Group<'_>, standing: &Standing, to: DeviceId) -> R<Vec<(EntryHash, Vec<u8>)>> {
-    match standing {
+    let mut facts = match standing {
         _ if g.phase == GroupPhase::Left => Ok(Vec::new()),
         Standing::Leaf { .. } => fact_entries(g, Some(&leaves(g)?)),
         Standing::Leaving { .. } | Standing::Gone { .. } | Standing::Stranger => {
@@ -284,7 +285,13 @@ fn facts_for(g: &Group<'_>, standing: &Standing, to: DeviceId) -> R<Vec<(EntryHa
             }
             Ok(facts)
         }
+    }?;
+    if g.phase == GroupPhase::Leaving
+        && matches!(standing, Standing::Leaf { .. } | Standing::Waiting)
+    {
+        facts.extend(leave::unheard(g)?);
     }
+    Ok(facts)
 }
 /// Whether a device gets an entry of the log. It never gets one that was dropped.
 fn visible(g: &Group<'_>, standing: &Standing, kind: u8, epoch: Option<u64>, state: u8) -> bool {

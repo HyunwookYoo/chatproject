@@ -630,6 +630,8 @@ pub(super) fn choose(g: &mut Group<'_>, wall: u64, taken: &mut Taken) -> R<()> {
         // The branch that wins took this device's leaf out. If the device is still a member, its
         // new leaf comes with a Welcome, and until then it works on in the state it has.
         Some((_, _, false)) if g.now.allows(g.me) => taken.cannot_follow = true,
+        // It ends when a member has its `Leave` (`leave::said_out`).
+        Some((_, _, false)) if leave::holds_back(g)? => {}
         Some((_, _, false)) if g.phase != GroupPhase::Left => {
             taken.removed_me = true;
             taken.cards.extend(leave::finish(g, wall)?);

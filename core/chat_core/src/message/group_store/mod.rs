@@ -496,7 +496,7 @@ pub struct Taken {
     pub asking: Vec<EntryHash>,
     /// The conversations with an invite whose card shows something else now.
     pub cards: Vec<ConversationId>,
-    /// What this device made because of the entry.
+    /// What this device made because of the entry, and what counts now that it is here and did not before.
     pub made: Vec<EntryHash>,
 }
 

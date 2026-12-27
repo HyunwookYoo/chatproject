@@ -36,6 +36,7 @@ pub(super) fn leave(g: &mut Group<'_>, linked: bool, wall: u64) -> R<News> {
         let stays = stays.to_vec();
         let leave = own(g, ChangeBody::Leave { stays })?;
         entries::make(g, &leave, wall, &mut news)?;
+        entries::make_own(g.tx, g.id, g.me, Entry::hash(&leave.encode()))?;
     }
     if !linked {
         tell_inviters(g, wall)?;
@@ -198,6 +199,27 @@ pub(super) fn said_out(g: &mut Group<'_>, from: DeviceId, wall: u64) -> R<GroupD
         return Ok(GroupDbReply::Done);
     }
     Ok(GroupDbReply::Stopped(finish(g, wall)?))
+}
+/// The `Leave`s of this person that do not count, as the stay did not begin for this device: whoever
+/// invited it was removed. The removal of another founder's device may keep that stay, and nobody else would
+/// have the `Leave` then. A member keeps it for a while (`entries::trim`). The hash of the facts does not
+/// have it, as it says what all agree on.
+pub(super) fn unheard(g: &Group<'_>) -> R<Vec<(EntryHash, Vec<u8>)>> {
+    let mut ids = g.facts.counting();
+    ids.extend(states::current(g)?.map_or(Vec::new(), |state| state.ids));
+    let leaves = g.facts.leaves(g.me.peer).cloned();
+    let unheard = leaves.filter(|leave| !ids.contains(&leave.id()));
+    let bodies = unheard.map(|leave| Entry::Fact(Fact::Change(leave)).encode());
+    Ok(bodies.map(|body| (Entry::hash(&body), body)).collect())
+}
+/// Whether this device made one of those in this time in the group. It may be the only one that has it.
+pub(super) fn holds_back(g: &Group<'_>) -> R<bool> {
+    for (hash, _) in unheard(g)? {
+        if entries::made_here(g, hash)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 /// This device is done with the group, and forgets it with all its keys. The conversation stays with
 /// the title and the names it had, and the person's own `Leave`s: with them an own device that was away brings
