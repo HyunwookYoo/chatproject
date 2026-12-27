@@ -10,11 +10,12 @@ import '../../theme/tokens.dart';
 import '../message_bridge.dart';
 import '../message_model.dart';
 import '../room.dart';
+import '../unsent.dart';
 import 'message_presentation.dart';
 
 /// What every conversation on the screen does: it shows the rows and pages through them, says what
 /// of them was seen, and takes the text to send. The screen around it opens the room and knows what
-/// a row looks like. Owns only its visible rows, listeners and input.
+/// a row looks like. Owns only its visible rows and listeners.
 class RoomView extends StatefulWidget {
   const RoomView({
     super.key,
@@ -42,7 +43,6 @@ class RoomView extends StatefulWidget {
 }
 
 class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
-  final _composer = TextEditingController();
   final _scroll = ScrollController();
   final _viewport = GlobalKey();
   final _rows = <String, GlobalKey>{};
@@ -53,13 +53,12 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
   bool _readFailed = false;
   bool _focused = true;
   int _generation = 0;
-  String _text = '';
-  int _edits = 0;
   bool _selected = false;
   AppLifecycleState? _lifecycle;
   ModalRoute<void>? _route;
 
   MessageModel get model => widget.model;
+  Unsent get _unsent => model.unsent.of(widget.room);
 
   @override
   void initState() {
@@ -67,15 +66,7 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
     _lifecycle = WidgetsBinding.instance.lifecycleState;
     WidgetsBinding.instance.addObserver(this);
     model.addListener(_changed);
-    _composer.addListener(_edited);
     _scroll.addListener(_scheduleRead);
-  }
-
-  /// The end of a syllable and a moved cursor also come here, and are no edits.
-  void _edited() {
-    if (_composer.text == _text) return;
-    _text = _composer.text;
-    _edits++;
   }
 
   @override
@@ -90,7 +81,6 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
 
   void _clearPrivate() {
     ++_generation;
-    _composer.clear();
     _rows.clear();
     _read.clear();
     _opened = false;
@@ -242,18 +232,13 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
         ModalRoute.of(context)?.isCurrent != true) {
       return;
     }
-    final body = _composer.text;
+    final unsent = _unsent;
+    final body = unsent.input.text;
     if (body.trim().isEmpty) return;
-    final generation = _generation;
-    final edits = _edits;
+    final edits = unsent.edits;
+    // The screen may be gone by the time of the answer, or another one be there for this room.
     final sent = await model.send(body, explain: widget.explain);
-    if (sent &&
-        mounted &&
-        generation == _generation &&
-        edits == _edits &&
-        _composer.text == body) {
-      _composer.clear();
-    }
+    if (sent && edits == unsent.edits) unsent.input.clear();
   }
 
   /// The input, and what there is to say above it.
@@ -304,7 +289,7 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
               child: Column(
                 children: [
                   TextField(
-                    controller: _composer,
+                    controller: _unsent.input,
                     minLines: 1,
                     maxLines: 4,
                     keyboardType: TextInputType.multiline,
@@ -440,7 +425,6 @@ class _RoomViewState extends State<RoomView> with WidgetsBindingObserver {
     _route?.animation?.removeStatusListener(_routeChanged);
     _route?.secondaryAnimation?.removeStatusListener(_routeChanged);
     model.removeListener(_changed);
-    _composer.dispose();
     _scroll.dispose();
     super.dispose();
   }

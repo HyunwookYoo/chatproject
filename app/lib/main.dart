@@ -21,6 +21,7 @@ import 'message/message_client.dart';
 import 'message/message_model.dart';
 import 'message/room.dart';
 import 'message/screens/conversation_screen.dart';
+import 'message/unsent.dart';
 import 'network/network_client.dart';
 import 'push/push_client.dart';
 import 'push/push_model.dart';
@@ -77,6 +78,7 @@ class ChatApp extends StatefulWidget {
 class _ChatAppState extends State<ChatApp> {
   /// The conversations that are open, the one on top last. No room is in here twice.
   final _rooms = <_OpenRoom>[];
+  final _unsent = UnsentTexts();
   final _navigator = GlobalKey<NavigatorState>();
   MailboxModel? _mailbox;
   Notifier? _notifier;
@@ -87,6 +89,8 @@ class _ChatAppState extends State<ChatApp> {
     super.initState();
     final account = widget.account;
     if (account == null) return;
+    account.addListener(_accountChanged);
+    _accountChanged();
     if (widget.push case final PushClient push) {
       _push = PushModel(push, widget.pushHost, proxyUrl: widget.pushUrl)
         ..onOpen = (conversation) =>
@@ -115,8 +119,11 @@ class _ChatAppState extends State<ChatApp> {
     );
   }
 
+  void _accountChanged() => _unsent.accountChanged(widget.account!.snapshot);
+
   @override
   void dispose() {
+    widget.account?.removeListener(_accountChanged);
     unawaited(_notifier?.dispose());
     _mailbox?.dispose();
     _push?.dispose();
@@ -168,6 +175,7 @@ class _ChatAppState extends State<ChatApp> {
           account: account,
           messages: messages,
           groups: groups,
+          unsent: _unsent,
           room: room,
           onShown: (conversation) {
             open.shown = conversation;
@@ -263,6 +271,7 @@ class _ConversationRoute extends StatefulWidget {
     required this.account,
     required this.messages,
     required this.groups,
+    required this.unsent,
     required this.room,
     required this.onOpenGroup,
     required this.onShown,
@@ -272,6 +281,7 @@ class _ConversationRoute extends StatefulWidget {
 
   /// Never null for a group.
   final GroupClient? groups;
+  final UnsentTexts unsent;
   final Room room;
   final ValueChanged<List<int>> onOpenGroup;
 
@@ -286,6 +296,7 @@ class _ConversationRouteState extends State<_ConversationRoute> {
     widget.messages,
     account: widget.account,
     groups: widget.groups,
+    unsent: widget.unsent,
   );
   GroupModel? _group;
   List<int>? _shown;

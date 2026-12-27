@@ -10,6 +10,7 @@ import 'package:chat_app/main.dart';
 import 'package:chat_app/message/message_bridge.dart';
 import 'package:chat_app/message/screens/conversation_screen.dart';
 import 'package:chat_app/push/push_platform.dart';
+import 'package:chat_app/src/rust/api/account.dart' as a;
 import 'package:chat_app/src/rust/api/chat.dart' as rust;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -25,6 +26,7 @@ typedef _App = ({
   FakeGroupClient groups,
   FakeMailboxPlatform os,
   FakePushHost push,
+  AccountModel accounts,
 });
 
 /// The app with one contact, 민수 (2), and its list of conversations on the screen.
@@ -65,7 +67,13 @@ Future<_App> _open(
     accounts.dispose();
     await core.controller.close();
   });
-  return (messages: messages, groups: groups, os: os, push: push);
+  return (
+    messages: messages,
+    groups: groups,
+    os: os,
+    push: push,
+    accounts: accounts,
+  );
 }
 
 rust.ChatEvent _notify(int conversation, {int? peer}) => rust.ChatEvent.notify(
@@ -80,6 +88,32 @@ rust.ChatEvent _notify(int conversation, {int? peer}) => rust.ChatEvent.notify(
     ),
   ],
 );
+
+/// What the core says next of the account. 민수 is a contact unless `contact` is false.
+void _accountIs(
+  _App app, {
+  int id = 0,
+  a.AccountPhase phase = a.AccountPhase.active,
+  bool contact = true,
+}) {
+  final before = app.accounts.snapshot!;
+  app.accounts.applySnapshot(
+    a.AccountView(
+      revision: before.revision + BigInt.one,
+      phase: phase,
+      publicPeerId: bytes(id),
+      devices: [],
+      contacts: [if (contact) groupContact(2, '민수')],
+      remoteRecords: [],
+      publishIntents: [],
+      publication: before.publication,
+      disclosurePossible: false,
+      pendingPairTransactions: [],
+      pairResumes: [],
+      pendingImportRequiresRemoteRevoke: false,
+    ),
+  );
+}
 
 /// The platform's number for the notification of a conversation.
 int _number(int conversation) => conversation * 0x01010101;
@@ -604,6 +638,275 @@ void main() {
       await t.pumpWidget(const SizedBox());
     }, variant: both);
   }
+
+  for (final group in [false, true]) {
+    final own = group ? 8 : 1;
+
+    Future<_App> start(WidgetTester t) =>
+        _open(t, [conversation(1), groupRow(8, revision: 2)], list: false);
+    Future<void> show(WidgetTester t, _App app) async {
+      app.os.onOpenConversation!(_number(own));
+      await t.pumpAndSettle();
+    }
+
+    Future<void> back(WidgetTester t) async {
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect(_composer, findsNothing);
+    }
+
+    /// Lets the test answer the next text itself, and says under which ids they went.
+    ({Completer<void> answer, List<String> Function() ids}) hold(_App app) {
+      final answer = app.groups.answer = Completer();
+      app.messages.sending = (id, body) async {
+        await answer.future;
+        return groupMessage(900, sender: me, body: body);
+      };
+      return (
+        answer: answer,
+        ids: () => group
+            ? [for (final text in app.groups.sent) text.id]
+            : [for (final id in app.messages.tokens) id.join(',')],
+      );
+    }
+
+    const lost = rust.CoreError(code: rust.ErrorCode.notAvailable, detail: '');
+
+    testWidgets('a text is there again after back, group=$group', (t) async {
+      final app = await start(t);
+      await show(t, app);
+      await t.enterText(_composer, '쓰던 글');
+      await back(t);
+      // Only there.
+      app.os.onOpenConversation!(_number(group ? 1 : 8));
+      await t.pumpAndSettle();
+      expect(_draft(t), isEmpty);
+      await back(t);
+      await show(t, app);
+      expect(_draft(t), '쓰던 글');
+      // The one that closes and the one that opens are on the screen together.
+      await _closing(t);
+      await show(t, app);
+      expect(_draft(t), '쓰던 글');
+      await t.enterText(_composer, '');
+      await back(t);
+      await show(t, app);
+      expect(_draft(t), isEmpty);
+      await t.pumpWidget(const SizedBox());
+    }, variant: both);
+
+    testWidgets('a room that closes in a syllable keeps it, group=$group', (
+      t,
+    ) async {
+      final app = await start(t);
+      await show(t, app);
+      await t.showKeyboard(_composer);
+      t.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '쓰던 글',
+          selection: TextSelection.collapsed(offset: 4),
+          composing: TextRange(start: 3, end: 4),
+        ),
+      );
+      await t.pump();
+      await back(t);
+      await show(t, app);
+      final value = t.widget<TextField>(_composer).controller!.value;
+      expect(value.text, '쓰던 글');
+      // Or else the next letter would take the place of the syllable.
+      expect(value.composing, TextRange.empty);
+      await t.pumpWidget(const SizedBox());
+    }, variant: both);
+
+    testWidgets('a text sent after its room closed is gone, group=$group', (
+      t,
+    ) async {
+      final app = await start(t);
+      Future<Completer<void>> sendAndClose(String text) async {
+        final (:answer, ids: _) = hold(app);
+        await t.enterText(_composer, text);
+        await t.tap(find.text('보내기'));
+        await back(t);
+        return answer;
+      }
+
+      await show(t, app);
+      (await sendAndClose('하나')).complete();
+      await t.pumpAndSettle();
+      await show(t, app);
+      expect(_draft(t), isEmpty);
+      // The answer comes when the room is open again.
+      final second = await sendAndClose('둘');
+      await show(t, app);
+      expect(_draft(t), '둘');
+      second.complete();
+      await t.pumpAndSettle();
+      expect(_draft(t), isEmpty);
+      // A newer text stays.
+      final third = await sendAndClose('셋');
+      await show(t, app);
+      await t.enterText(_composer, '넷');
+      await back(t);
+      third.complete();
+      await t.pumpAndSettle();
+      await show(t, app);
+      expect(_draft(t), '넷');
+      await t.pumpWidget(const SizedBox());
+    }, variant: both);
+
+    testWidgets('a text that failed after its room closed goes again as the '
+        'same one, group=$group', (t) async {
+      final app = await start(t);
+      await show(t, app);
+      final first = hold(app);
+      await t.enterText(_composer, '한 번만');
+      await t.tap(find.text('보내기'));
+      await back(t);
+      first.answer.completeError(lost);
+      await t.pumpAndSettle();
+      await show(t, app);
+      expect(_draft(t), '한 번만');
+      hold(app).answer.complete();
+      await t.tap(find.text('보내기'));
+      await t.pumpAndSettle();
+      expect(_draft(t), isEmpty);
+      expect(first.ids(), hasLength(2));
+      expect(first.ids().toSet(), hasLength(1));
+      // The same words later are another text.
+      await t.enterText(_composer, '한 번만');
+      await t.tap(find.text('보내기'));
+      await t.pumpAndSettle();
+      expect(first.ids().toSet(), hasLength(2));
+      await t.pumpWidget(const SizedBox());
+    }, variant: both);
+
+    for (final other in ['a lock', 'another account']) {
+      testWidgets('$other takes the text, group=$group', (t) async {
+        final app = await start(t);
+        await show(t, app);
+        final first = hold(app);
+        await t.enterText(_composer, '쓰던 글');
+        await t.tap(find.text('보내기'));
+        await t.pump();
+        first.answer.completeError(lost);
+        await back(t);
+        if (other == 'a lock') {
+          _accountIs(app, phase: a.AccountPhase.locked);
+          _accountIs(app);
+        } else {
+          _accountIs(app, id: 7);
+        }
+        await t.pumpAndSettle();
+        await show(t, app);
+        expect(_draft(t), isEmpty);
+        // Nor does its id go to another text.
+        hold(app).answer.complete();
+        await t.enterText(_composer, '쓰던 글');
+        await t.tap(find.text('보내기'));
+        await t.pumpAndSettle();
+        expect(first.ids().toSet(), hasLength(2));
+        await t.pumpWidget(const SizedBox());
+      }, variant: both);
+    }
+  }
+
+  testWidgets('a deleted contact takes the text', (t) async {
+    final app = await _open(t, [conversation(1)], list: false);
+    Future<void> show() async {
+      app.os.onOpenConversation!(_number(1));
+      await t.pumpAndSettle();
+    }
+
+    for (final open in [false, true]) {
+      await show();
+      await t.enterText(_composer, '쓰던 글');
+      if (!open) await t.pageBack();
+      await t.pumpAndSettle();
+      _accountIs(app, contact: false);
+      await t.pumpAndSettle();
+      _accountIs(app);
+      await t.pumpAndSettle();
+      if (!open) await show();
+      expect(_draft(t), isEmpty, reason: 'open=$open');
+    }
+    await t.pumpWidget(const SizedBox());
+  }, variant: both);
+
+  testWidgets('a group that is left takes the text', (t) async {
+    final app = await _open(t, [groupRow(8)], list: false);
+    Future<void> show() async {
+      app.os.onOpenConversation!(_number(8));
+      await t.pumpAndSettle();
+    }
+
+    Future<void> becomes(GroupView view) async {
+      app.groups.view = view;
+      app.messages.controller.add(
+        rust.ChatEvent.messagesChanged(
+          revision: app.messages.revision += BigInt.one,
+          conversation: bytes(8),
+        ),
+      );
+      await t.pumpAndSettle();
+    }
+
+    await show();
+    await t.enterText(_composer, '쓰던 글');
+    await becomes(groupNow(phase: GroupPhase.leaving, members: []));
+    expect(_composer, findsNothing);
+    await becomes(groupNow());
+    expect(_draft(t), isEmpty);
+    // Out and invited again while the room was closed.
+    await t.enterText(_composer, '쓰던 글');
+    await t.pageBack();
+    await t.pumpAndSettle();
+    app.groups.view = groupNow(phase: GroupPhase.joining, members: []);
+    await show();
+    await becomes(groupNow());
+    expect(_draft(t), isEmpty);
+    // A device that connects again is no leave.
+    await t.enterText(_composer, '쓰던 글');
+    await becomes(groupNow(connecting: true));
+    await becomes(groupNow());
+    expect(_draft(t), '쓰던 글');
+    await t.pumpWidget(const SizedBox());
+  }, variant: both);
+
+  testWidgets('going back to a room that is open keeps the text of the one '
+      'above', (t) async {
+    final app = await _open(t, [
+      groupRow(30),
+      conversation(1, revision: 2),
+    ], list: false);
+    app.messages.rows = [groupMessage(1, kind: MessageKind.invite)];
+    app.groups.card = inviteCard(state: InviteState.joined);
+    // The group is open, and the card of the chat above leads back to it.
+    app.os.onOpenConversation!(_number(30));
+    await t.pumpAndSettle();
+    app.os.onOpenConversation!(_number(1));
+    await t.pumpAndSettle();
+    await t.enterText(_composer, '민수에게');
+    await t.tap(find.text('그룹 열기'));
+    await t.pumpAndSettle();
+    expect(find.byType(GroupScreen), findsOneWidget);
+    await t.enterText(_composer, '모두에게');
+    await t.pageBack();
+    await t.pumpAndSettle();
+    app.os.onOpenConversation!(_number(1));
+    await t.pumpAndSettle();
+    expect(_draft(t), '민수에게');
+    // The chat is open, and its notification leads back to it from the group above.
+    await t.tap(find.text('그룹 열기'));
+    await t.pumpAndSettle();
+    expect(_draft(t), '모두에게');
+    app.os.onOpenConversation!(_number(1));
+    await t.pumpAndSettle();
+    expect(_draft(t), '민수에게');
+    await t.tap(find.text('그룹 열기'));
+    await t.pumpAndSettle();
+    expect(_draft(t), '모두에게');
+    await t.pumpWidget(const SizedBox());
+  }, variant: both);
 
   testWidgets('a tap for a room that is open goes back to it', (t) async {
     final app = await _open(t, [

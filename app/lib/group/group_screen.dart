@@ -28,7 +28,21 @@ class _GroupScreenState extends State<GroupScreen> {
   @override
   void initState() {
     super.initState();
+    group.addListener(_groupChanged);
     unawaited(widget.messages.openGroup(group.id));
+  }
+
+  /// A text goes with the group. Whoever waits to get in was out before.
+  void _groupChanged() {
+    if (group.isOver || group.mayCancel) {
+      widget.messages.unsent.of(GroupRoom(group.id)).clear();
+    }
+  }
+
+  @override
+  void dispose() {
+    group.removeListener(_groupChanged);
+    super.dispose();
   }
 
   Future<void> _info() async {

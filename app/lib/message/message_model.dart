@@ -11,11 +11,17 @@ import 'error_messages.dart';
 import 'message_bridge.dart';
 import 'message_client.dart';
 import 'room.dart';
+import 'unsent.dart';
 
 /// Bounded, disposable projection. The existing AccountModel is borrowed, never
 /// opened or disposed here; its coherent snapshot also serves late listeners.
 class MessageModel extends ChangeNotifier {
-  MessageModel(this.client, {required this.account, this.groups}) {
+  MessageModel(
+    this.client, {
+    required this.account,
+    this.groups,
+    UnsentTexts? unsent,
+  }) : unsent = unsent ?? UnsentTexts() {
     _subscription = client.events().listen(
       _event,
       onError: (Object failure) => _failure(failure),
@@ -30,6 +36,9 @@ class MessageModel extends ChangeNotifier {
 
   /// Null where no group is ever opened or joined.
   final GroupClient? groups;
+
+  /// Outlives this model if the owner keeps it.
+  final UnsentTexts unsent;
   late final StreamSubscription<rust.ChatEvent> _subscription;
   bool _disposed = false;
   bool _ready = false;
@@ -39,7 +48,6 @@ class MessageModel extends ChangeNotifier {
   bool _dirty = false;
   Future<void>? _refresh;
   Future<bool>? _send;
-  ({String body, Uint8List id})? _pendingSend;
   Room? _room;
   bool _loaded = false;
   int _messagePages = 1;
@@ -104,7 +112,6 @@ class MessageModel extends ChangeNotifier {
       scrollAnchor = null;
       _room = null;
       _loaded = false;
-      _pendingSend = null;
       _send = null;
       saving = false;
       _opening = false;
@@ -154,7 +161,6 @@ class MessageModel extends ChangeNotifier {
     final generation = ++_generation;
     _room = room;
     _loaded = false;
-    _pendingSend = null;
     _send = null;
     saving = false;
     _commandBusy = false;
@@ -384,7 +390,8 @@ class MessageModel extends ChangeNotifier {
     return connecting;
   }
 
-  /// True authorizes the caller to clear its composer only after durable commit.
+  /// True authorizes the caller to clear its composer only after durable commit, also when this model
+  /// has another room by then or none.
   /// A failed/lost reply retains its token until matching cancellation is confirmed.
   /// `explain` is asked when the room does not take the text any more: whether the screen says why
   /// by now, so that there is no error to show.
@@ -393,19 +400,21 @@ class MessageModel extends ChangeNotifier {
     if (!ready || room == null) {
       return Future.value(false);
     }
+    final unsent = this.unsent.of(room);
+    final pending = unsent.pending;
     if (_send != null) {
-      return _pendingSend?.body == body ? _send! : Future.value(false);
+      return pending?.body == body ? _send! : Future.value(false);
     }
     final random = Random.secure();
-    final action = _pendingSend?.body == body
-        ? _pendingSend!
+    final action = pending != null && pending.body == body
+        ? pending
         : (
             body: body,
             id: Uint8List.fromList(
               List.generate(16, (_) => random.nextInt(256)),
             ),
           );
-    _pendingSend = action;
+    unsent.pending = action;
     saving = true;
     errorCode = null;
     final generation = _generation;
@@ -439,9 +448,9 @@ class MessageModel extends ChangeNotifier {
           body: body,
         ),
       };
-      if (!_current(generation)) return false;
-      _pendingSend = null;
-      _showSaved(row);
+      final unsent = this.unsent.of(room);
+      if (unsent.pending?.id == id) unsent.pending = null;
+      if (_current(generation)) _showSaved(row);
       return true;
     } catch (failure) {
       final explained =
@@ -519,11 +528,13 @@ class MessageModel extends ChangeNotifier {
   // Only current-generation cancellation facts end this exact send action.
   // The next same-body send is then a new action with a new idempotency token.
   void _retirePendingSend(String identity) {
-    final action = _pendingSend;
+    final room = this.room;
+    final unsent = room == null ? null : this.unsent.of(room);
+    final action = unsent?.pending;
     if (action == null) return;
     final expected =
         '${_bytes(currentConversation?.id ?? [])}/${_bytes(account.snapshot?.publicPeerId ?? [])}/${_bytes(account.snapshot?.installation ?? [])}/${_bytes(action.id)}';
-    if (identity == expected) _pendingSend = null;
+    if (identity == expected) unsent!.pending = null;
   }
 
   Future<bool> retry(MessageKey key) =>
@@ -598,7 +609,6 @@ class MessageModel extends ChangeNotifier {
     _conversations = const [];
     currentConversation = null;
     scrollAnchor = null;
-    _pendingSend = null;
     super.dispose();
   }
 }
