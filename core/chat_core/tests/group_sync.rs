@@ -51,6 +51,12 @@ async fn entries_pushed_live_are_downloaded_once() {
     let group = net.found(&[0, 1, 2, 3]).await;
     net.link_all().await;
     net.settle().await;
+    // The others name the entries only when the maker's are there, however slow this computer is.
+    for n in 1..4 {
+        let account = &net.core(n).account;
+        let slow = Duration::from_secs(1);
+        account.group_test_slow(slow).await.unwrap();
+    }
     let mut hashes = Vec::new();
     for n in 0..5 {
         hashes.push(net.say(0, group, &format!("text {n}")).await);
