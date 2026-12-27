@@ -145,9 +145,14 @@ async fn an_entry_reaches_who_has_no_session_with_its_maker() {
 
 /// `1` was off while somebody's devices changed 21 times. It hears of the records before it has the
 /// Commits that name them, and cannot keep so many that count for nothing. The one device that gives is
-/// asked for them once more.
+/// asked for them once more, also if whichever answer did not come.
 #[tokio::test]
 async fn one_giver_is_enough_for_commits_that_name_what_counts_no_more() {
+    for answers in 0..12 {
+        catches_up_with_21_records(answers).await;
+    }
+}
+async fn catches_up_with_21_records(answers: usize) {
     let net = GroupNet::new(&[&[0], &[1]]).await;
     let group = net.found(&[0, 1]).await;
     let (store, wall) = (net.store(0), NOW * 1_000);
@@ -170,10 +175,12 @@ async fn one_giver_is_enough_for_commits_that_name_what_counts_no_more() {
         ids.clear();
     }
     net.reread(group, &[0]).await;
+    let account = &net.core(0).account;
+    account.group_test_busy_after(answers).await.unwrap();
     net.link(0, 1).await;
-    net.settle().await;
+    net.settle_after(500).await;
     let tip = async |n| net.store(n).group_status(group).await.unwrap().tip.commits.pop();
-    assert_eq!(tip(1).await.unwrap().0, 22);
+    assert_eq!(tip(1).await.unwrap().0, 22, "{answers}");
     assert_eq!(tip(1).await, tip(0).await);
 }
 

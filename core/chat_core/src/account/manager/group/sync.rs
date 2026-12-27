@@ -177,6 +177,8 @@ pub(super) struct Pull {
     since: u64,
     /// The changes were compared, or are being compared.
     facts: bool,
+    /// Since which epoch it was asked for what the Commits name. Each page has to be one of the same list.
+    epoch: u64,
     /// Everything the device has for this one, not only what it named.
     whole: bool,
     /// Something it gave waits for something else.
@@ -276,6 +278,8 @@ impl Known {
             pull.step = Step::Ask(Ask::Facts { skip: 0 });
             self.pull = Some(pull);
             return;
+        } else if pull.facts {
+            self.compared.insert(pull.from, self.waits);
         }
         if pull.whole {
             pull.step = Step::Ask(Ask::State);
@@ -544,6 +548,7 @@ impl Manager {
                 from,
                 since: now,
                 facts,
+                epoch: 0,
                 whole,
                 waits: false,
                 again: false,
@@ -1097,10 +1102,13 @@ impl Manager {
             let out = |frame| Ok(Some((Out::Pull(group, number), Question::Group(frame))));
             match &mut pull.step {
                 Step::Ask(Ask::Facts { skip }) => {
+                    if *skip == 0 {
+                        pull.epoch = epoch;
+                    }
                     return out(GroupFrame::Facts {
                         group,
                         skip: *skip,
-                        epoch,
+                        epoch: pull.epoch,
                     });
                 }
                 Step::Ask(Ask::Heads { after: Some(after) }) => {
@@ -1445,7 +1453,9 @@ impl Manager {
             let stand = known.stands.entry(device).or_default();
             (stand.tip, stand.strayed) = (tip, false);
             stand.online.clone_from(&hello.online);
-            let facts = known.facts != hello.facts;
+            // A session may have ended before this device had the changes that a Commit waits for.
+            let lacks = known.waits > known.compared.get(&device).copied().unwrap_or(0);
+            let facts = known.facts != hello.facts || lacks;
             known.want(device, Want::All { facts });
             self.messages.group.dialing.at = 0;
         }

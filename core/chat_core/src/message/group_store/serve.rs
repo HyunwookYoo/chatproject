@@ -596,6 +596,13 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
             .is_some_and(|state| states::unproven(g, state, &leaves)),
         keys_at_ms: state.map_or(0, |state| state.keys_at),
         leaves,
+        waits: one(
+            g.tx,
+            "SELECT max(seq) FROM group_entry WHERE conversation=?1 AND state=0 AND kind IN (3,4)",
+            params![g.id.0.as_slice()],
+            |r| Ok(r.get::<_, Option<i64>>(0)?.map_or(0, i64::unsigned_abs)),
+        )?
+        .unwrap_or(0),
         facts: facts.finalize().into(),
         seen: super::entries::seen(g)?,
         records: listings

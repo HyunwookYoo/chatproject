@@ -145,6 +145,10 @@ struct Known {
     /// The members' account records as the group has them.
     records: BTreeMap<PeerId, SignedRecord>,
     revoked: Revoked,
+    /// See `GroupStatus`.
+    waits: u64,
+    /// What this was when a device had given all its changes: more of them do not help.
+    compared: BTreeMap<DeviceId, u64>,
     /// Who was in `members` since the start. The database decides what one of them still gets.
     seen: BTreeSet<DeviceId>,
     /// An entry came since this was read.
@@ -216,6 +220,8 @@ impl Known {
             allowed: BTreeSet::new(),
             records: BTreeMap::new(),
             revoked: BTreeMap::new(),
+            waits: 0,
+            compared: BTreeMap::new(),
             seen: BTreeSet::new(),
             stale: false,
             upkeep_at: 0,
@@ -255,6 +261,7 @@ impl Known {
         self.commits = status.tip.commits.iter().map(|commit| commit.1).collect();
         self.facts = status.facts;
         self.named = status.named;
+        self.waits = status.waits;
         if status.state && !self.state {
             self.card_at = 0;
             self.queue_read = false;
@@ -1148,6 +1155,7 @@ mod tests {
             back_at_ms: None,
             unproven: false,
             keys_at_ms: 0,
+            waits: 0,
             facts: [0; 32],
             named: None,
             seen: Vec::new(),

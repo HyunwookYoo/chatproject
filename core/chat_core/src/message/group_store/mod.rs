@@ -529,6 +529,8 @@ pub struct GroupStatus {
     pub unproven: bool,
     /// Since when this device's leaf in this state has its keys.
     pub keys_at_ms: u64,
+    /// The place in the log of the newest Commit or Welcome that waits for something, 0 if none does.
+    pub waits: u64,
     /// What `GroupHello.facts` carries.
     pub facts: [u8; 32],
     /// Stands for what the person's other devices are told of the group. `None` if that is nothing.
