@@ -655,12 +655,16 @@ async fn direct_and_group() -> (tempfile::TempDir, OwnedFixture, MessageView, Me
 }
 
 #[tokio::test]
-async fn a_group_row_is_in_no_direct_query() {
-    let (_dir, f, direct, _) = direct_and_group().await;
+async fn a_group_row_gets_a_tag_and_a_queue_but_no_direct_work() {
+    let (_dir, f, direct, group) = direct_and_group().await;
     let only = vec![direct.key.conversation];
+    // The proxy is asked for the 1:1 conversations first.
+    let push = vec![direct.key.conversation, group.conversation];
+    let mut queue = push.clone();
+    queue.sort();
     assert_eq!(
         f.messages().await.unwrap().direct_queries(1_000_000).await.unwrap(),
-        DirectQueries { groups: only.clone(), push: only.clone(), queue: only.clone(), due: only }
+        DirectQueries { groups: only.clone(), push, queue, due: only }
     );
     f.close().await;
 }
