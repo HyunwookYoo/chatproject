@@ -309,7 +309,7 @@ impl AccountHandle {
         Ok(())
     }
     /// How many entries each actor turn of a fetch took, in order (at most
-    /// `PAGE_MAX_ENTRIES` each).
+    /// `PAGE_MAX_ENTRIES` each, or `TURN_ENTRIES` of groups).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub fn queue_test_takes(&self) -> Vec<usize> {
         self.shared

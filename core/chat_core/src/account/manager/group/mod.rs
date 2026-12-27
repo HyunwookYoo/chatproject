@@ -686,7 +686,8 @@ impl Manager {
         let runtime = &mut self.messages.group;
         let groups = || runtime.groups.iter().flat_map(BTreeMap::values);
         let seals = |known: &Known| known.to_seal(now, runtime.linked_by).is_some();
-        runtime.turn_at = if groups().any(|known| known.can_go_on() || seals(known)) {
+        let queued = self.messages.queue.has_group_entries(request.ticket);
+        runtime.turn_at = if queued || groups().any(|known| known.can_go_on() || seals(known)) {
             Some(Instant::now())
         } else {
             groups().filter_map(Known::news_at).min()

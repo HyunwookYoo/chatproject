@@ -1947,6 +1947,35 @@ async fn a_flooded_group_holds_up_no_other_group() {
     assert_eq!(server.sent(net.core(1), CommandName::Ack).len(), 2);
 }
 
+/// Core 1 reads a full queue of a group, and core 0 has more for it than one turn takes. They go on side by
+/// side, and a turn takes 16 entries at most of both, however many are in one item.
+#[tokio::test]
+async fn a_turn_takes_few_entries_of_groups_from_queues_too() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let server = queue_server_with(&net.backend, no_limits());
+    let group = net.with_server(&[0, 1]).await;
+    let queue = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+    flood(&net, &server, &queue, (0, 60)).await;
+    let texts: Vec<_> = (0..200).map(|n| format!("text {n}")).collect();
+    for text in &texts {
+        net.write(0, group, text).await;
+    }
+    net.open_queues(1).await;
+    net.pass_until(async || net.taken(1) > 100).await;
+    net.link(0, 1).await;
+    net.pass_until(async || net.texts(1, group).await.len() == texts.len())
+        .await;
+    let queued = net.taken(1);
+    assert!(queued < JUNK, "the queue came first");
+    net.pass_until(async || server.held(queue.queue_id) == 0)
+        .await;
+    assert!(net.taken(1) > queued);
+    let takes = net.core(1).account.queue_test_takes();
+    assert_eq!(takes.iter().max(), Some(&16));
+    assert_eq!(net.trace(1).await.turns.iter().max(), Some(&16));
+}
+
 // What this device cannot judge yet
 
 /// How often the server gave one of these entries of a queue to somebody.

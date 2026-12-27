@@ -13,8 +13,8 @@
 //!   never will, and is taken as nothing), and is taken as that frame is taken directly or from
 //!   an own device's log: an application message opened (from the peer account or another device of
 //!   mine), a `Commit` or `Welcome` applied (`Via::Queue`), one transaction each, `processed_ct`
-//!   dropping what came another way. At most `PAGE_MAX_ENTRIES` are taken a turn; the rest at
-//!   the next polls, with nothing downloaded again.
+//!   dropping what came another way. At most `PAGE_MAX_ENTRIES` of 1:1 conversations are taken a
+//!   turn; the rest at the next polls, with nothing downloaded again.
 //! * An application message of an epoch or group this device does not have yet, or a `Commit`
 //!   ahead of one it lacks, is held: tried again in the run once a `Commit` or `Welcome` of its
 //!   conversation is taken, and never acknowledged by this device, so the next run reads it
@@ -27,7 +27,9 @@
 //!   when none did. Entries that hold no frame of the queue's conversation are taken as
 //!   nothing, so they never hold a queue up.
 //! * Groups never hold up a 1:1 conversation. Their queues are asked last, and their entries are
-//!   taken when no 1:1 entry is left, one of each queue in turn. Meanwhile what is done with is
+//!   taken when no 1:1 entry is left, one item of each queue in turn. That is work of the groups'
+//!   turns (`Manager::take_entries`), which are short and come after everything else, so an item with
+//!   many entries takes several of them. Meanwhile what is done with is
 //!   acknowledged, and the queues with nothing left here are asked again when there may be more
 //!   or a fetch is asked for. Which group comes first is another one in each run.
 //! * A group's queue that was read to its end says who is in the group only if nothing can be missing
@@ -65,8 +67,8 @@ pub(super) struct Fetch {
     first: Vec<QueueId>,
 }
 
-/// The request of a run that is on its way: a round is a `RECV`, its entries taken (at most
-/// `PAGE_MAX_ENTRIES` each poll, so other work goes on between), then an `ACK` for what was taken.
+/// The request of a run that is on its way: a round is a `RECV`, its entries taken (so many each
+/// poll, so other work goes on between), then an `ACK` for what was taken.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Asking,
@@ -74,7 +76,7 @@ enum Step {
 }
 /// After this many turns with entries of groups, what was taken is acknowledged although there is
 /// more, so an app that is open for seconds gets on.
-const ACK_TURNS: usize = 8;
+const ACK_TURNS: usize = 32;
 
 /// One fetch, from its first `RECV` until it ends.
 struct FetchRun {
@@ -92,6 +94,8 @@ struct FetchRun {
     untaken: VecDeque<Untaken>,
     /// Those of groups, for each queue. The first one has its turn.
     groups: VecDeque<(QueueId, VecDeque<Entry>)>,
+    /// The item of one of them that is being taken.
+    parcel: Option<Parcel>,
     /// Turns that took some of them since the last `ACK`.
     turns: usize,
     /// Orders the queues of groups.
@@ -120,6 +124,15 @@ struct Untaken {
     queue: QueueId,
     entry: Entry,
     again: bool,
+}
+
+/// What is left of an item of a group's queue, and who put it in.
+struct Parcel {
+    queue: QueueId,
+    seq: u64,
+    group: ConversationId,
+    from: DeviceId,
+    left: VecDeque<Vec<u8>>,
 }
 
 /// What a run read of one queue.
@@ -191,12 +204,18 @@ impl Read {
 
 impl FetchRun {
     fn has_untaken(&self) -> bool {
-        !self.untaken.is_empty() || !self.groups.is_empty()
+        !self.untaken.is_empty() || self.has_groups()
+    }
+    /// Whether entries of groups' queues are left.
+    fn has_groups(&self) -> bool {
+        !self.groups.is_empty() || self.parcel.is_some()
     }
     /// Whether entries of this group's queue are left.
     fn has(&self, queue: &QueueId) -> bool {
-        self.groups.iter().any(|(id, _)| id == queue)
+        let parcel = self.parcel.as_ref().map(|parcel| &parcel.queue);
+        parcel == Some(queue) || self.groups.iter().any(|(id, _)| id == queue)
     }
+    /// The next entry of a 1:1 conversation.
     fn next(&mut self) -> Option<Untaken> {
         if self.untaken.is_empty() {
             let moved = std::mem::take(&mut self.moved);
@@ -212,19 +231,27 @@ impl FetchRun {
                 }));
             }
         }
-        if let Some(next) = self.untaken.pop_front() {
-            return Some(next);
-        }
+        self.untaken.pop_front()
+    }
+    /// The next item of a group's queue, and that queue.
+    fn next_of_groups(&mut self) -> Option<(QueueId, Entry)> {
         let (queue, mut entries) = self.groups.pop_front()?;
         let entry = entries.pop_front()?;
         if !entries.is_empty() {
             self.groups.push_back((queue, entries));
         }
-        Some(Untaken {
-            queue,
-            entry,
-            again: false,
-        })
+        Some((queue, entry))
+    }
+    /// What was read of a queue. An item that could not be stored ends that queue in this run.
+    fn took(&mut self, queue: &QueueId, seq: u64, took: bool) {
+        if let Some((_, read)) = self.read.iter_mut().find(|(id, _)| id == queue) {
+            if took {
+                read.record(seq, false);
+            } else {
+                read.stopped = true;
+                self.failed = true;
+            }
+        }
     }
 }
 
@@ -344,6 +371,11 @@ impl Runtime {
     pub(in crate::account::manager) fn fetch_soon(&mut self) {
         self.fetch.asked = true;
     }
+    /// Whether the groups' turns have entries to take. Those of 1:1 conversations come first.
+    pub(in crate::account::manager) fn has_group_entries(&self, ticket: u64) -> bool {
+        let run = self.fetch.run.as_ref().filter(|run| run.ticket == ticket);
+        run.is_some_and(|run| run.untaken.is_empty() && run.has_groups())
+    }
     /// See `group_queue_gone`.
     pub(in crate::account::manager) fn queue_gone(&mut self, group: ConversationId) {
         let queues = self.fetch.run.iter_mut().flat_map(|run| &mut run.queues);
@@ -402,6 +434,7 @@ impl Manager {
             read: Vec::new(),
             untaken: VecDeque::new(),
             groups: VecDeque::new(),
+            parcel: None,
             turns: 0,
             order: RandomState::new(),
             told: false,
@@ -638,6 +671,7 @@ impl Manager {
             self.group_queue_read(group, whole.then_some(now), request).await;
         }
         self.queue_take_some(request).await;
+        self.group_soon();
     }
 
     /// Stores what is known of these queues of groups.
@@ -653,10 +687,9 @@ impl Manager {
 
     /// Takes at most `PAGE_MAX_ENTRIES` entries, one transaction each, so the actor does other work
     /// between (the next ones at the next poll): those of 1:1 conversations, then the held ones of a
-    /// conversation a `Commit` or `Welcome` was taken in, then those of groups. Then it goes on with
-    /// a request, if one is due.
+    /// conversation a `Commit` or `Welcome` was taken in. Then it goes on with a request, if one is due.
     async fn queue_take_some(&mut self, request: Request) {
-        let (mut taken, mut groups) = (0, false);
+        let mut taken = 0;
         while taken < PAGE_MAX_ENTRIES {
             let Some(run) = self.messages.queue.fetch.run.as_mut() else {
                 return;
@@ -669,11 +702,11 @@ impl Manager {
             else {
                 break;
             };
-            let Some((conversation, sender_secret, group)) = run
+            let Some((conversation, sender_secret)) = run
                 .queues
                 .iter()
                 .find(|q| q.id == id)
-                .map(|q| (q.conversation, q.sender_secret.clone(), q.group))
+                .map(|q| (q.conversation, q.sender_secret.clone()))
             else {
                 continue;
             };
@@ -683,19 +716,11 @@ impl Manager {
             if read.stopped || (!again && entry.seq <= read.since) {
                 continue;
             }
-            groups |= group;
-            run.told |= !group;
+            run.told = true;
             taken += 1;
-            let took = if group {
-                let (took, more) = self
-                    .queue_group_entries(conversation, &sender_secret, &entry, request)
-                    .await;
-                taken += more;
-                took
-            } else {
-                self.queue_entry(conversation, &sender_secret, &entry, request)
-                    .await
-            };
+            let took = self
+                .queue_entry(conversation, &sender_secret, &entry, request)
+                .await;
             let Some(run) = self.messages.queue.fetch.run.as_mut() else {
                 return;
             };
@@ -724,11 +749,93 @@ impl Manager {
         if taken > 0 {
             self.shared.queue.took(taken);
         }
-        let Some(run) = self.messages.queue.fetch.run.as_mut() else {
-            return;
-        };
-        run.turns += usize::from(groups);
         self.queue_fetch_next(request).await;
+    }
+    /// Takes at most so many entries of groups, one transaction each, also from the middle of an item.
+    /// Says how many. Then it goes on with a request, if one is due.
+    pub(in crate::account::manager) async fn queue_take_groups(
+        &mut self,
+        most: usize,
+        request: Request,
+    ) -> usize {
+        let mut taken = 0;
+        while taken < most && self.messages.queue.has_group_entries(request.ticket) {
+            let Some(run) = self.messages.queue.fetch.run.as_mut() else {
+                break;
+            };
+            let Some(mut parcel) = run.parcel.take() else {
+                taken += usize::from(self.queue_open_parcel());
+                continue;
+            };
+            let entry = parcel.left.pop_front();
+            let stored = match entry {
+                Some(entry) => {
+                    taken += 1;
+                    self.group_from_queue(parcel.group, parcel.from, entry, request)
+                        .await
+                }
+                None => true,
+            };
+            let Some(run) = self.messages.queue.fetch.run.as_mut() else {
+                break;
+            };
+            if stored && !parcel.left.is_empty() {
+                run.parcel = Some(parcel);
+            } else {
+                run.took(&parcel.queue, parcel.seq, stored);
+            }
+        }
+        if taken == 0 {
+            return 0;
+        }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        self.shared.queue.took(taken);
+        if let Some(run) = self.messages.queue.fetch.run.as_mut() {
+            run.turns += 1;
+        }
+        self.queue_fetch_next(request).await;
+        taken
+    }
+    /// Opens the next item of a group's queue: a `Put` of that group, as over a session (M9 spec 9.3). Says
+    /// whether it held nothing to take, which is work as well.
+    fn queue_open_parcel(&mut self) -> bool {
+        let me = self.local().ok().map(|local| local.device.installation_id());
+        let Some(run) = self.messages.queue.fetch.run.as_mut() else {
+            return false;
+        };
+        let Some((id, entry)) = run.next_of_groups() else {
+            return false;
+        };
+        let Some(queue) = run.queues.iter().find(|q| q.id == id) else {
+            return false;
+        };
+        let read = run.read.iter().find(|(q, _)| *q == id);
+        if read.is_none_or(|(_, read)| read.stopped || entry.seq <= read.since) {
+            return false;
+        }
+        let held = open_entry(&entry, &queue.sender_secret);
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if held.is_none() {
+            self.shared.queue.unopened();
+        }
+        let parcel = held.and_then(|held| {
+            let from = DeviceId {
+                peer: held.sender_peer,
+                installation: held.sender_install,
+            };
+            Some(Parcel {
+                queue: id,
+                seq: entry.seq,
+                group: queue.conversation,
+                from,
+                left: group_entries(held, queue.conversation)?.into(),
+            })
+        });
+        run.parcel = parcel.filter(|p| !p.left.is_empty() && Some(p.from.installation) != me);
+        if run.parcel.is_none() {
+            run.took(&id, entry.seq, true);
+        }
+        run.parcel.is_none()
     }
 
     /// The next request of the run, if none is on its way: once no 1:1 entry is left the `ACK` for
@@ -844,42 +951,6 @@ impl Manager {
             Err(error) if error.code == ErrorCode::InvalidMessage => Took::Taken,
             Err(_) => Took::Failed,
         }
-    }
-
-    /// Takes what an entry of a group's queue holds: a `Put` of that group, as over a session (M9 spec
-    /// 9.3). Also says how many entries there were beyond the first.
-    async fn queue_group_entries(
-        &mut self,
-        group: ConversationId,
-        sender_secret: &[u8; 32],
-        entry: &Entry,
-        request: Request,
-    ) -> (Took, usize) {
-        let Some(held) = open_entry(entry, sender_secret) else {
-            #[cfg(all(feature = "test-hooks", debug_assertions))]
-            self.shared.queue.unopened();
-            return (Took::Taken, 0);
-        };
-        let from = DeviceId {
-            peer: held.sender_peer,
-            installation: held.sender_install,
-        };
-        let Some(entries) = group_entries(held, group) else {
-            return (Took::Taken, 0);
-        };
-        let Ok(local) = self.local() else {
-            return (Took::Failed, 0);
-        };
-        if from.installation == local.device.installation_id() {
-            return (Took::Taken, 0);
-        }
-        let more = entries.len().saturating_sub(1);
-        for entry in entries {
-            if !self.group_from_queue(group, from, entry, request).await {
-                return (Took::Failed, more);
-            }
-        }
-        (Took::Taken, more)
     }
 
     /// An `ACK`, in a spawned task, for each queue whose taken prefix grew.

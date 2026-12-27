@@ -24,7 +24,8 @@ use crate::message::group_store::{Carried, Judged};
 use crate::mls::wire::{MlsFrame, MlsReply};
 use iroh::endpoint::{Connection, ConnectionError};
 
-/// Entries that one turn of the actor takes, and that one `Put` carries.
+/// Entries that one turn of the actor takes, from devices and from this device's queues, and that one
+/// `Put` carries.
 pub(super) const TURN_ENTRIES: usize = 16;
 /// How long a new hash is held back before it is named to the others, with those that came with it.
 const NEWS_GATHER: Duration = Duration::from_millis(50);
@@ -588,9 +589,14 @@ impl Manager {
         self.known_group(group)?.pull.as_mut()
     }
 
-    /// Takes entries that are here, one of each group in turn, up to `TURN_ENTRIES`.
+    /// Takes entries that are here, one of each group in turn, up to `TURN_ENTRIES`. If queues brought some
+    /// too, each side has half of them.
     pub(super) async fn take_entries(&mut self, request: Request) -> Result<(), CoreError> {
-        let (mut left, now) = (TURN_ENTRIES, Instant::now());
+        let mut groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
+        let both = groups.any(|known| known.pull.is_some() && known.can_go_on());
+        let most = if both { TURN_ENTRIES / 2 } else { TURN_ENTRIES };
+        let queued = self.queue_take_groups(most, request).await;
+        let (mut left, now) = (TURN_ENTRIES - queued, Instant::now());
         while left > 0 {
             let groups = self.messages.group.groups.iter().flatten();
             let ready = groups.filter(|g| g.1.pull.is_some() && g.1.can_go_on());
