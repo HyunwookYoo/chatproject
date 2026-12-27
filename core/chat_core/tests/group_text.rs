@@ -865,7 +865,7 @@ impl GroupNet {
     /// The time goes on although a pull without end never lets anything settle.
     async fn run(&self, seconds: usize) {
         for _ in 0..seconds {
-            self.advance(1_000);
+            self.turn(1_000).await;
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }

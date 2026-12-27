@@ -282,6 +282,17 @@ impl GroupNet {
             core.clock.advance_monotonic_ms(ms);
         }
     }
+    /// The same, and each core does what is due by then before this ends, so that the clocks do not run
+    /// ahead of a slow machine. Returns whether none has work left.
+    async fn turn(&self, ms: u64) -> bool {
+        self.advance(ms);
+        let mut idle = true;
+        for core in self.on() {
+            // A core looks at a clock that moved before it takes a request.
+            idle &= core.account.group_test_idle().await.unwrap();
+        }
+        idle
+    }
     /// Until no core has group work left, without moving a clock.
     async fn settle(&self) {
         self.settle_after(0).await;
@@ -290,12 +301,7 @@ impl GroupNet {
     async fn settle_after(&self, ms: u64) {
         let mut quiet = 0;
         self.until(async || {
-            self.advance(ms);
-            let mut idle = true;
-            for core in self.on() {
-                idle &= core.account.group_test_idle().await.unwrap();
-            }
-            quiet = if idle { quiet + 1 } else { 0 };
+            quiet = if self.turn(ms).await { quiet + 1 } else { 0 };
             quiet == 4
         })
         .await;

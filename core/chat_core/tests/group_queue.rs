@@ -1258,7 +1258,7 @@ async fn a_queue_at_its_limit_gets_the_removal_later_and_holds_up_nothing() {
         .await;
     let before = sent_to(&server, net.core(0), &limited);
     for _ in 0..80 {
-        net.advance(10_000);
+        net.turn(10_000).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let tries = sent_to(&server, net.core(0), &limited) - before;

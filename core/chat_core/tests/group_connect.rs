@@ -180,7 +180,7 @@ impl GroupNet {
     /// The same, with this many seconds going by at once.
     async fn leap(&self, seconds: usize, step: usize) {
         for _ in 0..seconds / step {
-            self.advance(step as u64 * 1_000);
+            self.turn(step as u64 * 1_000).await;
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
@@ -1220,7 +1220,7 @@ async fn a_group_that_ends_during_a_dial_leaves_no_session() {
     account.mls_test_hold_dials(false).await.unwrap();
     net.until(async || net.dials(0, 101) == 1).await;
     for _ in 0..60 {
-        net.advance(1_000);
+        net.turn(1_000).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!net.sees(0, 1).await);
     }

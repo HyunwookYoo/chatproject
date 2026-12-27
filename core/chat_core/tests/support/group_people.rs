@@ -42,7 +42,7 @@ impl GroupNet {
     /// Looks again and again while the clocks go on, one second at a time.
     async fn pass_until(&self, mut done: impl AsyncFnMut() -> bool) {
         self.until(async || {
-            self.advance(1_000);
+            self.turn(1_000).await;
             done().await
         })
         .await;
@@ -50,7 +50,7 @@ impl GroupNet {
     /// Lets the clocks go on for this many seconds, and everything that comes of it happen.
     async fn go_on(&self, seconds: usize) {
         for _ in 0..seconds {
-            self.advance(1_000);
+            self.turn(1_000).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         self.settle_after(1_000).await;

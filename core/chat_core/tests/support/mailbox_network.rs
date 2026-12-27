@@ -203,6 +203,11 @@ async fn quiet(devices: &[&Fixture]) {
         for d in devices {
             d.clock.advance_monotonic_ms(1_000);
         }
+        // A core looks at a clock that moved before it answers, so the clocks do not run ahead of a
+        // slow machine.
+        for d in devices {
+            let _ = d.account.snapshot().await;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
