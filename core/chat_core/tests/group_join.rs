@@ -148,6 +148,8 @@ async fn an_expired_invite_shows_no_join_and_a_late_answer_counts_for_7_days() {
             // The guest stops waiting as soon as it looks, which may be right away.
             net.go_on(20).await;
             assert_eq!(shown().await, InviteState::Expired);
+            // Its answer was taken, and is kept for a while in case somebody let it in.
+            assert_eq!(net.phase(1, group).await, Some(GroupPhase::Joining));
         }
         let members = net.view(0, group).await.unwrap().members.len();
         assert_eq!(members == 2, counts, "{made} days");

@@ -148,12 +148,17 @@ async fn hello_names_only_shared_groups() {
         _ => None,
     });
     let mut hellos = hello.expect("no hello");
-    hellos[0].group = other;
     let ask = async |frame: GroupFrame| {
         let account = &net.core(1).account;
         let reply = account.group_test_exchange(net.id(0), frame.encode().to_vec());
         GroupReply::decode(&opened(&reply.await.unwrap()).1).unwrap()
     };
+    let answer = ask(GroupFrame::Hello(hellos.clone())).await;
+    let GroupReply::Hello(named) = answer else {
+        panic!("no answer to a hello")
+    };
+    assert_eq!(named.iter().map(|hello| hello.group).collect::<Vec<_>>(), [shared]);
+    hellos[0].group = other;
     let answer = ask(GroupFrame::Hello(hellos)).await;
     assert!(matches!(answer, GroupReply::Hello(hellos) if hellos.is_empty()));
     let heads = GroupFrame::Heads {
