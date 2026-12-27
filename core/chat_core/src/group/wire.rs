@@ -507,6 +507,21 @@ pub(crate) fn offers_in_frame(offers: impl IntoIterator<Item = OpenInvite>) -> V
     offers.take_while(fits).collect()
 }
 
+impl GroupHello {
+    /// For a device that is no member any more. It says nothing else of the group.
+    pub fn out(group: GroupId) -> Self {
+        Self {
+            group,
+            tip: CommitHash(group.0),
+            epoch: 0,
+            facts: [0; 32],
+            online: Vec::new(),
+        }
+    }
+    pub fn says_out(&self) -> bool {
+        *self == Self::out(self.group)
+    }
+}
 impl GroupFrame {
     /// The canonical CBOR body, without the account envelope.
     pub fn inner(&self) -> Zeroizing<Vec<u8>> {

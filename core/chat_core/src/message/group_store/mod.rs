@@ -221,6 +221,11 @@ pub(crate) enum GroupDbOp {
         to: DeviceId,
         hashes: Vec<EntryHash>,
     },
+    /// `from`, which gave this device everything it may give and has its changes, says that it is out.
+    SaidOut {
+        from: DeviceId,
+        wall: u64,
+    },
     /// `last`: this device already looked a while ago whether it has waited for long enough to be out
     /// (`UNHEARD_MS`).
     Prune {
@@ -381,7 +386,8 @@ pub(crate) enum GroupDbReply {
     /// After `AskIn`: it is too early, and then (scheduler time) it is not.
     Later(u64),
     /// After `AskIn`: nobody let this person in, and no answer counts any more. After `Prune`: this
-    /// device has waited for long enough to be out. The conversations whose cards show that now.
+    /// device has waited for long enough to be out. After `SaidOut`: it is out. The conversations whose
+    /// cards show that now.
     Stopped(Vec<ConversationId>),
     /// After `Prune`: this device has waited for long enough to be out, and this was not the `last`
     /// look.
@@ -831,6 +837,7 @@ pub(super) fn group_op(
         GroupDbOp::Bodies { to, hashes } => {
             GroupDbReply::Bodies(serve::bodies(&load()?, to, &hashes)?)
         }
+        GroupDbOp::SaidOut { from, wall } => leave::said_out(&mut load()?, from, wall)?,
         GroupDbOp::Prune { last, wall } => entries::prune(&mut load()?, last, wall)?,
         GroupDbOp::List { wall } => {
             let (open, over) = serve::list(&tx)?;

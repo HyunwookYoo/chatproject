@@ -826,13 +826,9 @@ async fn a_removed_person_comes_back_only_by_the_founder() {
     net.settle_after(500).await;
     // The founder removes twice, so its invite has to lift both.
     for _ in 0..2 {
-        // With a Commit of each, the one that lost would win when the person is removed once more. The
-        // device was never on that branch, so nobody could show it a Commit that takes it out.
-        net.never_commit(1, true).await;
         net.remove(0, group, 2).await;
         net.all_at(group, GroupPhase::Left, &[2]).await;
         net.settle_after(500).await;
-        net.never_commit(1, false).await;
 
         let key = net.invited_again(1, group, 2).await;
         net.accept(2, key).await;
@@ -851,6 +847,87 @@ async fn a_removed_person_comes_back_only_by_the_founder() {
             assert_eq!(net.members(n, group).await.len(), 3);
         }
     }
+}
+
+/// The founder and 1 both commit the removal of 2, which then comes back. The branch that lost has never had
+/// its new leaf, so it wins when 2 is out once more, and no Commit there tells that to 2.
+#[tokio::test]
+async fn whoever_is_out_on_a_branch_that_it_never_saw_is_done() {
+    for by_founder in [true, false] {
+        let (net, group) = GroupNet::team(&[&[0], &[1], &[2]]).await;
+        net.meet(1, 2).await;
+        net.settle_after(500).await;
+        for n in [0, 1] {
+            net.never_commit(n, true).await;
+        }
+        net.remove(0, group, 2).await;
+        net.all_at(group, GroupPhase::Leaving, &[2]).await;
+        net.settle_after(500).await;
+        net.cut(0, 1).await;
+        for n in [0, 1] {
+            let made = net.store(n).group_commit(group, false, WALL).await;
+            let made = made.unwrap().unwrap();
+            net.spread(n, group, &made.entries).await;
+        }
+        net.all_at(group, GroupPhase::Left, &[2]).await;
+        net.link(0, 1).await;
+        net.settle_after(500).await;
+        assert_eq!(net.look(1, group).await.states.len(), 3);
+        net.never_commit(0, false).await;
+        net.back(group, &[2]).await;
+
+        net.never_commit(0, true).await;
+        if by_founder {
+            net.remove(0, group, 2).await;
+        } else {
+            net.leave(2, group).await;
+        }
+        net.pass_until(async || !net.leaves(0, group).await.contains(&net.id(2)))
+            .await;
+        net.go_on(40).await;
+        assert_eq!(net.phase(2, group).await, Some(GroupPhase::Leaving));
+        net.clocks(&[2], 60);
+        net.go_on(30).await;
+        assert_eq!(net.phase(2, group).await, Some(GroupPhase::Left));
+        for n in [0, 1] {
+            assert_eq!(net.members(n, group).await.len(), 2);
+        }
+        net.never_commit(0, false).await;
+        net.back(group, &[2]).await;
+    }
+}
+
+/// The founder does not know that 2 came back, so it says that 2 is out. It has to hear of that stay and
+/// of its end first: nobody else could tell 1.
+#[tokio::test]
+async fn whoever_is_told_that_it_is_out_told_of_its_last_stay_before() {
+    let (net, group) = GroupNet::team(&[&[0], &[1], &[2]]).await;
+    net.meet(1, 2).await;
+    net.leave(2, group).await;
+    net.all_at(group, GroupPhase::Left, &[2]).await;
+    net.settle_after(500).await;
+    net.cut(0, 1).await;
+    net.cut(0, 2).await;
+    let key = net.invited_again(1, group, 2).await;
+    net.accept(2, key).await;
+    net.pass_until(async || net.leaves(1, group).await.contains(&net.id(2)))
+        .await;
+    net.settle_after(500).await;
+    assert_eq!(net.phase(2, group).await, Some(GroupPhase::Member));
+    assert_eq!(net.members(0, group).await.len(), 2);
+
+    net.cut(1, 2).await;
+    net.leave(2, group).await;
+    net.link(0, 2).await;
+    net.go_on(40).await;
+    assert_eq!(net.phase(2, group).await, Some(GroupPhase::Leaving));
+    net.clocks(&[2], 60);
+    net.go_on(30).await;
+    assert_eq!(net.phase(2, group).await, Some(GroupPhase::Left));
+    net.cut(0, 2).await;
+    net.link(0, 1).await;
+    net.pass_until(async || net.members(1, group).await.len() == 2)
+        .await;
 }
 
 #[tokio::test]

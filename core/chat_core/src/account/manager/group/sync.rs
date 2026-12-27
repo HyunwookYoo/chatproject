@@ -116,6 +116,12 @@ impl Link {
     pub(super) fn say(&mut self, group: GroupId) {
         self.say.insert(group);
     }
+    /// Whether it took all the changes of the group that it was given without asking.
+    pub(super) fn has_given(&self, group: GroupId) -> bool {
+        let of = |push: &Push| matches!(push, Push::Put(of, _) if *of == group);
+        let on_its_way = matches!(&self.out, Some(Out::Push(push)) if of(push));
+        self.given.contains(&group) && !on_its_way && !self.pushes.iter().any(of)
+    }
     /// It knows the group now, or did not take what it was given.
     pub(super) fn tell_again(&mut self, group: GroupId) {
         self.given.remove(&group);
@@ -276,7 +282,7 @@ impl Known {
         self.state && self.stands.get(&device).is_some_and(apart)
     }
     /// Whether everything that `device` has is being asked for, or will be.
-    fn pulls_all(&self, device: DeviceId) -> bool {
+    pub(super) fn pulls_all(&self, device: DeviceId) -> bool {
         let pull = self.pull.as_ref();
         let mut due = self.due.iter();
         pull.is_some_and(|pull| pull.from == device && pull.whole)
@@ -1308,6 +1314,15 @@ impl Manager {
                 for hello in hellos {
                     if silent.remove(&hello.group) {
                         self.greeted(device, &hello);
+                        let known = self.known_group(hello.group);
+                        if let Some(known) = known.filter(|known| known.leaving) {
+                            let stand = known.stands.entry(device).or_default();
+                            stand.out = hello.says_out();
+                            if stand.out {
+                                // It asks for nothing, and may not know of the last stay or its end.
+                                self.give_facts(device, hello.group, request).await?;
+                            }
+                        }
                     }
                 }
                 for group in silent {
@@ -1448,7 +1463,12 @@ impl Manager {
             known.pull = None;
             return match reply {
                 GroupReply::StateInfo(info) => self.judge_state(group, from, info, request).await,
-                _ => Ok(()),
+                _ => {
+                    // Whoever is out is told nothing of the state. The rest it has.
+                    let stand = known.stands.entry(from).or_default();
+                    stand.gave |= stand.out;
+                    Ok(())
+                }
             };
         }
         match (&mut pull.step, reply) {
@@ -1786,13 +1806,7 @@ impl Manager {
         // It is no member any more and may not know. The answer says nothing of the group, and
         // makes it pull what it may still have.
         self.end_later(from.peer);
-        Ok(Some(GroupHello {
-            group: hello.group,
-            tip: CommitHash(hello.group.0),
-            epoch: 0,
-            facts: [0; 32],
-            online: Vec::new(),
-        }))
+        Ok(Some(GroupHello::out(hello.group)))
     }
     async fn receive_put(
         &mut self,

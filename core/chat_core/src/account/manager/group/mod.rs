@@ -154,6 +154,8 @@ struct Known {
     state: bool,
     /// The person left, and this device passes that on.
     leaving: bool,
+    /// When it asks the members again where they stand, if no Commit took it out by then.
+    leave_at: Option<u64>,
     /// Another branch wins and only a Welcome brings this device there. It asks for one like a device
     /// that is not in.
     lost: bool,
@@ -216,6 +218,7 @@ impl Known {
             unheard: false,
             state: false,
             leaving: false,
+            leave_at: None,
             lost: false,
             look_at: 0,
             missed: Missed::new(status),
@@ -316,6 +319,8 @@ struct Stand {
     ahead: bool,
     /// This device took everything it gives, once on this session.
     gave: bool,
+    /// It says that this device, which is `leaving`, is no member (`Manager::greet`).
+    out: bool,
     /// Which devices it says are on.
     online: Vec<DeviceId>,
 }
@@ -706,6 +711,7 @@ impl Manager {
         self.start_pulls(request).await?;
         self.refresh_stale(request).await?;
         self.take_held(request).await?;
+        self.end_leaves(request).await?;
         self.seal_texts(request).await;
         self.notify_group(request).await?;
         self.tell_apart();
@@ -725,6 +731,49 @@ impl Manager {
         self.messages.group.turn_at = Some(Instant::now());
     }
 
+    /// This device waits for the Commit that takes it out, and a member says that it is out, which gave
+    /// everything and was given all changes, also a leave that it did not know. No Commit may come then: it
+    /// went to a branch on which this device never had a leaf. A session may be older than what the member
+    /// knows now, so it is asked again.
+    async fn end_leaves(&mut self, request: Request) -> Result<(), CoreError> {
+        let (mut over, now) = (Vec::new(), self.schedule_now());
+        let runtime = &mut self.messages.group;
+        for (group, known) in runtime.groups.iter_mut().flatten() {
+            if !known.leaving {
+                known.leave_at = None;
+                known.stands.values_mut().for_each(|stand| stand.out = false);
+            }
+            if !known.leaving || !known.state || known.stale {
+                continue;
+            }
+            let mut stands = known.stands.iter();
+            let says = stands.find(|(device, stand)| {
+                let link = runtime.links.get(device);
+                let told = link.is_some_and(|link| link.has_given(*group));
+                stand.out && stand.gave && told && !known.pulls_all(**device)
+            });
+            over.extend(says.map(|(device, _)| (*group, *device)));
+            let at = known.leave_at.get_or_insert(now.saturating_add(UNHEARD_MS));
+            if *at <= now {
+                *at = now.saturating_add(UNHEARD_MS);
+                for device in &known.members {
+                    if let Some(link) = runtime.links.get_mut(device) {
+                        link.say(*group);
+                    }
+                }
+            }
+        }
+        for (group, from) in over {
+            let wall = self.services.clock.wall_ms();
+            let op = GroupDbOp::SaidOut { from, wall };
+            if let GroupDbReply::Stopped(_) = self.groups_db(group, op, request).await? {
+                self.refresh_group(group, request).await?;
+            } else if let Some(known) = self.known_group(group) {
+                known.stands.entry(from).or_default().out = false;
+            }
+        }
+        Ok(())
+    }
     async fn refresh_stale(&mut self, request: Request) -> Result<(), CoreError> {
         let groups = self.messages.group.groups.iter().flatten();
         let stale: Vec<_> = groups.filter(|g| g.1.stale).map(|g| *g.0).collect();

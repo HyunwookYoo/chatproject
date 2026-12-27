@@ -4,7 +4,7 @@
 //! | phase | comes from | keeps | goes on when |
 //! |---|---|---|---|
 //! | Joining, Member | see `join` | everything | every stay of the person that is known here is over (`follow`) |
-//! | Leaving | a `Leave` of any own device, or a `Remove` | everything, but takes no text | a Commit takes the person out, nobody else is in, `KEEP_MS` went by, or this device has no state and an own one is done (`finish`) |
+//! | Leaving | a `Leave` of any own device, or a `Remove` | everything, but takes no text | a Commit takes the person out, a member says that it did (`said_out`), nobody else is in, `KEEP_MS` went by, or this device has no state and an own one is done (`finish`) |
 //! | Left | `finish`, or a guest gave up | the conversation, the title, the names of who wrote in it and the person's own `Leave`s | the person accepts another invite (`join::come_in`) |
 //!
 //! A `Leaving` that turns out to have a living stay goes back. All of this is worked out from the
@@ -14,7 +14,7 @@ use super::super::store::{integer, uint};
 use super::*;
 use crate::account::random_secret;
 use crate::group::change::{Change, ChangeBody};
-use crate::group::{MAX_KEPT_STAYS, MAX_LEFT_STAYS, StayId};
+use crate::group::{MAX_KEPT_STAYS, MAX_LEFT_STAYS, StayId, UNHEARD_MS};
 
 fn own(g: &Group<'_>, body: ChangeBody) -> R<Entry> {
     let change = Change::sign(g.id, &g.local.keys, body)?;
@@ -185,6 +185,19 @@ pub(super) fn unheard_for(g: &Group<'_>, wall: u64) -> R<u64> {
         )?;
     }
     Ok(wall.saturating_sub(since))
+}
+/// `from` knows all that this device knows and says that it is out (design 8.5). After `UNHEARD_MS` that
+/// ends the wait for a Commit, as the Commit would: every stay of the person is over here too, so a branch
+/// that keeps the leaf cannot win any more. The Commit is better, as texts still come until then. Only a
+/// member with a leaf can tell, for whoever is coming in has no state, and no own device, for it waits for
+/// the same.
+pub(super) fn said_out(g: &mut Group<'_>, from: DeviceId, wall: u64) -> R<GroupDbReply> {
+    let has_leaf = entries::leaves(g)?.iter().any(|leaf| leaf.device == from);
+    let tells = has_leaf && from.peer != g.me.peer && g.now.allows(from);
+    if !tells || unheard_for(g, wall)? < UNHEARD_MS {
+        return Ok(GroupDbReply::Done);
+    }
+    Ok(GroupDbReply::Stopped(finish(g, wall)?))
 }
 /// This device is done with the group, and forgets it with all its keys. The conversation stays with
 /// the title and the names it had, and the person's own `Leave`s: with them an own device that was away brings
