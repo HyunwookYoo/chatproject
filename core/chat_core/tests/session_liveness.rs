@@ -171,6 +171,27 @@ async fn peer_read_reaches_other_device_when_original_session_is_stale() {
     }
 }
 
+/// B1 is busy for longer than A1 waits for an answer. The session is as good as before when that
+/// comes after all.
+#[tokio::test]
+async fn an_answer_that_nobody_waits_for_any_more_ends_no_session() {
+    let (mut a, b1, _net, conv) = accounts(&[A1], &[B1]).await;
+    let a1 = a.pop().unwrap();
+    let (a_id, b_id) = (installation(&a1).await, installation(&b1).await);
+    let before = (sessions(&a1, b_id).await, sessions(&b1, a_id).await);
+    let point = chat_core::account::MessagePoint::Response;
+    let mut pause = b1.account.message_test_pause(point).await.unwrap();
+    let key = send(&a1, &b1, 1, "hi").await.key;
+    pause.wait_entered().await;
+    // It was sent, and nobody answered in time.
+    until!(a1.account.message_test_outbox(key).await.unwrap().attempt == Some("written"));
+    pause.release();
+    // B1 reads this one after it is done with the text.
+    let query = MlsFrame::GroupQuery { conversation: conv };
+    a1.account.mls_test_exchange(b_id, query).await.unwrap();
+    assert_eq!((sessions(&a1, b_id).await, sessions(&b1, a_id).await), before);
+}
+
 /// The other device lets the connection of a connect go before this one has taken it, as when it
 /// dialed at the same moment. This one dials once more, and not for ever.
 #[tokio::test]

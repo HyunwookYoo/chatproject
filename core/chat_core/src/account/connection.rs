@@ -626,6 +626,8 @@ pub(crate) fn reader(
             match tokio::select! {biased;_=cancel.cancelled()=>break "cancelled",result=tokio::time::timeout(Duration::from_secs(10),work)=>result}
             {
                 Ok(Ok(())) => {}
+                // The other device waits no more. It would take an end now for one by an old app.
+                Ok(Err("write")) if conn.close_reason().is_none() => {}
                 Ok(Err(end)) => break end,
                 Err(_) => break "timeout",
             }
