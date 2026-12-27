@@ -550,12 +550,13 @@ async fn crash_mid_create_converges_to_one_queue() {
     let first = server.sent(&a1, CommandName::Create)[0].queues.clone();
     assert_eq!(first.len(), 1);
     let id = first[0];
-    // Stored first, and at the server already.
+    // The call is counted before the server has taken it.
+    settle!([&a1], server.queues().contains(&id));
+    // Stored first.
     let stored = active(&a1).await;
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].queue_id, id);
     assert!(!stored[0].server_confirmed);
-    assert!(server.queues().contains(&id));
 
     let dir = stop(a1);
     server.hold(false);
