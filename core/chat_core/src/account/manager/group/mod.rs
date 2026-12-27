@@ -604,15 +604,24 @@ impl Manager {
 
     /// Keeps the account records of members in the account state, so that this device can reach
     /// people it does not have as contacts. Anybody can make up people, so only those have a place who
-    /// have a leaf or ask for one (`placed`). When that is full, a new one has none: the group goes on,
-    /// and that member is heard through the others.
+    /// have a leaf or ask for one (`placed`). Whoever does not any more loses it, or others would take all
+    /// places in turns. When that is full, a new one has none: the group goes on, and that member is heard
+    /// through the others.
     pub(super) async fn keep_member_records(
         &mut self,
         records: Vec<SignedRecord>,
         request: Request,
     ) -> Result<(), CoreError> {
         let mut remote = self.local()?.remote.clone();
-        let (mut met, mut left, mut changed) = (Vec::new(), Vec::new(), false);
+        let over = |peer| self.follows_group_record(peer) && self.placed(peer).is_none();
+        let mut left: Vec<_> = remote.iter().filter(|r| over(r.peer)).cloned().collect();
+        if !left.is_empty() {
+            // A 1:1 conversation keeps the record, as in `end_sessions`.
+            let talks = self.group_peers(request).await?;
+            left.retain(|r| !talks.contains(&r.peer));
+            remote.retain(|r| left.iter().all(|gone| gone.peer != r.peer));
+        }
+        let (mut met, mut changed) = (Vec::new(), !left.is_empty());
         for record in records {
             let peer = signer(&record);
             if peer == self.local()?.keys.peer_id() || !self.follows_group_record(peer) {
@@ -632,9 +641,7 @@ impl Manager {
             }
         }
         if changed {
-            // A session with one that gave way goes on under its record in memory.
-            self.auth.strangers.extend(left);
-            self.commit_remote(remote, request).await?;
+            self.commit_remote_without(left, remote, request).await?;
             self.auth.strangers.retain(|r| !met.contains(&r.peer));
         }
         Ok(())

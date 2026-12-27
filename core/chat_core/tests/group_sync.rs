@@ -742,8 +742,8 @@ async fn a_contacts_record_always_fits() {
 }
 
 /// A member makes up 200 people. Their records take no place in the account, but for those who ask for a
-/// leaf, and these are no more than a group can have. Whoever has a leaf takes the place of one who
-/// only asks.
+/// leaf, and these are no more than a group can have, also when others ask later. Whoever has a leaf takes
+/// the place of one who only asks.
 #[tokio::test]
 async fn made_up_people_take_no_place_from_members() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
@@ -758,7 +758,7 @@ async fn made_up_people_take_no_place_from_members() {
         let device = person.rogue(group, seed, person.device(seed).installation, seed);
         made_up.push(person.accept(group, "made up", &hostile, stay, &[]).entry);
         made_up.push(person.record(&[seed], 10).entry);
-        asks.push(device.ask(1_000, 3_600));
+        asks.push((person.peer(), device.ask(1_000, 3_600)));
     }
     net.store(0).group_know(group, &made_up).await.unwrap();
     net.reread(group, &[0]).await;
@@ -767,13 +767,17 @@ async fn made_up_people_take_no_place_from_members() {
     assert_eq!(recorded(&net, 0).await, BTreeSet::from([member]));
 
     account.group_test_never_commit(true).await.unwrap();
-    for ask in &asks {
-        net.change(0, group, ask).await;
+    // The later ones go before the others.
+    asks.sort_by_key(|ask| std::cmp::Reverse(ask.0));
+    for some in asks.chunks(100) {
+        for (_, ask) in some {
+            net.change(0, group, ask).await;
+        }
+        net.reread(group, &[0]).await;
+        net.settle().await;
+        // With this device's own person that makes 50.
+        assert_eq!(recorded(&net, 0).await.len(), 49);
     }
-    net.reread(group, &[0]).await;
-    net.settle().await;
-    // With this device's own person that makes 50.
-    assert_eq!(recorded(&net, 0).await.len(), 49);
     let records = (0..951u32).map(somebody);
     account.group_test_keep(records.collect()).await.unwrap();
     assert_eq!(recorded(&net, 0).await.len(), 1_000);
