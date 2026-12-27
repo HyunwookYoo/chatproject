@@ -794,6 +794,92 @@ async fn a_recovered_account_is_out_until_invited_again() {
     assert!(net.leaves(2, group).await.contains(&net.id(3)));
 }
 
+impl GroupNet {
+    /// The person of core `n` types their phrase into a new device. Returns its core number.
+    async fn recover(&mut self, n: usize) -> usize {
+        let account = self.cores[n].account;
+        let dir = tempfile::tempdir().unwrap();
+        let on = start_as(account, dir, self.backend.clone()).await;
+        let words = chat_core::account::encode_recovery(&Secret32::from([account; 32])).unwrap();
+        on.account.recover(words, true).await.unwrap();
+        online(&on).await;
+        let peer = self.id(n).peer;
+        on.account.refresh_record(peer).await.unwrap();
+        let view = on.view().await;
+        assert_eq!(view.public_peer_id, Some(peer));
+        let installation = view.installation.unwrap();
+        self.cores.push(Core {
+            account,
+            seed: 0,
+            id: DeviceId { peer, installation },
+            on: Some(on),
+            dir: None,
+        });
+        self.cores.len() - 1
+    }
+}
+
+#[tokio::test]
+async fn a_recovered_account_keeps_its_old_device_out() {
+    let mut net = GroupNet::lasting(&[&[0], &[1], &[2]], 0, 6 * DAY / 1_000).await;
+    net.meet(0, 1).await;
+    net.meet(0, 2).await;
+    let group = net.create(0, &[1, 2]).await;
+    for n in [1, 2] {
+        let key = net.invite_at(n, 0).await;
+        net.accept(n, key).await;
+        net.all_in(group, &[n]).await;
+    }
+    net.settle_after(500).await;
+    net.stop(1).await;
+    let person = net.id(1).peer;
+    let new = net.recover(1).await;
+    let shown = |net: &GroupNet| net.backend.packets.lock().unwrap()[&person].clone();
+    let account = &net.core(0).account;
+    assert!(account.refresh_record(person).await.is_err());
+    let hash = chat_core::account::record_hash(&shown(&net));
+    account.confirm_remote_record(person, hash).await.unwrap();
+    net.meet(0, new).await;
+    net.pass_until(async || !net.leaves(2, group).await.contains(&net.id(1)))
+        .await;
+    account.groups().invite(group, vec![person]).await.unwrap();
+    let key = net.invite_at(new, 0).await;
+    net.accept(new, key).await;
+    net.all_in(group, &[new]).await;
+    net.settle_after(500).await;
+    net.stop(new).await;
+
+    // The old device looks its account up a day later and does not find it. So it signs its own
+    // list again.
+    let late = NOW + 23 * 3_600;
+    for core in net.on() {
+        core.clock.set_unix_seconds(late);
+    }
+    net.backend.packets.lock().unwrap().remove(&person);
+    net.start_at(1, late).await;
+    net.core(1).account.refresh_record(person).await.unwrap();
+    let old = chat_core::account::parse_record(&shown(&net), person, late).unwrap();
+    assert_eq!(old.devices[0].installation_id, net.id(1).installation);
+    assert!(net.core(0).account.refresh_record(person).await.is_err());
+    link(net.core(1), net.core(0)).await;
+    link(net.core(0), net.core(1)).await;
+    let to = net.id(0);
+    let dialed = net.core(1).account.mls_test_dial(to.peer, to.installation);
+    let _ = dialed.await.unwrap();
+    net.go_on(60).await;
+    for n in [0, 2] {
+        let status = net.store(n).group_status(group).await.unwrap();
+        let devices = status.roster.devices();
+        assert!(!devices.contains(&net.id(1)), "old at {n}");
+        assert!(devices.contains(&net.id(new)), "new at {n}");
+        assert!(!status.tip.leaves.contains(&net.id(1)), "leaf at {n}");
+    }
+    net.say(0, group, "secret after the recovery").await;
+    net.go_on(10).await;
+    let read = net.texts(1, group).await;
+    assert!(!read.iter().any(|text| text.starts_with("secret")));
+}
+
 #[tokio::test]
 async fn whoever_was_removed_comes_back_into_the_same_conversation() {
     let (net, group, key) = invited().await;
