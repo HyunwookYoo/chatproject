@@ -202,13 +202,23 @@ pub(super) fn said_out(g: &mut Group<'_>, from: DeviceId, wall: u64) -> R<GroupD
 }
 /// The `Leave`s of this person that do not count, as the stay did not begin for this device: whoever
 /// invited it was removed. The removal of another founder's device may keep that stay, and nobody else would
-/// have the `Leave` then. A member keeps it for a while (`entries::trim`). The hash of the facts does not
-/// have it, as it says what all agree on.
+/// have the `Leave` then. One is not needed if those that count end all its stays. A member keeps it for a
+/// while (`entries::trim`). The hash of the facts does not have it, as it says what all agree on.
 pub(super) fn unheard(g: &Group<'_>) -> R<Vec<(EntryHash, Vec<u8>)>> {
     let mut ids = g.facts.counting();
     ids.extend(states::current(g)?.map_or(Vec::new(), |state| state.ids));
-    let leaves = g.facts.leaves(g.me.peer).cloned();
-    let unheard = leaves.filter(|leave| !ids.contains(&leave.id()));
+    let (known, idle): (Vec<_>, Vec<_>) = g
+        .facts
+        .leaves(g.me.peer)
+        .cloned()
+        .partition(|leave| ids.contains(&leave.id()));
+    let unheard = idle.into_iter().filter(|leave| match &leave.body {
+        ChangeBody::Leave { stays } => {
+            let ends = |stay: &StayId| known.iter().any(|leave| invite::ends_one(leave, &[*stay]));
+            !stays.iter().all(ends)
+        }
+        _ => false,
+    });
     let bodies = unheard.map(|leave| Entry::Fact(Fact::Change(leave)).encode());
     Ok(bodies.map(|body| (Entry::hash(&body), body)).collect())
 }

@@ -1017,6 +1017,34 @@ async fn a_leave_that_does_not_count_is_told_before_the_device_is_done() {
     }
 }
 
+/// Both devices of a person leave while they are alone, and 2 knew of one more stay. Its `Leave` names all
+/// that the one of 1 does and is the one that counts, so 1 waits for nobody to hear its own.
+#[tokio::test]
+async fn a_leave_that_another_one_covers_is_not_waited_for() {
+    let (net, group) = GroupNet::team(&[&[0], &[1, 2]]).await;
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        net.cut(a, b).await;
+    }
+    let (person, stays) = (net.person(1), net.stays(1, group, 1).await);
+    let own = person.leave(group, &stays);
+    let more = (0..=u8::MAX).map(|n| {
+        let mut all = [stays.clone(), vec![StayId([n; 32])]].concat();
+        all.sort();
+        person.leave(group, &all)
+    });
+    let more = more.into_iter().find(|more| more.id < own.id).unwrap();
+    net.leave(1, group).await;
+    let (first, store) = (net.store(0), net.store(1));
+    for taker in [&first, &store] {
+        let taken = taker.group_take(group, net.id(2), &more.entry, WALL).await;
+        assert!(taken.unwrap().fresh);
+    }
+    let made = first.group_commit(group, false, WALL).await.unwrap();
+    assert!(made.is_some());
+    carry(group, &first, &store, WALL).await.unwrap();
+    assert_eq!(net.phase(1, group).await, Some(GroupPhase::Left));
+}
+
 #[tokio::test]
 async fn whoever_has_more_stays_than_one_change_names_leaves_them_all() {
     let (net, group) = GroupNet::team(&[&[0], &[1]]).await;
