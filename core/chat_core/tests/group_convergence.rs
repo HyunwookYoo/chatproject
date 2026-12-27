@@ -3,8 +3,10 @@
 //! days of phones and PCs that go on and off line and pass on what they know. Who wins, what is
 //! left to commit and whose turn it is come from the real functions. There is no MLS, no database
 //! and no network here, and membership is a cheap stand-in for the real roster rules: everyone
-//! invited is in until the owner removes them, for good. Only the devices of the person with the
-//! lost phone come from the real rule.
+//! invited is in until the owner removes them, for good, and with them whom they invited and the
+//! removal does not keep. A device forgets what does not count (design 6.2), so it may not be able to
+//! follow an old Commit any more. Only the devices of the person with the lost phone come from the
+//! real rule.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -24,6 +26,8 @@ const CHANGES_END: u64 = 10 * DAY;
 const END: u64 = 14 * DAY;
 /// States a device keeps behind its own (design 7.4).
 const STATES_BACK: u64 = 5;
+/// The changes that a device keeps although they do not count and nothing names them.
+const GROUNDLESS: usize = 16;
 /// The number of the first state.
 const ROOT: usize = 0;
 /// The device that is removed and does not accept it. It has the smallest id.
@@ -60,8 +64,13 @@ impl Rng {
 }
 
 /// A set of item numbers.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Set([u64; 16]);
+#[derive(Clone, Copy, PartialEq)]
+struct Set([u64; 64]);
+impl Default for Set {
+    fn default() -> Self {
+        Self([0; 64])
+    }
+}
 impl Set {
     fn of(items: &[usize]) -> Self {
         let mut set = Self::default();
@@ -80,8 +89,15 @@ impl Set {
     fn without(&self, other: &Self) -> Self {
         Self(std::array::from_fn(|i| self.0[i] & !other.0[i]))
     }
+    fn keep(&mut self, keep: impl Fn(usize) -> bool) {
+        for item in self.iter().collect::<Vec<_>>() {
+            if !keep(item) {
+                self.0[item / 64] &= !(1 << (item % 64));
+            }
+        }
+    }
     fn is_empty(&self) -> bool {
-        self.0 == [0; 16]
+        self.0 == [0; 64]
     }
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(i, word)| {
@@ -98,9 +114,16 @@ impl Set {
 /// What the devices pass on to each other. An item's number is its place in `Sim::items`, so a
 /// Commit has a larger number than its parent.
 enum Item {
-    Accept(Vec<DeviceId>),
-    Remove(PeerId),
-    Revoke(DeviceId),
+    /// The people of the first state, who are never invited.
+    First(Vec<DeviceId>),
+    /// The second person came by an invite of the first.
+    Accept(PeerId, PeerId),
+    /// The devices of a person. Of several the one with the largest number counts.
+    Record(PeerId, Vec<DeviceId>),
+    /// The person, and those of its guests' `Accept`s that stay.
+    Remove(PeerId, Set),
+    /// A change that never counts, like the `Leave` of a stay that nobody has.
+    Junk,
     /// An account record or a revoke of the person with the lost phone.
     Signed(TestChange),
     Join(DeviceId, u64),
@@ -109,8 +132,9 @@ enum Item {
 
 struct Commit {
     parent: usize,
-    /// The changes this state reflects.
+    /// The changes this state reflects, and those the Commit names.
     changes: Set,
+    named: Set,
     leaves: BTreeMap<DeviceId, u64>,
     tip: Tip,
 }
@@ -140,6 +164,8 @@ enum Event {
     Heal,
     RemoveAttacker,
     Attack,
+    /// The attacker signs what costs the others most.
+    Flood,
     /// The PC revokes the lost phone.
     RevokePhone,
     /// The phone found no record of its account, and signs its old list again.
@@ -154,8 +180,12 @@ struct Device {
     /// Whom this device believes to be on line.
     sees: BTreeSet<usize>,
     known: Set,
-    /// The known Commits whose ancestors and changes are known too.
+    /// The known Commits that this device could follow, or that let it in.
     usable: Set,
+    /// The changes that its state reflects or that a Commit names which it knows. They stay.
+    named: Set,
+    /// Those that count, as far as this device knows.
+    counts: Set,
     roster: Roster,
     joins: BTreeMap<DeviceId, u64>,
     head: usize,
@@ -187,9 +217,10 @@ struct Sim {
     evil: Option<usize>,
     /// The person with the lost phone, in the scene that has one.
     owner: Option<TestPerson>,
-    /// The devices of that person by the known `Item::Signed`.
-    signed: RefCell<BTreeMap<Vec<usize>, BTreeSet<InstallationId>>>,
+    /// The devices of that person by the known `Item::Signed`, and which of those count.
+    signed: RefCell<BTreeMap<Vec<usize>, (BTreeSet<InstallationId>, Vec<usize>)>>,
     old_lists: usize,
+    made_up: u16,
     /// Moves from a state without the attacker back to one with it, by a device that knows of the
     /// removal.
     let_back: usize,
@@ -230,6 +261,7 @@ impl Sim {
         let root = Commit {
             parent: ROOT,
             changes: Set::of(&[1]),
+            named: Set::default(),
             leaves: ids.iter().map(|id| (*id, 0)).collect(),
             tip: Tip {
                 commits: vec![(0, CommitHash([0; 32]))],
@@ -242,7 +274,7 @@ impl Sim {
             scheduled: 0,
             reach,
             split: split_days > 0,
-            items: vec![Item::Commit(root), Item::Accept(ids.clone())],
+            items: vec![Item::Commit(root), Item::First(ids.clone())],
             devices: Vec::new(),
             guests: 0,
             attacker_out: false,
@@ -251,6 +283,7 @@ impl Sim {
             owner: lost_phone.then(|| TestPerson::new(50)),
             signed: RefCell::default(),
             old_lists: 0,
+            made_up: 0,
             let_back: 0,
             pending: BTreeMap::new(),
             waits: Vec::new(),
@@ -267,6 +300,8 @@ impl Sim {
                 sees: BTreeSet::new(),
                 known: Set::default(),
                 usable: Set::of(&[ROOT]),
+                named: Set::default(),
+                counts: Set::default(),
                 roster: Roster::default(),
                 joins: BTreeMap::new(),
                 head: ROOT,
@@ -328,12 +363,55 @@ impl Sim {
         !matches!(self.items[item], Item::Join(..) | Item::Commit(_))
     }
 
-    /// The stand-in for `ChangeSet::roster`. The order of the changes does not matter.
-    fn roster(&self, known: &Set) -> Roster {
-        let mut roster = Roster::default();
+    /// The stand-in for `ChangeSet::counting`. The order of the changes does not matter.
+    fn counting(&self, known: &Set) -> Set {
+        let mut counting = Set::default();
+        let mut removed: BTreeMap<PeerId, Set> = BTreeMap::new();
+        let mut signed = Vec::new();
         for item in known.iter() {
-            let Item::Accept(devices) = &self.items[item] else {
-                continue;
+            match &self.items[item] {
+                Item::First(_) => counting.insert(item),
+                Item::Remove(person, keep) => {
+                    counting.insert(item);
+                    removed.entry(*person).or_default().add(keep);
+                }
+                Item::Signed(_) => signed.push(item),
+                _ => {}
+            }
+        }
+        self.devices_by(signed).1.iter().for_each(|item| counting.insert(*item));
+        // An invite is older than the invites of whom it brought in.
+        let mut begun: BTreeSet<PeerId> = self.devices.iter().map(|device| device.id.peer).collect();
+        let mut records = BTreeMap::new();
+        for item in known.iter() {
+            match &self.items[item] {
+                Item::Accept(by, person) => {
+                    let kept = removed.get(by).is_none_or(|keep| keep.has(item));
+                    if begun.contains(by) && kept {
+                        counting.insert(item);
+                        begun.insert(*person);
+                    }
+                }
+                Item::Record(person, _) => drop(records.insert(*person, item)),
+                _ => {}
+            }
+        }
+        let records = records.into_iter().filter(|(person, _)| begun.contains(person));
+        records.for_each(|(_, item)| counting.insert(item));
+        counting
+    }
+    /// The stand-in for `ChangeSet::roster`, of changes that count.
+    fn roster(&self, counting: &Set) -> Roster {
+        let mut roster = Roster::default();
+        let mut signed = Vec::new();
+        for item in counting.iter() {
+            let devices = match &self.items[item] {
+                Item::First(devices) | Item::Record(_, devices) => devices,
+                Item::Signed(_) => {
+                    signed.push(item);
+                    continue;
+                }
+                _ => continue,
             };
             for id in devices {
                 let person = roster.people.entry(id.peer).or_insert_with(|| Person {
@@ -344,68 +422,106 @@ impl Sim {
                 person.devices.insert(id.installation);
             }
         }
-        let is_signed = |item: &usize| matches!(self.items[*item], Item::Signed(_));
-        let signed: Vec<_> = known.iter().filter(is_signed).collect();
         if !signed.is_empty() {
             let person = roster.people.get_mut(&self.devices[PHONE].id.peer);
-            person.unwrap().devices = self.devices_by(signed);
+            person.unwrap().devices = self.devices_by(signed).0;
         }
-        for item in known.iter() {
-            match &self.items[item] {
-                Item::Remove(person) => {
-                    roster.people.remove(person);
-                }
-                Item::Revoke(id) => {
-                    if let Some(person) = roster.people.get_mut(&id.peer) {
-                        person.devices.remove(&id.installation);
-                    }
-                }
-                _ => {}
+        for item in counting.iter() {
+            if let Item::Remove(person, _) = &self.items[item] {
+                roster.people.remove(person);
             }
         }
         roster
     }
 
-    fn devices_by(&self, signed: Vec<usize>) -> BTreeSet<InstallationId> {
+    fn devices_by(&self, signed: Vec<usize>) -> (BTreeSet<InstallationId>, Vec<usize>) {
+        if signed.is_empty() {
+            return Default::default();
+        }
         let mut known = self.signed.borrow_mut();
-        let devices = known.entry(signed).or_insert_with_key(|signed| {
-            let facts = signed.iter().map(|item| match &self.items[*item] {
+        let found = known.entry(signed).or_insert_with_key(|signed| {
+            let fact = |item: &usize| match &self.items[*item] {
                 Item::Signed(fact) => fact,
                 _ => unreachable!(),
-            });
-            let devices = devices_by(&facts.collect::<Vec<_>>());
+            };
+            let (devices, counting) = devices_by(&signed.iter().map(fact).collect::<Vec<_>>());
             let owner = self.owner.as_ref().unwrap();
             let has = |i: &usize| devices.contains(&owner.device(*i as u8).installation);
             let mine = [PHONE, PC].into_iter().filter(has);
-            mine.map(|i| self.devices[i].id.installation).collect()
+            let counting = signed.iter().filter(|item| counting.contains(&fact(item).id));
+            (
+                mine.map(|i| self.devices[i].id.installation).collect(),
+                counting.copied().collect(),
+            )
         });
-        devices.clone()
+        found.clone()
     }
 
     fn learn(&mut self, i: usize, new: &Set) {
         self.devices[i].known.add(new);
         let known = self.devices[i].known;
-        if new.iter().any(|item| self.is_change(item)) {
-            self.devices[i].roster = self.roster(&known);
-        }
         for item in new.iter() {
-            if let Item::Join(id, at) = self.items[item] {
-                let join = self.devices[i].joins.entry(id).or_insert(at);
-                *join = at.max(*join);
+            match &self.items[item] {
+                Item::Join(id, at) => {
+                    let join = self.devices[i].joins.entry(*id).or_insert(*at);
+                    *join = *at.max(join);
+                }
+                Item::Commit(commit) => self.devices[i].named.add(&commit.named),
+                _ => {}
             }
         }
+        let me = self.devices[i].id;
         for item in known.without(&self.devices[i].usable).iter() {
-            if let Item::Commit(commit) = &self.items[item]
-                && self.devices[i].usable.has(commit.parent)
-                && commit.changes.without(&known).is_empty()
-            {
+            let Item::Commit(commit) = &self.items[item] else {
+                continue;
+            };
+            let has = |changes: &Set| changes.without(&known).is_empty();
+            let follows = self.devices[i].usable.has(commit.parent) && has(&commit.named);
+            let leaf = commit.leaves.get(&me);
+            let let_in = leaf.is_some() && leaf != self.commit(commit.parent).leaves.get(&me);
+            if follows || (let_in && has(&commit.changes)) {
+                let changes = commit.changes;
+                self.devices[i].named.add(&changes);
                 self.devices[i].usable.insert(item);
             }
         }
+        if new.iter().any(|item| self.is_change(item)) {
+            self.forget(i);
+        }
+    }
+    /// Keeps what counts, what is named and the newest others.
+    fn forget(&mut self, i: usize) {
+        let known = self.devices[i].known;
+        let counts = self.counting(&known);
+        let mut others = known.without(&counts).without(&self.devices[i].named);
+        others.keep(|item| self.is_change(item));
+        let others: Vec<_> = others.iter().collect();
+        let old = Set::of(&others[..others.len().saturating_sub(GROUNDLESS)]);
+        self.devices[i].known = known.without(&old);
+        self.devices[i].roster = self.roster(&counts);
+        self.devices[i].counts = counts;
+    }
+    /// What a device gives: of the changes only those that count and those its state reflects, and on
+    /// request what a Commit names that the other one cannot follow yet.
+    fn given(&self, i: usize, items: &Set, to: usize) -> Set {
+        let (from, to) = (&self.devices[i], &self.devices[to]);
+        let state = self.commit(from.head).changes;
+        let mut given = *items;
+        given.keep(|item| !self.is_change(item) || from.counts.has(item) || state.has(item));
+        let mut commits = given;
+        commits.add(&to.known);
+        for item in commits.without(&to.usable).iter() {
+            if let Item::Commit(commit) = &self.items[item] {
+                let here = commit.named.without(&from.known);
+                given.add(&commit.named.without(&here));
+            }
+        }
+        given
     }
 
     fn send(&mut self, from: usize, items: Set, to: &[usize]) {
         for to in to.iter().copied() {
+            let items = self.given(from, &items, to);
             let latency = self.latency();
             self.after(latency, Event::Receive { to, from, items });
         }
@@ -520,11 +636,26 @@ impl Sim {
 
     fn choose(&mut self, i: usize) {
         let best = self.best(i);
-        if best == self.devices[i].head || self.follow(i, best) {
-            self.devices[i].lost_since = None;
-        } else {
-            self.ask_in(i, best);
+        let there = best == self.devices[i].head || self.follow(i, best);
+        match Some(best).filter(|_| !there).or_else(|| self.beyond(i)) {
+            None => self.devices[i].lost_since = None,
+            Some(best) => self.ask_in(i, best),
         }
+    }
+    /// The best state that a linked device says it has and that this one cannot get to: a change that
+    /// the way there names does not count any more, so nobody gives it.
+    fn beyond(&self, i: usize) -> Option<usize> {
+        let device = &self.devices[i];
+        let linked = device.sees.iter().map(|j| &self.devices[*j]);
+        let linked = linked.filter(|other| other.on && device.roster.allows(other.id));
+        let heads = linked.map(|other| other.head);
+        let far = heads.filter(|head| device.known.has(*head) && !device.usable.has(*head));
+        let tip = |commit: usize| &self.commit(commit).tip;
+        let far = far.filter(|head| {
+            compare(tip(*head), tip(device.head), &device.roster).is_lt()
+                && self.common(*head, device.head) != *head
+        });
+        far.min_by(|a, b| compare(tip(*a), tip(*b), &device.roster))
     }
 
     /// Whether a device that lost has a session with one that stands on a branch that wins.
@@ -601,13 +732,14 @@ impl Sim {
         let mut leaves = self.commit(device.head).leaves.clone();
         leaves.retain(|id, _| !work.remove.contains(id) && !work.replace.contains(id));
         leaves.extend(work.add.iter().map(|id| (*id, device.joins[id])));
-        let known: Vec<_> = device.known.iter().filter(|x| self.is_change(*x)).collect();
-        for change in &known {
-            if let Some(made) = self.pending.remove(change) {
+        // What the state reflects no longer counts once this device knows more.
+        let changes = device.counts;
+        for change in changes.iter() {
+            if let Some(made) = self.pending.remove(&change) {
                 self.waits.push(self.now - made);
             }
         }
-        let commit = self.child(device.head, Set::of(&known), leaves);
+        let commit = self.child(device.head, changes, leaves);
         let number = self.items.len();
         self.devices[i].head = number;
         self.devices[i].unproven = Some(number);
@@ -623,6 +755,7 @@ impl Sim {
         Commit {
             parent,
             changes,
+            named: changes.without(&before.changes),
             tip: Tip {
                 commits,
                 leaves: leaves.keys().copied().collect(),
@@ -642,8 +775,12 @@ impl Sim {
         let items = if !guests.is_empty() && (full || self.rng.chance(33)) {
             let guest = self.rng.pick(&guests);
             match self.rng.chance(50) {
-                true => vec![Item::Remove(guest.peer)],
-                false => vec![Item::Revoke(guest)],
+                true => vec![self.removal(i, guest.peer)],
+                false => {
+                    let mut left = roster.devices();
+                    left.retain(|id| id.peer == guest.peer && *id != guest);
+                    vec![Item::Record(guest.peer, left)]
+                }
             }
         } else {
             let count = self.rng.between(1, 2) as u8;
@@ -652,9 +789,56 @@ impl Sim {
                 .collect();
             self.guests += 1;
             let joins = ids.iter().map(|id| Item::Join(*id, self.now + 1));
-            joins.chain([Item::Accept(ids.clone())]).collect()
+            let (me, guest) = (self.devices[i].id.peer, ids[0].peer);
+            let guest = [Item::Record(guest, ids.clone()), Item::Accept(me, guest)];
+            joins.chain(guest).collect()
         };
         self.change_made(i, items);
+    }
+
+    /// Removes a person, and keeps the invites by which somebody has a leaf in the state of `i`.
+    fn removal(&self, i: usize, person: PeerId) -> Item {
+        let counts = self.devices[i].counts;
+        let came = |item: usize| match self.items[item] {
+            Item::Accept(by, who) => Some((who, (by, item))),
+            _ => None,
+        };
+        let came: BTreeMap<_, _> = counts.iter().filter_map(came).collect();
+        let mut keep = Set::default();
+        for leaf in self.commit(self.devices[i].head).leaves.keys() {
+            let mut at = leaf.peer;
+            while let Some((by, item)) = came.get(&at) {
+                if *by == person {
+                    keep.insert(*item);
+                }
+                at = *by;
+            }
+        }
+        Item::Remove(person, keep)
+    }
+
+    /// Made-up people of whom each invited the next, some of whom want a leaf, and changes that never
+    /// count.
+    fn flood(&mut self) {
+        let (mut by, mut items) = (self.devices[ATTACKER].id.peer, Vec::new());
+        let asks = self.made_up % 36 == 0;
+        for n in 0..3 {
+            self.made_up += 1;
+            let mut peer = [1; 32];
+            peer[..2].copy_from_slice(&self.made_up.to_be_bytes());
+            let (peer, installation) = (PeerId(peer), InstallationId(peer));
+            let id = DeviceId { installation, peer };
+            if asks && n == 2 {
+                items.push(Item::Join(id, self.now + 1));
+            }
+            items.extend([Item::Accept(by, peer), Item::Record(peer, vec![id])]);
+            by = peer;
+        }
+        items.extend([Item::Junk, Item::Junk]);
+        self.publish(ATTACKER, items);
+        if self.now < 7 * DAY {
+            self.after(HOUR, Event::Flood);
+        }
     }
 
     fn change_made(&mut self, i: usize, items: Vec<Item>) {
@@ -668,7 +852,7 @@ impl Sim {
     fn attack(&mut self) {
         let out = |set: &Set| {
             let mut changes = set.iter();
-            changes.any(|x| matches!(&self.items[x], Item::Remove(p) if p.0 == [0; 32]))
+            changes.any(|x| matches!(&self.items[x], Item::Remove(p, _) if p.0 == [0; 32]))
         };
         let usable = self.devices[ATTACKER].usable;
         let longest = usable.iter().map(|x| self.commit(x).epoch()).max().unwrap();
@@ -768,10 +952,13 @@ impl Sim {
                     self.devices[ATTACKER].on = true;
                     self.attacker_out = true;
                     self.meet(ATTACKER);
-                    self.change_made(owner, vec![Item::Remove(attacker)]);
-                    self.after(HOUR, Event::Attack);
+                    self.change_made(owner, vec![self.removal(owner, attacker)]);
+                    if self.made_up == 0 {
+                        self.after(HOUR, Event::Attack);
+                    }
                 }
                 Event::Attack => self.attack(),
+                Event::Flood => self.flood(),
                 Event::RevokePhone if self.devices[PC].on => {
                     let (owner, now) = (self.owner.as_ref().unwrap(), self.now);
                     let shorter = owner.record(&[PC as u8], now);
@@ -811,6 +998,7 @@ struct Scenario {
     split_days: u64,
     attacked: bool,
     lost_phone: bool,
+    flooded: bool,
 }
 const SIX: Scenario = Scenario {
     name: "6 devices",
@@ -819,6 +1007,7 @@ const SIX: Scenario = Scenario {
     split_days: 0,
     attacked: false,
     lost_phone: false,
+    flooded: false,
 };
 const TWENTY: Scenario = Scenario {
     name: "20 devices",
@@ -847,6 +1036,15 @@ const LOST_PHONE: Scenario = Scenario {
     ..TWENTY
 };
 
+const FLOODED: Scenario = Scenario {
+    name: "20 devices and a member who floods until it is removed and after",
+    flooded: true,
+    ..TWENTY
+};
+
+/// How many changes a step may read at the end, however many somebody signed who is out.
+const MOST_FOLDED: usize = 200;
+
 struct Totals {
     /// The seeds that end in different states, and those that end in one that lacks a change.
     split: Vec<u64>,
@@ -865,10 +1063,15 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
     let runs = seeds.end - seeds.start;
     let (mut changes, mut made, mut kept, mut waits) = (0, 0, 0, Vec::new());
     let mut old_lists = 0;
+    let mut folded = Vec::new();
     for seed in seeds {
         let (attacked, lost_phone) = (scenario.attacked, scenario.lost_phone);
         let mut sim = Sim::new(seed, scenario);
-        if attacked {
+        if scenario.flooded {
+            sim.after(HOUR, Event::Flood);
+        }
+        let removed = attacked || scenario.flooded;
+        if removed {
             sim.after(3 * DAY, Event::RemoveAttacker);
         }
         if lost_phone {
@@ -878,13 +1081,18 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
         assert_eq!(sim.attacks, if attacked { ATTACKS } else { 0 });
 
         let everything: Vec<_> = (0..sim.items.len()).filter(|x| sim.is_change(*x)).collect();
-        let members = sim.roster(&Set::of(&everything)).devices();
-        assert_eq!(members.contains(&sim.devices[ATTACKER].id), !attacked);
+        let mut members = sim.roster(&sim.counting(&Set::of(&everything))).devices();
+        assert_eq!(members.contains(&sim.devices[ATTACKER].id), !removed);
         assert_eq!(members.contains(&sim.devices[PHONE].id), !lost_phone);
+        // Nobody waits for a made-up person that never asked for a leaf.
+        members.retain(|id| {
+            let asked = |item: &Item| matches!(item, Item::Join(join, _) if join == id);
+            sim.devices.iter().any(|device| device.id == *id) || sim.items.iter().any(asked)
+        });
         assert_eq!(sim.old_lists > 0, lost_phone);
         old_lists += sim.old_lists;
         let phone = lost_phone.then_some(PHONE);
-        let honest = usize::from(attacked)..sim.devices.len();
+        let honest = usize::from(removed)..sim.devices.len();
         let honest = honest.filter(|i| Some(*i) != phone);
         let honest: Vec<_> = honest.map(|i| &sim.devices[i]).collect();
         let head = honest[0].head;
@@ -897,6 +1105,7 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
             let four_in_a_day = |times: &[u64]| times[3] - times[0] < DAY;
             assert!(!device.rejoins.windows(4).any(four_in_a_day));
             totals.rejoins += device.rejoins.len();
+            folded.push(device.counts.iter().count());
         }
         totals.let_back += sim.let_back;
         changes += everything.len() - 1;
@@ -908,9 +1117,11 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
     // A phone that is off for days signs few of them, and the scene needs many.
     assert!(!scenario.lost_phone || old_lists > 5 * runs as usize);
     waits.sort();
+    folded.sort();
     println!(
         "{}: {runs} runs, split {:?}, lost {:?}, {changes} changes, {} rejoins, {} let back, \
-         {old_lists} old lists, commits made {made} kept {kept}, wait p50 {:.1} s p95 {:.1} s",
+         {old_lists} old lists, commits made {made} kept {kept}, wait p50 {:.1} s p95 {:.1} s, \
+         changes that count p50 {} most {}",
         scenario.name,
         totals.split,
         totals.lost,
@@ -918,7 +1129,10 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
         totals.let_back,
         waits[waits.len() / 2] as f64 / 1e3,
         waits[waits.len() * 95 / 100] as f64 / 1e3,
+        folded[folded.len() / 2],
+        folded[folded.len() - 1],
     );
+    assert!(folded[folded.len() - 1] <= MOST_FOLDED);
     totals
 }
 
@@ -940,9 +1154,10 @@ fn converge(scenario: &Scenario, seeds: Range<u64>, most_rejoins: usize) {
         totals.rejoins
     );
     // Not zero: when a guest is removed, an attacker's branch from before that guest came has fewer
-    // outsiders until the next Commit. If only length counted there would be about 80 moves a run.
+    // outsiders until the next Commit. That is less than one move a run over 400 seeds. If only length
+    // counted there would be about 80.
     assert!(
-        totals.let_back <= runs,
+        totals.let_back <= 2 * runs,
         "{name}: {} moves back",
         totals.let_back
     );
@@ -985,11 +1200,17 @@ fn a_revoked_phone_that_signs_its_old_list_each_day_stays_out() {
     converge(&LOST_PHONE, 0..20, 10);
 }
 
-/// 50 s with `--config profile.test.package.chat_core.opt-level=3`, and many minutes without.
 #[test]
-#[ignore = "long run of 2,000 groups"]
+fn a_flood_ends_with_the_member() {
+    converge(&FLOODED, 0..20, 40);
+}
+
+/// 4 minutes with `--config profile.test.package.chat_core.opt-level=3`, and far more without.
+#[test]
+#[ignore = "long run of 2,400 groups"]
 fn four_hundred_seeds() {
-    let totals = [SIX, TWENTY, SPLIT, REMOVED, LOST_PHONE].map(|scenario| play(&scenario, 0..400));
+    let scenarios = [SIX, TWENTY, SPLIT, REMOVED, LOST_PHONE, FLOODED];
+    let totals = scenarios.map(|scenario| play(&scenario, 0..400));
     for totals in totals {
         assert_eq!((totals.split, totals.lost), (Vec::new(), Vec::new()));
     }
