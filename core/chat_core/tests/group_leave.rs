@@ -1062,6 +1062,43 @@ async fn whoever_has_more_stays_than_one_change_names_leaves_them_all() {
     assert_eq!(net.members(0, group).await.len(), 1);
 }
 
+/// 1 took up one of its stays itself, and the second of its `Leave`s names that one. The first makes 1
+/// sign one more for it (`leave::end_rest`), which counts or not: of two for a stay the smaller id does.
+#[tokio::test]
+async fn a_leave_that_ends_what_a_later_one_names_holds_nobody_back() {
+    for counts in [true, false] {
+        // Stays go into the `Leave`s in order, 32 in each. Their ids are random, and enough of them have
+        // to be smaller than this one.
+        let (net, group, own) = loop {
+            let (net, group) = GroupNet::team(&[&[0], &[1]]).await;
+            let own = net.stays(1, group, 1).await[0];
+            if own.0[0] > 63 {
+                break (net, group, own);
+            }
+        };
+        let (owner, person) = (net.person(0), net.person(1));
+        let rest = person.leave(group, &[own]);
+        let accepts = || person.accept(group, "x", &owner, StayId(group.0), &[]);
+        let mut before = std::iter::repeat_with(accepts).filter(|accept| accept.stay < own);
+        let mut accepts: Vec<_> = before.by_ref().take(32).collect();
+        accepts.sort_by_key(|accept| accept.stay);
+        let last = accepts[31].stay;
+        let second = before.find(|accept| {
+            let second = person.leave(group, &[accept.stay.max(last), own]);
+            (rest.id < second.id) == counts
+        });
+        for accept in accepts.into_iter().chain(second) {
+            for n in [0, 1] {
+                net.change(n, group, &accept.entry).await;
+            }
+        }
+        net.settle().await;
+        net.leave(1, group).await;
+        net.all_at(group, GroupPhase::Left, &[1]).await;
+        assert_eq!(net.members(0, group).await.len(), 1);
+    }
+}
+
 /// 1 invited 2, who is in, and somebody it made up, who has no device in the group.
 #[tokio::test]
 async fn a_removal_keeps_only_guests_who_are_in() {
