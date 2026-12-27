@@ -157,7 +157,7 @@ def check(path, doc):
                 problems.append(f"{name}: {key} must be pinned to {expected}")
     if path.stem.lower() in ("ci", "e2e"):
         for job_id, job in (doc.get("jobs") or {}).items():
-            if job_id not in ("rust", "bindings", "android"):
+            if job_id not in ("rust", "rust-core", "clippy", "bindings", "android"):
                 continue
             runs = "\n".join(step.get("run", "") for step in job.get("steps") or [])
             if not all(tool in runs for tool in ("perl -v", "make --version", "cc --version")):
