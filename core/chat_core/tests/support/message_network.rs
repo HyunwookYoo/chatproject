@@ -323,9 +323,10 @@ impl Fixture {
         let account = slot
             .open_account_with_services(protector, services(backend, clock.clone()))
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        // Like `go_online`: long, and it leaves the CPUs to the core that opens.
+        tokio::time::timeout(Duration::from_secs(60), async {
             while account.lifecycle_status() == 1 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await

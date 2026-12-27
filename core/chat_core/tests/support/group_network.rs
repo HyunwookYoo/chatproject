@@ -307,7 +307,8 @@ impl GroupNet {
         .await;
     }
     async fn until(&self, mut done: impl AsyncFnMut() -> bool) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        // Only a test that hangs gets there. On two busy CPUs some took more than 60 s.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         while !done().await {
             if tokio::time::Instant::now() > deadline {
                 let (at, cores) = (waits(), self.dump().await);
