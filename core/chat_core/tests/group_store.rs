@@ -2934,14 +2934,16 @@ async fn devices_that_have_synced_say_the_same_of_their_facts() {
             a.group_handed(group, &made.entries[..1], b.id)
                 .await
                 .unwrap();
+            // At once, while the KeyPackage is good.
+            carry(group, a, b, 2_000).await.unwrap();
         }
     }
-    carry(group, a, b, 2_000).await.unwrap();
     let status = a.group_status(group).await.unwrap();
     assert_eq!(
         status.joins.into_keys().collect::<Vec<_>>(),
         [never_device.id()]
     );
+    carry(group, a, b, 2_000).await.unwrap();
     assert!(members(b, group).await.contains(&old_device.id()));
     assert!(facts(a).await == facts(b).await);
     while !a.group_status(group).await.unwrap().joins.is_empty() {

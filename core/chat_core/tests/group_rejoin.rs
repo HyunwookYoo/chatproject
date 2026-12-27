@@ -337,11 +337,14 @@ async fn a_device_a_day_off_ends_in_the_same_state() {
         let guest = person.rogue(group, 60, person.device(60).installation, 60);
         let accept = person.accept(group, "guest", &net.person(0), first, &[]);
         let record = person.record_of(&[&guest], 10);
-        let started = tokio::time::Instant::now();
         let mut hashes = Vec::new();
-        for entry in [&accept.entry, &record.entry, &guest.ask(WALL, GOOD_FOR)] {
+        for entry in [&accept.entry, &record.entry] {
             hashes.push(net.change(0, group, entry).await);
         }
+        // Last, because it has to be good until `2` has the Commit.
+        let started = tokio::time::Instant::now();
+        let ask = guest.ask(WALL, GOOD_FOR);
+        hashes.push(net.change(0, group, &ask).await);
         let made = net.store(0).group_commit(group, false, WALL).await;
         hashes.extend(made.unwrap().unwrap().entries);
         net.bring(group, 0, &[2]).await;
