@@ -60,6 +60,8 @@ pub(crate) struct Runtime {
     ticket: u64,
     /// `None` until they are read.
     groups: Option<BTreeMap<GroupId, Known>>,
+    /// They are being read one by one, so somebody may have a leaf in one that is not there yet.
+    loading: bool,
     /// The groups that are over, each with what this account's other devices are told of it
     /// (`GroupStatus::named`).
     over: BTreeMap<GroupId, [u8; 32]>,
@@ -467,13 +469,17 @@ impl Manager {
         if !open.is_empty() {
             self.has_notices(None);
         }
+        self.messages.group.loading = true;
+        let mut read = Ok(());
         for id in open.into_iter().chain(over) {
-            if let Err(error) = self.refresh_group(id, request).await {
+            read = self.refresh_group(id, request).await;
+            if read.is_err() {
                 self.messages.group.groups = None;
-                return Err(error);
+                break;
             }
         }
-        Ok(())
+        self.messages.group.loading = false;
+        read
     }
 
     /// Reads one group again after it changed, and lets that take effect: who is told of it, whose
@@ -605,15 +611,16 @@ impl Manager {
     /// Keeps the account records of members in the account state, so that this device can reach
     /// people it does not have as contacts. Anybody can make up people, so only those have a place who
     /// have a leaf or ask for one (`placed`). Whoever does not any more loses it, or others would take all
-    /// places in turns. When that is full, a new one has none: the group goes on, and that member is heard
-    /// through the others.
+    /// places in turns; at a start `prune_remote` sees to that. When that is full, a new one has none: the
+    /// group goes on, and that member is heard through the others.
     pub(super) async fn keep_member_records(
         &mut self,
         records: Vec<SignedRecord>,
         request: Request,
     ) -> Result<(), CoreError> {
         let mut remote = self.local()?.remote.clone();
-        let over = |peer| self.follows_group_record(peer) && self.placed(peer).is_none();
+        let all = !self.messages.group.loading;
+        let over = |peer| all && self.follows_group_record(peer) && self.placed(peer).is_none();
         let mut left: Vec<_> = remote.iter().filter(|r| over(r.peer)).cloned().collect();
         if !left.is_empty() {
             // A 1:1 conversation keeps the record, as in `end_sessions`.

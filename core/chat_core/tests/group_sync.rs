@@ -804,6 +804,30 @@ async fn made_up_people_take_no_place_from_members() {
     assert!(kept.contains(&member) && kept.contains(&net.core(2).peer));
 }
 
+/// Somebody has a leaf in one group and none in another, which is read first at a start. The account keeps
+/// the record, also when the other group cannot be read after that.
+#[tokio::test]
+async fn a_start_keeps_the_record_of_whoever_has_a_leaf_in_a_later_group() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    let first = loop {
+        let first = net.found(&[0]).await;
+        if first < group {
+            break first;
+        }
+    };
+    let member = net.person(1);
+    let accept = member.accept(first, "1", &net.person(0), StayId(first.0), &[]);
+    net.change(0, first, &accept.entry).await;
+    net.reread(first, &[0]).await;
+    assert!(recorded(&net, 0).await.contains(&member.peer()));
+    net.store(0).group_spoil(group).await.unwrap();
+    net.stop(0).await;
+    net.start(0).await;
+    net.turn(0).await;
+    assert!(recorded(&net, 0).await.contains(&member.peer()));
+}
+
 /// A group whose changes cannot be read does not keep a contact.
 #[tokio::test]
 async fn a_contact_goes_also_when_a_group_cannot_be_read() {
