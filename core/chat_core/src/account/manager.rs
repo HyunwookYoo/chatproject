@@ -3288,8 +3288,9 @@ impl Manager {
     /// Whether `conn` comes from a device of a known account, by the transport key the
     /// transport authenticated: one of this account's devices that is not revoked, or one the
     /// record of an account in account state lists. A member of a group who is no contact is nobody
-    /// that the user chose, so its devices count as a stranger's: this device dials them by itself
-    /// for the group (`choose`), and such a dial needs no place here.
+    /// that the user chose, so its devices count as a stranger's. This device dials them by itself
+    /// for the group (`choose`), which needs no place here, but it needs one there, where this device
+    /// may count as a stranger too. While both are flooded, entries come through others or the queue.
     fn known_device(&self, conn: &iroh::endpoint::Connection) -> bool {
         let key = *conn.remote_id().as_bytes();
         let Ok(local) = self.local() else {

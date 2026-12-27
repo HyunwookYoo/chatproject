@@ -611,8 +611,8 @@ async fn a_text_older_than_all_keys_comes_in_plain() {
     for n in [0, 2] {
         assert_eq!(net.alerts(n, group), 1, "{n}");
         assert_eq!(net.lacks(n, group).await, 0, "{n}");
-        // Each other device once.
-        assert!(net.plain(n).await <= 2, "{n}");
+        // Each other device once, and not only the second copy.
+        assert!((1..=2).contains(&net.plain(n).await), "{n}");
     }
 }
 
@@ -674,6 +674,7 @@ async fn a_text_that_does_not_open_comes_from_its_maker() {
     net.link(0, 2).await;
     net.settle().await;
     net.all_show(group, &[0, 1, 2], &["from afar"]).await;
+    assert_eq!(net.plain(2).await, 2);
     assert_eq!(net.alerts(2, group), 1);
     assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
     // Its maker had met nobody when it was sealed, and is asked for the first copy still.
@@ -761,20 +762,28 @@ async fn lies_settle_nothing(missed: bool) {
     assert_eq!(net.alerts(2, group), 1);
 }
 
-/// Whichever question 0 does not answer.
+/// Whichever question 0 does not answer. It stays behind, so there is no second copy.
 #[tokio::test]
 async fn a_maker_that_is_busy_once_is_asked_again() {
+    let mut most = 0;
     for others in 0..6 {
         let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
         let group = net.found(&[0, 1, 2]).await;
         net.far_text(group).await;
+        net.endless(2).await;
         let account = &net.core(0).account;
         account.group_test_busy_after(others).await.unwrap();
         net.link(0, 2).await;
-        net.settle_after(500).await;
-        net.pass(10_000, 1_000).await;
+        net.until(async || {
+            net.advance(500);
+            !net.texts(2, group).await.is_empty()
+        })
+        .await;
         net.all_show(group, &[2], &["from afar"]).await;
+        assert_eq!(net.sealed(0, group).await.0, 1, "{others}");
+        most = most.max(net.plain(2).await);
     }
+    assert_eq!(most, 2, "it was never busy when the text was asked for");
 }
 /// 0 gives nothing but answers. Its text waits for a state that 2 does not get, and 2 asked for a later
 /// entry before it went on to another one.
