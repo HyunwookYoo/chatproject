@@ -10,9 +10,11 @@ use crate::account::{
     AccountKeys, DeviceKeys, DeviceKind, Generation, IdentityRecord, InstallationId, PeerId,
     RecordDevice, RevokeIntent, Secret32, SignedRecord, derive_device, record_packet,
 };
+use crate::group::KEEP_BACK;
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
 use crate::group::mls::Mark;
+use crate::group::roster::Listing;
 use crate::group::wire::Entry;
 use crate::group::{CONTEXT_EXTENSION, LEAF_EXTENSION, StayId, mls};
 use crate::mls::identity::{MlsCredential, binding_message, mls_signer};
@@ -177,6 +179,8 @@ pub struct GroupLook {
     pub messages: Vec<(u8, String, bool)>,
     pub unread: u64,
     pub changes: usize,
+    /// Of these the ones that every step reads.
+    pub counts: usize,
     pub cards: usize,
     pub joins: usize,
     /// How far this device has taken each other device's entries.
@@ -276,14 +280,16 @@ pub(super) fn test_op(
             GroupTestReply::Known
         }
         GroupTestOp::Know(changes) => {
-            let g = Group::load(tx, group, local, me)?;
+            let mut g = Group::load(tx, group, local, me)?;
             for body in changes {
                 let fact = Entry::stored_fact(&body)?;
-                if !g.facts.contains(fact.id()) {
+                if !g.has(fact.id())? {
                     entries::keep(&g, &body, entries::DONE, None, 1)?;
                     entries::store_fact(&g, &fact, &body)?;
                 }
             }
+            let all = g.everything()?;
+            entries::count(&mut g, &all)?;
             GroupTestReply::Known
         }
         GroupTestOp::Make {
@@ -583,6 +589,13 @@ fn look(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<GroupLook> {
         })?
         .unwrap_or(0),
         changes: count("group_change")?,
+        counts: one(
+            tx,
+            "SELECT count(*) FROM group_change WHERE conversation=?1 AND counts=1",
+            id,
+            |r| uint(r, 0),
+        )?
+        .unwrap_or(0) as usize,
         cards: count("group_card")?,
         joins: count("group_join")?,
         cursors: rows(
@@ -956,8 +969,8 @@ pub fn change_bytes(change: &TestChange) -> Vec<u8> {
         Fact::Record(_) | Fact::Revoke(_) => panic!("not a change"),
     }
 }
-/// The devices of the one person that signed these account records and revokes.
-pub fn devices_by(facts: &[&TestChange]) -> BTreeSet<InstallationId> {
+/// The devices of the one person that signed these account records and revokes, and which of them count.
+pub fn devices_by(facts: &[&TestChange]) -> (BTreeSet<InstallationId>, BTreeSet<ChangeId>) {
     let mut set = ChangeSet::new(ConversationId([0; 32]));
     for fact in facts {
         set.insert(Entry::stored_fact(&fact.entry).unwrap())
@@ -965,7 +978,8 @@ pub fn devices_by(facts: &[&TestChange]) -> BTreeSet<InstallationId> {
     }
     let listings = set.listings();
     let devices = listings.values().filter_map(|listing| listing.devices());
-    devices.flatten().map(|d| d.installation_id).collect()
+    let devices = devices.flatten().map(|d| d.installation_id).collect();
+    (devices, listings.values().flat_map(Listing::ids).collect())
 }
 /// A Commit's entry with other ids in place of its own.
 pub fn with_ids(group: GroupId, commit: &[u8], ids: Vec<ChangeId>) -> Vec<u8> {
@@ -1182,13 +1196,22 @@ impl Fixture {
         let op = GroupDbOp::Prune { last: true, wall };
         answer!(self.group(group, op).await?, GroupDbReply::Done | GroupDbReply::Stopped(_) => ())
     }
-    /// All pages.
+    /// All pages, for a device that follows every Commit.
     pub async fn group_facts(&self, group: GroupId, to: DeviceId) -> R<Vec<EntryHash>> {
+        self.group_facts_since(group, to, i64::MAX as u64).await
+    }
+    pub async fn group_facts_since(
+        &self,
+        group: GroupId,
+        to: DeviceId,
+        epoch: u64,
+    ) -> R<Vec<EntryHash>> {
         let mut all = Vec::new();
         loop {
             let op = GroupDbOp::Facts {
                 to,
                 skip: all.len() as u32,
+                epoch,
             };
             let GroupDbReply::Facts { hashes, more } = self.group(group, op).await? else {
                 unreachable!()
@@ -1198,6 +1221,12 @@ impl Fixture {
                 return Ok(all);
             }
         }
+    }
+    /// The names of those who are out and of whom something is shown.
+    pub async fn group_former(&self, group: GroupId) -> R<Vec<(PeerId, String)>> {
+        let view = answer!(self.group(group, GroupDbOp::View { wall: 0 }).await?, GroupDbReply::View(view) => view)?;
+        let former = view.former.into_iter();
+        Ok(former.map(|person| (person.peer, person.name)).collect())
     }
     /// All pages.
     pub async fn group_heads(&self, group: GroupId, to: DeviceId) -> R<Vec<(u64, EntryHash)>> {
@@ -1679,7 +1708,11 @@ impl Fixture {
 /// other entries in the giver's order. Returns what each new entry changed.
 pub async fn carry(group: GroupId, from: &Fixture, to: &Fixture, wall: u64) -> R<Vec<Taken>> {
     let (giver, taker) = (from.group_device().await?, to.group_device().await?);
-    let facts = from.group_facts(group, taker).await?;
+    let commits = to.group_status(group).await?.tip.commits;
+    let at = commits.last().map_or(0, |commit| commit.0);
+    let facts = from
+        .group_facts_since(group, taker, at.saturating_sub(KEEP_BACK))
+        .await?;
     let mut hashes: Vec<_> = facts.into_iter().map(|hash| (None, hash)).collect();
     let heads = from.group_heads(group, taker).await?;
     hashes.extend(heads.into_iter().map(|(seq, hash)| (Some(seq), hash)));

@@ -346,11 +346,12 @@ pub enum GroupFrame {
     MyGroups(Vec<MyGroup>),
     /// Up to `MAX_OFFERS`, see `offers_in_frame`.
     Offers(Vec<OpenInvite>),
-    /// Asks for the hashes of the changes and records and then of the current cards and joins, each
-    /// part in hash order.
+    /// Asks for the hashes of the changes and records that count, each after what it needs to count,
+    /// then of the current cards and joins, and then of what else the Commits since `epoch` name.
     Facts {
         group: GroupId,
         skip: u32,
+        epoch: u64,
     },
     /// Asks for the other entries in the order the asked device recorded them.
     Heads {
@@ -531,9 +532,9 @@ impl GroupFrame {
                 e.array(offers.len() as u64).unwrap();
                 offers.iter().for_each(|offer| put_offer(&mut e, offer));
             }
-            Self::Facts { group, skip } => {
-                e = of(4, OP_FACTS, group);
-                e.u32(*skip).unwrap();
+            Self::Facts { group, skip, epoch } => {
+                e = of(5, OP_FACTS, group);
+                e.u32(*skip).unwrap().u64(*epoch).unwrap();
             }
             Self::Heads { group, after } => {
                 e = of(4, OP_HEADS, group);
@@ -572,9 +573,10 @@ impl GroupFrame {
             (OP_HELLO, 3) => Self::Hello(hellos(d)?),
             (OP_MY_GROUPS, 3) => Self::MyGroups(my_groups(d)?),
             (OP_OFFERS, 3) => Self::Offers(list(d, MAX_OFFERS, offer)?),
-            (OP_FACTS, 4) => Self::Facts {
+            (OP_FACTS, 5) => Self::Facts {
                 group: conversation(d)?,
                 skip: int(d)?.try_into().map_err(|_| invalid())?,
+                epoch: int(d)?,
             },
             (OP_HEADS, 4) => Self::Heads {
                 group: conversation(d)?,
@@ -842,7 +844,11 @@ mod tests {
         vec![
             GroupFrame::Hello(vec![hello(group, 2), hello(group, 0)]),
             GroupFrame::MyGroups(vec![my_group(0, 300), my_group(2, 0)]),
-            GroupFrame::Facts { group, skip: 512 },
+            GroupFrame::Facts {
+                group,
+                skip: 512,
+                epoch: 7,
+            },
             GroupFrame::Heads { group, after: 9 },
             GroupFrame::Bodies {
                 group,

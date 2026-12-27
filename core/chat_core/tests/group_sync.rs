@@ -119,7 +119,7 @@ async fn changes_come_before_messages() {
     let net = GroupNet::new(&[&[0], &[1]]).await;
     let group = net.found(&[0, 1]).await;
     let text = net.write(0, group, "written first").await;
-    let title = net.person(0).rename(group, 1, "climbing");
+    let title = net.person(0).rename(group, 2, "climbing");
     let title = net.change(0, group, &title.entry).await;
     net.reread(group, &[0]).await;
     net.link(1, 0).await;
@@ -175,6 +175,7 @@ async fn hello_names_only_shared_groups() {
     let facts = GroupFrame::Facts {
         group: other,
         skip: 0,
+        epoch: 0,
     };
     assert!(matches!(ask(facts).await, GroupReply::Refused));
 }
@@ -590,7 +591,11 @@ async fn a_stranger_learns_nothing_of_a_group_by_its_id() {
         };
         vec![
             GroupFrame::Hello(vec![hello]),
-            GroupFrame::Facts { group, skip: 0 },
+            GroupFrame::Facts {
+                group,
+                skip: 0,
+                epoch: 0,
+            },
             GroupFrame::Heads { group, after: 0 },
             GroupFrame::Bodies {
                 group,

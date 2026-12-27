@@ -17,6 +17,7 @@ use super::*;
 use crate::account::auth;
 use crate::account::connection::NO_PLACE;
 use crate::account::manager::mls;
+use crate::group::KEEP_BACK;
 use crate::group::card::StateInfo;
 use crate::group::wire::{MyGroup, OpenInvite};
 use crate::message::group_store::{Carried, Judged};
@@ -1064,6 +1065,8 @@ impl Manager {
                 continue;
             };
             let apart = known.is_apart(device);
+            // The Commits that lead away from any state this device still has.
+            let epoch = known.epoch.saturating_sub(KEEP_BACK);
             let Some(pull) = known.pull.as_mut().filter(|pull| pull.from == device) else {
                 continue;
             };
@@ -1071,7 +1074,11 @@ impl Manager {
             let out = |frame| Ok(Some((Out::Pull(group, number), Question::Group(frame))));
             match &mut pull.step {
                 Step::Ask(Ask::Facts { skip }) => {
-                    return out(GroupFrame::Facts { group, skip: *skip });
+                    return out(GroupFrame::Facts {
+                        group,
+                        skip: *skip,
+                        epoch,
+                    });
                 }
                 Step::Ask(Ask::Heads { after: Some(after) }) => {
                     let after = *after;
@@ -1375,7 +1382,9 @@ impl Manager {
         let mut all: Vec<EntryHash> = Vec::new();
         loop {
             let (to, skip) = (device, all.len() as u32);
-            let op = GroupDbOp::Facts { to, skip };
+            // A device that follows Commits asks for itself.
+            let epoch = i64::MAX as u64;
+            let op = GroupDbOp::Facts { to, skip, epoch };
             let GroupDbReply::Facts { hashes, more } = self.groups_db(group, op, request).await?
             else {
                 return Err(unavailable(ErrorCode::InvalidMessage));
@@ -1581,11 +1590,12 @@ impl Manager {
                 self.group_soon();
                 GroupReply::Hello(mine)
             }
-            GroupFrame::Facts { group, skip } => {
-                if !self.serves(group, from, request).await {
+            GroupFrame::Facts { group, skip, epoch } => {
+                if !self.serves(group, from, request).await || i64::try_from(epoch).is_err() {
                     return Ok(GroupReply::Refused);
                 }
-                let op = GroupDbOp::Facts { to: from, skip };
+                let to = from;
+                let op = GroupDbOp::Facts { to, skip, epoch };
                 match self.groups_db(group, op, request).await? {
                     GroupDbReply::Facts { hashes, more } => GroupReply::Facts { hashes, more },
                     _ => GroupReply::Busy,
@@ -1711,6 +1721,7 @@ impl Manager {
         let op = GroupDbOp::Facts {
             to: device,
             skip: 0,
+            epoch: 0,
         };
         let reply = self.groups_db(group, op, request).await;
         matches!(reply, Ok(GroupDbReply::Facts { hashes, .. }) if !hashes.is_empty())

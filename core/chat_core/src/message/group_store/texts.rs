@@ -378,13 +378,12 @@ pub(super) fn follow_people(g: &Group<'_>, before: &Roster) -> R<()> {
     }
     let came = |person: &&PeerId| **person != g.me.peer && !before.people.contains_key(person);
     for person in g.now.people.keys().filter(came) {
-        if g.facts.stays_of(*person).over.is_empty() {
-            continue;
-        }
+        // The stay before may count no more. Whoever has read here was in.
+        let was_in = !g.facts.stays_of(*person).over.is_empty();
         write(
             g.tx,
-            "INSERT INTO group_read SELECT id,?2,lamport_max,lamport_max FROM conversation WHERE id=?1 ON CONFLICT DO NOTHING",
-            params![g.id.0.as_slice(), person.0.as_slice()],
+            "INSERT INTO group_read SELECT id,?2,lamport_max,lamport_max FROM conversation WHERE id=?1 AND (?3 OR EXISTS(SELECT 1 FROM group_read WHERE conversation=?1 AND person=?2)) ON CONFLICT DO NOTHING",
+            params![g.id.0.as_slice(), person.0.as_slice(), was_in],
         )?;
     }
     Ok(())

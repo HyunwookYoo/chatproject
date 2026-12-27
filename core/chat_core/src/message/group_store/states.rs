@@ -311,14 +311,15 @@ pub(super) fn follow(
     new: &[ChangeId],
     wall: u64,
 ) -> R<Followed> {
-    let ids = valid::reflected(&parent.ids, new);
+    let facts = g.with(&[&parent.ids, new].concat())?.ok_or_else(corrupt)?;
+    let ids = valid::reflected(&facts, &parent.ids, new);
     let provider = open(g, parent)?;
     let leaves = RefCell::default();
     // The ids are judged only here, where MLS has shown that the Commit was made on this state. A
     // Welcome may have given the state another Commit's name.
     let check = |before: &Seen, after: &Seen| {
         let ids = ids.as_ref().ok_or(Refusal::WrongIds)?;
-        valid::commit(&g.facts, ids, before, after)?;
+        valid::commit(&facts, ids, before, after)?;
         leaves.replace(between(before, after));
         Ok(())
     };
@@ -412,10 +413,11 @@ pub(super) fn join(
             invalid()
         })?;
         refused.set(Joined::Refused);
+        let facts = g.with(&ids)?.ok_or_else(corrupt)?;
         let fine = seen.group == g.id
             && seen.epoch == epoch
             && g.now.allows(maker)
-            && valid::state(&g.facts, &ids, seen).is_ok();
+            && valid::state(&facts, &ids, seen).is_ok();
         true_ids.replace(ids);
         fine.then_some(()).ok_or_else(invalid)
     };
@@ -726,6 +728,7 @@ pub(super) fn commit(
         .map(|leaf| (leaf.device, leaf.join_at))
         .collect();
     let here: Vec<_> = leaves.iter().map(|leaf| leaf.0).collect();
+    let facts = g.with(&state.ids)?.ok_or_else(corrupt)?;
     loop {
         let mut asked = BTreeMap::new();
         if !removals_only {
@@ -742,11 +745,16 @@ pub(super) fn commit(
         }
 
         // The Commit is judged by the changes it names, so the work is planned by them too.
-        let mut new = g.facts.by_need(&state.ids, &here, &all.add);
+        let mut new = facts.by_need(&state.ids, &here, &all.add);
         new.truncate(MAX_NAMED);
+        let then = facts.pick(&[&state.ids[..], &new].concat());
+        let then = then.map_err(|_| corrupt())?;
+        // Without room for all, the ground of some may be among the others.
+        let ids = then.reflectable();
+        new.retain(|id| ids.binary_search(id).is_ok());
         new.sort();
-        let ids = valid::reflected(&state.ids, &new).ok_or_else(corrupt)?;
-        let then = g.facts.pick(&ids).map_err(|_| corrupt())?.roster();
+        let new = (&new[..], &ids[..]);
+        let then = then.roster();
         if !then.allows(g.me) {
             return Ok(None);
         }
@@ -766,7 +774,7 @@ pub(super) fn commit(
                 .copied()
                 .collect::<Vec<_>>()
         };
-        if let Ok(built) = build(g, &state, &add, &remove(&add), &new, wall)? {
+        if let Ok(built) = build(g, &state, &add, &remove(&add), new, wall)? {
             return store(g, &state, built, wall).map(Some);
         }
 
@@ -776,9 +784,9 @@ pub(super) fn commit(
         let mut forgot = false;
         for one in add {
             good.push(one);
-            if build(g, &state, &good, &remove(&good), &new, wall)?.is_err() {
+            if build(g, &state, &good, &remove(&good), new, wall)?.is_err() {
                 let one = &good.split_off(good.len() - 1);
-                if let Err(Unfit::Refused) = build(g, &state, one, &remove(one), &new, wall)? {
+                if let Err(Unfit::Refused) = build(g, &state, one, &remove(one), new, wall)? {
                     entries::forget_join(g, one[0].0)?;
                     forgot = true;
                 }
@@ -793,7 +801,7 @@ pub(super) fn commit(
                 return Ok(None);
             }
         }
-        return match build(g, &state, &good, &remove(&good), &new, wall)? {
+        return match build(g, &state, &good, &remove(&good), new, wall)? {
             Ok(built) => store(g, &state, built, wall).map(Some),
             Err(_) => Err(invalid()),
         };
@@ -817,20 +825,20 @@ enum Unfit {
     /// An entry would not fit into a frame.
     TooLarge,
 }
+/// The Commit names `new`, and the state after it reflects `ids`.
 fn build(
     g: &Group<'_>,
     parent: &State,
     add: &[(DeviceId, Vec<u8>)],
     remove: &[DeviceId],
-    new: &[ChangeId],
+    (new, ids): (&[ChangeId], &[ChangeId]),
     wall: u64,
 ) -> R<Result<Built, Unfit>> {
-    let ids = valid::reflected(&parent.ids, new).ok_or_else(invalid)?;
     let provider = open(g, parent)?;
     let before = provider.storage().snapshot()?;
     let (signer, _) = signer_of(g.local);
     let packages: Vec<_> = add.iter().map(|(_, bytes)| bytes.clone()).collect();
-    let made = match mls::commit(&provider, &signer, g.id, &packages, remove, &ids) {
+    let made = match mls::commit(&provider, &signer, g.id, &packages, remove, ids) {
         Ok(made) => made,
         Err(error) if error.detail == TOO_LARGE => return Ok(Err(Unfit::TooLarge)),
         Err(_) => return Ok(Err(Unfit::Refused)),
@@ -841,7 +849,7 @@ fn build(
         parent: Some(parent.hash),
         epoch: made.epoch,
         commits: commits_after(parent, made.epoch, hash),
-        ids,
+        ids: ids.to_vec(),
         current: true,
         unproven: true,
         keys_at: wall,
@@ -909,6 +917,7 @@ fn store(g: &Group<'_>, parent: &State, built: Built, wall: u64) -> R<MadeCommit
     })
 }
 
+/// Also a Commit that is not valid, as a rogue may name anything.
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(super) fn make(
     g: &Group<'_>,
@@ -918,6 +927,11 @@ pub(super) fn make(
     wall: u64,
 ) -> R<MadeCommit> {
     let parent = current(g)?.ok_or_else(corrupt)?;
-    let built = build(g, &parent, add, remove, new, wall)?.map_err(|_| invalid())?;
+    let mut all = [&parent.ids, new].concat();
+    all.sort();
+    let facts = g.with(&all)?;
+    let ids = facts.and_then(|facts| valid::reflected(&facts, &parent.ids, new));
+    let ids = ids.unwrap_or(all);
+    let built = build(g, &parent, add, remove, (new, &ids), wall)?.map_err(|_| invalid())?;
     store(g, &parent, built, wall)
 }

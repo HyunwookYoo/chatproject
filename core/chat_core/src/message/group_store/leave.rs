@@ -224,18 +224,21 @@ pub(super) fn start_over(
 ) -> R<Vec<ConversationId>> {
     let last = join::clear(tx, group, me, local)?;
     states::begin(tx, group, phase, last, wall)?;
-    let g = Group::load(tx, group, local, me)?;
+    let mut g = Group::load(tx, group, local, me)?;
     let mut cards = Vec::new();
     for leave in left {
-        cards.extend(keep_leave(&g, leave)?);
+        cards.extend(keep_leave(&mut g, leave)?);
     }
     Ok(cards)
 }
-fn keep_leave(g: &Group<'_>, leave: Change) -> R<Vec<ConversationId>> {
+fn keep_leave(g: &mut Group<'_>, leave: Change) -> R<Vec<ConversationId>> {
     let cards = invite::used_up(g.tx, &leave)?;
     let leave = Fact::Change(leave);
     let body = Entry::Fact(leave.clone()).encode();
     entries::store_fact(g, &leave, &body)?;
+    let mut all = g.facts.clone();
+    all.insert(leave)?;
+    entries::count(g, &all)?;
     Ok(cards)
 }
 
@@ -259,7 +262,7 @@ pub(super) fn heard(
     let mut g = Group::load(tx, group, local, me)?;
     if phase == Some(GroupPhase::Left) {
         if !g.facts.contains(leave.id()) {
-            news.cards = keep_leave(&g, leave)?;
+            news.cards = keep_leave(&mut g, leave)?;
         }
         return Ok(news);
     }

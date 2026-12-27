@@ -162,10 +162,24 @@ pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
     })
 }
 
-/// The changes, then for members (`leaves` are the current state's) the cards and joins, each part
-/// by hash. The changes come first because a device that is coming in knows from them whose cards
-/// it can take. This names only what devices with the same state and changes agree on: of the
-/// account records the one of each person that counts and those the state reflects, cards of devices
+/// The entries of those of these changes that are here, each after what it needs to count.
+pub(super) fn bodies_of(g: &Group<'_>, ids: &[ChangeId]) -> R<Vec<(EntryHash, Vec<u8>)>> {
+    let mut here = Vec::new();
+    for id in ids {
+        here.extend(g.has(*id)?.then_some(*id));
+    }
+    let facts = g.with(&here)?.and_then(|facts| facts.pick(&here).ok());
+    let mut bodies = Vec::new();
+    for id in facts.ok_or_else(corrupt)?.in_order() {
+        let body = g.body(id)?.ok_or_else(corrupt)?;
+        bodies.push((Entry::hash(&body), body));
+    }
+    Ok(bodies)
+}
+/// The changes, then for members (`leaves` are the current state's) the cards and joins, those by
+/// hash. The changes come first because a device that is coming in knows from them whose cards
+/// it can take. This names only what devices with the same state and changes agree on: the changes
+/// that count and those the state reflects, cards of devices
 /// that are in or ask, and joins that still ask. What else is here goes when each device prunes. A
 /// device whose branch lost also names its own request, which the others on that branch may have
 /// granted.
@@ -177,22 +191,9 @@ fn fact_entries(g: &Group<'_>, leaves: Option<&[Leaf]>) -> R<Vec<(EntryHash, Vec
             .collect();
         entries.into_iter()
     };
-    let newest = g.facts.reflectable();
-    let reflected = states::current(g)?.map_or(Vec::new(), |state| state.ids);
-    let mut changes = rows(
-        g.tx,
-        "SELECT id,kind,body FROM group_change WHERE conversation=?1",
-        params![g.id.0.as_slice()],
-        |r| Ok((ChangeId(bytes(r, 0)?), r.get::<_, u8>(1)?, r.get(2)?)),
-    )?;
-    let named = |id: &ChangeId| {
-        [&newest, &reflected]
-            .iter()
-            .any(|ids| ids.binary_search(id).is_ok())
-    };
-    changes.retain(|(id, kind, _)| *kind == 1 || named(id));
-    let mut entries: Vec<_> =
-        by_hash(changes.into_iter().map(|change| change.2).collect()).collect();
+    let mut ids = g.facts.counting();
+    ids.extend(states::current(g)?.map_or(Vec::new(), |state| state.ids));
+    let mut entries = bodies_of(g, &Vec::from_iter(ids))?;
     if let Some(leaves) = leaves {
         let mut asking = asking(g, leaves)?;
         if states::lost(g)?.is_some() {
@@ -215,8 +216,8 @@ fn fact_entries(g: &Group<'_>, leaves: Option<&[Leaf]>) -> R<Vec<(EntryHash, Vec
     }
     Ok(entries)
 }
-/// The changes that someone who is out may still have, by hash: what ended its time, and what is
-/// surely from before that. No title is among them.
+/// The changes that someone who is out may still have: what ended its time, and what is surely from
+/// before that. No title is among them.
 fn facts_until(
     g: &Group<'_>,
     standing: &Standing,
@@ -229,16 +230,9 @@ fn facts_until(
     }
     .into_iter()
     .collect();
-    ids.extend(g.facts.ends(device));
-    let changes = rows(
-        g.tx,
-        "SELECT id,body FROM group_change WHERE conversation=?1",
-        params![g.id.0.as_slice()],
-        |r| Ok((ChangeId(bytes(r, 0)?), r.get::<_, Vec<u8>>(1)?)),
-    )?;
-    let given = changes.into_iter().filter(|(id, _)| ids.contains(id));
-    let entries: BTreeMap<_, _> = given.map(|(_, body)| (Entry::hash(&body), body)).collect();
-    Ok(entries.into_iter().collect())
+    // The `Accept` of whoever came by somebody who was removed does not count any more.
+    ids.extend(g.everything()?.ends(device));
+    bodies_of(g, &Vec::from_iter(ids))
 }
 /// What the state after a Commit on this branch reflects. When it is gone, that is what the current
 /// one reflects without what the `later` Commits name, as far as this device followed them: nothing
@@ -314,8 +308,34 @@ fn epoch(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Option<u64>> {
     Ok(row.get::<_, Option<i64>>(n)?.map(|epoch| epoch as u64))
 }
 
-pub(super) fn facts(g: &Group<'_>, to: DeviceId, skip: u32) -> R<GroupDbReply> {
-    let all = facts_for(g, &standing(g, to)?, to)?;
+/// The changes that the Commits since `epoch` name, for a device that may have those Commits. The ones
+/// that count no more are not among `facts_for` it, but it cannot follow a Commit without them.
+fn named_since(g: &Group<'_>, standing: &Standing, epoch: u64) -> R<Vec<(EntryHash, Vec<u8>)>> {
+    let Standing::Leaf { from } = *standing else {
+        return Ok(Vec::new());
+    };
+    let commits = rows(
+        g.tx,
+        "SELECT body FROM group_entry WHERE conversation=?1 AND kind=3 AND state<>3 AND epoch>=?2",
+        params![g.id.0.as_slice(), integer(epoch.max(from))?],
+        |r| r.get::<_, Vec<u8>>(0),
+    )?;
+    let mut named = BTreeSet::new();
+    for commit in commits {
+        if let Entry::Commit { ids, .. } = Entry::decode(g.id, &commit)? {
+            named.extend(ids);
+        }
+    }
+    bodies_of(g, &Vec::from_iter(named))
+}
+
+pub(super) fn facts(g: &Group<'_>, to: DeviceId, skip: u32, epoch: u64) -> R<GroupDbReply> {
+    let standing = standing(g, to)?;
+    let mut all = facts_for(g, &standing, to)?;
+    let given: BTreeSet<_> = all.iter().map(|entry| entry.0).collect();
+    let mut named = named_since(g, &standing, epoch)?;
+    named.retain(|entry| !given.contains(&entry.0));
+    all.extend(named);
     let more = all.len() > skip as usize + MAX_PAGE;
     let page = all.into_iter().skip(skip as usize).take(MAX_PAGE);
     Ok(GroupDbReply::Facts {
@@ -355,6 +375,7 @@ pub(super) fn heads(g: &Group<'_>, to: DeviceId, after: u64) -> R<GroupDbReply> 
 pub(super) fn bodies(g: &Group<'_>, to: DeviceId, hashes: &[EntryHash]) -> R<Vec<Vec<u8>>> {
     let standing = standing(g, to)?;
     let mut facts: BTreeMap<_, _> = facts_for(g, &standing, to)?.into_iter().collect();
+    let mut named: Option<BTreeMap<_, _>> = None;
     let mut found = Vec::new();
     for hash in hashes.iter().take(MAX_PAGE) {
         if let Some(body) = facts.remove(hash) {
@@ -373,7 +394,12 @@ pub(super) fn bodies(g: &Group<'_>, to: DeviceId, hashes: &[EntryHash]) -> R<Vec
             && visible(g, &standing, kind, epoch, state)
         {
             found.push(body);
+            continue;
         }
+        if named.is_none() {
+            named = Some(named_since(g, &standing, 0)?.into_iter().collect());
+        }
+        found.extend(named.as_mut().and_then(|named| named.remove(hash)));
     }
     Ok(one_frame(found))
 }

@@ -75,12 +75,14 @@ CREATE TABLE group_chat (
     learned INTEGER NOT NULL CHECK(learned IN (0,1)),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
 ) STRICT;
--- kind: 1 signed change or revoke, 2 account record. person is who signed it.
+-- kind: 1 signed change or revoke, 2 account record. person is who signed it. counts: it has an effect,
+-- or this person's own devices keep it. A step reads the others only when a change may make them count.
 CREATE TABLE group_change (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     id BLOB NOT NULL CHECK(length(id)=32),
     kind INTEGER NOT NULL CHECK(kind IN (1,2)),
     person BLOB NOT NULL CHECK(length(person)=32),
+    counts INTEGER NOT NULL CHECK(counts IN (0,1)),
     body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 61440),
     PRIMARY KEY(conversation,id)
 ) STRICT;

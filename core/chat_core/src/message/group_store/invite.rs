@@ -598,6 +598,10 @@ impl Answer {
             return Ok(Vec::new());
         }
         let g = Group::load(tx, self.group, local, me)?;
+        let mut known = Vec::new();
+        for accept in &self.accepts {
+            known.extend(g.has(accept.id())?.then(|| accept.id()));
+        }
         let counts = |accept: &Change| match &accept.body {
             ChangeBody::Accept { invite, .. } => match invite.body {
                 ChangeBody::Invite {
@@ -606,7 +610,7 @@ impl Answer {
                     let last = expires_at_ms.saturating_add(LATE_ANSWER_MS);
                     invite.signer == me.peer
                         && to == accept.signer
-                        && (wall <= last || g.facts.contains(accept.id()))
+                        && (wall <= last || known.contains(&accept.id()))
                 }
                 _ => false,
             },

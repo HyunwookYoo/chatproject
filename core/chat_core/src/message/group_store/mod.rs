@@ -209,6 +209,8 @@ pub(crate) enum GroupDbOp {
     Facts {
         to: DeviceId,
         skip: u32,
+        /// Also what the Commits since this one name.
+        epoch: u64,
     },
     Heads {
         to: DeviceId,
@@ -538,8 +540,8 @@ struct Group<'a> {
     phase: GroupPhase,
     /// The newest `join_at` this device asked with.
     join_at: u64,
+    /// The facts that count, and those that this person's devices keep (`ChangeSet::kept_by`).
     facts: ChangeSet,
-    /// Of every fact this device has.
     now: Roster,
 }
 impl<'a> Group<'a> {
@@ -570,6 +572,36 @@ impl<'a> Group<'a> {
             facts,
             now,
         })
+    }
+
+    fn has(&self, id: ChangeId) -> R<bool> {
+        Ok(self.facts.contains(id) || self.body(id)?.is_some())
+    }
+    fn body(&self, id: ChangeId) -> R<Option<Vec<u8>>> {
+        one(
+            self.tx,
+            "SELECT body FROM group_change WHERE conversation=?1 AND id=?2",
+            params![self.id.0.as_slice(), id.0.as_slice()],
+            |r| r.get(0),
+        )
+    }
+    /// `facts` and also those of `ids` that do not count, which changes nothing of what the set says.
+    /// `None` if one of them is not here.
+    fn with(&self, ids: &[ChangeId]) -> R<Option<ChangeSet>> {
+        let mut all = self.facts.clone();
+        for id in ids.iter().filter(|id| !self.facts.contains(**id)) {
+            let Some(body) = self.body(*id)? else {
+                return Ok(None);
+            };
+            all.insert(Entry::stored_fact(&body)?)?;
+        }
+        Ok(Some(all))
+    }
+    /// Every fact that is here.
+    fn everything(&self) -> R<ChangeSet> {
+        let mut all = self.facts.clone();
+        add_facts(self.tx, &mut all, self.id, false)?;
+        Ok(all)
     }
 
     /// Writes the state that `provider` holds into the group's scope.
@@ -607,15 +639,19 @@ impl<'a> Group<'a> {
 
 fn facts(c: &Connection, group: GroupId) -> R<ChangeSet> {
     let mut facts = ChangeSet::new(group);
+    add_facts(c, &mut facts, group, true)?;
+    Ok(facts)
+}
+fn add_facts(c: &Connection, to: &mut ChangeSet, group: GroupId, counts: bool) -> R<()> {
     for body in rows(
         c,
-        "SELECT body FROM group_change WHERE conversation=?1",
-        params![group.0.as_slice()],
+        "SELECT body FROM group_change WHERE conversation=?1 AND counts=?2",
+        params![group.0.as_slice(), counts],
         |r| r.get::<_, Vec<u8>>(0),
     )? {
-        facts.insert(Entry::stored_fact(&body)?)?;
+        to.insert(Entry::stored_fact(&body)?)?;
     }
-    Ok(facts)
+    Ok(())
 }
 
 impl From<Identity> for DeviceId {
@@ -788,7 +824,7 @@ pub(super) fn group_op(
             wall: _,
         } => GroupDbReply::Handed(entries::handed(&load()?, &hashes, by)?),
         GroupDbOp::Status => GroupDbReply::Status(Box::new(serve::status(&load()?)?)),
-        GroupDbOp::Facts { to, skip } => serve::facts(&load()?, to, skip)?,
+        GroupDbOp::Facts { to, skip, epoch } => serve::facts(&load()?, to, skip, epoch)?,
         GroupDbOp::Heads { to, after } => serve::heads(&load()?, to, after)?,
         GroupDbOp::Bodies { to, hashes } => {
             GroupDbReply::Bodies(serve::bodies(&load()?, to, &hashes)?)

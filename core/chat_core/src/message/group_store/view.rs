@@ -7,7 +7,9 @@ use super::{Group, facts, invite, join, one, rows, states, write};
 use crate::CoreError;
 use crate::account::storage::schema::LocalAccount;
 use crate::account::{PeerId, contacts::Contact};
+use crate::group::roster::ChangeSet;
 use crate::group::service::{FormerMember, GroupMember, GroupView};
+use crate::group::wire::Entry;
 use crate::push::ios_state::Writer;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -67,7 +69,7 @@ pub(in crate::message) fn notice(
     let text = preview_text(&body, more);
     let name = match alias(contacts, sender) {
         Some(alias) => Some(alias),
-        None => facts(c, group)?.names().remove(&sender),
+        None => names(c, group, facts(c, group)?)?.remove(&sender),
     };
     Ok((
         title,
@@ -100,16 +102,34 @@ pub(in crate::message) fn writers(
     Ok((title, writers.collect()))
 }
 
-/// The names of the other people of whom the conversation shows a message or a line.
-fn writers_names(g: &Group<'_>) -> Result<Vec<FormerMember>, CoreError> {
+/// What everybody goes by who is in the group by these facts, or whose messages may still be here.
+fn names(
+    c: &Connection,
+    group: ConversationId,
+    mut facts: ChangeSet,
+) -> Result<BTreeMap<PeerId, String>, CoreError> {
     let kept = rows(
-        g.tx,
+        c,
         "SELECT person,name FROM group_name WHERE conversation=?1",
-        params![g.id.0.as_slice()],
+        params![group.0.as_slice()],
         |r| Ok((PeerId(bytes(r, 0)?), r.get(1)?)),
     )?;
+    // The change that has the name may not count any more.
+    for body in rows(
+        c,
+        "SELECT body FROM group_change g WHERE conversation=?1 AND counts=0 AND kind=1 AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=?1 AND m.sender_peer=g.person)",
+        params![group.0.as_slice()],
+        |r| r.get::<_, Vec<u8>>(0),
+    )? {
+        facts.insert(Entry::stored_fact(&body)?)?;
+    }
     let mut names: BTreeMap<PeerId, String> = kept.into_iter().collect();
-    names.extend(g.facts.names());
+    names.extend(facts.names());
+    Ok(names)
+}
+/// The names of the other people of whom the conversation shows a message or a line.
+fn writers_names(g: &Group<'_>) -> Result<Vec<FormerMember>, CoreError> {
+    let mut names = names(g.tx, g.id, g.facts.clone())?;
     names.remove(&g.me.peer);
     let mut writers = Vec::new();
     for (peer, name) in names {

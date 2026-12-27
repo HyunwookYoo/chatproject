@@ -1,7 +1,7 @@
 //! Who is a member (design 6.2). [`ChangeSet::roster`] is the only place that decides it, and it
 //! uses nothing but the facts: devices with the same facts get the same roster in any order.
 //!
-//! A change that does not count is kept, because a later one can make it count.
+//! Nothing but what counts ([`ChangeSet::counting`]) has an effect on it, so nothing else is kept.
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,6 +69,13 @@ impl<'a> Listing<'a> {
         revokes.find(|revoke| revoke.target_installation == installation)
     }
 
+    /// The revokes first: a record alone may let a revoked device in.
+    pub fn ids(&self) -> Vec<ChangeId> {
+        let revokes = self.revokes.iter().map(|revoke| revoke_id(revoke));
+        let record = self.record.map(|record| ChangeId(record.hash));
+        revokes.chain(record).collect()
+    }
+
     /// `None` without a record.
     pub fn devices(&self) -> Option<Vec<&'a RecordDevice>> {
         let devices = self.record?.record.devices.iter();
@@ -131,6 +138,7 @@ struct Removal<'a> {
 /// Every stay of a group and what ended it.
 struct Stays<'a> {
     founder: PeerId,
+    found: ChangeId,
     all: BTreeMap<StayId, Stay<'a>>,
     removals: BTreeMap<PeerId, Vec<Removal<'a>>>,
     left: BTreeMap<(PeerId, StayId), ChangeId>,
@@ -175,24 +183,109 @@ impl ChangeSet {
         }
     }
 
-    /// The sorted ids that an MLS state can reflect: no `Rename`, and of each person's records and
-    /// revokes only those that count.
-    pub fn reflectable(&self) -> Vec<ChangeId> {
-        let mut ids: Vec<_> = self
-            .changes()
-            .filter(|(_, change)| !matches!(change.body, ChangeBody::Rename { .. }))
-            .map(|(id, _)| id)
-            .collect();
-        for listing in self.listings().values() {
-            ids.extend(listing.revokes.iter().map(|revoke| revoke_id(revoke)));
-            ids.extend(listing.record.map(|record| ChangeId(record.hash)));
+    /// What has an effect: of all others the roster is the same with and without them, and so is what
+    /// counts. Without the `Found` that is nothing. A stay below somebody who was removed did not begin,
+    /// so all that a removed person made up stops to count, with what the made-up people signed.
+    pub fn counting(&self) -> BTreeSet<ChangeId> {
+        let Some(stays) = self.stays() else {
+            return BTreeSet::new();
+        };
+        let mut ids = BTreeSet::from([stays.found]);
+        ids.extend(stays.removals.values().flatten().map(|removal| removal.id));
+        ids.extend(self.title(stays.founder).map(|(id, _)| id));
+        let listings = self.listings();
+        for id in &stays.begun {
+            let stay = &stays.all[id];
+            ids.extend(stay.origin.map(|(_, accept)| accept));
+            ids.extend(stays.left.get(&(stay.owner, *id)));
+            ids.extend(listings.get(&stay.owner).into_iter().flat_map(Listing::ids));
         }
-        ids.sort();
         ids
+    }
+
+    /// What a device of `person` keeps. It says of the group what all facts say.
+    pub fn kept_by(&self, person: PeerId) -> BTreeSet<ChangeId> {
+        let mut ids = self.counting();
+        ids.extend(self.own(person));
+        ids
+    }
+    /// What the devices of `person` keep although it may not count: the changes that the person signed,
+    /// and the stays that led to its own, with the `Leave`s that ended them. Somebody who was removed may
+    /// be the one who invited it, and another `Remove` can still keep it. Then nobody else may have what
+    /// makes it count, or what keeps an inviter out who left.
+    fn own(&self, person: PeerId) -> BTreeSet<ChangeId> {
+        let (mut ids, mut ways) = (BTreeSet::new(), Vec::new());
+        let (mut accepts, mut left) = (BTreeMap::new(), BTreeMap::new());
+        for (id, change) in self.changes() {
+            let own = change.signer == person;
+            ids.extend(own.then_some(id));
+            if let Some((stay, invite)) = begun_by(change) {
+                ways.extend(own.then_some(invite.by));
+                let accept = (id, change.signer, invite.by);
+                accepts.entry(stay).or_insert(accept);
+            }
+            if let ChangeBody::Leave { stays } = &change.body {
+                for stay in stays {
+                    left.entry((change.signer, *stay)).or_insert(id);
+                }
+            }
+        }
+        while let Some(stay) = ways.pop() {
+            if let Some((id, owner, by)) = accepts.remove(&stay) {
+                ids.insert(id);
+                ids.extend(left.get(&(owner, stay)));
+                ways.push(by);
+            }
+        }
+        ids.extend(self.listings().get(&person).into_iter().flat_map(Listing::ids));
+        ids
+    }
+
+    /// The sorted ids that an MLS state can reflect: all that count but the `Rename`.
+    pub fn reflectable(&self) -> Vec<ChangeId> {
+        let mut ids = self.counting();
+        ids.retain(|id| !self.is_rename(id));
+        ids.into_iter().collect()
+    }
+    fn is_rename(&self, id: &ChangeId) -> bool {
+        let body = match &self.facts[id] {
+            Fact::Change(change) => &change.body,
+            _ => return false,
+        };
+        matches!(body, ChangeBody::Rename { .. })
     }
 
     pub fn len(&self) -> usize {
         self.facts.len()
+    }
+    pub fn ids(&self) -> impl Iterator<Item = ChangeId> {
+        self.facts.keys().copied()
+    }
+
+    /// All ids, each after what it needs to count, so that a device which takes them in this order never
+    /// has many that wait. The revokes come before the records: an old list alone may let a revoked
+    /// device in.
+    pub fn in_order(&self) -> Vec<ChangeId> {
+        let stays = self.stays();
+        let begun = stays.iter().flat_map(|stays| {
+            let origin = stays.begun.iter().map(|id| stays.all[id].origin);
+            origin.enumerate()
+        });
+        let begun = begun.filter_map(|(at, origin)| Some((origin?.1, at)));
+        let begun: BTreeMap<_, _> = begun.collect();
+        let place = |(id, fact): (&ChangeId, &Fact)| match fact {
+            Fact::Change(change) => match change.body {
+                ChangeBody::Found { .. } => (0, 0),
+                ChangeBody::Remove { .. } => (1, 0),
+                ChangeBody::Accept { .. } => (2, begun.get(id).copied().unwrap_or(usize::MAX)),
+                _ => (3, 0),
+            },
+            Fact::Revoke(_) => (4, 0),
+            Fact::Record(_) => (5, 0),
+        };
+        let mut ids: Vec<_> = self.facts.iter().map(|fact| (place(fact), *fact.0)).collect();
+        ids.sort();
+        ids.into_iter().map(|(_, id)| id).collect()
     }
 
     pub fn contains(&self, id: ChangeId) -> bool {
@@ -203,7 +296,11 @@ impl ChangeSet {
     /// or a device. When somebody went is not known, nor which devices a newer record leaves out.
     pub fn may_have_lost_some(&self, now: &Roster, since: u64) -> bool {
         self.facts.values().any(|fact| match fact {
-            Fact::Change(change) => !now.people.contains_key(&change.signer),
+            // Whoever a `Remove` ended may have left no other trace, as the person is back or came by one who is.
+            Fact::Change(change) => {
+                matches!(change.body, ChangeBody::Remove { .. })
+                    || !now.people.contains_key(&change.signer)
+            }
             Fact::Record(record) => {
                 let person = now.people.get(&signer(record));
                 person.is_some_and(|person| {
@@ -378,11 +475,8 @@ impl ChangeSet {
         });
         let news = news.filter_map(|(_, listing)| listing.record);
         ids.extend(news.map(|record| ChangeId(record.hash)));
-        ids.extend(
-            self.changes()
-                .filter(|(_, change)| !matches!(change.body, ChangeBody::Rename { .. }))
-                .map(|(id, _)| id),
-        );
+        let counting = self.reflectable().into_iter();
+        ids.extend(counting.filter(|id| matches!(self.facts[id], Fact::Change(_))));
         ids.retain(|id| !known(id));
         ids.sort();
         ids
@@ -460,11 +554,7 @@ impl ChangeSet {
             } else if let Some(old) = before.get(person) {
                 ids.extend(old.stays.iter().filter_map(|id| now.end(*id)));
             }
-            // The revokes first: a record alone may let a revoked device in.
-            if let Some(listing) = listings.get(person) {
-                ids.extend(listing.revokes.iter().map(|revoke| revoke_id(revoke)));
-                ids.extend(listing.record.map(|record| ChangeId(record.hash)));
-            }
+            ids.extend(listings.get(person).into_iter().flat_map(Listing::ids));
             ids.retain(|id| !known(id));
             ids
         };
@@ -500,12 +590,7 @@ impl ChangeSet {
         let Some(stays) = self.stays() else {
             return Roster::default();
         };
-        let mut title = None;
-        for (id, change) in self.changes().filter(|(_, c)| c.signer == stays.founder) {
-            if let ChangeBody::Rename { number, title: new } = &change.body {
-                title = title.max(Some((*number, Reverse(id), new)));
-            }
-        }
+        let title = self.title(stays.founder);
         let listings = self.listings();
         let mut people = BTreeMap::new();
         for id in &stays.living {
@@ -525,8 +610,17 @@ impl ChangeSet {
         Roster {
             people,
             owner: stays.living.contains(&first).then_some(stays.founder),
-            title: title.map(|(_, _, title)| title.clone()).unwrap_or_default(),
+            title: title.map(|(_, title)| title.to_owned()).unwrap_or_default(),
         }
+    }
+    /// The founder's `Rename` that counts.
+    fn title(&self, founder: PeerId) -> Option<(ChangeId, &str)> {
+        let renames = self.changes().filter(|(_, c)| c.signer == founder);
+        let renames = renames.filter_map(|(id, change)| match &change.body {
+            ChangeBody::Rename { number, title } => Some((*number, Reverse(id), title.as_str())),
+            _ => None,
+        });
+        renames.max().map(|(_, Reverse(id), title)| (id, title))
     }
 
     /// `None` without the group's `Found`.
@@ -540,7 +634,7 @@ impl ChangeSet {
             match &change.body {
                 // Facts come in id order, so of two names for one stay the smaller id wins.
                 ChangeBody::Found { name, .. } if founder.is_none() => {
-                    founder = Some(change.signer);
+                    founder = Some((change.signer, id));
                     let owner = change.signer;
                     all.insert(
                         first,
@@ -552,26 +646,26 @@ impl ChangeSet {
                         },
                     );
                 }
-                ChangeBody::Accept { invite, name } => {
-                    let ChangeBody::Invite { by, to, lifts, .. } = &invite.body else {
+                ChangeBody::Accept { name, .. } => {
+                    let Some((stay, invite)) = begun_by(change) else {
                         continue;
                     };
-                    let stay = StayId(invite.id().0);
-                    if change.signer != *to || invite.signer == *to || all.contains_key(&stay) {
+                    if all.contains_key(&stay) {
                         continue;
                     }
+                    let Invited { by, signer, lifts } = invite;
                     // Only the founder's first stay can bring back someone it removed.
-                    let lifts = if *by == first { lifts.as_slice() } else { &[] };
+                    let lifts = if by == first { lifts } else { &[] };
                     all.insert(
                         stay,
                         Stay {
-                            owner: *to,
+                            owner: change.signer,
                             name,
                             lifts,
-                            origin: Some((*by, id)),
+                            origin: Some((by, id)),
                         },
                     );
-                    invited.entry(*by).or_default().push((stay, invite.signer));
+                    invited.entry(by).or_default().push((stay, signer));
                 }
                 ChangeBody::Leave { stays } => {
                     for stay in stays {
@@ -581,7 +675,7 @@ impl ChangeSet {
                 _ => {}
             }
         }
-        let founder = founder?;
+        let (founder, found) = founder?;
 
         let mut removals: BTreeMap<PeerId, Vec<Removal<'_>>> = BTreeMap::new();
         for (id, change) in self.changes().filter(|(_, c)| c.signer == founder) {
@@ -600,6 +694,7 @@ impl ChangeSet {
         // stay to the stays it invited, and on. Every stay has one inviter and is met once.
         let mut stays = Stays {
             founder,
+            found,
             all,
             removals,
             left,
@@ -691,6 +786,29 @@ impl<'a> Stays<'a> {
         });
         origin.into_iter().flatten().flatten()
     }
+}
+
+struct Invited<'a> {
+    by: StayId,
+    signer: PeerId,
+    lifts: &'a [ChangeId],
+}
+/// The stay that an `Accept` begins if its invite counts. Only the invitee can begin it, and nobody
+/// invites themselves.
+fn begun_by(change: &Change) -> Option<(StayId, Invited<'_>)> {
+    let ChangeBody::Accept { invite, .. } = &change.body else {
+        return None;
+    };
+    let ChangeBody::Invite { by, to, lifts, .. } = &invite.body else {
+        return None;
+    };
+    let invited = Invited {
+        by: *by,
+        signer: invite.signer,
+        lifts,
+    };
+    let fine = change.signer == *to && invite.signer != *to;
+    fine.then(|| (StayId(invite.id().0), invited))
 }
 
 fn signer(record: &SignedRecord) -> PeerId {
@@ -1668,6 +1786,164 @@ mod tests {
         assert_eq!(why(&[&old, &short, &other], &mut rng), ids(&[&short]));
     }
 
+    /// What a device of `who` has left when it keeps only what it may keep.
+    fn trimmed(c: &Cast, set: &ChangeSet, who: char) -> ChangeSet {
+        let keep = Vec::from_iter(set.kept_by(c.peer(who)));
+        set.pick(&keep).ok().unwrap()
+    }
+
+    /// Six people's devices each hear another part of what everybody signs, forget at once what does not
+    /// count, and only then meet. Whoever signs something has it, and what it needs to count came later
+    /// or not at all.
+    #[test]
+    fn what_counts_is_enough() {
+        const PEOPLE: [char; 6] = ['O', 'A', 'M', 'P', 'X', 'Y'];
+        let mut rng = Rng(12);
+        let (mut all_changes, mut all_counting, mut other) = (0, 0, 0);
+        let c = Cast::base();
+        let lists: [&[u8]; 7] = [&[1], &[2], &[3], &[1, 2], &[1, 3], &[2, 3], &[1, 2, 3]];
+        let mut signed = Vec::new();
+        for who in PEOPLE {
+            for list in lists {
+                signed.extend((10..14).map(|seq| record(&c, who, 1, 100, seq, list)));
+            }
+            for at in 100..103 {
+                signed.extend((1..=3).map(|n| revoke(&c, who, n, at)));
+            }
+        }
+        let newer = PEOPLE.map(|who| record(&c, who, 1, 200, 100, &[4]));
+        for round in 0..2_000 {
+            let mut c = Cast::base();
+            c.join("m0", "G", 'M', 'O', &[]);
+            let mut facts: Vec<_> = c.changes.iter().cloned().map(Fact::Change).collect();
+            let mut devices = PEOPLE.map(|who| trimmed(&c, &with(&c, &mut rng, &[]), who));
+            for _ in 0..3 {
+                let before = c.changes.len();
+                add_hostile(&mut c, &mut rng);
+                let who = rng.pick(&PEOPLE);
+                // The founder's devices do not all know the same invites.
+                let keep = rng.some(&["p", "h0", "h1", "h2", "h3", "h4"], 0, 6);
+                match rng.below(4) {
+                    0 | 1 => c.remove("rm", who, &keep, 'O'),
+                    2 => c.join("back", "G", rng.pick(&PEOPLE[1..]), 'O', &["rm"]),
+                    _ => drop(c.rename('O', rng.below(3) as u64, "Trip")),
+                }
+                let changes = c.changes[before..].iter().cloned();
+                let mut new: Vec<_> = changes.map(Fact::Change).collect();
+                new.extend((0..6).map(|_| signed[rng.below(signed.len())].clone()));
+                for (device, who) in devices.iter_mut().zip(PEOPLE) {
+                    let mine = |fact: &Fact| signed_by(fact) == c.peer(who);
+                    let heard = new.iter().filter(|fact| mine(fact) || rng.below(3) == 0);
+                    for fact in heard {
+                        device.insert(fact.clone()).unwrap();
+                    }
+                    *device = trimmed(&c, device, who);
+                }
+                facts.append(&mut new);
+            }
+            let mut all = ChangeSet::new(c.group);
+            for fact in facts {
+                all.insert(fact).unwrap();
+            }
+            let counting = all.counting();
+            all_changes += all.len();
+            all_counting += counting.len();
+
+            // Any of the others may be there or not.
+            let mut some: Vec<_> = counting.iter().copied().collect();
+            let rest = all.facts.keys().filter(|id| !counting.contains(id));
+            some.extend(rest.filter(|_| rng.below(2) == 0));
+            let part = all.pick(&some).ok().unwrap();
+            assert!(part.counting() == counting, "round {round}");
+            assert!(part.roster() == all.roster(), "round {round}");
+            assert!(part.next_rename() == all.next_rename(), "round {round}");
+
+            // A Commit without room for all gives a state that holds just what counts there.
+            let held = devices[rng.below(6)].reflectable();
+            let mut named = all.by_need(&held, &[], &[]);
+            named.truncate(rng.below(named.len() + 1));
+            let set = all.pick(&[held, named].concat()).ok().unwrap();
+            let state = set.pick(&set.reflectable()).ok().unwrap();
+            assert!(state.reflectable() == set.reflectable(), "round {round}");
+            assert!(state.roster().people == set.roster().people);
+
+            // They stop when no two of them say another thing.
+            let mut say = devices.each_ref().map(ChangeSet::counting);
+            for met in 0.. {
+                let pairs = (0..36).map(|n| (n / 6, n % 6));
+                let mut pairs: Vec<_> = pairs.collect();
+                pairs.retain(|(from, to)| say[*from] != say[*to]);
+                if pairs.is_empty() {
+                    break;
+                }
+                assert!(met < 1_000, "round {round}");
+                let (from, to) = rng.pick(&pairs);
+                for id in &say[from] {
+                    let fact = devices[from].facts[id].clone();
+                    devices[to].insert(fact).unwrap();
+                }
+                devices[to] = trimmed(&c, &devices[to], PEOPLE[to]);
+                say[to] = devices[to].counting();
+            }
+            // An old list may be forgotten before a revoke makes it the best. Every device signs a new
+            // one, at the latest the next day.
+            for new in &newer {
+                all.insert(new.clone()).unwrap();
+                devices[0].insert(new.clone()).unwrap();
+            }
+            other += usize::from(devices[0].roster() != all.roster());
+        }
+        println!("{all_changes} changes, {all_counting} count, {other} other rosters");
+        assert!(all_counting * 4 < all_changes * 3, "the sets are too tame");
+        assert_eq!(other, 0);
+    }
+    /// Whoever takes the changes in order never has one that waits, however deep the invites go.
+    #[test]
+    fn each_change_comes_after_its_ground() {
+        let mut rng = Rng(13);
+        for _ in 0..200 {
+            let mut c = Cast::base();
+            c.join("m0", "G", 'M', 'O', &[]);
+            add_hostile(&mut c, &mut rng);
+            c.remove("rm", 'M', &["h0", "h1"], 'O');
+            let of = |who| [record(&c, who, 1, 100, 10, &[1, 2]), revoke(&c, who, 2, 150)];
+            let all = with(&c, &mut rng, &[of('A'), of('X')].concat());
+            let counting = all.counting();
+            let all = all.pick(&Vec::from_iter(counting)).ok().unwrap();
+            let mut taken = ChangeSet::new(c.group);
+            for id in all.in_order() {
+                taken.insert(all.facts[&id].clone()).unwrap();
+                assert_eq!(taken.counting().len(), taken.len());
+            }
+            assert_eq!(taken.len(), all.len());
+        }
+    }
+
+    /// M left and will not say it again. Another device of the founder did not know that, and keeps the
+    /// invite by which P, whom M invited, is in.
+    #[test]
+    fn whoever_left_stays_out_when_a_removal_keeps_its_guests() {
+        let mut c = Cast::new();
+        c.join("a", "G", 'A', 'O', &[]);
+        c.join("m", "a", 'M', 'A', &[]);
+        c.join("p", "m", 'P', 'M', &[]);
+        c.leave('M', &["m"]);
+        c.remove("rm", 'A', &[], 'O');
+        let mut p = trimmed(&c, &c.set(), 'P');
+        assert_eq!(c.letters(&p.roster()), "O");
+        c.remove("rm2", 'A', &["m"], 'O');
+        let kept = c.changes.last().unwrap().clone();
+        p.insert(Fact::Change(kept)).unwrap();
+        assert_eq!(c.letters(&p.roster()), "OP");
+    }
+    fn signed_by(fact: &Fact) -> PeerId {
+        match fact {
+            Fact::Change(change) => change.signer,
+            Fact::Record(record) => signer(record),
+            Fact::Revoke(revoke) => revoke.peer_id,
+        }
+    }
+
     fn device(c: &Cast, who: char, installation: u8) -> DeviceId {
         DeviceId {
             installation: InstallationId([installation; 32]),
@@ -1748,6 +2024,9 @@ mod tests {
         smaller.remove("rm", 'M', &[], 'O');
         assert!(lost(&smaller, &[]));
         assert!(!lost(&base, &[record(&base, 'Z', 1, 901, 1, &[7])]));
+        // M is back, and nobody has to keep what whoever came by M signed.
+        smaller.join("m2", "G", 'M', 'O', &["rm"]);
+        assert!(lost(&smaller, &[]));
         // A device, whether the record that had it is here or not.
         let less = record(&base, 'A', 1, 850, 2, &[1]);
         assert!(lost(&base, &[old, less.clone()]));
@@ -1807,10 +2086,11 @@ mod tests {
     #[test]
     fn a_rename_is_not_reflected() {
         let mut c = Cast::base();
-        let mut ids: Vec<_> = c.changes.iter().map(Change::id).collect();
-        ids.sort();
-        c.rename('O', 1, "Trip");
-        assert!(c.set().reflectable() == ids);
+        let mut ids = c.set().counting();
+        assert!(c.set().reflectable().into_iter().eq(ids.clone()));
+        ids.insert(c.rename('O', 1, "Trip"));
+        assert_eq!(c.set().counting(), ids);
+        assert_eq!(c.set().reflectable().len() + 1, ids.len());
     }
 
     #[test]

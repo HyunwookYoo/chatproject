@@ -146,14 +146,8 @@ pub(super) fn add_reflected(g: &Group<'_>, ids: &[ChangeId], to: &[DeviceId], wa
     if to.is_empty() {
         return Ok(());
     }
-    for id in ids {
-        let body = one(
-            g.tx,
-            "SELECT body FROM group_change WHERE conversation=?1 AND id=?2",
-            params![g.id.0.as_slice(), id.0.as_slice()],
-            |r| r.get::<_, Vec<u8>>(0),
-        )?;
-        put(g, Entry::hash(&body.ok_or_else(corrupt)?), to, true, wall)?;
+    for (hash, _) in serve::bodies_of(g, ids)? {
+        put(g, hash, to, true, wall)?;
     }
     Ok(())
 }

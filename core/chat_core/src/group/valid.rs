@@ -8,16 +8,22 @@ use super::roster::ChangeSet;
 use super::{ChangeId, MAX_DEVICES, MAX_PEOPLE};
 use crate::mls::identity::verify_leaf;
 
-/// `held` with the ids a Commit adds. `None` unless `new` is in the one form that a Commit's ids
-/// have: ascending and without any of `held`. Otherwise one Commit could come in many entries.
-pub fn reflected(held: &[ChangeId], new: &[ChangeId]) -> Option<Vec<ChangeId>> {
+/// What the state after a Commit reflects: of `held` and the ids that the Commit adds those that
+/// count. `facts` has them all. `None` unless `new` is in the one form that a Commit's ids have:
+/// ascending, without any of `held`, and each of them counts. Otherwise one Commit could come in many
+/// entries.
+pub fn reflected(
+    facts: &ChangeSet,
+    held: &[ChangeId],
+    new: &[ChangeId],
+) -> Option<Vec<ChangeId>> {
     let ascending = new.windows(2).all(|pair| pair[0] < pair[1]);
     if !ascending || new.iter().any(|id| held.binary_search(id).is_ok()) {
         return None;
     }
-    let mut ids = [held, new].concat();
-    ids.sort();
-    Some(ids)
+    let ids = facts.pick(&[held, new].concat()).ok()?.reflectable();
+    let count = new.iter().all(|id| ids.binary_search(id).is_ok());
+    count.then_some(ids)
 }
 
 /// Checks the state after a Commit. `ids` are all the changes it reflects, and `facts` has them.
@@ -43,7 +49,11 @@ pub fn commit(
 
 /// Checks a state that a Welcome gives, where there is no state before to compare with.
 pub fn state(facts: &ChangeSet, ids: &[ChangeId], seen: &Seen) -> Result<(), Refusal> {
-    members(&named(facts, ids, seen)?, seen, |_| true)
+    let set = named(facts, ids, seen)?;
+    if set.reflectable() != ids {
+        return Err(Refusal::Invalid);
+    }
+    members(&set, seen, |_| true)
 }
 
 fn named(facts: &ChangeSet, ids: &[ChangeId], seen: &Seen) -> Result<ChangeSet, Refusal> {
@@ -232,14 +242,74 @@ mod tests {
 
     #[test]
     fn a_commits_ids_have_one_form() {
-        let id = |n: u8| ChangeId([n; 32]);
-        let held = [id(2), id(4)];
-        assert_eq!(
-            reflected(&held, &[id(1), id(3)]),
-            Some([1, 2, 3, 4].map(id).to_vec())
-        );
-        for new in [[id(3), id(1)], [id(3), id(3)], [id(3), id(4)]] {
-            assert_eq!(reflected(&held, &new), None);
+        let (facts, _) = crowd(3, 1);
+        let ids = facts.reflectable();
+        let (new, held): (Vec<_>, Vec<_>) = ids.iter().enumerate().partition(|(n, _)| n % 2 == 1);
+        let [new, held] = [new, held].map(|ids| ids.into_iter().map(|id| *id.1).collect::<Vec<_>>());
+        assert_eq!(reflected(&facts, &held, &new), Some(ids));
+        let [one, two] = [new[0], new[1]];
+        for new in [[two, one], [one, one], [one, held[2]]] {
+            assert_eq!(reflected(&facts, &held, &new), None);
         }
+    }
+
+    /// The founder removes somebody, whose guest then does not count. What the state reflects no more
+    /// goes from its ids, and no Commit and no Welcome can name it.
+    #[test]
+    fn a_state_reflects_only_what_counts() {
+        let keys = [1, 2, 3].map(|n| derive_account(&Secret32::from([n; 32])).unwrap());
+        let (group, found) = found_group(&keys[0], "1".into()).unwrap();
+        let join = |by: usize, stay: StayId, to: usize| {
+            let invite = ChangeBody::Invite {
+                by: stay,
+                to: keys[to].peer_id(),
+                random: [0; 16],
+                lifts: Vec::new(),
+                expires_at_ms: 0,
+            };
+            let invite = Box::new(Change::sign(group, &keys[by], invite).unwrap());
+            let stay = StayId(invite.id().0);
+            let name = "n".into();
+            let accept = ChangeBody::Accept { invite, name };
+            (Change::sign(group, &keys[to], accept).unwrap(), stay)
+        };
+        let (second, stay) = join(0, StayId(group.0), 1);
+        let (third, _) = join(1, stay, 2);
+        let removal = ChangeBody::Remove {
+            target: keys[1].peer_id(),
+            keep: Vec::new(),
+            random: [0; 16],
+        };
+        let removal = Change::sign(group, &keys[0], removal).unwrap();
+        let ids = |changes: &[&Change]| {
+            let mut ids: Vec<_> = changes.iter().map(|change| change.id()).collect();
+            ids.sort();
+            ids
+        };
+        let mut facts = ChangeSet::new(group);
+        for change in [&found, &second, &third, &removal] {
+            facts.insert(Fact::Change(change.clone())).unwrap();
+        }
+        let before = ids(&[&found, &second, &third]);
+        let after = ids(&[&found, &second, &removal]);
+        assert_eq!(reflected(&facts, &before, &[removal.id()]), Some(after.clone()));
+        assert_eq!(reflected(&facts, &after, &[third.id()]), None);
+        assert_eq!(
+            reflected(&facts, &ids(&[&found]), &ids(&[&third, &removal])),
+            None
+        );
+
+        let seen = |ids: &[ChangeId]| Seen {
+            group,
+            ids_hash: ids_hash(ids),
+            epoch: 1,
+            leaves: Vec::new(),
+        };
+        assert!(state(&facts, &after, &seen(&after)).is_ok());
+        let all = ids(&[&found, &second, &third, &removal]);
+        assert!(matches!(
+            state(&facts, &all, &seen(&all)),
+            Err(Refusal::Invalid)
+        ));
     }
 }

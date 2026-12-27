@@ -53,6 +53,8 @@ const RENAMED_LINE: u8 = 6;
 const START_LINE: u8 = 8;
 /// How many ways to put a list of reflected changes together are tried.
 const MAX_WAYS: usize = 256;
+/// How many changes that do not count may wait for what makes them count.
+const MAX_GROUNDLESS: usize = 16;
 /// A text that says it is further ahead of the last known lamport than this is only this far ahead.
 pub(super) const LAMPORT_LEAD: u64 = 1_000_000;
 
@@ -357,13 +359,13 @@ fn logged(g: &Group<'_>, hash: EntryHash) -> R<bool> {
     )?;
     Ok(logged.is_some())
 }
-/// A change, a join or a card outlives its log entry, so its own table is asked too. An old account
-/// record is taken like a new one: the Commit that names it may come after it. `prune` drops it if
-/// none does, and `fact_entries` gives it to nobody until then.
+/// A change, a join or a card outlives its log entry, so its own table is asked too. What does not
+/// count is taken like the rest: what makes it count, or a Commit that names it, may come after it.
+/// `trim` drops it if nothing does, and `fact_entries` gives it to nobody until then.
 fn known(g: &Group<'_>, entry: &Entry, hash: EntryHash) -> R<bool> {
     Ok(logged(g, hash)?
         || match entry {
-            Entry::Fact(fact) => g.facts.contains(fact.id()),
+            Entry::Fact(fact) => g.has(fact.id())?,
             Entry::Join(join) => !newer(g, JOINS, join.device, join.join_at, hash)?,
             Entry::Card(card) => !newer(g, CARDS, card.device, card.serial, hash)?,
             _ => false,
@@ -551,18 +553,27 @@ fn missing(g: &Group<'_>, row: &Row) -> R<Missing> {
             let parts = reflected(g, commit)?;
             let ids: Vec<_> = parts.into_iter().flat_map(|part| part.ids).collect();
             // With every change here, it is the Commit or the true `Reflected` that is not.
-            if commit_row(g, commit)?.is_none() || ids.iter().all(|id| g.facts.contains(*id)) {
+            if commit_row(g, commit)?.is_none() || has_all(g, &ids)? {
                 missing.parent = Some(commit);
             }
             ids
         }
         _ => Vec::new(),
     };
-    missing.changes = ids
-        .into_iter()
-        .filter(|id| !g.facts.contains(*id))
-        .collect();
+    for id in ids {
+        if !g.has(id)? {
+            missing.changes.push(id);
+        }
+    }
     Ok(missing)
+}
+fn has_all(g: &Group<'_>, ids: &[ChangeId]) -> R<bool> {
+    for id in ids {
+        if !g.has(*id)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 /// The first Commit that is not here, going back from this one. An entry can name any parent, so
 /// the way back ends where the epochs do not go down.
@@ -615,6 +626,7 @@ pub(super) fn person(fact: &Fact) -> PeerId {
         Fact::Revoke(revoke) => revoke.peer_id,
     }
 }
+/// Whether it counts is for `count` to say.
 pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
     let kind = match fact {
         Fact::Change(_) | Fact::Revoke(_) => 1,
@@ -622,7 +634,7 @@ pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
     };
     write(
         g.tx,
-        "INSERT INTO group_change VALUES(?1,?2,?3,?4,?5)",
+        "INSERT INTO group_change VALUES(?1,?2,?3,?4,0,?5)",
         params![
             g.id.0.as_slice(),
             fact.id().0.as_slice(),
@@ -631,6 +643,69 @@ pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
             body
         ],
     )?;
+    Ok(())
+}
+/// Finds what counts of `all`, which has at least everything that did and what is new. Returns whether
+/// there is something now that does not.
+pub(super) fn count(g: &mut Group<'_>, all: &ChangeSet) -> R<bool> {
+    let kept = all.kept_by(g.me.peer);
+    let before = std::mem::replace(
+        &mut g.facts,
+        all.pick(&Vec::from_iter(kept.iter().copied()))
+            .map_err(|_| corrupt())?,
+    );
+    let mut idle = false;
+    for id in all.ids() {
+        let counts = kept.contains(&id);
+        idle |= !counts;
+        if counts != before.contains(id) {
+            write(
+                g.tx,
+                "UPDATE group_change SET counts=?3 WHERE conversation=?1 AND id=?2",
+                params![g.id.0.as_slice(), id.0.as_slice(), counts],
+            )?;
+        }
+    }
+    Ok(idle)
+}
+/// Drops what does not count, or anybody could fill the disk, but for what a kept state or entry names
+/// and the newest others. `old_records`: none of those stays, as a person's devices sign new ones.
+fn trim(g: &Group<'_>, old_records: bool) -> R<()> {
+    let mut idle = rows(
+        g.tx,
+        "SELECT id,kind=2,kind=1 AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=?1 AND m.sender_peer=c.person) FROM group_change c WHERE conversation=?1 AND counts=0 ORDER BY rowid DESC",
+        params![g.id.0.as_slice()],
+        |r| Ok((ChangeId(bytes(r, 0)?), r.get(1)?, r.get(2)?)),
+    )?;
+    if idle.len() <= MAX_GROUNDLESS && !old_records {
+        return Ok(());
+    }
+    let named = named(g)?;
+    idle.retain(|(id, ..)| !named.contains(id));
+    let mut waiting = 0;
+    idle.retain(|&(_, record, _): &(_, bool, bool)| {
+        let goes = record && old_records;
+        waiting += usize::from(!goes);
+        goes || waiting > MAX_GROUNDLESS
+    });
+    // The name of somebody whose messages are here goes with the `Accept`.
+    if idle.iter().any(|&(.., wrote)| wrote) {
+        view::keep_names(g)?;
+    }
+    for (id, ..) in idle {
+        let body = g.body(id)?.ok_or_else(corrupt)?;
+        write(
+            g.tx,
+            "DELETE FROM group_change WHERE conversation=?1 AND id=?2",
+            params![g.id.0.as_slice(), id.0.as_slice()],
+        )?;
+        // Its log entry would say that it is still here, should it count later.
+        write(
+            g.tx,
+            "DELETE FROM group_entry WHERE conversation=?1 AND hash=?2",
+            params![g.id.0.as_slice(), Entry::hash(&body).0.as_slice()],
+        )?;
+    }
     Ok(())
 }
 fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken) -> R<()> {
@@ -646,7 +721,20 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
     }
     let stays = left.map(|_| mine(g));
     store_fact(g, &fact, body)?;
-    g.facts.insert(fact.clone())?;
+    // Nothing else can make another one count.
+    let mut all = match &fact {
+        Fact::Revoke(_)
+        | Fact::Change(Change {
+            body: ChangeBody::Found { .. } | ChangeBody::Accept { .. } | ChangeBody::Remove { .. },
+            ..
+        }) => g.everything()?,
+        _ => g.facts.clone(),
+    };
+    all.insert(fact.clone())?;
+    // While this device comes in, everything may come before its ground.
+    if count(g, &all)? && states::current(g)?.is_some() {
+        trim(g, false)?;
+    }
     if let Fact::Change(Change {
         body: ChangeBody::Accept {
             invite: accepted, ..
@@ -978,7 +1066,7 @@ fn take_commit(
             _ => None,
         });
     };
-    if ids.iter().any(|id| !g.facts.contains(*id)) {
+    if !has_all(g, ids)? {
         return Ok(None);
     }
     let followed = if row.epoch == Some(parent.epoch + 1) {
@@ -1118,12 +1206,20 @@ fn reflected(g: &Group<'_>, commit: CommitHash) -> R<Vec<Part>> {
 /// What the state after a Commit may reflect. Nothing signs a `Reflected`, so these are the ways
 /// to put together the parts that are here, and the Welcome tells which one is true. Of a list in
 /// more than one part no more than `MAX_WAYS` are tried.
-fn ways<'a>(g: &Group<'_>, found: &'a [Part]) -> Vec<Vec<&'a [ChangeId]>> {
-    let known: Vec<_> = found
-        .iter()
-        .filter(|part| part.ids.iter().all(|id| g.facts.contains(*id)))
-        .collect();
-    let most = g.facts.len() / MAX_REFLECTED + 1;
+fn ways<'a>(g: &Group<'_>, found: &'a [Part]) -> R<Vec<Vec<&'a [ChangeId]>>> {
+    let mut known = Vec::new();
+    for part in found {
+        if has_all(g, &part.ids)? {
+            known.push(part);
+        }
+    }
+    let here = one(
+        g.tx,
+        "SELECT count(*) FROM group_change WHERE conversation=?1",
+        params![g.id.0.as_slice()],
+        |r| uint(r, 0),
+    )?;
+    let most = here.unwrap_or(0) as usize / MAX_REFLECTED + 1;
     let counts: BTreeSet<_> = known.iter().map(|part| part.parts).collect();
     let mut ways = Vec::new();
     for parts in counts
@@ -1147,7 +1243,7 @@ fn ways<'a>(g: &Group<'_>, found: &'a [Part]) -> Vec<Vec<&'a [ChangeId]>> {
         }
         ways.extend(begun);
     }
-    ways
+    Ok(ways)
 }
 
 fn take_welcome(
@@ -1166,7 +1262,7 @@ fn take_welcome(
         return Ok(None);
     };
     let parts = reflected(g, hash)?;
-    let ways = ways(g, &parts);
+    let ways = ways(g, &parts)?;
     if ways.is_empty() {
         return Ok(None);
     }
@@ -1476,8 +1572,7 @@ pub(super) fn sent(g: &Group<'_>, hash: EntryHash) -> R<Option<MessageKey>> {
 /// Forgets the group if this device has waited to be out for `KEEP_MS`, or only says so (`Unheard`) if
 /// this is not the `last` look. After `GIVE_UP_MS` there is no second one, which a phone that is only
 /// open for seconds never comes to. Otherwise forgets what is older than that: entries and left states.
-/// Changes, texts and the cards of members stay, and their joins until the KeyPackage expires. Of the
-/// account records only those stay that are the newest or that a kept state or entry needs. While
+/// What counts, texts and the cards of members stay, and their joins until the KeyPackage expires. While
 /// nobody is known to have this device's last Commit, everything stays that it takes to follow its own
 /// ones, and so does each of its texts that nobody has. Its requests stay as long as a Welcome may
 /// still answer them.
@@ -1574,28 +1669,7 @@ pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply>
             forget_join(g, device)?;
         }
     }
-    let mut needed = named(g)?;
-    needed.extend(g.facts.reflectable());
-    for (id, body) in rows(
-        g.tx,
-        "SELECT id,body FROM group_change WHERE conversation=?1 AND kind=2",
-        params![g.id.0.as_slice()],
-        |r| Ok((ChangeId(bytes(r, 0)?), r.get::<_, Vec<u8>>(1)?)),
-    )? {
-        if !needed.contains(&id) {
-            write(
-                g.tx,
-                "DELETE FROM group_change WHERE conversation=?1 AND id=?2",
-                params![g.id.0.as_slice(), id.0.as_slice()],
-            )?;
-            // Its log entry would say that it is still here, should a Commit name it later.
-            write(
-                g.tx,
-                "DELETE FROM group_entry WHERE conversation=?1 AND hash=?2",
-                params![g.id.0.as_slice(), Entry::hash(&body).0.as_slice()],
-            )?;
-        }
-    }
+    trim(g, true)?;
     Ok(GroupDbReply::Done)
 }
 /// The changes and records that a kept state or entry names.

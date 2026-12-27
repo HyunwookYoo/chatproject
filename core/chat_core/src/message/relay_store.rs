@@ -151,7 +151,7 @@ mod tests {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO group_change VALUES(zeroblob(32),zeroblob(32),2,?1,x'00')",
+            "INSERT INTO group_change VALUES(zeroblob(32),zeroblob(32),2,?1,1,x'00')",
             [this.remote[0].peer.0.as_slice()],
         )
         .unwrap();
