@@ -689,6 +689,7 @@ async fn a_text_that_cannot_open_any_more_is_asked_for_too() {
     net.reread(group, &[2]).await;
     net.endless(0).await;
     net.link(0, 2).await;
+    net.pass_until(async || net.plain(2).await > 0).await;
     net.run(5).await;
     assert_eq!(net.plain(2).await, 1);
     net.commits(group, 1, &[2], 3).await;
