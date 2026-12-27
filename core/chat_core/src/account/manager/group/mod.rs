@@ -137,6 +137,7 @@ struct Known {
     people: BTreeSet<PeerId>,
     /// Whose account records this device keeps for the group (`placed`), and whether they have a leaf.
     placed: BTreeMap<PeerId, bool>,
+    me: PeerId,
     /// The other devices of the members, with or without a leaf.
     members: BTreeSet<DeviceId>,
     /// Those of them that belong to a member now.
@@ -180,8 +181,8 @@ struct Known {
     /// When nothing was missing from it (scheduler and wall time). It says who is in until something that
     /// came since may be gone (`end_old_reads`).
     queue_whole: Option<(u64, u64)>,
-    /// When a member's device gave everything it has (wall time), if that queue was not read to its end
-    /// since. Together that makes the queue whole again.
+    /// When a device of another member gave everything it has (wall time), if that queue was not read to its
+    /// end since. Together that makes the queue whole again.
     queue_met: Option<u64>,
     /// Something of the group is another one since the entries that wait (`group_held`) were looked at.
     held: bool,
@@ -210,6 +211,7 @@ impl Known {
             named: None,
             people: BTreeSet::new(),
             placed: BTreeMap::new(),
+            me: me.peer,
             members: BTreeSet::new(),
             allowed: BTreeSet::new(),
             records: BTreeMap::new(),
@@ -291,8 +293,8 @@ impl Known {
         self.lost && self.is_behind()
     }
     /// This device took everything that `device` gives, and still only a Welcome brings it there
-    /// (`ahead`), or not. Returns whether to read the own queue now: a member that gives everything makes it
-    /// whole again.
+    /// (`ahead`), or not. Returns whether to read the own queue now: another member that gives everything
+    /// makes it whole again. An own device may have been away as long as this one.
     #[must_use]
     fn took_all(&mut self, device: DeviceId, ahead: bool, wall: u64) -> bool {
         let stand = self.stands.entry(device).or_default();
@@ -302,7 +304,7 @@ impl Known {
         if ahead {
             self.look_at = 0;
         }
-        let met = !ahead && self.members.contains(&device);
+        let met = !ahead && device.peer != self.me && self.members.contains(&device);
         if met {
             self.queue_met = Some(wall);
         }
@@ -1172,7 +1174,12 @@ mod tests {
 
     #[test]
     fn a_member_that_gives_everything_makes_the_queue_whole_once_it_is_read() {
-        let status = member_status();
+        let mut status = member_status();
+        let own = DeviceId {
+            installation: InstallationId([9; 32]),
+            ..device(1)
+        };
+        status.tip.leaves.push(own);
         let met = |from, ahead, read: Option<bool>| {
             let mut known = Known::new(crate::message::ConversationId([3; 32]), &status, device(1));
             known.queue_read = read.is_some();
@@ -1189,5 +1196,7 @@ mod tests {
         // It has what this device cannot take, or it is not in the group.
         assert_eq!(met(device(2), true, Some(false)), (None, false));
         assert_eq!(met(device(4), false, Some(false)), (None, false));
+        // It is an own one.
+        assert_eq!(met(own, false, Some(false)), (None, false));
     }
 }

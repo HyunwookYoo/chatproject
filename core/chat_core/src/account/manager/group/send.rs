@@ -65,7 +65,7 @@ impl Known {
     /// in; or until it is clear that nobody is there, which holds also while somebody fills the queue
     /// faster than it can be read.
     ///
-    /// One that was sealed before and is late waits for the first of these only.
+    /// One that was sealed before and is late waits for `has_met_others`.
     pub(super) fn to_seal(&self, now: u64, linked_by: u64) -> Option<Due> {
         if self.seal_after > now {
             return None;
@@ -75,18 +75,31 @@ impl Known {
         let (met, alone) = (self.has_met(), linked_by <= now);
         let texts = self.waiting.text_since;
         let due = texts.is_some_and(|since| met || alone && passed(since, ALONE_MS));
-        if due || met && self.waiting.late {
+        if due || self.waiting.late && self.has_met_others() {
             return Some(Due::Text);
         }
         let read = self.waiting.read_after;
         let read = read.filter(|last| (met || alone) && passed(*last, READ_EVERY_MS));
         read.map(|_| Due::Read)
     }
-    /// Whether this device is where the others are.
-    pub(super) fn has_met(&self) -> bool {
+    /// Whether nothing more comes that a text should wait for.
+    fn has_met(&self) -> bool {
         let mut stands = self.stands.iter();
         let met = stands.any(|(device, stand)| stand.gave && self.members.contains(device));
-        met || self.queue_read && self.queue_whole.is_some()
+        met || self.has_whole_queue()
+    }
+    /// Whether this device is where the others are, so that they can open what it seals now. It is not while
+    /// it waits for a Welcome, and an own device may have been away as long as this one.
+    pub(super) fn has_met_others(&self) -> bool {
+        let mut stands = self.stands.iter();
+        let met = stands.any(|(device, stand)| {
+            let other = device.peer != self.me && self.members.contains(device);
+            stand.gave && !stand.ahead && other
+        });
+        met || self.has_whole_queue()
+    }
+    fn has_whole_queue(&self) -> bool {
+        self.queue_read && self.queue_whole.is_some()
     }
     /// The walk that a device is on, or its next one if there is something to ask.
     fn walk(&self, last: Option<&Walk>) -> Option<Walk> {
@@ -131,7 +144,7 @@ impl Manager {
             let op = GroupDbOp::Seal {
                 due,
                 push,
-                met: self.known_group(group).is_some_and(|known| known.has_met()),
+                met: self.known_group(group).is_some_and(|known| known.has_met_others()),
                 now,
                 wall,
             };

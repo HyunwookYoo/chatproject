@@ -180,7 +180,7 @@ pub(crate) enum GroupDbOp {
         now: u64,
         wall: u64,
     },
-    /// `push`: this device pushes its texts. `met`: see `Known::has_met`.
+    /// `push`: this device pushes its texts. `met`: see `Known::has_met_others`.
     Seal {
         due: Due,
         push: bool,
@@ -200,7 +200,7 @@ pub(crate) enum GroupDbOp {
     Read {
         lamport: u64,
     },
-    /// Another device has these entries. `met`, also of the next ones: see `Known::has_met`.
+    /// Another device has these entries. `met`, also of the next ones: see `Known::has_met_others`.
     Handed {
         hashes: Vec<EntryHash>,
         by: DeviceId,

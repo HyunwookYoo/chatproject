@@ -120,7 +120,7 @@ impl Manager {
             taken,
             not,
             back,
-            met: self.known_group(group).is_some_and(|known| known.has_met()),
+            met: self.known_group(group).is_some_and(|known| known.has_met_others()),
             now,
         };
         let stored = self.groups_db(group, op, request).await.is_ok();

@@ -521,6 +521,49 @@ async fn a_text_sealed_far_behind_reaches_whoever_never_meets_its_writer() {
     }
 }
 
+/// 1 is as far behind as nobody has keys of, and seals its text before it gets on. If the log is `pruned`
+/// it has everything of 0 by then and still waits for a Welcome. If its `own` device 3 came first, that one
+/// is as far behind. 2 hears only what 0 passes on.
+#[tokio::test]
+async fn a_text_sealed_before_its_writer_gets_on_is_sealed_again() {
+    for (pruned, own) in [(true, false), (false, true), (true, true)] {
+        let net = GroupNet::new(&[&[0], &[1, 3], &[2]]).await;
+        let group = net.found(&[0, 1, 2, 3]).await;
+        for n in 0..4 {
+            net.never_commit(n, true).await;
+        }
+        net.commits(group, 0, &[2], 11).await;
+        for n in [0, 2] {
+            if pruned {
+                let store = net.store(n);
+                store.group_prune(group, WALL + 40 * DAY).await.unwrap();
+            }
+        }
+        net.reread(group, &[0, 2]).await;
+        net.link(if own { 3 } else { 0 }, 1).await;
+        net.settle().await;
+        let key = net.text(1, group, 1, "from behind").await;
+        net.settle().await;
+        assert_eq!(net.epoch(1, group).await, 1, "{pruned} {own}");
+        assert_eq!(net.sealed(1, group).await.0, 1, "{pruned} {own}");
+        assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+        if own {
+            net.cut(1, 3).await;
+            net.link(0, 1).await;
+        }
+        net.never_commit(0, false).await;
+        net.pass(120_000, 5_000).await;
+        net.together(group, 0, &[1]).await;
+        net.cut(0, 1).await;
+        net.link(0, 2).await;
+        net.settle().await;
+        net.pass(12_000, 1_000).await;
+        net.all_show(group, &[0, 1, 2], &["from behind"]).await;
+        assert_eq!(net.lacks(2, group).await, 0, "{pruned} {own}");
+        assert_eq!(net.sealed(1, group).await.0, 2, "{pruned} {own}");
+    }
+}
+
 /// The first text came to 0 at once and the second one was sealed again. From then on nothing is wrong
 /// with either, however often the phone is behind.
 #[tokio::test]
