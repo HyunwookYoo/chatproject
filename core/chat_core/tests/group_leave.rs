@@ -567,6 +567,8 @@ async fn an_own_device_that_gave_up_does_not_end_it_for_the_other() {
 #[tokio::test]
 async fn an_old_word_does_not_end_a_later_leave() {
     let net = GroupNet::new(&[&[0, 1]]).await;
+    // It passes these words on and has none of its own, which would be true and end the leave.
+    net.core(0).account.group_test_m8_peer(true).await.unwrap();
     net.link(0, 1).await;
     let (me, inviter) = (net.person(0), TestPerson::new(9));
     let group = ConversationId([7; 32]);
