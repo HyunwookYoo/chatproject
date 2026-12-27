@@ -55,6 +55,9 @@ const START_LINE: u8 = 8;
 const MAX_WAYS: usize = 256;
 /// How many changes that do not count may wait for what makes them count.
 const MAX_GROUNDLESS: usize = 16;
+/// How long an entry that this device did not follow keeps the changes it names. Anybody can name anything
+/// there, and whoever gives what the entry still waits for gives them again.
+const NAMED_MS: u64 = 86_400_000;
 /// A text that says it is further ahead of the last known lamport than this is only this far ahead.
 pub(super) const LAMPORT_LEAD: u64 = 1_000_000;
 
@@ -670,7 +673,7 @@ pub(super) fn count(g: &mut Group<'_>, all: &ChangeSet) -> R<bool> {
 }
 /// Drops what does not count, or anybody could fill the disk, but for what a kept state or entry names
 /// and the newest others. `old_records`: none of those stays, as a person's devices sign new ones.
-fn trim(g: &Group<'_>, old_records: bool) -> R<()> {
+fn trim(g: &Group<'_>, old_records: bool, wall: u64) -> R<()> {
     let mut idle = rows(
         g.tx,
         "SELECT id,kind=2,kind=1 AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=?1 AND m.sender_peer=c.person) FROM group_change c WHERE conversation=?1 AND counts=0 ORDER BY rowid DESC",
@@ -680,7 +683,7 @@ fn trim(g: &Group<'_>, old_records: bool) -> R<()> {
     if idle.len() <= MAX_GROUNDLESS && !old_records {
         return Ok(());
     }
-    let named = named(g)?;
+    let named = named(g, wall)?;
     idle.retain(|(id, ..)| !named.contains(id));
     let mut waiting = 0;
     idle.retain(|&(_, record, _): &(_, bool, bool)| {
@@ -733,7 +736,7 @@ fn add(g: &mut Group<'_>, fact: Fact, body: &[u8], wall: u64, taken: &mut Taken)
     all.insert(fact.clone())?;
     // While this device comes in, everything may come before its ground.
     if count(g, &all)? && states::current(g)?.is_some() {
-        trim(g, false)?;
+        trim(g, false, wall)?;
     }
     if let Fact::Change(Change {
         body: ChangeBody::Accept {
@@ -1669,19 +1672,21 @@ pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply>
             forget_join(g, device)?;
         }
     }
-    trim(g, true)?;
+    trim(g, true, wall)?;
     Ok(GroupDbReply::Done)
 }
-/// The changes and records that a kept state or entry names.
-fn named(g: &Group<'_>) -> R<BTreeSet<ChangeId>> {
+/// The changes and records that a kept state or entry names. An entry that was not followed counts only
+/// while it can still apply, and not for long, unless this device is still coming in.
+fn named(g: &Group<'_>, wall: u64) -> R<BTreeSet<ChangeId>> {
     let mut named: BTreeSet<_> = states::held(g)?
         .into_iter()
         .flat_map(|state| state.ids)
         .collect();
+    let since = states::current(g)?.map_or(0, |_| wall.saturating_sub(NAMED_MS));
     let bodies = rows(
         g.tx,
-        "SELECT body FROM group_entry WHERE conversation=?1 AND kind IN (3,5)",
-        params![g.id.0.as_slice()],
+        "SELECT body FROM group_entry WHERE conversation=?1 AND kind IN (3,5) AND (went IS NOT NULL OR state<>3 AND recorded_at_ms>=?2)",
+        params![g.id.0.as_slice(), integer(since)?],
         |r| r.get::<_, Vec<u8>>(0),
     )?;
     for body in bodies {

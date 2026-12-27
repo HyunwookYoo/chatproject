@@ -1705,8 +1705,16 @@ impl Fixture {
 }
 
 /// Gives `to` everything of the group that `from` has for it, as one sync does: the facts, then the
-/// other entries in the giver's order. Returns what each new entry changed.
+/// other entries in the giver's order, and once more the facts if something waits. Returns what each new
+/// entry changed.
 pub async fn carry(group: GroupId, from: &Fixture, to: &Fixture, wall: u64) -> R<Vec<Taken>> {
+    let mut all = carry_once(group, from, to, wall).await?;
+    if all.iter().any(|taken| !taken.changes.is_empty()) {
+        all.extend(carry_once(group, from, to, wall).await?);
+    }
+    Ok(all)
+}
+async fn carry_once(group: GroupId, from: &Fixture, to: &Fixture, wall: u64) -> R<Vec<Taken>> {
     let (giver, taker) = (from.group_device().await?, to.group_device().await?);
     let commits = to.group_status(group).await?.tip.commits;
     let at = commits.last().map_or(0, |commit| commit.0);

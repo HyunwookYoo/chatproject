@@ -126,6 +126,40 @@ async fn an_entry_reaches_who_has_no_session_with_its_maker() {
     assert_eq!(count(&net.trace(2).await.came, hash), 1);
 }
 
+/// `1` was off while somebody's devices changed 21 times. It hears of the records before it has the
+/// Commits that name them, and cannot keep so many that count for nothing. The one device that gives is
+/// asked for them once more.
+#[tokio::test]
+async fn one_giver_is_enough_for_commits_that_name_what_counts_no_more() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    let (store, wall) = (net.store(0), NOW * 1_000);
+    let somebody = TestPerson::new(60);
+    let accept = somebody.accept(group, "s", &net.person(0), StayId(group.0), &[]);
+    net.change(0, group, &accept.entry).await;
+    let mut ids = vec![accept.id];
+    // They come in the order of their ids. The one that the first Commit names is among those that go.
+    let first = (60..=255).map(|seed| somebody.record(&[seed], 19));
+    let first = first.min_by_key(|record| record.id).unwrap();
+    let others = (20..40).map(|seq| somebody.record(&[seq as u8], seq));
+    for record in std::iter::once(first).chain(others) {
+        net.change(0, group, &record.entry).await;
+        ids.push(record.id);
+        ids.sort();
+        store
+            .group_make(group, None, &[], &[], &ids, wall)
+            .await
+            .unwrap();
+        ids.clear();
+    }
+    net.reread(group, &[0]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    let tip = async |n| net.store(n).group_status(group).await.unwrap().tip.commits.pop();
+    assert_eq!(tip(1).await.unwrap().0, 22);
+    assert_eq!(tip(1).await, tip(0).await);
+}
+
 #[tokio::test]
 async fn changes_come_before_messages() {
     let net = GroupNet::new(&[&[0], &[1]]).await;

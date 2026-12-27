@@ -1394,8 +1394,9 @@ async fn an_old_account_record_does_not_come_back() {
     );
 }
 
-/// A phone was off while somebody's devices changed twice. The first of the two records counts no more,
-/// and the first Commit that the phone has to follow names it.
+/// A phone was off while somebody's devices changed 20 times. Only the last of the records counts, and
+/// each Commit that the phone has to follow names one. It hears of them before it has the Commits, and
+/// cannot keep so many that count for nothing.
 #[tokio::test]
 async fn a_device_that_was_off_follows_a_commit_that_names_what_counts_no_more() {
     let team = team(3).await;
@@ -1404,7 +1405,7 @@ async fn a_device_that_was_off_follows_a_commit_that_names_what_counts_no_more()
         panic!()
     };
     let mut first = None;
-    for (seq, other) in [(20, 113), (30, 123)] {
+    for (seq, other) in (20..40).zip(113..) {
         let record = team.person(2).record(&[103, other], seq);
         a.group_take(group, a.id, &record.entry, 2_000)
             .await
@@ -1421,7 +1422,7 @@ async fn a_device_that_was_off_follows_a_commit_that_names_what_counts_no_more()
     assert!(!facts.contains(&first.unwrap()));
     carry(group, a, b, 2_000).await.unwrap();
     assert_eq!(tip(b, group).await, tip(a, group).await);
-    assert_eq!(tip(b, group).await.0, 3);
+    assert_eq!(tip(b, group).await.0, 21);
 }
 
 /// A sync gives the changes before the Commits, so what names an old account record comes last.
@@ -2846,6 +2847,26 @@ async fn a_removal_ends_what_a_flood_costs() {
     // The made-up people are in as far as anybody can tell. The rest never counts.
     assert_eq!(during.counts, start + 40 + 39);
     assert!(during.changes <= during.counts + 16);
+    // Nor does what the third person names in a Commit that stands on nothing.
+    let mut commit = Vec::new();
+    for _ in 0..4 {
+        commit = step(c, group).await.1;
+    }
+    let junk = |n: u16| {
+        let mut stay = [9; 32];
+        stay[..2].copy_from_slice(&n.to_be_bytes());
+        hostile.leave(group, &[StayId(stay)])
+    };
+    let junk: Vec<_> = (0..300).map(junk).collect();
+    let ids = sorted(junk.iter().map(|change| change.id).collect());
+    let commit = with_parent(group, &with_ids(group, &commit, ids), CommitHash([9; 32]));
+    let mut named = vec![entry_hash(&commit)];
+    named.extend(junk.iter().map(|change| entry_hash(&change.entry)));
+    for phone in [a, b] {
+        for entry in std::iter::once(&commit).chain(junk.iter().map(|change| &change.entry)) {
+            phone.group_take(group, c.id, entry, 2_000).await.unwrap();
+        }
+    }
     let made = a
         .group_make(group, None, &[], &[], &sorted(accepts), 2_000)
         .await
@@ -2881,7 +2902,17 @@ async fn a_removal_ends_what_a_flood_costs() {
         assert_eq!(members(phone, group).await.len(), 3);
     }
     assert!(guest.group_look(group).await.unwrap().changes <= after + 1);
+    for phone in [b, &guest] {
+        let facts = a.group_facts_since(group, phone.id, 0).await.unwrap();
+        assert!(facts.iter().all(|hash| !named.contains(hash)));
+        let bodies = a.group_bodies(group, phone.id, &named[1..100]).await;
+        assert!(bodies.unwrap().is_empty());
+    }
     for phone in [a, b] {
+        // The Commit that names the made-up people is still here, and the 16 newest others.
+        phone.group_prune(group, 2_001 + DAY).await.unwrap();
+        let look = phone.group_look(group).await.unwrap();
+        assert_eq!((look.counts, look.changes), (after, after + 40 + 16));
         phone.group_prune(group, 3_001 + 30 * DAY).await.unwrap();
         let look = phone.group_look(group).await.unwrap();
         assert_eq!((look.counts, look.changes), (after, after + 16));
@@ -2924,8 +2955,8 @@ async fn a_change_that_comes_before_its_ground_counts_later() {
     assert!(at(&ground) < at(&above));
 }
 
-/// What counts for nothing goes, but for the 16 newest and what an entry names. One that went is taken
-/// again when it can count.
+/// What counts for nothing goes, but for the 16 newest and what an entry names that may still apply: a
+/// Commit that waits keeps it for a day. One that went is taken again when it can count.
 #[tokio::test]
 async fn what_counts_for_nothing_goes_but_for_the_newest_and_the_named() {
     let team = team(2).await;
@@ -2939,11 +2970,9 @@ async fn what_counts_for_nothing_goes_but_for_the_newest_and_the_named() {
     for entry in [&above.entry, &junk(0).entry] {
         b.group_take(group, a.id, entry, 2_000).await.unwrap();
     }
-    let made = a
-        .group_make(group, None, &[], &[], &[junk(0).id], 2_000)
-        .await
-        .unwrap();
-    let commit = body(a, group, &made).await;
+    // It waits for one more that never comes.
+    let ids = sorted(vec![junk(0).id, junk(99).id]);
+    let commit = with_ids(group, &step(a, group).await.1, ids);
     b.group_take(group, a.id, &commit, 2_000).await.unwrap();
     for n in 1..40 {
         b.group_take(group, a.id, &junk(n).entry, 2_000)
@@ -2958,6 +2987,8 @@ async fn what_counts_for_nothing_goes_but_for_the_newest_and_the_named() {
     };
     assert!(!fresh(&junk(0).entry).await && !fresh(&junk(39).entry).await);
     assert!(fresh(&ground.entry).await && fresh(&above.entry).await);
+    b.group_prune(group, 2_001 + DAY).await.unwrap();
+    assert!(fresh(&junk(0).entry).await);
     let status = b.group_status(group).await.unwrap();
     assert!(status.roster.people.contains_key(&y.peer()));
 }

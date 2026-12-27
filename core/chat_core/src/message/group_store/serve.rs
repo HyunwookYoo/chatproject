@@ -309,14 +309,16 @@ fn epoch(row: &rusqlite::Row<'_>, n: usize) -> rusqlite::Result<Option<u64>> {
 }
 
 /// The changes that the Commits since `epoch` name, for a device that may have those Commits. The ones
-/// that count no more are not among `facts_for` it, but it cannot follow a Commit without them.
+/// that count no more are not among `facts_for` it, but it cannot follow a Commit without them. Only of a
+/// Commit that this device followed the ids are true: any member can name what it likes in an entry that
+/// waits.
 fn named_since(g: &Group<'_>, standing: &Standing, epoch: u64) -> R<Vec<(EntryHash, Vec<u8>)>> {
     let Standing::Leaf { from } = *standing else {
         return Ok(Vec::new());
     };
     let commits = rows(
         g.tx,
-        "SELECT body FROM group_entry WHERE conversation=?1 AND kind=3 AND state<>3 AND epoch>=?2",
+        "SELECT body FROM group_entry WHERE conversation=?1 AND kind=3 AND went IS NOT NULL AND epoch>=?2",
         params![g.id.0.as_slice(), integer(epoch.max(from))?],
         |r| r.get::<_, Vec<u8>>(0),
     )?;
