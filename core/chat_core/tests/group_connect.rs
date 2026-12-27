@@ -362,12 +362,15 @@ async fn a_device_that_does_not_answer_rests_longer() {
     assert!((9..=11).contains(&before), "{before} dials");
     let network = net.core(0).slot.network().unwrap();
     network.simulate_address_change();
+    net.pass_until(async || dials() > before).await;
     net.leap(120, 2).await;
     assert!((3..=4).contains(&(dials() - before)));
 
     net.leap(1_200, 10).await;
     net.core(0).route(net.core(1)).await;
     net.pass_until(async || net.linked(0, 1).await).await;
+    // A session is good once the groups have used it.
+    net.settle().await;
     let before = dials();
     net.lose(0, 1).await;
     net.leap(40, 1).await;
@@ -393,10 +396,12 @@ async fn a_new_device_replaces_the_first_that_came() {
     net.leap(570, 10).await;
     assert_eq!(net.with(0).await, (1..9).collect());
     net.leap(60, 5).await;
+    net.settle().await;
     assert_eq!(net.with(0).await, (2..10).collect());
     net.leap(500, 10).await;
     assert_eq!(net.with(0).await, (2..10).collect());
     net.leap(120, 5).await;
+    net.settle().await;
     let left = BTreeSet::from_iter([1].into_iter().chain(3..10));
     assert_eq!(net.with(0).await, left);
 }
@@ -990,9 +995,12 @@ async fn a_refusing_device_that_gives_up_its_place_rests() {
         let dials = net.dials(0, 102);
         let account = &net.core(from).account;
         account.group_test_send_away(net.id(to)).await.unwrap();
-        // The next tick sees that the session is over.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        net.go_on(3).await;
+        net.until(async || !net.with(0).await.contains(&2)).await;
+        // Less than the 5 s after which the text has its next try.
+        for _ in 0..3 {
+            net.turn(1_000).await;
+            net.settle().await;
+        }
         assert_eq!(net.dials(0, 102), dials, "sent away by {from}");
         assert!(!net.with(0).await.contains(&2));
     }
