@@ -695,8 +695,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn facts_round_trip() {
+    /// Every change, then a record and a revoke.
+    fn one_fact_of_each() -> Vec<Fact> {
         let m = keys(2);
         let phone = RecordDevice {
             installation_id: InstallationId([5; 32]),
@@ -705,9 +705,6 @@ mod tests {
         };
         let generation = Generation([1; 16]);
         let revoke = RevokeIntent::sign(&m, generation, [4; 32], &phone, 1_800_000_000).unwrap();
-        let id = <[u8; 32]>::from(Sha256::digest(revoke.to_bytes()));
-        let revoke = Fact::Revoke(revoke);
-        assert_eq!(revoke.id().0, id);
         let record = IdentityRecord {
             generation,
             issued_at: 1_800_000_000,
@@ -715,14 +712,23 @@ mod tests {
             devices: vec![phone],
         };
         let packet = record_packet(&m, &record, 1).unwrap();
-        let id = <[u8; 32]>::from(Sha256::digest(packet.as_bytes()));
-        let record = Fact::Record(SignedRecord::new(packet, m.peer_id()).unwrap());
-        assert_eq!(record.id().0, id);
-        for fact in one_of_each()
-            .into_iter()
-            .map(Fact::Change)
-            .chain([record, revoke])
-        {
+        let record = SignedRecord::new(packet, m.peer_id()).unwrap();
+        let changes = one_of_each().into_iter().map(Fact::Change);
+        let signed = [Fact::Record(record), Fact::Revoke(revoke)];
+        changes.chain(signed).collect()
+    }
+
+    #[test]
+    fn facts_round_trip() {
+        for fact in one_fact_of_each() {
+            let signed = match &fact {
+                Fact::Change(_) => None,
+                Fact::Record(record) => Some(record.packet.as_bytes().to_vec()),
+                Fact::Revoke(revoke) => Some(revoke.to_bytes()),
+            };
+            if let Some(signed) = signed {
+                assert_eq!(fact.id().0, <[u8; 32]>::from(Sha256::digest(signed)));
+            }
             let bytes = fact.encode();
             let back = Fact::decode(&bytes).unwrap();
             assert_eq!(back.id().0, fact.id().0);
@@ -757,10 +763,13 @@ mod tests {
     /// Design 11: only M9 apps talk of groups, so nobody makes a kind that this one does not know.
     #[test]
     fn a_fact_of_an_unknown_kind_is_refused() {
-        for kind in [0, 4, 23] {
-            let bytes = [&[0x82, kind, 0x41], &[1][..]].concat();
-            assert!(Fact::decode(&bytes).is_err());
-            assert!(Fact::stored(&bytes).is_err());
+        for fact in one_fact_of_each() {
+            let mut bytes = fact.encode();
+            for kind in [0, 4, 23] {
+                bytes[1] = kind;
+                assert!(Fact::decode(&bytes).is_err());
+                assert!(Fact::stored(&bytes).is_err());
+            }
         }
     }
 }
