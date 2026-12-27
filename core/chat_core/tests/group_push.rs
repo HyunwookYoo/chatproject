@@ -901,9 +901,11 @@ async fn many_texts_from_the_queue_do_not_write_the_file_each_time() {
     .await;
     net.stop(0).await;
     net.open(1).await;
-    configure(net.core(1), QUEUE_URL);
     net.iphone(1, dir.path()).await;
+    net.settle().await;
     let before = net.store(1).push_files();
+    // It fetches from here on.
+    configure(net.core(1), QUEUE_URL);
     net.pass_until(async || net.texts(1, group).await.len() == 16)
         .await;
     net.settle().await;
