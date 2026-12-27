@@ -1819,6 +1819,45 @@ async fn a_stranger_gets_nothing() {
     assert_eq!(a.group_look(group).await.unwrap(), before);
 }
 
+/// 2 is out. A device of it that no Commit here knows gives one `Leave` for each stay and nothing else, or
+/// it could go on for ever: each newer record of its own counts. A device that a Commit took out may still
+/// have a change of somebody else that nobody here has.
+#[tokio::test]
+async fn whoever_is_out_gives_one_leave_and_no_news_of_itself() {
+    let team = team(3).await;
+    let group = team.group;
+    let [a, _, c] = &team.phones[..] else {
+        panic!()
+    };
+    let (person, stay) = (team.person(2), team.accepts[1].stay);
+    let removal = team.person(0).remove(group, person.peer());
+    let taken = a.group_take(group, a.id, &removal.entry, 2_000).await;
+    taken.unwrap();
+    let made = a.group_commit(group, true, 2_000).await.unwrap().unwrap();
+    let handed = a.group_handed(group, &made.entries[..1], team.phones[1].id);
+    handed.await.unwrap();
+
+    let stranger = person.device(113);
+    let other = team.person(1).leave(group, &[team.accepts[0].stay]);
+    let unknown = StayId([7; 32]);
+    let refuses = async |change: &TestChange| {
+        let before = a.group_look(group).await.unwrap();
+        let take = a.group_take(group, stranger, &change.entry, 2_000).await;
+        assert_eq!(refused(take), ErrorCode::AccountRestricted);
+        assert_eq!(a.group_look(group).await.unwrap(), before);
+    };
+    refuses(&person.record(&[103], 20)).await;
+    refuses(&person.leave(group, &[unknown])).await;
+    refuses(&other).await;
+    let leave = person.leave(group, &[stay]);
+    let taken = a.group_take(group, stranger, &leave.entry, 2_000).await;
+    assert!(taken.unwrap().fresh);
+    refuses(&person.leave(group, &[stay, unknown])).await;
+
+    let taken = a.group_take(group, c.id, &other.entry, 2_000).await;
+    assert!(taken.unwrap().fresh);
+}
+
 /// Somebody is out who knows this device's queue.
 #[tokio::test]
 async fn a_queue_that_somebody_knows_goes_when_it_may() {

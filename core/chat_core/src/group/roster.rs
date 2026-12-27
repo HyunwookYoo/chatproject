@@ -410,6 +410,17 @@ impl ChangeSet {
             .filter(move |c| c.signer == person && matches!(c.body, ChangeBody::Leave { .. }))
     }
 
+    /// Whether this ends a stay of its signer that is here, and no `Leave` here does.
+    pub fn is_first_leave(&self, leave: &Change) -> bool {
+        let (ChangeBody::Leave { stays: ends }, Some(stays)) = (&leave.body, self.stays()) else {
+            return false;
+        };
+        ends.iter().any(|id| {
+            let own = stays.all.get(id).is_some_and(|stay| stay.owner == leave.signer);
+            own && !stays.left.contains_key(&(leave.signer, *id))
+        })
+    }
+
     /// The accepted invites of a person that brought in somebody of `here`, for the `keep` of a `Remove`.
     /// Those of people who left are among them, as others may have come by an invite of theirs. If there
     /// are too many for one `Remove`, those come first that one stay of each depends on. So nobody can

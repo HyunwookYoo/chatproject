@@ -217,7 +217,8 @@ pub(super) fn keep(
 
 /// Whether an entry is one that `from` may give.
 pub(super) fn may_take(g: &Group<'_>, from: DeviceId, body: &[u8]) -> R<bool> {
-    may_give(g, from, head(g.id, &Entry::decode(g.id, body)?)?.kind)
+    let entry = Entry::decode(g.id, body)?;
+    may_give(g, from, head(g.id, &entry)?.kind, &entry)
 }
 pub(super) fn take(
     g: &mut Group<'_>,
@@ -228,7 +229,7 @@ pub(super) fn take(
 ) -> R<Taken> {
     let entry = Entry::decode(g.id, body)?;
     let head = head(g.id, &entry)?;
-    if !may_give(g, from, head.kind)? {
+    if !may_give(g, from, head.kind, &entry)? {
         return Err(refused());
     }
     if let Some(seq) = seq {

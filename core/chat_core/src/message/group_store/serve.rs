@@ -145,7 +145,7 @@ fn stands(g: &Group<'_>, on: &Branch, device: DeviceId) -> Standing {
     }
 }
 
-pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
+pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8, entry: &Entry) -> R<bool> {
     if g.phase == GroupPhase::Left {
         return Ok(false);
     }
@@ -154,11 +154,19 @@ pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
         return Ok(kind == FACT || from == g.me || g.now.allows(from));
     }
     Ok(match standing(g, from)? {
-        // Whoever was in on another branch may have a `Leave` that nobody else has.
-        Standing::Stranger => kind == FACT && !g.everything()?.ends(from).is_empty(),
+        // Whoever was in on another branch may have a `Leave` that nobody else has. Of anything more it
+        // could sign without end, as each newer record of whoever was in counts.
+        Standing::Stranger => match entry {
+            Entry::Fact(Fact::Change(leave)) if leave.signer == from.peer => {
+                g.everything()?.is_first_leave(leave)
+            }
+            _ => false,
+        },
         // One that is on a branch that wins has what brings this device there.
         Standing::Waiting => matches!(kind, FACT | JOIN) || states::lost(g)?.is_some(),
         Standing::Leaf { .. } | Standing::Leaving { .. } => true,
+        // It may have come back and left again, and this device has to hear of that stay before its end.
+        // This is for as long as the log has the Commit that took it out.
         Standing::Gone { .. } => kind == FACT,
     })
 }
