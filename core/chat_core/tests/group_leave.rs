@@ -872,7 +872,13 @@ async fn whoever_is_out_on_a_branch_that_it_never_saw_is_done() {
         net.all_at(group, GroupPhase::Left, &[2]).await;
         net.link(0, 1).await;
         net.settle_after(500).await;
-        assert_eq!(net.look(1, group).await.states.len(), 3);
+        // Two rival Commits after one state. How many came before depends on who got in with whom.
+        let mut ends = net.look(1, group).await.states;
+        let last = ends.iter().map(|state| state.epoch).max();
+        ends.retain(|state| Some(state.epoch) == last);
+        let before = |at: usize| ends[at].commits.split_last().unwrap().1;
+        assert_eq!(ends.len(), 2);
+        assert!(before(0) == before(1));
         net.never_commit(0, false).await;
         net.back(group, &[2]).await;
 

@@ -593,7 +593,8 @@ async fn a_phone_that_is_often_off_seals_no_text_again_and_again() {
     net.all_show(group, &[0, 1], &["in time", "alone"]).await;
 }
 
-/// After more epochs than anyone keeps the keys of, the others that meet its writer ask for it too.
+/// After more epochs than anyone keeps the keys of, the others that meet its writer ask for it too. They
+/// do not wait for the second copy, which the writer seals when it is where they are.
 #[tokio::test]
 async fn a_text_older_than_all_keys_comes_in_plain() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
@@ -601,9 +602,23 @@ async fn a_text_older_than_all_keys_comes_in_plain() {
     let key = net.text(1, group, 1, "old").await;
     net.pass(12_000, 1_000).await;
     net.commits(group, 0, &[2], 14).await;
+    for n in [0, 2] {
+        net.endless(n, true).await;
+    }
     net.link_all().await;
-    net.settle().await;
-    net.pass(12_000, 1_000).await;
+    net.until(async || {
+        net.advance(500);
+        !net.texts(0, group).await.is_empty() && !net.texts(2, group).await.is_empty()
+    })
+    .await;
+    assert_eq!(net.sealed(1, group).await.0, 1);
+    for n in [0, 2] {
+        assert!(net.plain(n).await >= 1, "{n}");
+        net.endless(n, false).await;
+    }
+    // It asks again only after a while, as nobody ever gave it everything.
+    net.pass_until(async || net.sealed(1, group).await.0 == 2).await;
+    net.settle_after(500).await;
     net.all_show(group, &[0, 1, 2], &["old"]).await;
     assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
     // Its writer has sealed it again, for whoever does not meet it.
@@ -611,8 +626,8 @@ async fn a_text_older_than_all_keys_comes_in_plain() {
     for n in [0, 2] {
         assert_eq!(net.alerts(n, group), 1, "{n}");
         assert_eq!(net.lacks(n, group).await, 0, "{n}");
-        // Each other device once, and not only the second copy.
-        assert!((1..=2).contains(&net.plain(n).await), "{n}");
+        // Each other device once.
+        assert!(net.plain(n).await <= 2, "{n}");
     }
 }
 
@@ -762,15 +777,17 @@ async fn lies_settle_nothing(missed: bool) {
     assert_eq!(net.alerts(2, group), 1);
 }
 
-/// Whichever question 0 does not answer. It stays behind, so there is no second copy.
+/// Whichever question 0 does not answer. It stays behind, so there is no second copy. When it is asked for
+/// the text varies, so this goes on until that was the question.
 #[tokio::test]
 async fn a_maker_that_is_busy_once_is_asked_again() {
     let mut most = 0;
-    for others in 0..6 {
+    for run in 0..30 {
+        let others = run % 6;
         let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
         let group = net.found(&[0, 1, 2]).await;
         net.far_text(group).await;
-        net.endless(2).await;
+        net.endless(2, true).await;
         let account = &net.core(0).account;
         account.group_test_busy_after(others).await.unwrap();
         net.link(0, 2).await;
@@ -782,6 +799,9 @@ async fn a_maker_that_is_busy_once_is_asked_again() {
         net.all_show(group, &[2], &["from afar"]).await;
         assert_eq!(net.sealed(0, group).await.0, 1, "{others}");
         most = most.max(net.plain(2).await);
+        if run >= 5 && most > 1 {
+            break;
+        }
     }
     assert_eq!(most, 2, "it was never busy when the text was asked for");
 }
@@ -802,7 +822,7 @@ async fn a_text_that_cannot_open_any_more_is_asked_for_too() {
     let junk = net.write(1, group, "junk").await;
     net.broken(group, (1, 1, 2), junk, 1..2).await;
     net.reread(group, &[2]).await;
-    net.endless(0).await;
+    net.endless(0, true).await;
     net.link(0, 2).await;
     net.pass_until(async || net.plain(2).await > 0).await;
     net.run(5).await;
@@ -974,9 +994,9 @@ impl GroupNet {
         }
         self.reread(group, &[to]).await;
     }
-    async fn endless(&self, n: usize) {
+    async fn endless(&self, n: usize, endless: bool) {
         let account = &self.core(n).account;
-        account.group_test_endless(true).await.unwrap();
+        account.group_test_endless(endless).await.unwrap();
     }
     /// The time goes on although a pull without end never lets anything settle.
     async fn run(&self, seconds: usize) {
@@ -1045,17 +1065,17 @@ async fn a_text_comes_in_8_s_whatever_a_member_does() {
         match trouble {
             StrayCommits => net.stray_commits(group, (1, 1, 0), 605).await,
             HeldAsker => {
-                net.endless(1).await;
+                net.endless(1, true).await;
                 net.link(1, 2).await;
                 net.run(3).await;
             }
             HeldMaker => {
-                net.endless(1).await;
+                net.endless(1, true).await;
                 net.never_commit(0, true).await;
                 net.link(1, 0).await;
                 net.run(3).await;
             }
-            EndlessMaker => net.endless(0).await,
+            EndlessMaker => net.endless(0, true).await,
         }
         net.link(0, 2).await;
         for _ in 0..8 {
@@ -1081,7 +1101,7 @@ async fn a_text_comes_from_a_maker_that_is_far_behind() {
     net.far_text(group).await;
     net.commits(group, 1, &[2], 16).await;
     for n in [1, 2] {
-        net.endless(n).await;
+        net.endless(n, true).await;
     }
     net.link(1, 0).await;
     net.run(3).await;
@@ -1135,7 +1155,7 @@ async fn news_without_end_stops_no_hello_and_no_pull() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
     let group = net.found(&[0, 1, 2]).await;
     let (hash, _) = net.far_text(group).await;
-    net.endless(1).await;
+    net.endless(1, true).await;
     net.link(0, 1).await;
     net.run(1).await;
     let account = &net.core(0).account;
@@ -1158,7 +1178,7 @@ async fn news_without_end_stops_no_hello_and_no_pull() {
 async fn a_pull_without_end_does_not_stop_one_of_another_group() {
     let net = GroupNet::new(&[&[0], &[1]]).await;
     let groups = [net.found(&[0, 1]).await, net.found(&[0, 1]).await];
-    net.endless(1).await;
+    net.endless(1, true).await;
     net.link(0, 1).await;
     net.run(10).await;
     for wanted in groups {

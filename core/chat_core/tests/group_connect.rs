@@ -919,6 +919,8 @@ async fn contacts_that_only_the_groups_dialed_make_room_for_1_to_1() {
     net.leap(1_500, 10).await;
     assert_eq!(net.with(0).await, (1..33).collect());
     assert!(net.gets_in(33).await, "the user's own device has no place");
+    // All groups just told the others of that device, and nobody goes within 10 s of a word.
+    net.leap(20, 10).await;
     assert!(net.gets_in(34).await, "a contact has no place");
     assert_eq!(net.with(0).await.intersection(&(1..33).collect()).count(), 30);
 }
