@@ -178,6 +178,29 @@ void main() {
     await t.pumpWidget(const SizedBox());
   }, variant: windows);
 
+  testWidgets('the list and the group say the same of a device that waits', (
+    t,
+  ) async {
+    const connecting = '그룹에 연결하는 중이에요. 멤버가 켜지면 이어져요';
+    final app = await _open(t, [
+      groupRow(1, phase: GroupPhase.joining),
+    ], list: false);
+    app.groups.view = groupNow(
+      phase: GroupPhase.joining,
+      connecting: true,
+      members: [],
+    );
+    await t.pumpAndSettle();
+    await t.tap(find.text('대화 및 네트워크 진단'));
+    await t.pumpAndSettle();
+    expect(find.text(connecting), findsOneWidget);
+    await t.tap(find.text(isolatedName('주말 등산')));
+    await t.pumpAndSettle();
+    expect(find.byType(GroupScreen), findsOneWidget);
+    expect(find.text(connecting), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  }, variant: windows);
+
   testWidgets(
     'the list opens a group and leaving ends in the read only chat',
     (t) async {

@@ -6,6 +6,7 @@ import 'package:chat_app/account/account_model.dart';
 import 'package:chat_app/main.dart';
 import 'package:chat_app/message/screens/conversation_screen.dart';
 import 'package:chat_app/src/rust/api/account.dart' as account;
+import 'package:chat_app/src/rust/api/chat.dart' as rust;
 import 'package:chat_app/message/screens/conversation_list_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -284,7 +285,7 @@ void main() {
       '연락처에 없는 ${iso('지영')}님이 참여했어요',
       '나간 그룹',
       '모르는 사람의 글',
-      '연결을 기다리는 중',
+      '참여를 기다리는 중',
       '읽음 2',
       iso('민수'),
       '그룹 초대: ${iso('주말 등산')}',
@@ -304,7 +305,55 @@ void main() {
           'who is not in, or '
           'out, does not know the number',
     );
-    expect(g.groups.views, 0, reason: 'the list reads no group');
+    expect(g.groups.views, 1, reason: 'only the group that waits is read');
+    await t.pumpWidget(const SizedBox());
+    await g.close();
+  });
+  testWidgets('the list tells who waits to get in from a device that waits', (
+    t,
+  ) async {
+    const waiting = '참여를 기다리는 중';
+    const connecting = '그룹에 연결하는 중이에요. 멤버가 켜지면 이어져요';
+    await f.open();
+    final g = GroupFixture();
+    await g.open();
+    g.groups.others[8] = groupNow(phase: GroupPhase.joining, members: []);
+    g.groups.others[7] = groupNow(
+      phase: GroupPhase.joining,
+      connecting: true,
+      members: [],
+    );
+    g.client.conversations = [
+      for (final id in [8, 7])
+        groupRow(id, phase: GroupPhase.joining, revision: id),
+    ];
+    Finder row(int id, String text) => find.descendant(
+      of: find.byKey(ValueKey(bytes(id).join(','))),
+      matching: find.text(text),
+    );
+    await pumpConversation(
+      t,
+      Scaffold(
+        body: ConversationListScreen(model: g.model, onOpen: (_) {}),
+      ),
+    );
+    expect(row(8, waiting), findsOneWidget);
+    expect(row(7, connecting), findsOneWidget);
+    expect(find.text(waiting), findsOneWidget);
+    expect(find.text(connecting), findsOneWidget);
+    // Another own device accepted an invite to the first group too.
+    g.groups.others[8] = g.groups.others[7]!;
+    g.client.changed(2);
+    await t.pumpAndSettle();
+    expect(row(8, connecting), findsOneWidget);
+    // The list does not guess, and is there also without the answer.
+    g.groups.viewFailure = rust.ErrorCode.notAvailable;
+    g.client.changed(3);
+    await t.pumpAndSettle();
+    expect(find.text(waiting), findsNothing);
+    expect(find.text(connecting), findsNothing);
+    expect(find.byType(ListTile), findsNWidgets(2));
+    expect(g.model.error, isNull);
     await t.pumpWidget(const SizedBox());
     await g.close();
   });

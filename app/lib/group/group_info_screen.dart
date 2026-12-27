@@ -236,7 +236,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
         ),
         Text(
           view.connecting
-              ? '그룹에 연결하는 중이에요. 멤버가 켜지면 이어져요'
+              ? waitingText(connecting: true)
               : '멤버 ${view.members.length}명',
           style: const TextStyle(color: AppColors.textSecondary),
         ),

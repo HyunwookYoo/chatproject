@@ -219,6 +219,7 @@ class _ChatAppState extends State<ChatApp> {
             network: widget.network,
             account: widget.account,
             messages: widget.messages,
+            groups: widget.groups,
             onOpenConversation: (peer) => _open(context, PersonRoom(peer)),
             onOpenGroup: (group) => _open(context, GroupRoom(group)),
             onNewGroup: switch (widget.groups) {

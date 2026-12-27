@@ -78,9 +78,9 @@ class _GroupScreenState extends State<GroupScreen> {
   /// What is to be said of the group itself.
   List<Widget> _notice(GroupView view) => [
     if (view.connecting)
-      const Text('그룹에 연결하는 중이에요. 멤버가 켜지면 이어져요', textAlign: TextAlign.center)
+      Text(waitingText(connecting: true), textAlign: TextAlign.center)
     else if (group.mayCancel) ...[
-      const Text('참여를 기다리는 중'),
+      Text(waitingText(connecting: false)),
       TextButton(
         onPressed: group.busy ? null : _cancel,
         child: const Text('취소'),

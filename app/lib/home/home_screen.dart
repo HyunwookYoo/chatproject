@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../core_client.dart';
 import '../account/account_model.dart';
+import '../group/group_client.dart';
 import '../message/message_client.dart';
 import '../message/message_model.dart';
 import '../message/screens/conversation_list_screen.dart';
@@ -26,6 +27,7 @@ class HomeScreen extends StatefulWidget {
     this.network,
     this.account,
     this.messages,
+    this.groups,
     this.onOpenConversation,
     this.onOpenGroup,
     this.onNewGroup,
@@ -35,6 +37,7 @@ class HomeScreen extends StatefulWidget {
   final NetworkClient? network;
   final AccountModel? account;
   final MessageClient? messages;
+  final GroupClient? groups;
   final ValueChanged<List<int>>? onOpenConversation;
   final ValueChanged<List<int>>? onOpenGroup;
   final VoidCallback? onNewGroup;
@@ -83,7 +86,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void didUpdateWidget(HomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.account != widget.account ||
-        oldWidget.messages != widget.messages) {
+        oldWidget.messages != widget.messages ||
+        oldWidget.groups != widget.groups) {
       _messages?.dispose();
       _createMessages();
     }
@@ -94,7 +98,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final messages = widget.messages;
     _messages = account == null || messages == null
         ? null
-        : MessageModel(messages, account: account);
+        : MessageModel(messages, account: account, groups: widget.groups);
   }
 
   @override

@@ -120,6 +120,9 @@ class FakeGroupClient implements GroupClient {
   /// Has the one event bus.
   final FakeMessageClient messages;
   GroupView view = groupNow();
+
+  /// Groups that are not like `view`, by the byte of their id.
+  final others = <int, GroupView>{};
   InviteCard card = inviteCard();
 
   /// What the next commands fail with, and what happens before they answer.
@@ -198,7 +201,8 @@ class FakeGroupClient implements GroupClient {
     if (viewFailure case final code?) {
       throw rust.CoreError(code: code, detail: 'private');
     }
-    return pending == null ? view : await pending!.future;
+    if (pending case final pending?) return pending.future;
+    return others[group.first] ?? view;
   }
 
   @override

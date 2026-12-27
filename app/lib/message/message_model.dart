@@ -55,9 +55,14 @@ class MessageModel extends ChangeNotifier {
   // Replaced, never mutated: the getters hand out the stored unmodifiable lists.
   List<MessageView> _messages = const [];
   List<ConversationView> _conversations = const [];
+  Map<String, bool> _connecting = const {};
 
   List<MessageView> get messages => _messages;
   List<ConversationView> get conversations => _conversations;
+
+  /// `GroupView.connecting` of a group in `conversations` that is `joining`: a device waits for a group
+  /// that its person may be in, or else the person waits to get in. Null if that could not be read.
+  bool? isConnecting(ConversationView row) => _connecting[_bytes(row.id)];
   BigInt? revision;
   ConversationView? currentConversation;
   MessageKey? scrollAnchor;
@@ -331,6 +336,9 @@ class MessageModel extends ChangeNotifier {
           }
         }
         if (stale || !_current(generation)) continue;
+        final connecting = await _readConnecting(conversations.values);
+        if (!_current(generation)) continue;
+        _connecting = connecting;
         _conversations = List.unmodifiable(conversations.values.take(150));
         _messages = List.unmodifiable(messages.values.take(150));
         for (final row in _messages.where((row) => row.cancelRequested)) {
@@ -355,6 +363,25 @@ class MessageModel extends ChangeNotifier {
       _refresh = null;
       if (!_disposed) notifyListeners();
     }
+  }
+
+  /// The page of conversations does not tell the two kinds of waiting apart.
+  Future<Map<String, bool>> _readConnecting(
+    Iterable<ConversationView> rows,
+  ) async {
+    final connecting = <String, bool>{};
+    final groups = this.groups;
+    if (groups == null) return connecting;
+    for (final row in rows) {
+      if (row.group?.phase != GroupPhase.joining) continue;
+      try {
+        final view = await groups.groupView(group: row.id);
+        connecting[_bytes(row.id)] = view.connecting;
+      } catch (_) {
+        // One group is no reason to show no list.
+      }
+    }
+    return connecting;
   }
 
   /// True authorizes the caller to clear its composer only after durable commit.

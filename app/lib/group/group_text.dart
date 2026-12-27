@@ -8,6 +8,10 @@ import 'group_client.dart';
 /// A group's title can be missing for a while.
 String groupTitle(String title) => title.isEmpty ? '그룹' : isolatedName(title);
 
+/// The two ways to wait for a group, see `GroupView.connecting`.
+String waitingText({required bool connecting}) =>
+    connecting ? '그룹에 연결하는 중이에요. 멤버가 켜지면 이어져요' : '참여를 기다리는 중';
+
 enum Standing { me, contact, stranger }
 
 /// Somebody in a group, as this person knows them.

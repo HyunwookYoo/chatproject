@@ -64,6 +64,16 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
     ],
   );
 
+  /// How this person stands to a group, if not simply in it.
+  String? _standing(ConversationView row) => switch (row.group?.phase) {
+    GroupPhase.joining => switch (widget.model.isConnecting(row)) {
+      final connecting? => waitingText(connecting: connecting),
+      null => null,
+    },
+    GroupPhase.leaving || GroupPhase.left => '나간 그룹',
+    GroupPhase.member || null => null,
+  };
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.model,
@@ -141,12 +151,8 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
                   subtitle: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (group != null && group.phase != GroupPhase.member)
-                        Text(
-                          group.phase == GroupPhase.joining
-                              ? '연결을 기다리는 중'
-                              : '나간 그룹',
-                        ),
+                      if (_standing(conversation) case final standing?)
+                        Text(standing),
                       if (conversation.last case final last?) ...[
                         Text(
                           group == null && last.kind == MessageKind.text
