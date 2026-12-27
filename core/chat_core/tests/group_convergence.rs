@@ -864,6 +864,7 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
     };
     let runs = seeds.end - seeds.start;
     let (mut changes, mut made, mut kept, mut waits) = (0, 0, 0, Vec::new());
+    let mut old_lists = 0;
     for seed in seeds {
         let (attacked, lost_phone) = (scenario.attacked, scenario.lost_phone);
         let mut sim = Sim::new(seed, scenario);
@@ -880,7 +881,8 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
         let members = sim.roster(&Set::of(&everything)).devices();
         assert_eq!(members.contains(&sim.devices[ATTACKER].id), !attacked);
         assert_eq!(members.contains(&sim.devices[PHONE].id), !lost_phone);
-        assert_eq!(sim.old_lists > 4, lost_phone);
+        assert_eq!(sim.old_lists > 0, lost_phone);
+        old_lists += sim.old_lists;
         let phone = lost_phone.then_some(PHONE);
         let honest = usize::from(attacked)..sim.devices.len();
         let honest = honest.filter(|i| Some(*i) != phone);
@@ -903,10 +905,12 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
         kept += sim.commit(head).epoch();
         waits.append(&mut sim.waits);
     }
+    // A phone that is off for days signs few of them, and the scene needs many.
+    assert!(!scenario.lost_phone || old_lists > 5 * runs as usize);
     waits.sort();
     println!(
         "{}: {runs} runs, split {:?}, lost {:?}, {changes} changes, {} rejoins, {} let back, \
-         commits made {made} kept {kept}, wait p50 {:.1} s p95 {:.1} s",
+         {old_lists} old lists, commits made {made} kept {kept}, wait p50 {:.1} s p95 {:.1} s",
         scenario.name,
         totals.split,
         totals.lost,
