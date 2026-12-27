@@ -3412,7 +3412,7 @@ impl Manager {
         let known = |peer: &PeerId| {
             contacts.binary_search(peer).is_ok()
                 || grouped.binary_search(peer).is_ok()
-                || self.group_shared(*peer)
+                || self.placed(*peer).is_some()
         };
         let remote = local.remote.iter().filter(|r| known(&r.peer)).cloned().collect();
         let _ = self.commit_remote(remote, request).await;
@@ -3457,9 +3457,25 @@ impl Manager {
         durable: bool,
     ) -> Result<(), CoreError> {
         if self.follows_group_record(peer) {
-            self.keep_member_records(vec![signed], request).await?;
-            let kept = self.local()?.remote.iter().any(|r| r.peer == peer);
-            return kept.then_some(()).ok_or_else(|| unavailable(ErrorCode::StorageFull));
+            self.keep_member_records(vec![signed.clone()], request).await?;
+            if self.local()?.remote.iter().any(|r| r.peer == peer) {
+                return Ok(());
+            }
+            if self.placed(peer).is_some() {
+                return Err(unavailable(ErrorCode::StorageFull));
+            }
+            // Its session goes on under the record in memory.
+            let revoked = self.revoked_of(peer);
+            match self.auth.strangers.iter_mut().find(|r| r.peer == peer) {
+                Some(held) => drop(held.follow(signed, &revoked)),
+                None => {
+                    self.prune_strangers();
+                    let held = super::connection::RemoteRecord::kept(peer, signed);
+                    self.auth.strangers.push(held);
+                }
+            }
+            self.restrict_grants();
+            return Ok(());
         }
         let now = self.services.clock.unix_seconds();
         let mut remote = self.local()?.remote.clone();
@@ -3479,9 +3495,6 @@ impl Manager {
             self.restrict_grants();
             return result;
         } else {
-            if remote.len() >= 1000 {
-                return Err(unavailable(ErrorCode::StorageFull));
-            }
             // What was seen of the account while it was held in memory carries over.
             let (entry, result) = match stranger {
                 Some(at) => {
@@ -3491,8 +3504,10 @@ impl Manager {
                 }
                 None => (super::connection::RemoteRecord::first(peer, signed, now), Ok(())),
             };
-            remote.push(entry);
-            remote.sort_by_key(|r| r.peer);
+            // A session with whoever gives way goes on under its record in memory.
+            let contact = self.is_contact(peer);
+            let left = self.give_place(&mut remote, entry, contact)?;
+            self.auth.strangers.extend(left);
             result
         };
         self.commit_remote(remote, request).await?;
@@ -4160,7 +4175,7 @@ impl Manager {
                     self.local()?.records.accepted.clone().unwrap()
                 }
                 None => self
-                    .held_record(peer)
+                    .member_record(peer)
                     .ok_or_else(|| unavailable(ErrorCode::AccountRestricted))?,
                 Some(lookup) => {
                     let durable = self.known(peer);
@@ -4515,20 +4530,22 @@ impl Manager {
         if local.contacts.len() >= super::contacts::MAX_CONTACTS {
             return Err(unavailable(ErrorCode::StorageFull));
         }
-        let record = (local.remote.binary_search_by_key(&peer, |r| r.peer))
-            .err()
-            .filter(|_| local.remote.len() < 1000)
-            .zip(self.auth.strangers.iter().find(|r| r.peer == peer).cloned());
-        let moved = record.is_some();
+        let mut remote = local.remote.clone();
+        let held = self.auth.strangers.iter().find(|r| r.peer == peer).cloned();
+        let held = held.filter(|_| remote.iter().all(|r| r.peer != peer));
+        let moved = held.is_some();
+        if let Some(record) = held {
+            // As in `observe_remote`.
+            let left = self.give_place(&mut remote, record, true)?;
+            self.auth.strangers.extend(left);
+        }
         self.commit_local(request, |l| {
             if let Some(nonce) = claim {
                 l.invites.bind(nonce, peer);
             }
             l.contacts.insert(at, contact);
             l.removed.remove(peer);
-            if let Some((at, record)) = record {
-                l.remote.insert(at, record);
-            }
+            l.remote = remote;
         })
         .await?;
         if moved {

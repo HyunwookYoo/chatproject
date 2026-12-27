@@ -591,7 +591,7 @@ impl Manager {
     pub(in crate::account::manager) fn recorded_members(&self) -> BTreeSet<PeerId> {
         let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
         let people: BTreeSet<_> = groups.flat_map(|known| &known.people).copied().collect();
-        let recorded = |peer: &PeerId| self.is_guest(*peer) && self.held_record(*peer).is_some();
+        let recorded = |peer: &PeerId| self.is_guest(*peer) && self.newest_record(*peer).is_some();
         people.into_iter().filter(recorded).collect()
     }
 
@@ -751,12 +751,9 @@ impl Manager {
         };
         self.is_contact(peer) && self.group_shared(peer) && known.is_some_and(newer)
     }
-    /// The record that a device of `peer` is dialed under for a group.
+    /// The record that a device of `peer` is dialed under for a group. That of somebody who has no leaf
+    /// here, perhaps because another branch gave it, may be only in the group.
     pub(in crate::account::manager) fn member_record(&self, peer: PeerId) -> Option<SignedRecord> {
-        if self.is_contact(peer) {
-            self.newest_record(peer).cloned()
-        } else {
-            self.held_record(peer)
-        }
+        self.newest_record(peer).cloned()
     }
 }

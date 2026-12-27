@@ -8,13 +8,13 @@
 use super::*;
 use crate::account::InstallationId;
 use crate::account::auth::AuthGrant;
-use crate::account::connection::{Input, Session};
+use crate::account::connection::{Input, MAX_REMOTE, RemoteRecord, Session};
 use crate::account::publication::SignedRecord;
 use crate::group::roster::{Revoked, Roster, newest_revokes, rank, revoked};
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
 use crate::group::{
     ASK_AGAIN_MS, CommitHash, DeviceId, EntryHash, GroupId, LINK_MS, MAX_HELLOS, MAX_ONLINE,
-    MAX_PAGE, UNHEARD_MS,
+    MAX_PAGE, MAX_PEOPLE, UNHEARD_MS,
 };
 use crate::message::group_store::texts::Waiting;
 use crate::message::group_store::{
@@ -133,6 +133,8 @@ struct Known {
     /// `GroupStatus::named`.
     named: Option<[u8; 32]>,
     people: BTreeSet<PeerId>,
+    /// Whose account records this device keeps for the group (`placed`), and whether they have a leaf.
+    placed: BTreeMap<PeerId, bool>,
     /// The other devices of the members, with or without a leaf.
     members: BTreeSet<DeviceId>,
     /// Those of them that belong to a member now.
@@ -203,6 +205,7 @@ impl Known {
             facts: [0; 32],
             named: None,
             people: BTreeSet::new(),
+            placed: BTreeMap::new(),
             members: BTreeSet::new(),
             allowed: BTreeSet::new(),
             records: BTreeMap::new(),
@@ -253,6 +256,7 @@ impl Known {
         self.leaving = status.phase == GroupPhase::Leaving;
         self.lost = status.lost;
         self.people = people(&status.roster, status);
+        self.placed = placed(&self.people, status);
         self.allowed = status.roster.devices().into_iter().collect();
         self.allowed.remove(&me);
         self.members = self.allowed.clone();
@@ -325,6 +329,20 @@ struct Heard {
 fn signer(record: &SignedRecord) -> PeerId {
     PeerId(record.packet.public_key().to_bytes())
 }
+/// Whose account records are kept for a group: of everybody with a leaf, and of those who ask for one as
+/// long as there is room in the group. A device without a state cannot tell who is in.
+fn placed(people: &BTreeSet<PeerId>, status: &GroupStatus) -> BTreeMap<PeerId, bool> {
+    let leaves = status.tip.leaves.iter();
+    let mut placed: BTreeMap<_, _> = leaves.map(|device| (device.peer, true)).collect();
+    let asking = status.joins.keys().map(|device| device.peer);
+    let others = people.iter().copied().filter(|_| !status.state);
+    for peer in asking.chain(others) {
+        if placed.len() < MAX_PEOPLE {
+            placed.entry(peer).or_insert(false);
+        }
+    }
+    placed
+}
 /// The members, and whoever still has a leaf.
 fn people(roster: &Roster, status: &GroupStatus) -> BTreeSet<PeerId> {
     let leaves = status.tip.leaves.iter().map(|device| device.peer);
@@ -372,7 +390,37 @@ impl Manager {
         let revoked = groups.filter_map(|known| known.revoked.get(&peer));
         revoked.flatten().copied().collect()
     }
-    fn is_contact(&self, peer: PeerId) -> bool {
+    /// Whether the account record of `peer` is kept for a group, and whether for a leaf there.
+    pub(super) fn placed(&self, peer: PeerId) -> Option<bool> {
+        let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
+        groups.filter_map(|known| known.placed.get(&peer).copied()).max()
+    }
+    /// Puts a new record into `remote`. If all places are taken somebody gives way, who is returned: for
+    /// a `contact` always one who is none, best a member, whose record the group still has. For a member
+    /// with a leaf one who only asked for one.
+    pub(super) fn give_place(
+        &self,
+        remote: &mut Vec<RemoteRecord>,
+        record: RemoteRecord,
+        contact: bool,
+    ) -> Result<Option<RemoteRecord>, CoreError> {
+        let mut left = None;
+        if remote.len() >= MAX_REMOTE {
+            let leaf = |peer| self.placed(peer) == Some(true);
+            let others = remote.iter().enumerate();
+            let others = others.filter(|(_, other)| !self.is_contact(other.peer));
+            let first = others
+                .map(|(at, other)| ((!self.group_shared(other.peer), leaf(other.peer)), at))
+                .filter(|(rank, _)| contact || leaf(record.peer) && *rank == (false, false))
+                .min();
+            let (_, at) = first.ok_or_else(|| unavailable(ErrorCode::StorageFull))?;
+            left = Some(remote.remove(at));
+        }
+        let at = remote.partition_point(|other| other.peer < record.peer);
+        remote.insert(at, record);
+        Ok(left)
+    }
+    pub(super) fn is_contact(&self, peer: PeerId) -> bool {
         self.local()
             .is_ok_and(|local| local.contacts.iter().any(|c| c.peer == peer))
     }
@@ -555,15 +603,16 @@ impl Manager {
     }
 
     /// Keeps the account records of members in the account state, so that this device can reach
-    /// people it does not have as contacts. When that is full, a new one has no place: the group
-    /// goes on, and that member is heard through the others.
+    /// people it does not have as contacts. Anybody can make up people, so only those have a place who
+    /// have a leaf or ask for one (`placed`). When that is full, a new one has none: the group goes on,
+    /// and that member is heard through the others.
     pub(super) async fn keep_member_records(
         &mut self,
         records: Vec<SignedRecord>,
         request: Request,
     ) -> Result<(), CoreError> {
         let mut remote = self.local()?.remote.clone();
-        let (mut met, mut changed) = (Vec::new(), false);
+        let (mut met, mut left, mut changed) = (Vec::new(), Vec::new(), false);
         for record in records {
             let peer = signer(&record);
             if peer == self.local()?.keys.peer_id() || !self.follows_group_record(peer) {
@@ -571,18 +620,20 @@ impl Manager {
             }
             match remote.binary_search_by_key(&peer, |r| r.peer) {
                 Ok(at) => changed |= remote[at].follow(record, &self.revoked_of(peer)),
-                Err(at) if remote.len() < 1000 => {
-                    remote.insert(
-                        at,
-                        crate::account::connection::RemoteRecord::kept(peer, record),
-                    );
-                    met.push(peer);
-                    changed = true;
+                Err(_) if self.placed(peer).is_none() => {}
+                Err(_) => {
+                    let record = RemoteRecord::kept(peer, record);
+                    if let Ok(gone) = self.give_place(&mut remote, record, false) {
+                        left.extend(gone);
+                        met.push(peer);
+                        changed = true;
+                    }
                 }
-                Err(_) => {}
             }
         }
         if changed {
+            // A session with one that gave way goes on under its record in memory.
+            self.auth.strangers.extend(left);
             self.commit_remote(remote, request).await?;
             self.auth.strangers.retain(|r| !met.contains(&r.peer));
         }
@@ -961,7 +1012,7 @@ impl Manager {
                 for packet in records {
                     let peer = PeerId(packet.public_key().to_bytes());
                     let record = crate::account::publication::SignedRecord::new(packet, peer)?;
-                    remote.push(crate::account::connection::RemoteRecord::kept(peer, record));
+                    remote.push(RemoteRecord::kept(peer, record));
                 }
                 remote.sort_by_key(|record| record.peer);
                 self.commit_remote(remote, request).await?;

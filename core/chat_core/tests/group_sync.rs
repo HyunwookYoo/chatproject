@@ -24,6 +24,18 @@ fn record_of_somebody(secret: [u8; 32]) -> SignedPacket {
     record_packet(&keys, &record, NOW * 1_000_000).unwrap()
 }
 
+fn somebody(n: u32) -> SignedPacket {
+    let mut secret = [200; 32];
+    secret[..4].copy_from_slice(&n.to_be_bytes());
+    record_of_somebody(secret)
+}
+
+/// The accounts of which `n` keeps the record.
+async fn recorded(net: &GroupNet, n: usize) -> BTreeSet<PeerId> {
+    let records = net.core(n).view().await.remote_records;
+    records.into_iter().map(|record| record.peer).collect()
+}
+
 /// How often a hash is in a list.
 fn count(list: &[EntryHash], hash: EntryHash) -> usize {
     list.iter().filter(|entry| **entry == hash).count()
@@ -654,11 +666,7 @@ async fn a_text_that_was_not_given_does_not_count_as_sent() {
 async fn a_member_record_without_a_place_is_refused() {
     let net = GroupNet::new(&[&[0], &[1]]).await;
     let account = &net.core(0).account;
-    let records = (0..1_000u32).map(|n| {
-        let mut secret = [200; 32];
-        secret[..4].copy_from_slice(&n.to_be_bytes());
-        record_of_somebody(secret)
-    });
+    let records = (0..1_000u32).map(somebody);
     account.group_test_keep(records.collect()).await.unwrap();
     let group = net.found(&[0, 1]).await;
     let member = net.core(1).peer;
@@ -670,6 +678,92 @@ async fn a_member_record_without_a_place_is_refused() {
     net.say(0, group, "still here").await;
     net.settle().await;
     assert_eq!(net.store(0).group_list().await.unwrap(), [group]);
+}
+
+/// Records of other accounts fill every place. A contact's takes one of them, whether the record comes
+/// before the contact or after.
+#[tokio::test]
+async fn a_contacts_record_always_fits() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let account = &net.core(0).account;
+    let records = (0..1_000u32).map(somebody);
+    account.group_test_keep(records.collect()).await.unwrap();
+    let [after, before] = [1, 2].map(|n| net.core(n).peer);
+    account.contact_test_add(after).await.unwrap();
+    account.refresh_record(after).await.unwrap();
+    assert!(recorded(&net, 0).await.contains(&after));
+    assert_eq!(recorded(&net, 0).await.len(), 1_000);
+
+    link(net.core(2), net.core(0)).await;
+    let them = &net.core(2).account;
+    them.contact_test_add(net.core(0).peer).await.unwrap();
+    them.refresh_record(net.core(0).peer).await.unwrap();
+    net.dial(2, 0).await;
+    net.connected(2, 0).await;
+    assert!(!recorded(&net, 0).await.contains(&before), "nobody knows it yet");
+    account.contact_test_add(before).await.unwrap();
+    let kept = recorded(&net, 0).await;
+    assert!(kept.contains(&after) && kept.contains(&before));
+    assert_eq!(kept.len(), 1_000);
+}
+
+/// A member makes up 200 people. Their records take no place in the account, but for those who ask for a
+/// leaf, and these are no more than a group can have. Whoever has a leaf takes the place of one who
+/// only asks.
+#[tokio::test]
+async fn made_up_people_take_no_place_from_members() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1]).await;
+    let status = net.store(0).group_status(group).await.unwrap();
+    let hostile = net.person(1);
+    let stay = *status.roster.people[&hostile.peer()].stays.first().unwrap();
+    let account = &net.core(0).account;
+    let (mut made_up, mut asks) = (Vec::new(), Vec::new());
+    for seed in 50..250 {
+        let person = TestPerson::new(seed);
+        let device = person.rogue(group, seed, person.device(seed).installation, seed);
+        made_up.push(person.accept(group, "made up", &hostile, stay, &[]).entry);
+        made_up.push(person.record(&[seed], 10).entry);
+        asks.push(device.ask(1_000, 3_600));
+    }
+    net.store(0).group_know(group, &made_up).await.unwrap();
+    net.reread(group, &[0]).await;
+    net.settle().await;
+    let member = net.core(1).peer;
+    assert_eq!(recorded(&net, 0).await, BTreeSet::from([member]));
+
+    account.group_test_never_commit(true).await.unwrap();
+    for ask in &asks {
+        net.change(0, group, ask).await;
+    }
+    net.reread(group, &[0]).await;
+    net.settle().await;
+    // With this device's own person that makes 50.
+    assert_eq!(recorded(&net, 0).await.len(), 49);
+    let records = (0..951u32).map(somebody);
+    account.group_test_keep(records.collect()).await.unwrap();
+    assert_eq!(recorded(&net, 0).await.len(), 1_000);
+
+    // The Commit takes in nobody but this one.
+    let guest = net.person(2);
+    let accept = guest.accept(group, "2", &net.person(0), StayId(group.0), &[]);
+    let record = guest.published(&net.records[&3]);
+    let join = net.store(2).group_ask(group, NOW * 1_000).await.unwrap();
+    for entry in [&accept.entry, &record.entry, &join] {
+        net.change(0, group, entry).await;
+    }
+    let mut ids = [accept.id, record.id];
+    ids.sort();
+    let (store, wall) = (net.store(0), NOW * 1_000);
+    store
+        .group_make(group, None, &[join], &[], &ids, wall)
+        .await
+        .unwrap();
+    net.reread(group, &[0]).await;
+    net.settle().await;
+    let kept = recorded(&net, 0).await;
+    assert_eq!(kept.len(), 1_000);
+    assert!(kept.contains(&member) && kept.contains(&net.core(2).peer));
 }
 
 /// A group whose changes cannot be read does not keep a contact.

@@ -860,7 +860,12 @@ impl Manager {
             }
             MlsTest::Dial(peer, installation) => {
                 let request = self.ready()?;
-                MlsTestReply::Allowed(self.start_dial(peer, installation, request))
+                // The record of a member without a leaf may be only in the group.
+                let what = DialFor::Group;
+                let started = self.start_dial(peer, installation, request)
+                    || self.follows_group_record(peer)
+                        && self.spawn_dial(peer, installation, request, what, None);
+                MlsTestReply::Allowed(started)
             }
             MlsTest::Sessions => MlsTestReply::Sessions(
                 self.messages.mls.settled,

@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+/// Other accounts whose records the account state holds. As many as contacts, so that one always fits.
+pub(crate) const MAX_REMOTE: usize = super::contacts::MAX_CONTACTS;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteRecordView {
     pub peer: PeerId,
@@ -156,7 +158,7 @@ pub(crate) fn decode_cache(input: &[u8], own: PeerId) -> Result<Vec<RemoteRecord
         .array()
         .map_err(|_| wire::invalid())?
         .ok_or_else(wire::invalid)?;
-    if count > 1000 {
+    if count > MAX_REMOTE as u64 {
         return Err(wire::invalid());
     }
     let mut cache: Vec<RemoteRecord> = Vec::with_capacity(count as usize);
