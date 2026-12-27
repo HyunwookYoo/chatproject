@@ -7,6 +7,9 @@ import '../src/rust/api/account.dart' as a;
 import 'message_model.dart' show hasConversations;
 import 'room.dart';
 
+/// One text on its way, and the id that makes it the same one if it goes again.
+typedef Sending = ({String body, Uint8List id});
+
 /// What the person typed in a conversation and did not send. The input shows this very text, so it is
 /// there again whichever way the screen closed.
 class Unsent {
@@ -19,10 +22,13 @@ class Unsent {
   /// How often the text changed. The end of a syllable and a moved cursor are no changes.
   int edits = 0;
 
-  /// The last try to send. The same text again goes under the same id, as the first may have arrived.
-  ({String body, Uint8List id})? pending;
+  /// The last try to send this text. It goes again under the same id, as the first may have arrived.
+  Sending? pending;
 
   void _changed() {
+    // Whoever deletes a text and types it again means another one. While a syllable is put together
+    // an empty input may be only a step.
+    if (input.text.isEmpty && !input.value.composing.isValid) pending = null;
     if (input.text == _text) return;
     _text = input.text;
     edits++;

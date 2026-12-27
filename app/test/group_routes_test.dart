@@ -722,8 +722,10 @@ void main() {
       t,
     ) async {
       final app = await start(t);
+      late List<String> Function() ids;
       Future<Completer<void>> sendAndClose(String text) async {
-        final (:answer, ids: _) = hold(app);
+        final Completer<void> answer;
+        (:answer, :ids) = hold(app);
         await t.enterText(_composer, text);
         await t.tap(find.text('보내기'));
         await back(t);
@@ -731,10 +733,14 @@ void main() {
       }
 
       await show(t, app);
-      (await sendAndClose('하나')).complete();
-      await t.pumpAndSettle();
-      await show(t, app);
-      expect(_draft(t), isEmpty);
+      // The same words again are another text.
+      for (var sent = 1; sent <= 2; sent++) {
+        (await sendAndClose('하나')).complete();
+        await t.pumpAndSettle();
+        await show(t, app);
+        expect(_draft(t), isEmpty);
+        expect(ids().toSet(), hasLength(sent));
+      }
       // The answer comes when the room is open again.
       final second = await sendAndClose('둘');
       await show(t, app);
@@ -751,6 +757,11 @@ void main() {
       await t.pumpAndSettle();
       await show(t, app);
       expect(_draft(t), '넷');
+      // What arrived is done, also if the person goes back to the same words.
+      (await sendAndClose('셋')).complete();
+      await t.pumpAndSettle();
+      expect(ids(), hasLength(5));
+      expect(ids().toSet(), hasLength(5));
       await t.pumpWidget(const SizedBox());
     }, variant: both);
 
@@ -777,6 +788,57 @@ void main() {
       await t.tap(find.text('보내기'));
       await t.pumpAndSettle();
       expect(first.ids().toSet(), hasLength(2));
+      await t.pumpWidget(const SizedBox());
+    }, variant: both);
+
+    testWidgets('a text that was deleted takes the id of its failed send '
+        'along, group=$group', (t) async {
+      final app = await start(t);
+      await show(t, app);
+      late List<String> Function() ids;
+      Future<void> fail() async {
+        final Completer<void> answer;
+        (:answer, :ids) = hold(app);
+        await t.tap(find.text('보내기'));
+        await t.pump();
+        answer.completeError(lost);
+        await t.pumpAndSettle();
+      }
+
+      await t.enterText(_composer, '네');
+      await fail();
+      await t.enterText(_composer, '');
+      await back(t);
+      await show(t, app);
+      await t.enterText(_composer, '네');
+      await fail();
+      expect(ids().toSet(), hasLength(2));
+
+      Future<void> type(String text, TextRange composing) async {
+        // A click on the button took the focus away on Windows.
+        await t.showKeyboard(_composer);
+        t.testTextInput.updateEditingValue(
+          TextEditingValue(
+            text: text,
+            selection: TextSelection.collapsed(offset: text.length),
+            composing: composing,
+          ),
+        );
+        await t.pump();
+      }
+
+      // Empty for a moment while a syllable is put together: the same text goes on.
+      await type('', const TextRange.collapsed(0));
+      await type('네', const TextRange(start: 0, end: 1));
+      await fail();
+      expect(ids().toSet(), hasLength(2));
+      // The syllable was deleted, and only then its composition ends.
+      await type('', const TextRange.collapsed(0));
+      await type('', TextRange.empty);
+      await type('네', const TextRange(start: 0, end: 1));
+      await fail();
+      expect(ids(), hasLength(4));
+      expect(ids().toSet(), hasLength(3));
       await t.pumpWidget(const SizedBox());
     }, variant: both);
 

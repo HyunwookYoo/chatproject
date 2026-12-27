@@ -670,6 +670,36 @@ void main() {
     },
   );
 
+  testWidgets('a resend and a typed text that failed keep their own ids', (
+    t,
+  ) async {
+    await f.open();
+    f.client.rows = [row(1, state: DeliveryState.cancelled, cancelled: true)];
+    await show(t);
+    Future<void> tap(String button, {required bool fails}) async {
+      f.client.sending = (_, _) async => fails
+          ? throw const rust.CoreError(
+              code: rust.ErrorCode.notAvailable,
+              detail: '',
+            )
+          : row(2);
+      await t.tap(find.text(button));
+      await t.pumpAndSettle();
+    }
+
+    await t.enterText(find.byType(TextField), 'Public draft');
+    await tap('보내기', fails: true);
+    await tap('새 메시지로 보내기', fails: true);
+    await tap('새 메시지로 보내기', fails: false);
+    await tap('보내기', fails: false);
+    final [typed, resent, resentAgain, typedAgain] = f.client.tokens;
+    expect(typedAgain, typed);
+    expect(resentAgain, resent);
+    expect(resent, isNot(typed));
+    await tap('새 메시지로 보내기', fails: false);
+    expect(f.client.tokens.last, isNot(resent));
+  });
+
   testWidgets(
     'read marks only intersecting incoming rows and cannot create a refresh loop',
     (t) async {

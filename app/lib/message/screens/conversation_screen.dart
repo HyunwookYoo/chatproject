@@ -68,7 +68,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
 
   Future<void> _resend(String body) async {
     if (!model.saving && ModalRoute.of(context)?.isCurrent == true) {
-      await model.send(body);
+      await model.send(body, resend: true);
     }
   }
 
