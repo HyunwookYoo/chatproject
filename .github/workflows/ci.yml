@@ -95,7 +95,7 @@ jobs:
 
   # The server binaries for the VM (push_proxy, queue_server and record_relay). Their tests and
   # clippy run in job rust (`--workspace`). The release build is its own job: it compiles every
-  # dependency again in the release profile, and job rust already needs most of its 30 minutes on a
+  # dependency again in the release profile, and job rust already needs most of its 60 minutes on a
   # cold cache.
   push-proxy:
     # Pinned to the server's OS: the uploaded binary links against this glibc (Oracle VM: Ubuntu 24.04).

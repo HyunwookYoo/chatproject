@@ -60,7 +60,6 @@ const OP_PLAIN: u64 = 8;
 const OP_OFFERS: u64 = 9;
 const RE_OK: u64 = 16;
 const RE_HELLO: u64 = 17;
-const RE_MY_GROUPS: u64 = 18;
 const RE_FACTS: u64 = 19;
 const RE_HEADS: u64 = 20;
 const RE_BODIES: u64 = 21;
@@ -387,7 +386,6 @@ pub enum GroupFrame {
 pub enum GroupReply {
     Ok,
     Hello(Vec<GroupHello>),
-    MyGroups(Vec<MyGroup>),
     Facts {
         hashes: Vec<EntryHash>,
         more: bool,
@@ -620,10 +618,6 @@ impl GroupReply {
                 e = start(3, RE_HELLO);
                 put_hellos(&mut e, hellos);
             }
-            Self::MyGroups(groups) => {
-                e = start(3, RE_MY_GROUPS);
-                put_my_groups(&mut e, groups);
-            }
             Self::Facts { hashes, more } => {
                 e = start(4, RE_FACTS);
                 put_hashes(&mut e, hashes);
@@ -668,7 +662,6 @@ impl GroupReply {
         let reply = match (op, fields) {
             (RE_OK, 2) => Self::Ok,
             (RE_HELLO, 3) => Self::Hello(hellos(d)?),
-            (RE_MY_GROUPS, 3) => Self::MyGroups(my_groups(d)?),
             (RE_FACTS, 4) => Self::Facts {
                 hashes: hashes(d)?,
                 more: flag(d)?,
@@ -719,7 +712,6 @@ impl fmt::Debug for GroupReply {
         f.write_str(match self {
             Self::Ok => "Ok",
             Self::Hello(_) => "Hello",
-            Self::MyGroups(_) => "MyGroups",
             Self::Facts { .. } => "Facts",
             Self::Heads { .. } => "Heads",
             Self::Bodies(_) => "Bodies",
@@ -879,7 +871,6 @@ mod tests {
         vec![
             GroupReply::Ok,
             GroupReply::Hello(vec![hello(ELSEWHERE, 1)]),
-            GroupReply::MyGroups(vec![my_group(1, 20)]),
             GroupReply::Facts {
                 hashes: hashes(2),
                 more: true,

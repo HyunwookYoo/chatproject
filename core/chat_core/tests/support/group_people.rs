@@ -217,7 +217,7 @@ impl GroupNet {
         let reply = account.group_test_exchange(self.id(to), frame.to_vec());
         let (kind, inner) = opened(&reply.await.unwrap());
         assert_eq!(kind, 19);
-        assert!(GroupReply::decode(&inner).unwrap() == GroupReply::MyGroups(Vec::new()));
+        assert!(GroupReply::decode(&inner).unwrap() == GroupReply::Ok);
     }
     /// Gives `to` a message of `from` with this invite, whatever it is. Whether it was taken.
     async fn invite_comes(

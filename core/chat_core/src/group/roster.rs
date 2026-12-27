@@ -255,6 +255,7 @@ impl ChangeSet {
         matches!(body, ChangeBody::Rename { .. })
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.facts.len()
     }

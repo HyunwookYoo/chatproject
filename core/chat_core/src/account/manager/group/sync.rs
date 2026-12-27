@@ -402,12 +402,11 @@ fn answers(frame: &GroupFrame, reply: &GroupReply) -> bool {
     match (frame, reply) {
         (_, GroupReply::Busy | GroupReply::Refused) => true,
         (GroupFrame::Hello(_), GroupReply::Hello(_)) => true,
-        (GroupFrame::MyGroups(_), GroupReply::MyGroups(_)) => true,
         (GroupFrame::Facts { .. }, GroupReply::Facts { .. }) => true,
         (GroupFrame::Heads { .. }, GroupReply::Heads { .. }) => true,
         (GroupFrame::Bodies { .. }, GroupReply::Bodies(_)) => true,
         (GroupFrame::Put { .. } | GroupFrame::News { .. }, GroupReply::Ok) => true,
-        (GroupFrame::Offers(_), GroupReply::Ok) => true,
+        (GroupFrame::MyGroups(_) | GroupFrame::Offers(_), GroupReply::Ok) => true,
         (GroupFrame::StateInfo { group }, GroupReply::StateInfo(info)) => info.group == *group,
         (GroupFrame::Plain { group, .. }, GroupReply::Plain(plain)) => plain
             .as_ref()
@@ -1328,7 +1327,7 @@ impl Manager {
                 self.group_has_witness(group);
             }
             // It knows them now, and can be told what is in them.
-            (Out::Push(Push::Mine(mine)), GroupReply::MyGroups(_)) => {
+            (Out::Push(Push::Mine(mine)), GroupReply::Ok) => {
                 if let Some(link) = self.link_of(device) {
                     mine.iter().for_each(|mine| link.tell_again(mine.group));
                 }
@@ -1698,7 +1697,7 @@ impl Manager {
             // Nobody else may know which groups there are, nor say so.
             GroupFrame::MyGroups(groups) if from.peer == self.group_me()?.peer => {
                 self.learn_groups(groups, request).await?;
-                GroupReply::MyGroups(Vec::new())
+                GroupReply::Ok
             }
             GroupFrame::Offers(offers) if from.peer == self.group_me()?.peer => {
                 self.take_offers(offers, request).await?;

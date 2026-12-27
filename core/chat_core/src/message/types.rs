@@ -35,7 +35,8 @@ impl fmt::Debug for ConversationId {
     }
 }
 id!(
-    /// Random for each message, so it tells nothing about the conversation or its people.
+    /// Random for each text. That of a receipt, or of what says how to reach a device, is a hash. It
+    /// names neither the conversation nor its people.
     #[derive(Debug)]
     MessageId,
     16

@@ -1,8 +1,6 @@
 //! Group conversations: who is a member, and the data the member devices keep in step.
 //!
-//! Nothing here knows the network, the database or the clock. Items are consumed by the later
-//! M9 tasks, hence the blanket `dead_code` allowance until they land.
-#![allow(dead_code)]
+//! Nothing here knows the network, the database or the clock.
 
 pub(crate) mod card;
 pub(crate) mod change;

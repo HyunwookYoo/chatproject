@@ -145,7 +145,7 @@ impl GroupNet {
         let account = &self.core(by).account;
         let reply = account.group_test_exchange(self.id(to), frame.to_vec());
         let (_, inner) = opened(&reply.await.unwrap());
-        assert!(GroupReply::decode(&inner).unwrap() == GroupReply::MyGroups(Vec::new()));
+        assert!(GroupReply::decode(&inner).unwrap() == GroupReply::Ok);
     }
     /// How often this device said that a conversation changed.
     fn events(&self, n: usize, id: ConversationId) -> usize {
