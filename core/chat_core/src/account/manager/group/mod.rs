@@ -10,7 +10,7 @@ use crate::account::InstallationId;
 use crate::account::auth::AuthGrant;
 use crate::account::connection::{Input, Session};
 use crate::account::publication::SignedRecord;
-use crate::group::roster::Roster;
+use crate::group::roster::{Revoked, Roster, newest_revokes, rank, revoked};
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
 use crate::group::{
     ASK_AGAIN_MS, CommitHash, DeviceId, EntryHash, GroupId, LINK_MS, MAX_HELLOS, MAX_ONLINE,
@@ -139,6 +139,7 @@ struct Known {
     allowed: BTreeSet<DeviceId>,
     /// The members' account records as the group has them.
     records: BTreeMap<PeerId, SignedRecord>,
+    revoked: Revoked,
     /// Who was in `members` since the start. The database decides what one of them still gets.
     seen: BTreeSet<DeviceId>,
     /// An entry came since this was read.
@@ -205,6 +206,7 @@ impl Known {
             members: BTreeSet::new(),
             allowed: BTreeSet::new(),
             records: BTreeMap::new(),
+            revoked: BTreeMap::new(),
             seen: BTreeSet::new(),
             stale: false,
             upkeep_at: 0,
@@ -258,6 +260,7 @@ impl Known {
         self.members.remove(&me);
         let records = status.records.iter();
         self.records = records.map(|r| (signer(r), r.clone())).collect();
+        self.revoked = revoked(&status.revokes);
         self.seen.extend(self.members.iter().copied());
         self.missed.read(status);
         self.plan = Plan::read(status, me, self.winner_here(), self.plan.take());
@@ -362,6 +365,12 @@ impl Manager {
     pub(super) fn group_shared(&self, peer: PeerId) -> bool {
         let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
         groups.into_iter().any(|known| known.people.contains(&peer))
+    }
+    /// The devices that `peer` revoked, as the groups that this account shares with it know.
+    pub(super) fn revoked_of(&self, peer: PeerId) -> BTreeSet<InstallationId> {
+        let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
+        let revoked = groups.filter_map(|known| known.revoked.get(&peer));
+        revoked.flatten().copied().collect()
     }
     fn is_contact(&self, peer: PeerId) -> bool {
         self.local()
@@ -522,7 +531,7 @@ impl Manager {
         if queues_change {
             self.queue_changed();
         }
-        let mut kept = self.mend_records(group, &status.records, request).await;
+        let mut kept = self.mend_records(group, &status, request).await;
         if kept.is_ok() {
             kept = self.keep_member_records(status.records, request).await;
         }
@@ -561,7 +570,7 @@ impl Manager {
                 continue;
             }
             match remote.binary_search_by_key(&peer, |r| r.peer) {
-                Ok(at) => changed |= remote[at].follow(record),
+                Ok(at) => changed |= remote[at].follow(record, &self.revoked_of(peer)),
                 Err(at) if remote.len() < 1000 => {
                     remote.insert(
                         at,

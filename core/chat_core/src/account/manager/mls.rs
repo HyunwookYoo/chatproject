@@ -2250,6 +2250,7 @@ impl Manager {
         let last = relay.is_some().then(|| self.auth.relays.get(&id).cloned());
         let relays = relay.map(|card| card.url).into_iter().chain(last.flatten());
         let to = relays.fold(iroh::EndpointAddr::from(id), iroh::EndpointAddr::with_relay_url);
+        let follow = follow.then(|| self.revoked_of(peer));
         let shared = self.shared.clone();
         let clock = self.services.clock.clone();
         let cancel = self.auth.cancel.child_token();
@@ -2292,7 +2293,7 @@ impl Manager {
                     &*clock,
                     &mut evidence,
                     None,
-                    follow,
+                    follow.as_ref(),
                 )
                 .await?;
                 let renewal = evidence

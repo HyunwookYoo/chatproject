@@ -112,7 +112,7 @@ mod tests {
         let held = sign(&local.keys, &record(1, &[7, 8], 1000), 1_000_000);
         let newer = sign(&local.keys, &record(1, &[7, 8], 1001), 1_000_001);
         let older = sign(&local.keys, &record(1, &[7, 8], 999), 999_999);
-        let pick = |exchanged: &SignedRecord| grant_record(&local, me, &held, exchanged, false).map(|r| r.hash);
+        let pick = |exchanged: &SignedRecord| grant_record(&local, me, &held, exchanged, None).map(|r| r.hash);
         assert_eq!(pick(&held).unwrap(), held.hash);
         assert_eq!(pick(&newer).unwrap(), newer.hash);
         assert_eq!(pick(&older).unwrap(), held.hash);
@@ -129,12 +129,21 @@ mod tests {
         let theirs = sign(&other, &record(1, &[7, 8], 1000), 1_000_000);
         let theirs_newer = sign(&other, &record(1, &[7, 8], 1001), 1_000_001);
         assert!(refused(
-            grant_record(&local, other.peer_id(), &theirs, &theirs_newer, false).map(|r| r.hash)
+            grant_record(&local, other.peer_id(), &theirs, &theirs_newer, None).map(|r| r.hash)
         ));
-        let followed = grant_record(&local, other.peer_id(), &theirs, &theirs_newer, true);
+        let none = BTreeSet::new();
+        let followed = grant_record(&local, other.peer_id(), &theirs, &theirs_newer, Some(&none));
         assert_eq!(followed.unwrap().hash, theirs_newer.hash);
         assert!(refused(
-            grant_record(&local, other.peer_id(), &theirs_newer, &theirs, true).map(|r| r.hash)
+            grant_record(&local, other.peer_id(), &theirs_newer, &theirs, Some(&none)).map(|r| r.hash)
+        ));
+        // The newer one lists a device that the account revoked before.
+        let shorter = sign(&other, &record(1, &[7], 1000), 1_000_000);
+        let revoked = BTreeSet::from([device(8).installation_id]);
+        let followed = grant_record(&local, other.peer_id(), &theirs_newer, &shorter, Some(&revoked));
+        assert_eq!(followed.unwrap().hash, shorter.hash);
+        assert!(refused(
+            grant_record(&local, other.peer_id(), &shorter, &theirs_newer, Some(&revoked)).map(|r| r.hash)
         ));
     }
 }
@@ -143,8 +152,10 @@ use super::{
     InstallationId, RevokeIntent, clock::Clock, publication::SignedRecord,
     storage::schema::LocalAccount,
 };
+use crate::group::roster::rank;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use iroh::endpoint::{Connection, RecvStream, SendStream, Side};
+use std::collections::BTreeSet;
 pub(crate) const ALPN: &[u8] = b"chatproject/account/1";
 pub(crate) type LocalIdentity = LocalAccount;
 
@@ -370,7 +381,7 @@ pub(crate) async fn authenticate(
     clock: &dyn Clock,
     evidence: &mut Option<SignedRecord>,
     gate: Option<&mut super::manager::messages::ProofGate>,
-    follow: bool,
+    follow: Option<&BTreeSet<InstallationId>>,
 ) -> Result<AuthGrant, CoreError> {
     check_gate(gate.as_deref())?;
     let own = hello(local)?;
@@ -409,7 +420,7 @@ pub(crate) async fn authenticate_incoming(
     clock: &dyn Clock,
     mut preface: Preface,
     evidence: &mut Option<SignedRecord>,
-    follow: bool,
+    follow: Option<&BTreeSet<InstallationId>>,
 ) -> Result<AuthGrant, CoreError> {
     let own = hello(local)?;
     write_frame(&mut preface.send, &envelope(0, &own.encode())).await?;
@@ -438,7 +449,7 @@ async fn finish(
     own: AuthHello,
     preface: Preface,
     mut gate: Option<&mut super::manager::messages::ProofGate>,
-    follow: bool,
+    follow: Option<&BTreeSet<InstallationId>>,
 ) -> Result<AuthGrant, CoreError> {
     let Preface {
         mut send,
@@ -527,16 +538,17 @@ async fn finish(
 /// same authority: the newer of the two, which the caller takes from the evidence (or keeps)
 /// right after. An equal seq with another packet is a same-seq conflict (M3 5.2), refused; so is
 /// any other difference, and any difference for another account. With `follow` the account shares a
-/// group, and any newer record of it that the peer shows is taken, as the groups do: only the
-/// account's own key signs one.
+/// group, and any record of it that the peer shows and that counts for more (`rank`) is taken, as
+/// the groups do: only the account's own key signs one. It has the devices that the groups know
+/// the account revoked.
 fn grant_record<'a>(
     local: &LocalIdentity,
     expected: PeerId,
     record: &'a SignedRecord,
     exchanged: &'a SignedRecord,
-    follow: bool,
+    follow: Option<&BTreeSet<InstallationId>>,
 ) -> Result<&'a SignedRecord, CoreError> {
-    if follow && exchanged.seq > record.seq {
+    if follow.is_some_and(|revoked| rank(exchanged, revoked) > rank(record, revoked)) {
         return Ok(exchanged);
     }
     if exchanged.hash == record.hash {

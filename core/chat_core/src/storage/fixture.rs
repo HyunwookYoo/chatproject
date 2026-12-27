@@ -6,7 +6,7 @@ pub use crate::message::group_store::{
     GroupStatus, Judged, MadeCommit, Taken, queue::OwnQueue,
     fixture::{
         CardLook, GroupLook, QueueLook, QueueSaid, QueuedLook, Rogue, StateLook, TestChange, TestPerson, TestQueue, carry, change_bytes, entry_hash, fact_id, is_found, reflected_by,
-        pushed_form, reflected_entry, with_commits, with_ids, with_join_at, with_parent,
+        devices_by, pushed_form, reflected_entry, with_commits, with_ids, with_join_at, with_parent,
     },
 };
 pub use crate::message::mailbox_store::{HandoffRow, MailboxPage, MailboxRow, MailboxState};

@@ -70,7 +70,7 @@ impl<'a> Listing<'a> {
     }
 
     /// `None` without a record.
-    fn devices(&self) -> Option<Vec<&'a RecordDevice>> {
+    pub fn devices(&self) -> Option<Vec<&'a RecordDevice>> {
         let devices = self.record?.record.devices.iter();
         let mine = devices.filter(|device| self.revoke(device.installation_id).is_none());
         Some(mine.collect())
@@ -88,6 +88,17 @@ pub fn newest_revokes<'a>(
     newest.retain(|revoke| met.insert(revoke.target_installation));
     newest.truncate(MAX_REVOKES);
     newest
+}
+
+/// The devices that each person revoked.
+pub type Revoked = BTreeMap<PeerId, BTreeSet<InstallationId>>;
+pub fn revoked<'a>(revokes: impl IntoIterator<Item = &'a RevokeIntent>) -> Revoked {
+    let mut revoked = Revoked::new();
+    for revoke in revokes {
+        let of_person = revoked.entry(revoke.peer_id).or_default();
+        of_person.insert(revoke.target_installation);
+    }
+    revoked
 }
 
 /// The greatest of a person's records counts. One that lists a `revoked` device comes after all

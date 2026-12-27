@@ -4184,6 +4184,7 @@ impl Manager {
         };
         let hello = (preface.hello.peer, preface.hello.cert.installation_id);
         let follow = hello.0 != local.keys.peer_id() && self.group_shared(hello.0);
+        let follow = follow.then(|| self.revoked_of(hello.0));
         let clock = self.services.clock.clone();
         let cancel = self.auth.cancel.child_token();
         let input = self.auth.send.clone();
@@ -4196,7 +4197,7 @@ impl Manager {
                 &*clock,
                 preface,
                 &mut evidence,
-                follow,
+                follow.as_ref(),
             );
             let result = tokio::select! {biased;
                 _ = cancel.cancelled() => Err(unavailable(ErrorCode::StorageLocked)),

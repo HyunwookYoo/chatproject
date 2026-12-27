@@ -196,11 +196,15 @@ impl Manager {
         })
     }
 
-    /// Reads the groups again after an account record changed here: it may be a member's.
+    /// Reads the groups again after an account record changed here, which may be a member's, or this
+    /// person revoked a device.
     pub(super) fn follow_records(&mut self) -> Result<(), CoreError> {
         let mut records = Sha256::new();
-        for (_, record) in self.newest_records()? {
+        for record in self.held_records()?.into_values().flatten() {
             records.update(record.hash);
+        }
+        for revoke in &self.local()?.records.tombstones {
+            records.update(revoke.nonce);
         }
         let records = records.finalize().into();
         let runtime = &mut self.messages.group;
@@ -212,45 +216,59 @@ impl Manager {
         Ok(())
     }
 
-    /// The newest record of every person this device knows, also one that a contact's user did not
+    /// The records of every person this device knows, also those that a contact's user did not
     /// confirm yet: whether a device is that person's is for the account's key to say.
-    fn newest_records(&self) -> Result<Vec<(PeerId, &SignedRecord)>, CoreError> {
+    fn held_records(&self) -> Result<BTreeMap<PeerId, Vec<&SignedRecord>>, CoreError> {
         let local = self.local()?;
-        let own = local.records.accepted.as_ref();
-        let own = own.map(|record| (local.keys.peer_id(), record));
+        let own = local.records.accepted.iter().collect();
+        let own = (local.keys.peer_id(), own);
         let others = local.remote.iter().map(|remote| {
-            let newest = remote.conflict.iter().chain([&remote.accepted]);
-            let newest = newest.max_by_key(|record| record.seq);
-            (remote.peer, newest.unwrap_or(&remote.accepted))
+            let held = remote.conflict.iter().chain([&remote.accepted]);
+            (remote.peer, held.collect())
         });
-        Ok(own.into_iter().chain(others).collect())
+        Ok([own].into_iter().chain(others).collect())
     }
 
-    /// Gives the group the records that name other devices of a member than the group's own do. The
-    /// others are about nothing the group needs, and each stays with every member.
+    /// Gives the group what this person revoked, and the records that count for more there than the
+    /// group's own and name other devices. The others are about nothing the group needs, and each
+    /// stays with every member.
     pub(super) async fn mend_records(
         &mut self,
         group: GroupId,
-        known: &[SignedRecord],
+        known: &GroupStatus,
         request: Request,
     ) -> Result<(), CoreError> {
-        let mut newer = Vec::new();
-        for (peer, record) in self.newest_records()? {
-            let person = |known: &&SignedRecord| known.packet.public_key().to_bytes() == peer.0;
-            if let Some(known) = known.iter().find(person)
-                && known.seq < record.seq
-                && known.record.devices != record.record.devices
+        let local = self.local()?;
+        let me = local.keys.peer_id();
+        let mut revokes = Vec::new();
+        if known.roster.people.contains_key(&me) {
+            let own = known.revokes.iter().filter(|revoke| revoke.peer_id == me);
+            revokes = newest_revokes(own.chain(&local.records.tombstones));
+        }
+        let revoked = revoked(known.revokes.iter().chain(revokes.iter().copied()));
+        revokes.retain(|revoke| !known.revokes.contains(revoke));
+        let revokes: Vec<_> = revokes.into_iter().cloned().collect();
+
+        let mut records = Vec::new();
+        for (peer, held) in self.held_records()? {
+            let none = BTreeSet::new();
+            let revoked = revoked.get(&peer).unwrap_or(&none);
+            let best = held.into_iter().max_by_key(|record| rank(record, revoked));
+            if let Some(best) = best
+                && let Some(known) = known.records.iter().find(|known| signer(known) == peer)
+                && rank(known, revoked) < rank(best, revoked)
+                && known.record.devices != best.record.devices
             {
-                newer.push(record.clone());
+                records.push(best.clone());
             }
         }
-        if newer.is_empty() {
+        if records.is_empty() && revokes.is_empty() {
             return Ok(());
         }
         let wall = self.services.clock.wall_ms();
         let op = GroupDbOp::Records {
-            records: newer,
-            revokes: Vec::new(),
+            records,
+            revokes,
             wall,
         };
         if let GroupDbReply::Mended(news) = self.groups_db(group, op, request).await?

@@ -3,7 +3,9 @@
 //! days of phones and PCs that go on and off line and pass on what they know. Who wins, what is
 //! left to commit and whose turn it is come from the real functions. There is no MLS, no database
 //! and no network here, and membership is a cheap stand-in for the real roster rules: everyone
-//! invited is in until the owner removes them, for good.
+//! invited is in until the owner removes them, for good. Only the devices of the person with the
+//! lost phone come from the real rule.
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -12,6 +14,7 @@ use chat_core::group_fixture::{
     CommitHash, DeviceId, MAX_PEOPLE, Person, Roster, TIP_COMMITS, Tip, Work, compare, ends, grant,
     turn_wait_ms, work,
 };
+use chat_core::storage_fixture::{TestChange, TestPerson, devices_by};
 
 const SECOND: u64 = 1_000;
 const HOUR: u64 = 3_600 * SECOND;
@@ -26,6 +29,9 @@ const ROOT: usize = 0;
 /// The device that is removed and does not accept it. It has the smallest id.
 const ATTACKER: usize = 0;
 const ATTACKS: usize = 30;
+/// The lost phone, and the PC of the same person, who has no other device.
+const PHONE: usize = 1;
+const PC: usize = 2;
 
 /// splitmix64 (as `tests/mls_resilience.rs`).
 struct Rng(u64);
@@ -95,6 +101,8 @@ enum Item {
     Accept(Vec<DeviceId>),
     Remove(PeerId),
     Revoke(DeviceId),
+    /// An account record or a revoke of the person with the lost phone.
+    Signed(TestChange),
     Join(DeviceId, u64),
     Commit(Commit),
 }
@@ -132,6 +140,10 @@ enum Event {
     Heal,
     RemoveAttacker,
     Attack,
+    /// The PC revokes the lost phone.
+    RevokePhone,
+    /// The phone found no record of its account, and signs its old list again.
+    OldList,
 }
 
 struct Device {
@@ -173,6 +185,11 @@ struct Sim {
     attacker_out: bool,
     attacks: usize,
     evil: Option<usize>,
+    /// The person with the lost phone, in the scene that has one.
+    owner: Option<TestPerson>,
+    /// The devices of that person by the known `Item::Signed`.
+    signed: RefCell<BTreeMap<Vec<usize>, BTreeSet<InstallationId>>>,
+    old_lists: usize,
     /// Moves from a state without the attacker back to one with it, by a device that knows of the
     /// removal.
     let_back: usize,
@@ -189,7 +206,14 @@ fn device_id(person: u8, device: u8) -> DeviceId {
 }
 
 impl Sim {
-    fn new(seed: u64, count: usize, reach_percent: u64, split_days: u64) -> Self {
+    fn new(seed: u64, scenario: &Scenario) -> Self {
+        let &Scenario {
+            devices: count,
+            reach_percent,
+            split_days,
+            lost_phone,
+            ..
+        } = scenario;
         let mut rng = Rng(seed);
         let mut reach = vec![vec![false; count]; count];
         for (a, b) in (0..count).flat_map(|a| (0..a).map(move |b| (a, b))) {
@@ -199,6 +223,7 @@ impl Sim {
         // The attacker is a person of its own.
         let person = |i: usize| match i {
             ATTACKER => 0,
+            PHONE | PC if lost_phone => 50,
             _ => 1 + (i % (count / 6)) as u8,
         };
         let ids: Vec<_> = (0..count).map(|i| device_id(person(i), i as u8)).collect();
@@ -223,6 +248,9 @@ impl Sim {
             attacker_out: false,
             attacks: 0,
             evil: None,
+            owner: lost_phone.then(|| TestPerson::new(50)),
+            signed: RefCell::default(),
+            old_lists: 0,
             let_back: 0,
             pending: BTreeMap::new(),
             waits: Vec::new(),
@@ -316,6 +344,12 @@ impl Sim {
                 person.devices.insert(id.installation);
             }
         }
+        let is_signed = |item: &usize| matches!(self.items[*item], Item::Signed(_));
+        let signed: Vec<_> = known.iter().filter(is_signed).collect();
+        if !signed.is_empty() {
+            let person = roster.people.get_mut(&self.devices[PHONE].id.peer);
+            person.unwrap().devices = self.devices_by(signed);
+        }
         for item in known.iter() {
             match &self.items[item] {
                 Item::Remove(person) => {
@@ -330,6 +364,22 @@ impl Sim {
             }
         }
         roster
+    }
+
+    fn devices_by(&self, signed: Vec<usize>) -> BTreeSet<InstallationId> {
+        let mut known = self.signed.borrow_mut();
+        let devices = known.entry(signed).or_insert_with_key(|signed| {
+            let facts = signed.iter().map(|item| match &self.items[*item] {
+                Item::Signed(fact) => fact,
+                _ => unreachable!(),
+            });
+            let devices = devices_by(&facts.collect::<Vec<_>>());
+            let owner = self.owner.as_ref().unwrap();
+            let has = |i: &usize| devices.contains(&owner.device(*i as u8).installation);
+            let mine = [PHONE, PC].into_iter().filter(has);
+            mine.map(|i| self.devices[i].id.installation).collect()
+        });
+        devices.clone()
     }
 
     fn learn(&mut self, i: usize, new: &Set) {
@@ -722,6 +772,25 @@ impl Sim {
                     self.after(HOUR, Event::Attack);
                 }
                 Event::Attack => self.attack(),
+                Event::RevokePhone if self.devices[PC].on => {
+                    let (owner, now) = (self.owner.as_ref().unwrap(), self.now);
+                    let shorter = owner.record(&[PC as u8], now);
+                    let revoke = owner.revoke(PHONE as u8, now / SECOND);
+                    self.change_made(PC, vec![Item::Signed(shorter), Item::Signed(revoke)]);
+                    self.after(DAY, Event::OldList);
+                }
+                Event::RevokePhone => self.after(HOUR, Event::RevokePhone),
+                Event::OldList if self.devices[PHONE].on => {
+                    let owner = self.owner.as_ref().unwrap();
+                    let list = owner.record(&[PHONE as u8, PC as u8], self.now);
+                    let join = Item::Join(self.devices[PHONE].id, self.now);
+                    self.publish(PHONE, vec![Item::Signed(list), join]);
+                    self.old_lists += 1;
+                    if self.now < CHANGES_END {
+                        self.after(DAY, Event::OldList);
+                    }
+                }
+                Event::OldList => self.after(HOUR, Event::OldList),
             }
         }
     }
@@ -741,6 +810,7 @@ struct Scenario {
     reach_percent: u64,
     split_days: u64,
     attacked: bool,
+    lost_phone: bool,
 }
 const SIX: Scenario = Scenario {
     name: "6 devices",
@@ -748,6 +818,7 @@ const SIX: Scenario = Scenario {
     reach_percent: 100,
     split_days: 0,
     attacked: false,
+    lost_phone: false,
 };
 const TWENTY: Scenario = Scenario {
     name: "20 devices",
@@ -770,6 +841,11 @@ const REMOVED: Scenario = Scenario {
     attacked: true,
     ..TWENTY
 };
+const LOST_PHONE: Scenario = Scenario {
+    name: "20 devices and a revoked phone that signs its old list each day",
+    lost_phone: true,
+    ..TWENTY
+};
 
 struct Totals {
     /// The seeds that end in different states, and those that end in one that lacks a change.
@@ -789,10 +865,13 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
     let runs = seeds.end - seeds.start;
     let (mut changes, mut made, mut kept, mut waits) = (0, 0, 0, Vec::new());
     for seed in seeds {
-        let (devices, attacked) = (scenario.devices, scenario.attacked);
-        let mut sim = Sim::new(seed, devices, scenario.reach_percent, scenario.split_days);
+        let (attacked, lost_phone) = (scenario.attacked, scenario.lost_phone);
+        let mut sim = Sim::new(seed, scenario);
         if attacked {
             sim.after(3 * DAY, Event::RemoveAttacker);
+        }
+        if lost_phone {
+            sim.after(DAY, Event::RevokePhone);
         }
         sim.run();
         assert_eq!(sim.attacks, if attacked { ATTACKS } else { 0 });
@@ -800,7 +879,12 @@ fn play(scenario: &Scenario, seeds: Range<u64>) -> Totals {
         let everything: Vec<_> = (0..sim.items.len()).filter(|x| sim.is_change(*x)).collect();
         let members = sim.roster(&Set::of(&everything)).devices();
         assert_eq!(members.contains(&sim.devices[ATTACKER].id), !attacked);
-        let honest = &sim.devices[usize::from(attacked)..];
+        assert_eq!(members.contains(&sim.devices[PHONE].id), !lost_phone);
+        assert_eq!(sim.old_lists > 4, lost_phone);
+        let phone = lost_phone.then_some(PHONE);
+        let honest = usize::from(attacked)..sim.devices.len();
+        let honest = honest.filter(|i| Some(*i) != phone);
+        let honest: Vec<_> = honest.map(|i| &sim.devices[i]).collect();
         let head = honest[0].head;
         if honest.iter().any(|device| device.head != head) {
             totals.split.push(seed);
@@ -892,11 +976,16 @@ fn a_removed_device_does_not_stay() {
     converge(&REMOVED, 0..20, 20);
 }
 
+#[test]
+fn a_revoked_phone_that_signs_its_old_list_each_day_stays_out() {
+    converge(&LOST_PHONE, 0..20, 10);
+}
+
 /// 50 s with `--config profile.test.package.chat_core.opt-level=3`, and many minutes without.
 #[test]
-#[ignore = "long run of 1,600 groups"]
+#[ignore = "long run of 2,000 groups"]
 fn four_hundred_seeds() {
-    let totals = [SIX, TWENTY, SPLIT, REMOVED].map(|scenario| play(&scenario, 0..400));
+    let totals = [SIX, TWENTY, SPLIT, REMOVED, LOST_PHONE].map(|scenario| play(&scenario, 0..400));
     for totals in totals {
         assert_eq!((totals.split, totals.lost), (Vec::new(), Vec::new()));
     }

@@ -98,18 +98,6 @@ fn groups_open_16_sessions_at_most() {
 }
 
 impl GroupNet {
-    /// These cores know each other's addresses, and dial by themselves from now on.
-    async fn dial_freely(&self, cores: &[usize]) {
-        for a in cores {
-            for b in cores.iter().filter(|b| *b != a) {
-                self.core(*a).route(self.core(*b)).await;
-            }
-        }
-        for n in cores {
-            let account = &self.core(*n).account;
-            account.group_test_dials(true).await.unwrap();
-        }
-    }
     /// The cores that `n` has a session with for kind 19.
     async fn with(&self, n: usize) -> BTreeSet<usize> {
         let linked = self.core(n).account.group_test_linked().await.unwrap();

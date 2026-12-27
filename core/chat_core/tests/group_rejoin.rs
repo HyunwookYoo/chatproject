@@ -1577,3 +1577,277 @@ async fn a_missed_text_is_opened_when_its_state_comes_after_all() {
     }
     assert_eq!(net.texts(1, group).await, ["a little behind"]);
 }
+
+// A device that its owner revoked
+
+/// The user of a PC (1) and a phone (2) is in two groups with a contact of theirs (0), and with
+/// somebody (3) who is nobody's contact. The phone is lost and off, and the PC revoked it.
+struct Lost {
+    net: GroupNet,
+    groups: [GroupId; 2],
+}
+const A_DAY: u64 = DAY / 1_000;
+/// An app signs its account record again when it is this old.
+const RENEWAL: u64 = 23 * HOUR / 1_000;
+impl Lost {
+    /// Nobody revoked the phone yet.
+    async fn just_now() -> Self {
+        let people: [&[usize]; 4] = [&[0], &[1, 2], &[3], &[4]];
+        let mut net = GroupNet::lasting(&people, 0, 6 * A_DAY).await;
+        let account = &net.core(0).account;
+        account.contact_test_add(net.id(1).peer).await.unwrap();
+        let record = net.records[&net.cores[1].account].clone();
+        account.group_test_keep(vec![record]).await.unwrap();
+        let first = net.found(&[0, 1, 2, 3]).await;
+        let groups = [first, net.found(&[3, 0, 1, 2]).await];
+        for (a, b) in [(0, 1), (0, 3), (1, 3), (1, 2)] {
+            net.link(a, b).await;
+        }
+        net.settle().await;
+        net.stop(2).await;
+        Self { net, groups }
+    }
+    async fn new() -> Self {
+        let lost = Self::just_now().await;
+        lost.net.revoke(1, 2).await;
+        lost.is_told().await;
+        lost
+    }
+    /// The PC meets the others, and tells them.
+    async fn is_told(&self) {
+        let net = &self.net;
+        // The contact's user confirms the shorter list.
+        let (account, person) = (&net.core(0).account, net.id(1).peer);
+        assert!(account.refresh_record(person).await.is_err());
+        let shorter = net.backend.packets.lock().unwrap()[&person].clone();
+        let hash = chat_core::account::record_hash(&shorter);
+        account.confirm_remote_record(person, hash).await.unwrap();
+        for n in [0, 3] {
+            net.link(1, n).await;
+        }
+        self.settle().await;
+        self.is_out(&[0, 1, 3]).await;
+    }
+    async fn settle(&self) {
+        self.net.settle().await;
+        self.net.pass(60_000, 5_000).await;
+    }
+    async fn is_out(&self, others: &[usize]) {
+        for group in self.groups {
+            for n in others {
+                let status = self.net.store(*n).group_status(group).await.unwrap();
+                assert!(!status.tip.leaves.contains(&self.net.id(2)), "leaf at {n}");
+                let devices = status.roster.devices();
+                assert!(!devices.contains(&self.net.id(2)), "device at {n}");
+                assert!(devices.contains(&self.net.id(1)), "the PC is out at {n}");
+            }
+        }
+    }
+    /// It is nearly a day later. The PC is off and the phone starts. It looks its account up, and unless it
+    /// `finds` the PC's record, it signs its own list again as its app does every day.
+    async fn starts_again(&mut self, finds: bool) {
+        self.net.stop(1).await;
+        for core in self.net.on() {
+            core.clock.set_unix_seconds(NOW + RENEWAL + 60);
+        }
+        let person = self.net.id(2).peer;
+        if !finds {
+            self.net.backend.packets.lock().unwrap().remove(&person);
+        }
+        self.net.start_at(2, NOW + RENEWAL + 60).await;
+        let looked = self.net.core(2).account.refresh_record(person).await;
+        assert_eq!(looked.is_err(), finds);
+        let shown = self.net.backend.packets.lock().unwrap()[&person].clone();
+        assert_eq!(self.net.lists(&shown, 2), !finds);
+    }
+    /// The phone and `n` meet, and `n` looks its person up.
+    async fn meets(&self, n: usize) {
+        let account = &self.net.core(n).account;
+        let person = self.net.id(2).peer;
+        // A contact whose record changed is an error here.
+        let _ = account.refresh_record(person).await;
+        for (a, b) in [(2, n), (n, 2)] {
+            link(self.net.core(a), self.net.core(b)).await;
+            let to = self.net.id(b);
+            let dialed = self
+                .net
+                .core(a)
+                .account
+                .mls_test_dial(to.peer, to.installation);
+            let _ = dialed.await.unwrap();
+            self.settle().await;
+        }
+    }
+    /// `n` writes to both groups, and the phone reads none of it.
+    async fn keeps_secret(&self, n: usize) {
+        for group in self.groups {
+            self.net.say(n, group, "secret after the revoke").await;
+        }
+        self.settle().await;
+        for group in self.groups {
+            assert_eq!(self.net.texts(2, group).await, [""; 0]);
+        }
+    }
+}
+impl GroupNet {
+    /// Whether `a` has a session with `b` that carries groups.
+    async fn shares(&self, a: usize, b: usize) -> bool {
+        let linked = self.core(a).account.group_test_linked().await.unwrap();
+        linked.contains(&self.id(b))
+    }
+    /// `by` revokes its person's other device, and the network gets the shorter list.
+    async fn revoke(&self, by: usize, device: usize) {
+        let account = &self.core(by).account;
+        let gone = self.id(device).installation;
+        account.revoke_device(gone).await.unwrap();
+        let person = self.id(by).peer;
+        account.refresh_record(person).await.unwrap();
+        let shown = self.backend.packets.lock().unwrap()[&person].clone();
+        assert!(!self.lists(&shown, device));
+    }
+    /// Whether the record names the device.
+    fn lists(&self, record: &SignedPacket, device: usize) -> bool {
+        let id = self.id(device);
+        let record = chat_core::account::parse_record(record, id.peer, NOW + A_DAY).unwrap();
+        let mut devices = record.devices.iter();
+        devices.any(|listed| listed.installation_id == id.installation)
+    }
+}
+
+/// In M3 8 of 31 first lookups missed a record that was there.
+#[tokio::test]
+async fn a_revoked_phone_that_signs_its_old_list_again_stays_out() {
+    for finds in [true, false] {
+        let mut lost = Lost::new().await;
+        lost.starts_again(finds).await;
+        lost.meets(0).await;
+        lost.is_out(&[0, 3]).await;
+        lost.keeps_secret(0).await;
+        lost.keeps_secret(3).await;
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_phone_stays_out_through_a_member_who_is_no_contact() {
+    let mut lost = Lost::new().await;
+    lost.starts_again(false).await;
+    lost.meets(3).await;
+    lost.is_out(&[0, 3]).await;
+    lost.keeps_secret(3).await;
+}
+
+/// It never saw the shorter list while that was the newest one.
+#[tokio::test]
+async fn a_revoked_phone_stays_out_through_a_member_who_came_later() {
+    let mut lost = Lost::new().await;
+    for (group, by) in lost.groups.into_iter().zip([0, 3]) {
+        lost.net.admit(group, by, &[4]).await;
+        lost.net.reread(group, &[0, 3, 4]).await;
+    }
+    lost.settle().await;
+    lost.net.stop(0).await;
+    lost.net.stop(3).await;
+    lost.starts_again(false).await;
+    lost.meets(4).await;
+    lost.is_out(&[4]).await;
+    lost.keeps_secret(4).await;
+}
+
+/// The PC ran an app that knows no groups when its user revoked the phone.
+#[tokio::test]
+async fn a_revoke_from_before_the_update_is_given_after_it() {
+    let mut lost = Lost::just_now().await;
+    let account = &lost.net.core(1).account;
+    account.group_test_m8_peer(true).await.unwrap();
+    lost.net.revoke(1, 2).await;
+    lost.settle().await;
+    for group in lost.groups {
+        let known = lost.net.store(1).group_status(group).await.unwrap();
+        assert!(known.roster.devices().contains(&lost.net.id(2)));
+    }
+    lost.net.stop(1).await;
+    lost.net.start(1).await;
+    lost.is_told().await;
+
+    lost.starts_again(false).await;
+    lost.meets(3).await;
+    lost.is_out(&[0, 3]).await;
+    lost.keeps_secret(3).await;
+}
+
+/// The PC's list is the older one of the two, and the phone's is the one that a lookup finds.
+#[tokio::test]
+async fn a_member_who_heard_the_old_list_still_talks_to_the_pc() {
+    let mut lost = Lost::new().await;
+    let person = lost.net.id(1).peer;
+    let shorter = lost.net.backend.packets.lock().unwrap()[&person].clone();
+    lost.starts_again(false).await;
+    for n in [0, 3] {
+        lost.meets(n).await;
+    }
+    lost.net.stop(2).await;
+    // The PC finds its own list, which it does not have to renew yet.
+    publish(&lost.net.backend, 2, &shorter);
+    lost.net.start_at(1, NOW + RENEWAL - 60).await;
+    // The others renewed theirs.
+    for n in [0, 3] {
+        let account = &lost.net.core(1).account;
+        let person = lost.net.id(n).peer;
+        account.group_test_look_up(person).await.unwrap();
+    }
+    for (a, b) in [(1, 3), (3, 1), (1, 0)] {
+        // A session with the contact is for groups only until the user confirms a list.
+        let net = &lost.net;
+        net.mend(a, b).await;
+        link(net.core(a), net.core(b)).await;
+        net.until(async || {
+            if !net.is_dialing(a, b).await && !net.shares(a, b).await {
+                net.dial(a, b).await;
+            }
+            net.turn(1_000).await;
+            net.shares(a, b).await && net.shares(b, a).await
+        })
+        .await;
+        for (from, to) in [(a, b), (b, a)] {
+            for group in lost.groups {
+                let body = format!("from {from} to {to}, {a} dialed");
+                net.say(from, group, &body).await;
+                lost.settle().await;
+                assert!(net.texts(to, group).await.contains(&body));
+            }
+        }
+        net.cut(a, b).await;
+    }
+    let shown = lost.net.core(1).view().await.publication.accepted_hash;
+    assert_eq!(shown, Some(chat_core::account::record_hash(&shorter)));
+}
+
+/// Its account record is over, and no lookup finds one. Nobody revoked anything.
+#[tokio::test]
+async fn a_phone_that_is_the_only_device_keeps_its_groups_after_8_days() {
+    let mut net = GroupNet::lasting(&[&[0], &[1]], 0, 6 * A_DAY).await;
+    let group = net.found(&[0, 1]).await;
+    net.link_all().await;
+    net.settle().await;
+    net.stop(1).await;
+    let late = NOW + 8 * A_DAY;
+    net.core(0).clock.set_unix_seconds(late);
+    net.backend.packets.lock().unwrap().clear();
+    net.start_at(1, late).await;
+    for n in [0, 1] {
+        let account = &net.core(n).account;
+        account.refresh_record(net.id(n).peer).await.unwrap();
+    }
+    for (a, b) in [(0, 1), (1, 0)] {
+        let account = &net.core(a).account;
+        account.group_test_look_up(net.id(b).peer).await.unwrap();
+    }
+    net.link(1, 0).await;
+    for (from, to) in [(0, 1), (1, 0)] {
+        let body = format!("from {from}");
+        net.say(from, group, &body).await;
+        net.settle().await;
+        assert!(net.texts(to, group).await.contains(&body));
+    }
+    net.in_one_state(group, 0, &[1]).await;
+}

@@ -678,6 +678,61 @@ async fn a_removed_device_of_a_member_goes() {
     assert_eq!(net.members(1, group).await, members);
 }
 
+/// It is linked anew, so it has another installation id than the one that was revoked.
+#[tokio::test]
+async fn a_replacement_phone_gets_in() {
+    let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    net.meet(0, 1).await;
+    net.link(1, 2).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.settle_after(500).await;
+    net.dial_freely(&[0, 1]).await;
+    let (gone, person) = (net.id(2).installation, net.id(1).peer);
+    net.core(1).account.revoke_device(gone).await.unwrap();
+    net.core(1).account.refresh_record(person).await.unwrap();
+    let left = BTreeSet::from([net.id(0), net.id(1)]);
+    net.pass_until(async || net.leaves(1, group).await == left)
+        .await;
+    net.stop(2).await;
+
+    net.add_core(2, &record(2, &[101, 103], 5)).await;
+    net.renew(1).await;
+    net.dial_freely(&[0, 1, 3]).await;
+    net.link(1, 3).await;
+    let now = BTreeSet::from([net.id(0), net.id(1), net.id(3)]);
+    net.pass_until(async || net.leaves(0, group).await == now && net.leaves(3, group).await == now)
+        .await;
+    net.say(0, group, "to the new phone").await;
+    net.pass_until(async || net.texts(3, group).await == ["to the new phone"])
+        .await;
+}
+
+/// Another own device signed a list from before the phone was linked. Nobody revoked the phone.
+#[tokio::test]
+async fn a_device_dropped_by_mistake_comes_back() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    net.meet(0, 1).await;
+    net.link(1, 2).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.settle_after(500).await;
+    net.dial_freely(&[0, 1, 2]).await;
+    let person = net.id(1).peer;
+    publish(&net.backend, 2, &record(2, &[101], 1));
+    assert!(net.core(0).account.refresh_record(person).await.is_err());
+    let left = BTreeSet::from([net.id(0), net.id(1)]);
+    net.pass_until(async || net.leaves(0, group).await == left)
+        .await;
+
+    publish(&net.backend, 2, &record(2, &[101, 102], 2));
+    for n in [1, 2] {
+        net.core(n).account.refresh_record(person).await.unwrap();
+    }
+    let _ = net.core(0).account.refresh_record(person).await;
+    let all = BTreeSet::from([net.id(0), net.id(1), net.id(2)]);
+    net.pass_until(async || net.leaves(0, group).await == all && net.leaves(2, group).await == all)
+        .await;
+}
+
 /// The disk is full for a moment when the group is to get the record of a member's new device.
 #[tokio::test]
 async fn a_record_that_found_no_place_is_kept_later() {

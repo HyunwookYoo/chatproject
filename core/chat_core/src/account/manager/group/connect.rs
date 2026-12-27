@@ -718,8 +718,8 @@ impl Manager {
     fn is_guest(&self, peer: PeerId) -> bool {
         self.follows_group_record(peer) && self.group_me().is_ok_and(|me| me.peer != peer)
     }
-    /// The newest account record of `peer` that this device has, if it is good now. For a contact it
-    /// may be one that the user did not confirm yet.
+    /// The account record of `peer` that counts, of those this device has, if it is good now. For a
+    /// contact it may be one that the user did not confirm yet.
     fn newest_record(&self, peer: PeerId) -> Option<&SignedRecord> {
         let remote = self.local().ok()?.remote.iter().find(|r| r.peer == peer);
         let held = remote
@@ -727,8 +727,9 @@ impl Manager {
             .flat_map(|r| r.conflict.iter().chain([&r.accepted]));
         let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
         let given = groups.filter_map(|known| known.records.get(&peer));
+        let revoked = self.revoked_of(peer);
         let newest = held.chain(given);
-        let newest = newest.max_by_key(|record| (record.seq, Reverse(record.hash)))?;
+        let newest = newest.max_by_key(|record| rank(record, &revoked))?;
         let now = self.services.clock.unix_seconds();
         (newest.current(now) && !newest.record.is_expired(now)).then_some(newest)
     }

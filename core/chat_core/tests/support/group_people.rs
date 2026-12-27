@@ -39,6 +39,18 @@ impl GroupNet {
         account.connect_account(self.id(b).peer).await.unwrap();
         self.connected(a, b).await;
     }
+    /// These cores know each other's addresses, and dial by themselves from now on.
+    async fn dial_freely(&self, cores: &[usize]) {
+        for a in cores {
+            for b in cores.iter().filter(|b| *b != a) {
+                self.core(*a).route(self.core(*b)).await;
+            }
+        }
+        for n in cores {
+            let account = &self.core(*n).account;
+            account.group_test_dials(true).await.unwrap();
+        }
+    }
     /// Looks again and again while the clocks go on, one second at a time.
     async fn pass_until(&self, mut done: impl AsyncFnMut() -> bool) {
         self.until(async || {

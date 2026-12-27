@@ -956,6 +956,17 @@ pub fn change_bytes(change: &TestChange) -> Vec<u8> {
         Fact::Record(_) | Fact::Revoke(_) => panic!("not a change"),
     }
 }
+/// The devices of the one person that signed these account records and revokes.
+pub fn devices_by(facts: &[&TestChange]) -> BTreeSet<InstallationId> {
+    let mut set = ChangeSet::new(ConversationId([0; 32]));
+    for fact in facts {
+        set.insert(Entry::stored_fact(&fact.entry).unwrap())
+            .unwrap();
+    }
+    let listings = set.listings();
+    let devices = listings.values().filter_map(|listing| listing.devices());
+    devices.flatten().map(|d| d.installation_id).collect()
+}
 /// A Commit's entry with other ids in place of its own.
 pub fn with_ids(group: GroupId, commit: &[u8], ids: Vec<ChangeId>) -> Vec<u8> {
     match Entry::decode(group, commit).unwrap() {

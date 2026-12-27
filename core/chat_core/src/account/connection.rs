@@ -1,11 +1,12 @@
 //! Public record acceptance and authenticated connection IO; storage remains in Manager.
 use super::{
-    PeerId, RecordFuture, RevocationNotifier, RevokeIntent,
+    InstallationId, PeerId, RecordFuture, RevocationNotifier, RevokeIntent,
     auth::{self, AuthGrant},
     clock::Clock,
     publication::{Recipient, SignedRecord},
     wire,
 };
+use crate::group::roster::rank;
 use crate::{CoreError, ErrorCode};
 use iroh::endpoint::Connection;
 use minicbor::{Decoder, Encoder, data::Type};
@@ -94,13 +95,16 @@ impl RemoteRecord {
             accepted: found,
         }
     }
-    /// Takes the newest record by its signed sequence, whatever generation and devices it names:
-    /// that is how a group picks the record of a member, and all member devices must agree on it.
-    /// Nobody confirmed a safety number that a change could put in doubt. Whether that changed what
-    /// is kept.
-    pub(crate) fn follow(&mut self, found: SignedRecord) -> bool {
-        let position = |record: &SignedRecord| (record.seq, std::cmp::Reverse(record.hash));
-        let newer = position(&found) > position(&self.accepted);
+    /// Takes the record that counts (`rank`), whatever generation and devices it names: that is how
+    /// a group picks the record of a member, and all member devices must agree on it. `revoked` are
+    /// the devices that the groups know this person revoked. Nobody confirmed a safety number that a
+    /// change could put in doubt. Whether that changed what is kept.
+    pub(crate) fn follow(
+        &mut self,
+        found: SignedRecord,
+        revoked: &BTreeSet<InstallationId>,
+    ) -> bool {
+        let newer = rank(&found, revoked) > rank(&self.accepted, revoked);
         if !newer && self.conflict.is_none() && self.floor == self.accepted.seq {
             return false;
         }
