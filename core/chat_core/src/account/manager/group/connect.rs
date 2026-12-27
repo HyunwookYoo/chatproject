@@ -651,7 +651,8 @@ impl Manager {
 
     /// Whether there is a place for a session with this device, which may take one from a device that
     /// is here only for groups (`gives_way`). An own device, or a contact who has no session, also
-    /// takes that of a contact who can go without (`surplus`).
+    /// takes that of a contact who can go without (`surplus`), or whom only the groups dialed: these may
+    /// have more places than their own, as long as nobody else needs them (`chosen`).
     pub(in crate::account::manager) fn make_place(
         &mut self,
         grant: &AuthGrant,
@@ -679,7 +680,9 @@ impl Manager {
             let mut others = sessions.iter().filter(|s| s.ready);
             let own = self.group_me().is_ok_and(|me| me.peer == grant.peer);
             if own || !others.any(|s| s.grant.peer == grant.peer) {
+                let opened = &self.messages.group.dialing.opened;
                 out = self.surplus(&busy, &sessions);
+                out = out.or_else(|| self.quiet(opened, &busy, &sessions));
             }
         }
         let Some(out) = out else {
@@ -776,10 +779,18 @@ impl Manager {
     /// that came first, once it gave everything and wants nothing more (`is_done_with`). Its own groups
     /// may have no other session. They are the ones that wait then, and take a place in the same way.
     fn quiet_guest(&self, busy: &BTreeSet<DeviceId>, sessions: &[Session]) -> Option<DeviceId> {
-        let (guests, now) = (self.guests(sessions), self.schedule_now());
+        self.quiet(&self.guests(sessions), busy, sessions)
+    }
+    fn quiet(
+        &self,
+        of: &BTreeSet<DeviceId>,
+        busy: &BTreeSet<DeviceId>,
+        sessions: &[Session],
+    ) -> Option<DeviceId> {
+        let now = self.schedule_now();
         let mut devices = sessions.iter().map(Session::device);
         devices.find(|device| {
-            guests.contains(device) && !busy.contains(device) && self.is_done_with(device, now)
+            of.contains(device) && !busy.contains(device) && self.is_done_with(device, now)
         })
     }
     /// The contact's device that is missed least. Nothing is under way with it, and each group that it

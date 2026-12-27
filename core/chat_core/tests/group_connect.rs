@@ -898,6 +898,31 @@ async fn eighteen_groups_with_a_contact_each_all_have_a_session() {
     assert_eq!(net.with(0).await, (1..19).collect());
 }
 
+/// The groups dialed contacts until no session was left, and each of these is the only one of its group.
+/// The user's own second device (33) and one more contact (34) still have a place.
+#[tokio::test(flavor = "multi_thread")]
+async fn contacts_that_only_the_groups_dialed_make_room_for_1_to_1() {
+    let mut people: Vec<Vec<usize>> = (0..35).filter(|n| *n != 33).map(|n| vec![n]).collect();
+    people[0].push(33);
+    let people: Vec<_> = people.iter().map(Vec::as_slice).collect();
+    let net = GroupNet::new(&people).await;
+    for n in (1..33).chain([34]) {
+        net.befriended(0, n).await;
+        net.befriended(n, 0).await;
+    }
+    for n in 1..33 {
+        net.found(&[0, n]).await;
+        net.core(0).route(net.core(n)).await;
+    }
+    let account = &net.core(0).account;
+    account.group_test_dials(true).await.unwrap();
+    net.leap(1_500, 10).await;
+    assert_eq!(net.with(0).await, (1..33).collect());
+    assert!(net.gets_in(33).await, "the user's own device has no place");
+    assert!(net.gets_in(34).await, "a contact has no place");
+    assert_eq!(net.with(0).await.intersection(&(1..33).collect()).count(), 30);
+}
+
 /// 16 of its 17 groups have a session. In the other one nobody can be reached.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_that_nobody_answers_in_takes_no_place() {
