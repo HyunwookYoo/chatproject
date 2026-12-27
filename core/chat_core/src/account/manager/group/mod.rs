@@ -1181,6 +1181,19 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_queue_says_nothing_on_a_branch_that_lost() {
+        for lost in [true, false] {
+            let status = GroupStatus {
+                lost,
+                ..member_status()
+            };
+            let mut known = Known::new(crate::message::ConversationId([3; 32]), &status, device(1));
+            (known.queue_read, known.queue_whole) = (true, Some((0, 0)));
+            assert_eq!(known.has_met_others(), !lost);
+        }
+    }
+
+    #[test]
     fn a_member_that_gives_everything_makes_the_queue_whole_once_it_is_read() {
         let mut status = member_status();
         let own = DeviceId {

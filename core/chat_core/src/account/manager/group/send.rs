@@ -89,14 +89,15 @@ impl Known {
         met || self.has_whole_queue()
     }
     /// Whether this device is where the others are, so that they can open what it seals now. It is not while
-    /// it waits for a Welcome, and an own device may have been away as long as this one.
+    /// it waits for a Welcome or its branch has lost, and an own device may have been away as long as this
+    /// one.
     pub(super) fn has_met_others(&self) -> bool {
         let mut stands = self.stands.iter();
         let met = stands.any(|(device, stand)| {
             let other = device.peer != self.me && self.members.contains(device);
             stand.gave && !stand.ahead && other
         });
-        met || self.has_whole_queue()
+        !self.lost && (met || self.has_whole_queue())
     }
     fn has_whole_queue(&self) -> bool {
         self.queue_read && self.queue_whole.is_some()
