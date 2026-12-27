@@ -48,9 +48,6 @@ class MessageModel extends ChangeNotifier {
   bool _dirty = false;
   Future<void>? _refresh;
   Future<bool>? _send;
-
-  /// The last try to send a cancelled text again. The typed text has its own (`Unsent.pending`).
-  Sending? _resend;
   Room? _room;
   bool _loaded = false;
   int _messagePages = 1;
@@ -115,7 +112,7 @@ class MessageModel extends ChangeNotifier {
       scrollAnchor = null;
       _room = null;
       _loaded = false;
-      _send = _resend = null;
+      _send = null;
       saving = false;
       _opening = false;
       _commandBusy = false;
@@ -164,7 +161,7 @@ class MessageModel extends ChangeNotifier {
     final generation = ++_generation;
     _room = room;
     _loaded = false;
-    _send = _resend = null;
+    _send = null;
     saving = false;
     _commandBusy = false;
     _opening = true;
@@ -398,18 +395,19 @@ class MessageModel extends ChangeNotifier {
   /// A failed/lost reply retains its token until matching cancellation is confirmed.
   /// `explain` is asked when the room does not take the text any more: whether the screen says why
   /// by now, so that there is no error to show.
-  /// `resend` is for a text that is not the typed one.
+  /// `resend` is the cancelled message whose text this is, if it is not the typed one.
   Future<bool> send(
     String body, {
     Future<bool> Function()? explain,
-    bool resend = false,
+    MessageKey? resend,
   }) {
     final room = this.room;
     if (!ready || room == null) {
       return Future.value(false);
     }
     final unsent = this.unsent.of(room);
-    final pending = resend ? _resend : unsent.pending;
+    final again = resend == null ? null : _key(resend);
+    final pending = again == null ? unsent.pending : unsent.resends[again];
     if (_send != null) {
       return pending?.body == body ? _send! : Future.value(false);
     }
@@ -422,7 +420,11 @@ class MessageModel extends ChangeNotifier {
               List.generate(16, (_) => random.nextInt(256)),
             ),
           );
-    resend ? _resend = action : unsent.pending = action;
+    if (again == null) {
+      unsent.pending = action;
+    } else {
+      unsent.resends[again] = action;
+    }
     saving = true;
     errorCode = null;
     final generation = _generation;
@@ -456,9 +458,7 @@ class MessageModel extends ChangeNotifier {
           body: body,
         ),
       };
-      final unsent = this.unsent.of(room);
-      if (unsent.pending?.id == id) unsent.pending = null;
-      if (_resend?.id == id) _resend = null;
+      unsent.of(room).done((sending) => sending.id == id);
       if (_current(generation)) _showSaved(row);
       return true;
     } catch (failure) {
@@ -538,13 +538,14 @@ class MessageModel extends ChangeNotifier {
   // The next same-body send is then a new action with a new idempotency token.
   void _retirePendingSend(String identity) {
     final room = this.room;
-    final unsent = room == null ? null : this.unsent.of(room);
-    bool retired(Sending? action) =>
-        action != null &&
-        identity ==
-            '${_bytes(currentConversation?.id ?? [])}/${_bytes(account.snapshot?.publicPeerId ?? [])}/${_bytes(account.snapshot?.installation ?? [])}/${_bytes(action.id)}';
-    if (retired(unsent?.pending)) unsent!.pending = null;
-    if (retired(_resend)) _resend = null;
+    if (room == null) return;
+    unsent
+        .of(room)
+        .done(
+          (action) =>
+              identity ==
+              '${_bytes(currentConversation?.id ?? [])}/${_bytes(account.snapshot?.publicPeerId ?? [])}/${_bytes(account.snapshot?.installation ?? [])}/${_bytes(action.id)}',
+        );
   }
 
   Future<bool> retry(MessageKey key) =>

@@ -25,6 +25,9 @@ class Unsent {
   /// The last try to send this text. It goes again under the same id, as the first may have arrived.
   Sending? pending;
 
+  /// The same for each cancelled message that the person sent again, by the message.
+  final resends = <String, Sending>{};
+
   void _changed() {
     // Whoever deletes a text and types it again means another one. While a syllable is put together
     // an empty input may be only a step.
@@ -34,8 +37,15 @@ class Unsent {
     edits++;
   }
 
+  /// These tries are over: a text with the same words is another one.
+  void done(bool Function(Sending) over) {
+    if (pending case final last? when over(last)) pending = null;
+    resends.removeWhere((_, last) => over(last));
+  }
+
   void clear() {
     pending = null;
+    resends.clear();
     input.clear();
   }
 }

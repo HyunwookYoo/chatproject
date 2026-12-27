@@ -872,6 +872,66 @@ void main() {
     }
   }
 
+  for (final (between, sameId) in [
+    ('the room opened again', true),
+    ('a lock', false),
+    ('another account', false),
+  ]) {
+    testWidgets('a resend whose answer was lost, then $between', (t) async {
+      final app = await _open(t, [conversation(1)], list: false);
+      // Two cancelled messages with the same words.
+      app.messages.rows = [
+        for (final id in [1, 2])
+          groupMessage(
+            id,
+            sender: me,
+            body: '네',
+            state: DeliveryState.cancelled,
+          ),
+      ];
+      Future<void> show() async {
+        app.os.onOpenConversation!(_number(1));
+        await t.pumpAndSettle();
+      }
+
+      Future<String> resend(int row, {required bool lost}) async {
+        app.messages.sending = (_, body) async => lost
+            ? throw const rust.CoreError(
+                code: rust.ErrorCode.notAvailable,
+                detail: '',
+              )
+            : groupMessage(900, sender: me, body: body);
+        // The newest message is the first in the list.
+        final button = find.text('새 메시지로 보내기').at(2 - row);
+        await t.ensureVisible(button);
+        await t.tap(button);
+        await t.pumpAndSettle();
+        return app.messages.tokens.last.join(',');
+      }
+
+      await show();
+      final first = await resend(1, lost: true);
+      final other = await resend(2, lost: true);
+      expect(other, isNot(first), reason: 'another message');
+      await t.pageBack();
+      await t.pumpAndSettle();
+      if (between == 'a lock') {
+        _accountIs(app, phase: a.AccountPhase.locked);
+        _accountIs(app);
+      } else if (between == 'another account') {
+        _accountIs(app, id: 7);
+      }
+      await t.pumpAndSettle();
+      await show();
+      final again = await resend(1, lost: false);
+      expect(again, sameId ? first : isNot(anyOf(first, other)));
+      // That one is there now, so the next is new.
+      expect(await resend(1, lost: false), isNot(again));
+      expect(await resend(2, lost: false), sameId ? other : isNot(other));
+      await t.pumpWidget(const SizedBox());
+    }, variant: both);
+  }
+
   testWidgets('a deleted contact takes the text', (t) async {
     final app = await _open(t, [conversation(1)], list: false);
     Future<void> show() async {

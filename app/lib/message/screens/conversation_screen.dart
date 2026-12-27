@@ -66,9 +66,9 @@ class _ConversationScreenState extends State<ConversationScreen> {
     super.dispose();
   }
 
-  Future<void> _resend(String body) async {
+  Future<void> _resend(MessageView row) async {
     if (!model.saving && ModalRoute.of(context)?.isCurrent == true) {
-      await model.send(body, resend: true);
+      await model.send(row.body, resend: row.key);
     }
   }
 
@@ -137,7 +137,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
                 ),
               if (contact && !invite && row.state == DeliveryState.cancelled)
                 TextButton(
-                  onPressed: model.busy ? null : () => _resend(row.body),
+                  onPressed: model.busy ? null : () => _resend(row),
                   child: const Text('새 메시지로 보내기'),
                 ),
             ],
