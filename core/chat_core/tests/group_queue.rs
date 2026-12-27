@@ -134,7 +134,11 @@ impl GroupNet {
 
 /// The groups' entries in each item that a queue holds now.
 fn items(server: &FakeQueueServer, queue: &QueueOwnRow) -> Vec<Vec<Vec<u8>>> {
-    let held = server.stored(queue.queue_id).into_iter();
+    items_after(server, queue, 0)
+}
+/// The same without this many items, which came first.
+fn items_after(server: &FakeQueueServer, queue: &QueueOwnRow, first: usize) -> Vec<Vec<Vec<u8>>> {
+    let held = server.stored(queue.queue_id).into_iter().skip(first);
     held.map(|ct| {
         let entry = QueueEntry::open(&ct, &queue.sender_secret).unwrap();
         let (kind, inner) = opened(&entry.frame);
@@ -1277,8 +1281,14 @@ async fn a_queue_at_its_limit_gets_the_removal_later_and_holds_up_nothing() {
 
     net.clocks(&[0], 120);
     net.pass_until(async || !waits().await).await;
-    // The removal and its Commit.
-    assert_eq!(server.held(limited.queue_id), junk + 2);
+    // The removal and its Commit, together or one after the other. The text may have given up by now.
+    let after = items_after(&server, &limited, junk).into_iter().flatten();
+    let mut after: Vec<_> = after.map(|entry| entry[2]).collect();
+    after.sort();
+    assert!(
+        after == [FACT, COMMIT] || after == [FACT, APP, COMMIT],
+        "{after:?}"
+    );
 }
 
 // This device's own queue and card
