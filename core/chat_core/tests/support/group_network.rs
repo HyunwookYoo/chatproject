@@ -8,6 +8,9 @@ use chat_core::group_fixture::{
 };
 use chat_core::storage_fixture::{TestPerson, carry};
 
+/// Only a test that hangs waits this long. On two busy CPUs some took more than 60 s.
+const HANGS: Duration = Duration::from_secs(180);
+
 /// One device of a person, whose core can be off.
 struct Core {
     /// The person's account seed.
@@ -150,11 +153,14 @@ impl GroupNet {
         self.connected(a, b).await;
     }
     /// Until the two have the session that `a` dials for. On a slow machine a dial can be over with
-    /// nothing to show, and then `a` tries again, as the app does.
+    /// nothing to show, and then `a` tries again, as the app does. More than a few times is a fault.
     async fn connected(&self, a: usize, b: usize) {
+        let mut again = 0;
         self.until(async || {
             // In this order: a dial that ends in between has its session by then.
             if !self.is_dialing(a, b).await && !self.sees(a, b).await {
+                again += 1;
+                assert!(again <= 5, "{a} dialed {b} again and again\n{}", waits());
                 self.dial(a, b).await;
             }
             self.linked(a, b).await
@@ -287,9 +293,13 @@ impl GroupNet {
     async fn turn(&self, ms: u64) -> bool {
         self.advance(ms);
         let mut idle = true;
-        for core in self.on() {
-            // A core looks at a clock that moved before it takes a request.
-            idle &= core.account.group_test_idle().await.unwrap();
+        for (n, core) in self.cores.iter().enumerate() {
+            let Some(core) = &core.on else { continue };
+            // A core looks at a clock that moved before it takes a request. `until` cannot end this
+            // wait, and a core that hangs has nothing to say in a dump.
+            let answer = tokio::time::timeout(HANGS, core.account.group_test_idle()).await;
+            let answer = answer.unwrap_or_else(|_| panic!("core {n} hangs\n{}", waits()));
+            idle &= answer.unwrap();
         }
         idle
     }
@@ -307,8 +317,7 @@ impl GroupNet {
         .await;
     }
     async fn until(&self, mut done: impl AsyncFnMut() -> bool) {
-        // Only a test that hangs gets there. On two busy CPUs some took more than 60 s.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let deadline = tokio::time::Instant::now() + HANGS;
         while !done().await {
             if tokio::time::Instant::now() > deadline {
                 let (at, cores) = (waits(), self.dump().await);
