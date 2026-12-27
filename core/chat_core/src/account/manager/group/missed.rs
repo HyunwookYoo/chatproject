@@ -149,7 +149,6 @@ impl Manager {
         }
         Ok(())
     }
-    #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) fn asks_for_missed(&self, device: DeviceId) -> bool {
         let mut groups = self.messages.group.groups.iter().flatten();
         groups.any(|(group, _)| self.may_have(device, *group).is_some())

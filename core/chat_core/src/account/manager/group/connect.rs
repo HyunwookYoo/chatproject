@@ -29,8 +29,10 @@ const MAX_REST_MS: u64 = 600_000;
 const LOOKUP_REST_MS: u64 = 600_000;
 const MAX_LOOKUP_REST_MS: u64 = 86_400_000;
 /// How often a group that has enough sessions gets one with yet another device, so that no part of it
-/// stays by itself.
+/// stays by itself. A group without any may take a place after this long (`Manager::quiet_guest`).
 const MEET_MS: u64 = 600_000;
+/// Nothing is under way with a device after so long without a word about groups.
+pub(super) const QUIET_MS: u64 = 10_000;
 /// For this long after a dial that came to nothing a device waits for its turn, whoever says that it
 /// is on. All the devices of a full group have had a turn by then.
 const DOUBT_MS: u64 = 300_000;
@@ -43,6 +45,8 @@ pub struct GroupWant {
     pub members: Vec<DeviceId>,
     /// Those that somebody says are on.
     pub online: BTreeSet<DeviceId>,
+    /// When it had a session last, or one of them was dialed since. It counts while it has none.
+    pub last: u64,
 }
 
 /// Up to `limit` devices to dial, first the most useful one, so that each group has sessions with
@@ -60,31 +64,34 @@ pub fn targets(
     let groups: Vec<_> = want.iter().zip(groups).collect();
     while chosen.len() < limit {
         // By device: the fewest sessions that a group has which it would help, whether nobody says
-        // that it is on, how many groups it helps, and its place in the first of them.
-        let mut best: BTreeMap<DeviceId, (usize, bool, Reverse<usize>, usize)> = BTreeMap::new();
+        // that it is on, since when the first of them that has no session waits, how many groups it
+        // helps, and its place in the first of them.
+        type Rank = (usize, bool, u64, Reverse<usize>, usize);
+        let mut best: BTreeMap<DeviceId, Rank> = BTreeMap::new();
         for (group, members) in &groups {
             let links = members.iter().filter(|member| linked.contains(member));
             let links = links.count();
             if links >= GROUP_LINKS {
                 continue;
             }
+            let last = if links == 0 { group.last } else { 0 };
             let mut counted = BTreeSet::new();
             for (place, member) in group.members.iter().enumerate() {
                 if linked.contains(member) || !counted.insert(member) {
                     continue;
                 }
-                let rank = (links, true, Reverse(0), place);
+                let rank = (links, true, last, Reverse(0), place);
                 let rank = best.entry(*member).or_insert(rank);
-                rank.0 = rank.0.min(links);
+                (rank.0, rank.2) = (rank.0, rank.2).min((links, last));
                 rank.1 &= !group.online.contains(member);
-                rank.2.0 += 1;
+                rank.3.0 += 1;
             }
         }
         let next = best.into_iter().min_by_key(|(device, rank)| {
-            let (links, silent, helps, place) = *rank;
+            let (links, silent, last, helps, place) = *rank;
             let seen = seen.get(device);
             let unseen = silent && seen.is_none();
-            (links, silent, unseen, helps, Reverse(seen), place)
+            (links, silent, last, unseen, helps, Reverse(seen), place)
         });
         let Some((device, _)) = next else { break };
         linked.insert(device);
@@ -129,6 +136,8 @@ pub(super) struct Dialing {
     lookups: BTreeMap<PeerId, Try>,
     /// When a group meets another device next.
     meets: BTreeMap<GroupId, u64>,
+    /// When a group had a session last, or since when this device knows it.
+    alone: BTreeMap<GroupId, u64>,
     /// Dials that are out, and for which group if that is to meet the device.
     out: BTreeMap<DeviceId, Option<GroupId>>,
     /// Devices of contacts that have their session because of a group.
@@ -146,12 +155,14 @@ impl Dialing {
             }
         }
     }
-    /// The account starts anew in this process. How long lookups and meetings wait does not depend on
-    /// that, or an app that goes to the background often would make many of them.
+    /// The account starts anew in this process. How long lookups, meetings and groups without a session
+    /// wait does not depend on that, or an app that goes to the background often would make many of the
+    /// first two and never come to the last.
     pub(super) fn start_over(&mut self) {
         *self = Self {
             lookups: std::mem::take(&mut self.lookups),
             meets: std::mem::take(&mut self.meets),
+            alone: std::mem::take(&mut self.alone),
             ..Self::default()
         };
     }
@@ -190,6 +201,17 @@ impl Dialing {
     fn is_doubted(&self, device: &DeviceId, now: u64) -> bool {
         self.tried_within(device, DOUBT_MS, now)
     }
+    /// Whether this group, which has no session now, has had none for long.
+    fn is_overdue(&self, group: &GroupId, now: u64) -> bool {
+        let alone = self.alone.get(group);
+        alone.is_some_and(|since| now >= since.saturating_add(MEET_MS))
+    }
+    /// When a group had a session last, or a dial since. 0: neither.
+    fn last(&self, known: &Known) -> u64 {
+        let seen = known.allowed.iter().filter_map(|d| self.seen.get(d));
+        let tried = known.allowed.iter().filter_map(|d| self.tries.get(d));
+        seen.copied().chain(tried.map(|t| t.at)).max().unwrap_or(0)
+    }
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) fn is_quiet(&self) -> bool {
         self.out.is_empty()
@@ -217,6 +239,7 @@ impl Manager {
         dialing.at = now.saturating_add(CHOOSE_MS);
         let linked: BTreeSet<_> = self.group_sessions().into_keys().collect();
         self.keep_seen(&linked, now, request).await?;
+        self.keep_alone(&linked, now);
         let mut have = linked.clone();
         have.extend(self.messages.group.dialing.out.keys());
         let others = self.messages.mls.dialing.iter();
@@ -326,6 +349,24 @@ impl Manager {
         }
         Ok(())
     }
+    /// Which groups have no session, and since when.
+    fn keep_alone(&mut self, linked: &BTreeSet<DeviceId>, now: u64) {
+        let runtime = &mut self.messages.group;
+        let (seen, alone) = (&runtime.dialing.seen, &mut runtime.dialing.alone);
+        let Some(groups) = &runtime.groups else {
+            return;
+        };
+        alone.retain(|group, _| groups.contains_key(group));
+        for (group, known) in groups {
+            if !known.allowed.is_disjoint(linked) {
+                alone.insert(*group, now);
+            } else {
+                let seen = known.allowed.iter().filter_map(|device| seen.get(device));
+                let last = seen.max().map_or(now, |last| now.min(*last));
+                alone.entry(*group).or_insert(last);
+            }
+        }
+    }
     fn chosen(
         &self,
         have: &BTreeSet<DeviceId>,
@@ -335,12 +376,13 @@ impl Manager {
         let me = self.group_me()?;
         let runtime = &self.messages.group;
         let dialing = &runtime.dialing;
+        let busy = self.busy_devices();
         let sessions = self.auth.registry.0.lock().unwrap().clone();
         let out = dialing.out.len();
         let used = self.guests(&sessions).len() + dialing.opened.len() + out;
-        let want = runtime.groups.iter().flat_map(BTreeMap::values);
+        let want = runtime.groups.iter().flatten();
         let mut want: Vec<_> = want
-            .map(|known| {
+            .map(|(group, known)| {
                 let may = |device: &&DeviceId| {
                     have.contains(device) || self.is_free(device, resting, now)
                 };
@@ -357,10 +399,12 @@ impl Manager {
                 });
                 let online = known.stands.values().flat_map(|stand| &stand.online);
                 let online = online.filter(|device| !dialing.is_doubted(device, now));
-                GroupWant {
+                let want = GroupWant {
                     online: online.copied().collect(),
                     members,
-                }
+                    last: dialing.last(known),
+                };
+                (group, want)
             })
             .collect();
         let mut seen = dialing.seen.clone();
@@ -370,15 +414,25 @@ impl Manager {
         let recent = recent.count();
         let mut limit = MAX_GROUP_LINKS.saturating_sub(used);
         limit = limit.min(MAX_SESSIONS.saturating_sub(sessions.len() + out));
-        // Without a place left, only a group that has much fewer sessions than another one gets one.
+        // Without a place left, only a group that has much fewer sessions than another one gets one, or
+        // that had none for long. A contact needs no guest's place: it could come by itself, too.
         if limit == 0 {
-            want.retain(|group| {
-                let links = group.members.iter().filter(|device| have.contains(device));
-                self.gives_way(Some(links.count()), &sessions).is_some()
+            let quiet = self.quiet_guest(&busy, &sessions).is_some();
+            let room = sessions.len() + out < MAX_SESSIONS;
+            want.retain_mut(|(group, want)| {
+                let links = want.members.iter().filter(|device| have.contains(device));
+                let links = links.count();
+                if self.gives_way(Some(links), &sessions).is_some() {
+                    return true;
+                }
+                let may = |device: &DeviceId| quiet || room && self.is_contact(device.peer);
+                want.members.retain(may);
+                links == 0 && dialing.is_overdue(group, now)
             });
             limit = 1;
         }
         limit = limit.min(MAX_GROUP_LINKS.saturating_sub(recent)).min(BURST);
+        let want: Vec<_> = want.into_iter().map(|want| want.1).collect();
         Ok(targets(&want, have, &seen, limit))
     }
     /// Dials a device, or looks its account's record up if the one here is no good any more.
@@ -488,12 +542,12 @@ impl Manager {
         {
             let opened = &mut self.messages.group.dialing.opened;
             opened.insert(device);
-            let opened = opened.len();
+            let (opened, busy) = (opened.len(), self.busy_devices());
             let sessions = self.auth.registry.0.lock().unwrap().clone();
-            if self.guests(&sessions).len() + opened > MAX_GROUP_LINKS
-                && let Some(out) = self.gives_way(None, &sessions)
-            {
-                self.send_away(out);
+            if self.guests(&sessions).len() + opened > MAX_GROUP_LINKS {
+                let out = self.gives_way(Some(0), &sessions);
+                let out = out.or_else(|| self.quiet_guest(&busy, &sessions));
+                out.into_iter().for_each(|out| self.send_away(out));
             }
         }
     }
@@ -607,12 +661,8 @@ impl Manager {
             installation: grant.installation,
             peer: grant.peer,
         };
-        let (sessions, busy) = {
-            let sessions = self.auth.registry.0.lock().unwrap();
-            let busy = sessions.iter().filter(|session| !session.is_idle());
-            let busy: BTreeSet<_> = busy.map(Session::device).collect();
-            (sessions.clone(), busy)
-        };
+        let busy = self.busy_devices();
+        let sessions = self.auth.registry.0.lock().unwrap().clone();
         let guest = group || self.is_guest(grant.peer);
         let linked: BTreeSet<_> = sessions.iter().map(Session::device).collect();
         let full = guest && self.guests(&sessions).len() >= MAX_GROUP_LINKS;
@@ -622,6 +672,9 @@ impl Manager {
         }
         let needs = guest.then(|| self.links_of(device, &linked));
         let mut out = self.gives_way(needs, &sessions);
+        if out.is_none() && guest && self.is_waited_for(device, &linked) {
+            out = self.quiet_guest(&busy, &sessions);
+        }
         if out.is_none() && !guest {
             let mut others = sessions.iter().filter(|s| s.ready);
             let own = self.group_me().is_ok_and(|me| me.peer == grant.peer);
@@ -701,6 +754,33 @@ impl Manager {
         needs
             .is_none_or(|needs| links >= needs.saturating_add(2))
             .then_some(device)
+    }
+    /// The devices with a session on which something is under way. Whoever holds a copy of the sessions
+    /// makes them look so.
+    fn busy_devices(&self) -> BTreeSet<DeviceId> {
+        let sessions = self.auth.registry.0.lock().unwrap();
+        let busy = sessions.iter().filter(|session| !session.is_idle());
+        busy.map(Session::device).collect()
+    }
+    /// Whether a group of `device` has had no session for long.
+    fn is_waited_for(&self, device: DeviceId, linked: &BTreeSet<DeviceId>) -> bool {
+        let (runtime, now) = (&self.messages.group, self.schedule_now());
+        let mut groups = runtime.groups.iter().flatten();
+        groups.any(|(group, known)| {
+            known.allowed.contains(&device)
+                && known.allowed.is_disjoint(linked)
+                && runtime.dialing.is_overdue(group, now)
+        })
+    }
+    /// The device that goes for a group without a session: of those that are here only for groups the one
+    /// that came first, once it gave everything and wants nothing more (`is_done_with`). Its own groups
+    /// may have no other session. They are the ones that wait then, and take a place in the same way.
+    fn quiet_guest(&self, busy: &BTreeSet<DeviceId>, sessions: &[Session]) -> Option<DeviceId> {
+        let (guests, now) = (self.guests(sessions), self.schedule_now());
+        let mut devices = sessions.iter().map(Session::device);
+        devices.find(|device| {
+            guests.contains(device) && !busy.contains(device) && self.is_done_with(device, now)
+        })
     }
     /// The contact's device that is missed least. Nothing is under way with it, and each group that it
     /// is in has enough sessions without it.

@@ -28,6 +28,7 @@ fn want(
     GroupWant {
         members: devices(members),
         online: devices(online).into_iter().collect(),
+        last: 0,
     }
 }
 fn have(numbers: impl IntoIterator<Item = u16>) -> BTreeSet<DeviceId> {
@@ -70,6 +71,27 @@ fn two_groups_share_a_session() {
     let apart = [want(0..20, 0..20), want(20..40, [])];
     let dialed = group_targets(&apart, &have([]), &BTreeMap::new(), 4);
     assert_eq!(dialed.iter().filter(|d| **d < numbered(20)).count(), 2);
+}
+
+/// Each has one device of its own and one that is in all of them.
+#[test]
+fn the_group_that_waits_longest_is_first() {
+    let waits = |last, own| GroupWant {
+        last,
+        ..want([own, 9], [])
+    };
+    let groups = [waits(300, 1), waits(100, 2), waits(200, 3)];
+    // The one that two others share comes before those that only one has.
+    let dialed = group_targets(&groups, &have([]), &BTreeMap::new(), 16);
+    assert_eq!(dialed, devices([9, 1, 2, 3]));
+    let alone = groups.iter().zip([1, 2, 3]).map(|(group, own)| GroupWant {
+        members: devices([own]),
+        online: BTreeSet::new(),
+        last: group.last,
+    });
+    let alone = alone.collect::<Vec<_>>();
+    let seen = BTreeMap::from([(numbered(1), 900)]);
+    assert_eq!(group_targets(&alone, &have([]), &seen, 2), devices([2, 3]));
 }
 
 /// Whoever names one device many times, in one group or in several, gets one dial out of it.
@@ -724,6 +746,150 @@ async fn a_new_group_gets_a_place_from_one_with_many() {
     net.say(18, second, "hello").await;
     net.settle().await;
     assert_eq!(net.texts(0, second).await, ["hello"]);
+}
+
+impl GroupNet {
+    /// The first core dials by itself, and has a group with each of the others alone.
+    async fn pairs(&self) -> BTreeMap<usize, GroupId> {
+        let mut groups = BTreeMap::new();
+        for n in 1..self.cores.len() {
+            groups.insert(n, self.found(&[0, n]).await);
+            self.core(0).route(self.core(n)).await;
+        }
+        let account = &self.core(0).account;
+        account.group_test_dials(true).await.unwrap();
+        groups
+    }
+    /// The cores that the first one has a session with at some time in so many seconds.
+    async fn meets(&self, seconds: usize) -> BTreeSet<usize> {
+        let mut met = BTreeSet::new();
+        for _ in 0..seconds / 5 {
+            self.leap(5, 5).await;
+            met.extend(self.with(0).await);
+        }
+        met
+    }
+    fn dials_to_all(&self) -> Vec<usize> {
+        let others = 1..self.cores.len();
+        others.map(|n| self.dials(0, 100 + n as u8)).collect()
+    }
+}
+
+/// A device has 18 groups, each with one other device, and 16 places for them. The first one to come
+/// never ends what it gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_without_a_session_take_turns_with_those_that_have_one() {
+    let cores: Vec<usize> = (0..19).collect();
+    let people: Vec<_> = cores.chunks(1).collect();
+    let net = GroupNet::new(&people).await;
+    let account = &net.core(1).account;
+    account.group_test_endless(true).await.unwrap();
+    net.found(&[0, 1]).await;
+    net.link(0, 1).await;
+    let groups = net.pairs().await;
+    net.pass_until(async || net.with(0).await.len() == 16).await;
+    net.pass(5).await;
+    let first = net.with(0).await;
+    let without: Vec<_> = (1..19).filter(|n| !first.contains(n)).collect();
+    // Not before the time.
+    assert_eq!(net.meets(560).await, first);
+    let met = net.meets(100).await;
+    assert_eq!(met, (1..19).collect(), "{without:?} had none");
+    for n in &without {
+        net.say(*n, groups[n], "hello").await;
+        net.pass_until(async || net.texts(0, groups[n]).await == ["hello"])
+            .await;
+    }
+    // From now on two of them change every 10 minutes, and each of these is dialed.
+    let before = net.dials_to_all();
+    for _ in 0..24 {
+        net.leap(100, 10).await;
+        let now = net.with(0).await;
+        assert!(now.contains(&1) && now.len() <= 16, "{now:?}");
+    }
+    let after = net.dials_to_all().into_iter().zip(before);
+    let dials: usize = after.map(|(after, before)| after - before).sum();
+    assert!((6..=12).contains(&dials), "{dials} dials");
+}
+
+/// The same when the other device dials: it gets the place of the one that came first, and has none
+/// before the time.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_waited_long_is_let_in() {
+    let cores: Vec<usize> = (0..18).collect();
+    let people: Vec<_> = cores.chunks(1).collect();
+    let net = GroupNet::new(&people).await;
+    for n in 1..18 {
+        net.found(&[0, n]).await;
+    }
+    for n in 1..17 {
+        net.link(n, 0).await;
+    }
+    let account = &net.core(0).account;
+    account.group_test_dials(true).await.unwrap();
+    net.leap(300, 10).await;
+    net.core(17).route(net.core(0)).await;
+    let (to, account) = (net.id(0), &net.core(17).account);
+    assert!(account.mls_test_dial(to.peer, to.installation).await.unwrap());
+    net.go_on(5).await;
+    assert_eq!(net.with(0).await, (1..17).collect());
+    net.leap(300, 10).await;
+    assert!(net.gets_in(17).await);
+    assert_eq!(net.with(0).await, (2..18).collect());
+}
+
+/// Contacts have no places that are only for groups, and nobody loses one.
+#[tokio::test(flavor = "multi_thread")]
+async fn eighteen_groups_with_a_contact_each_all_have_a_session() {
+    let cores: Vec<usize> = (0..19).collect();
+    let people: Vec<_> = cores.chunks(1).collect();
+    let net = GroupNet::new(&people).await;
+    for n in 1..19 {
+        net.befriended(0, n).await;
+        net.befriended(n, 0).await;
+    }
+    net.pairs().await;
+    net.leap(700, 10).await;
+    assert_eq!(net.with(0).await, (1..19).collect());
+}
+
+/// 16 of its 17 groups have a session. In the other one nobody can be reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_that_nobody_answers_in_takes_no_place() {
+    let cores: Vec<usize> = (0..18).collect();
+    let people: Vec<_> = cores.chunks(1).collect();
+    let mut net = GroupNet::new(&people).await;
+    net.pairs().await;
+    net.stop(17).await;
+    net.pass_until(async || net.with(0).await.len() == 16).await;
+    let before = net.dials_to_all();
+    assert_eq!(net.meets(1_900).await, (1..17).collect());
+    let after = net.dials_to_all();
+    assert_eq!(after[..16], before[..16]);
+    assert!(after[16] - before[16] <= 7, "{after:?}");
+}
+
+/// The app is never on for as long as a place is kept. Whoever had none is first the next time.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_groups_that_had_no_session_are_first_after_a_start() {
+    let cores: Vec<usize> = (0..25).collect();
+    let people: Vec<_> = cores.chunks(1).collect();
+    let mut net = GroupNet::new(&people).await;
+    net.pairs().await;
+    net.pass_until(async || net.with(0).await.len() == 16).await;
+    let first = net.with(0).await;
+    net.stop(0).await;
+    net.open(0).await;
+    for n in 1..25 {
+        net.core(0).route(net.core(n)).await;
+    }
+    let account = &net.core(0).account;
+    account.group_test_dials(true).await.unwrap();
+    net.pass_until(async || net.with(0).await.len() == 16).await;
+    let mut met = net.with(0).await;
+    assert!((1..25).all(|n| first.contains(&n) || met.contains(&n)), "{first:?} {met:?}");
+    met.extend(first);
+    assert_eq!(met.len(), 24);
 }
 
 /// Between a contact's new account record and the user's confirmation a session carries the groups and

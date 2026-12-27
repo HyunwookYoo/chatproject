@@ -60,6 +60,8 @@ pub(super) struct Link {
     /// It did not answer: nothing is asked before `rest_until` (scheduler time).
     pub(super) rest_until: u64,
     rest: u64,
+    /// When one of the two said something about groups to the other last (scheduler time).
+    spoke_at: u64,
     /// It is a device of this account that is still to be told this account's groups.
     pub(super) lists: bool,
     /// How far it was asked, as a place in this device's log, for the texts of a group that this
@@ -86,6 +88,7 @@ impl Link {
             left_out: BTreeSet::new(),
             rest_until: 0,
             rest: 0,
+            spoke_at: 0,
             lists,
             missed: BTreeMap::new(),
             missed_in: None,
@@ -1187,7 +1190,7 @@ impl Manager {
         let Some(session) = self.group_session(device) else {
             return;
         };
-        let conn = session.conn.stable_id();
+        let (conn, now) = (session.conn.stable_id(), self.schedule_now());
         let Some(link) = self.link_of(device).filter(|link| link.conn == conn) else {
             return;
         };
@@ -1195,6 +1198,7 @@ impl Manager {
             link.pulled = Some(*group);
         }
         link.out = Some(out);
+        link.spoke_at = now;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         match &question {
             Question::Version => self.messages.group.trace.queries.push(device),
@@ -1232,10 +1236,11 @@ impl Manager {
         if request.ticket != event.ticket {
             return;
         }
+        let now = self.schedule_now();
         let link = self.link_of(device).filter(|link| link.conn == event.conn);
-        let Some(out) = link.and_then(|link| link.out.take()) else {
-            return;
-        };
+        let Some(link) = link else { return };
+        let Some(out) = link.out.take() else { return };
+        link.spoke_at = now;
         self.group_soon();
         match (event.answer, out) {
             (Answer::Version(reply), _) => self.version_told(device, reply),
@@ -1481,6 +1486,29 @@ impl Manager {
         Ok(())
     }
 
+    /// Whether `device` gave this one everything and nothing more goes on between the two, or it has not
+    /// answered for minutes.
+    pub(super) fn is_done_with(&self, device: &DeviceId, now: u64) -> bool {
+        let runtime = &self.messages.group;
+        let Some(link) = runtime.links.get(device) else {
+            return false;
+        };
+        if link.rest == REST_MAX_MS {
+            return true;
+        }
+        let quiet = link.out.is_none() && link.pushes.is_empty() && link.say.is_empty();
+        let quiet = quiet && !link.lists && now >= link.spoke_at.saturating_add(QUIET_MS);
+        let mut groups = runtime.groups.iter().flat_map(BTreeMap::values);
+        quiet
+            && !self.asks_for_missed(*device)
+            && groups.all(|known| {
+                let gave = known.stands.get(device).is_some_and(|stand| stand.gave);
+                let gives = known.pull.as_ref().is_some_and(|pull| pull.from == *device);
+                let gives = gives || known.due.iter().any(|due| due.0 == *device);
+                !known.allowed.contains(device) || gave && !gives
+            })
+    }
+
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) fn group_idle(&self) -> bool {
         let runtime = &self.messages.group;
@@ -1529,7 +1557,10 @@ impl Manager {
         inner: &[u8],
         request: Request,
     ) -> Result<Vec<u8>, CoreError> {
-        let from = self.group_peer(conn, request)?;
+        let (from, now) = (self.group_peer(conn, request)?, self.schedule_now());
+        if let Some(link) = self.link_of(from) {
+            link.spoke_at = now;
+        }
         // A released M8 app takes kind 19 for no account frame it knows, which ends the session.
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         if self.messages.group.m8 || self.messages.mls.m4_peer {
