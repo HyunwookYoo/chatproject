@@ -66,7 +66,8 @@ jobs:
       # The iOS OS-DNS adapter also runs on the host with loopback-only fixtures.
       - run: cargo test --manifest-path vendor/iroh-dns/Cargo.toml --locked --lib dns::ios::tests --features tls-ring
       # Keep feature-unified controller builds out of the ordinary/Release checks.
-      - run: cargo test --locked -p chat_core --features test-hooks
+      # All failing files in one run, not one a run.
+      - run: cargo test --locked -p chat_core --features test-hooks --no-fail-fast
       # Copies reuse device keys. Give each its own loopback so a redial to a
       # recycled port cannot reach the other copy's device.
       - name: Run mailbox churn in parallel on separate loopback addresses
