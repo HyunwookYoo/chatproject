@@ -3287,7 +3287,9 @@ impl Manager {
     }
     /// Whether `conn` comes from a device of a known account, by the transport key the
     /// transport authenticated: one of this account's devices that is not revoked, or one the
-    /// record of an account in account state lists.
+    /// record of an account in account state lists. A member of a group who is no contact is nobody
+    /// that the user chose, so its devices count as a stranger's: this device dials them by itself
+    /// for the group (`choose`), and such a dial needs no place here.
     fn known_device(&self, conn: &iroh::endpoint::Connection) -> bool {
         let key = *conn.remote_id().as_bytes();
         let Ok(local) = self.local() else {
@@ -3298,7 +3300,8 @@ impl Manager {
         };
         let own = local.records.accepted.as_ref().is_some_and(lists)
             && !local.records.tombstones.iter().any(|t| t.target_transport == key);
-        own || local.remote.iter().any(|r| lists(&r.accepted))
+        let mut remote = local.remote.iter();
+        own || remote.any(|r| lists(&r.accepted) && !self.follows_group_record(r.peer))
     }
     /// Forgets the records of accounts that are not known once no handshake or session with
     /// them needs them.

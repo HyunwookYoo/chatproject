@@ -626,6 +626,46 @@ impl GroupNet {
     }
 }
 
+/// A member (1) opens connections that say nothing. They take no more places for incoming handshakes than
+/// those of a stranger, so a contact (2) gets in. Another member (3) does not, and this device dials it.
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_connections_of_a_member_leave_places_to_contacts() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    net.found(&[0, 1, 3]).await;
+    net.befriended(0, 2).await;
+    net.befriended(2, 0).await;
+    let mut key = [0; 32];
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(b"ChatProject/device-keys/v1"), &[101; 32])
+        .expand(b"transport-ed25519", &mut key)
+        .unwrap();
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(iroh::SecretKey::from_bytes(&key))
+        .relay_mode(iroh::RelayMode::Disabled);
+    let endpoint = endpoint.bind().await.unwrap();
+    let ticket = net.info(0).await.ticket.unwrap();
+    let ticket: iroh_tickets::endpoint::EndpointTicket = ticket.parse().unwrap();
+    let mut silent = Vec::new();
+    for _ in 0..8 {
+        let to = ticket.endpoint_addr().clone();
+        let conn = endpoint.connect(to, b"chatproject/account/1").await;
+        silent.push(conn.unwrap());
+    }
+    assert!(net.gets_in(2).await, "a contact has no place");
+    let refused = || silent.iter().filter(|c| c.close_reason().is_some()).count();
+    net.until(async || refused() == 4).await;
+
+    net.core(3).route(net.core(0)).await;
+    let (to, account) = (net.id(0), &net.core(3).account);
+    assert!(account.mls_test_dial(to.peer, to.installation).await.unwrap());
+    net.until(async || !net.is_dialing(3, 0).await).await;
+    assert!(!net.sees(0, 3).await);
+    net.core(0).route(net.core(3)).await;
+    let account = &net.core(0).account;
+    account.group_test_dials(true).await.unwrap();
+    net.pass_until(async || net.linked(0, 3).await).await;
+    assert_eq!(refused(), 4, "the others are still there");
+}
+
 /// The devices of 32 contacts fill the 32 places of a device of the user, who has another one (33).
 /// 12 of them are in one group. There is one more contact (34), and the first one has a second device
 /// (35).
