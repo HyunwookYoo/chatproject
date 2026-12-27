@@ -5,9 +5,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::change::{Change, ChangeBody, Fact};
-use super::{ChangeId, DeviceId, GroupId, R, StayId, invalid};
-use crate::account::{InstallationId, PeerId, SignedRecord};
+use super::change::{Change, ChangeBody, Fact, revoke_id};
+use super::{ChangeId, DeviceId, GroupId, MAX_REVOKES, R, StayId, invalid};
+use crate::account::{InstallationId, PeerId, RecordDevice, RevokeIntent, SignedRecord};
 
 /// The facts of one group, in no order.
 #[derive(Clone)]
@@ -44,6 +44,62 @@ impl OwnStays {
     pub fn is_out(&self) -> bool {
         self.living.is_empty() && !self.over.is_empty()
     }
+}
+
+/// What gives the devices of one person: of all its facts, those that count.
+#[derive(Default)]
+pub struct Listing<'a> {
+    /// The one with the greatest [`rank`].
+    pub record: Option<&'a SignedRecord>,
+    pub revokes: Vec<&'a RevokeIntent>,
+}
+impl<'a> Listing<'a> {
+    fn of(
+        records: impl IntoIterator<Item = &'a SignedRecord>,
+        revokes: impl IntoIterator<Item = &'a RevokeIntent>,
+    ) -> Self {
+        let revokes = newest_revokes(revokes);
+        let out = revokes.iter().map(|r| r.target_installation).collect();
+        let record = records.into_iter().max_by_key(|record| rank(record, &out));
+        Self { record, revokes }
+    }
+
+    fn revoke(&self, installation: InstallationId) -> Option<&'a RevokeIntent> {
+        let mut revokes = self.revokes.iter().copied();
+        revokes.find(|revoke| revoke.target_installation == installation)
+    }
+
+    /// `None` without a record.
+    fn devices(&self) -> Option<Vec<&'a RecordDevice>> {
+        let devices = self.record?.record.devices.iter();
+        let mine = devices.filter(|device| self.revoke(device.installation_id).is_none());
+        Some(mine.collect())
+    }
+}
+
+/// Those of one person that count: one for each installation, and the newest [`MAX_REVOKES`] of
+/// them. Of two from one second the smaller id counts.
+pub fn newest_revokes<'a>(
+    revokes: impl IntoIterator<Item = &'a RevokeIntent>,
+) -> Vec<&'a RevokeIntent> {
+    let mut newest: Vec<_> = revokes.into_iter().collect();
+    newest.sort_by_cached_key(|revoke| (Reverse(revoke.issued_at), revoke_id(revoke)));
+    let mut met = BTreeSet::new();
+    newest.retain(|revoke| met.insert(revoke.target_installation));
+    newest.truncate(MAX_REVOKES);
+    newest
+}
+
+/// The greatest of a person's records counts. One that lists a `revoked` device comes after all
+/// that do not, however new it is, as the lost device can sign its old list again. The generation
+/// gives no order: it is drawn at random on every recovery. Of two with the same sequence the
+/// smaller id wins.
+pub fn rank(
+    record: &SignedRecord,
+    revoked: &BTreeSet<InstallationId>,
+) -> (bool, u64, Reverse<[u8; 32]>) {
+    let clean = devices(record).is_disjoint(revoked);
+    (clean, record.seq, Reverse(record.hash))
 }
 
 /// An invite that its invitee accepted, or the founder's first stay.
@@ -108,15 +164,18 @@ impl ChangeSet {
         }
     }
 
-    /// The sorted ids that an MLS state can reflect: no `Rename`, and only each person's newest
-    /// record.
+    /// The sorted ids that an MLS state can reflect: no `Rename`, and of each person's records and
+    /// revokes only those that count.
     pub fn reflectable(&self) -> Vec<ChangeId> {
         let mut ids: Vec<_> = self
             .changes()
             .filter(|(_, change)| !matches!(change.body, ChangeBody::Rename { .. }))
             .map(|(id, _)| id)
-            .chain(self.records().values().map(|r| ChangeId(r.hash)))
             .collect();
+        for listing in self.listings().values() {
+            ids.extend(listing.revokes.iter().map(|revoke| revoke_id(revoke)));
+            ids.extend(listing.record.map(|record| ChangeId(record.hash)));
+        }
         ids.sort();
         ids
     }
@@ -141,12 +200,15 @@ impl ChangeSet {
                         || !devices(record).is_subset(&person.devices)
                 })
             }
+            Fact::Revoke(revoke) => {
+                now.people.contains_key(&revoke.peer_id) && revoke.issued_at > since / 1_000
+            }
         })
     }
 
-    /// The person's newest record.
+    /// The person's record that counts.
     pub fn record(&self, person: PeerId) -> Option<&SignedRecord> {
-        self.records().remove(&person)
+        self.listings().remove(&person)?.record
     }
 
     /// The change that began a stay. The founder's first stay has none.
@@ -284,18 +346,27 @@ impl ChangeSet {
     }
 
     /// The sorted ids that a Commit adds to a state that reflects `held`. A record comes with it
-    /// only when it changes a member's devices, because each device signs a new one every day.
+    /// only when the member's devices are others without it, because each device signs a new one
+    /// every day.
     pub fn unreflected(&self, held: &[ChangeId]) -> Vec<ChangeId> {
         let known = |id: &ChangeId| held.binary_search(id).is_ok();
         let mut reflected = Self::new(self.group);
-        let records = self.facts.iter().filter(|(id, _)| known(id));
-        reflected.facts = records.map(|(id, fact)| (*id, fact.clone())).collect();
-        let (reflected, people) = (reflected.records(), self.roster().people);
-        let news = self.records().into_iter().filter(|(person, record)| {
-            let old = reflected.get(person).map(|old| &old.record.devices);
-            people.contains_key(person) && old != Some(&record.record.devices)
+        let people = self.roster().people;
+        let mut listings = self.listings();
+        listings.retain(|person, _| people.contains_key(person));
+        let revokes = listings.values().flat_map(|listing| &listing.revokes);
+        let mut ids: Vec<_> = revokes.map(|revoke| revoke_id(revoke)).collect();
+        let new: BTreeSet<_> = ids.iter().copied().collect();
+        let facts = self.facts.iter();
+        let facts = facts.filter(|(id, _)| known(id) || new.contains(id));
+        reflected.facts = facts.map(|(id, fact)| (*id, fact.clone())).collect();
+        let reflected = reflected.listings();
+        let news = listings.iter().filter(|(person, listing)| {
+            let old = reflected.get(person).and_then(Listing::devices);
+            old != listing.devices()
         });
-        let mut ids: Vec<_> = news.map(|(_, record)| ChangeId(record.hash)).collect();
+        let news = news.filter_map(|(_, listing)| listing.record);
+        ids.extend(news.map(|record| ChangeId(record.hash)));
         ids.extend(
             self.changes()
                 .filter(|(_, change)| !matches!(change.body, ChangeBody::Rename { .. }))
@@ -348,7 +419,7 @@ impl ChangeSet {
         let mut before = Self::new(self.group);
         let reflected = self.facts.iter().filter(|(id, _)| known(id));
         before.facts = reflected.map(|(id, fact)| (*id, fact.clone())).collect();
-        let (before, records) = (before.roster().people, self.records());
+        let (before, listings) = (before.roster().people, self.listings());
 
         let people = |devices: &[DeviceId]| -> BTreeSet<_> {
             devices.iter().map(|device| device.peer).collect()
@@ -378,7 +449,11 @@ impl ChangeSet {
             } else if let Some(old) = before.get(person) {
                 ids.extend(old.stays.iter().filter_map(|id| now.end(*id)));
             }
-            ids.extend(records.get(person).map(|record| ChangeId(record.hash)));
+            // The revokes first: a record alone may let a revoked device in.
+            if let Some(listing) = listings.get(person) {
+                ids.extend(listing.revokes.iter().map(|revoke| revoke_id(revoke)));
+                ids.extend(listing.record.map(|record| ChangeId(record.hash)));
+            }
             ids.retain(|id| !known(id));
             ids
         };
@@ -391,8 +466,8 @@ impl ChangeSet {
         order
     }
 
-    /// What tells a device that it is out: what ended its person's stays, or that person's newest
-    /// record when the person is still in and the record does not name the device.
+    /// What tells a device that it is out: what ended its person's stays or, when the person is still
+    /// in, that person's revoke of it, and the record that counts if it does not name the device.
     pub fn ends(&self, device: DeviceId) -> Vec<ChangeId> {
         let Some(stays) = self.stays() else {
             return Vec::new();
@@ -402,13 +477,12 @@ impl ChangeSet {
         if !own.iter().any(|id| stays.living.contains(id)) {
             return own.into_iter().filter_map(|id| stays.end(id)).collect();
         }
-        let records = self.records();
-        let record = records.get(&device.peer);
+        let listing = self.listings().remove(&device.peer).unwrap_or_default();
+        let revoke = listing.revoke(device.installation).map(revoke_id);
+        let record = listing.record;
         let record = record.filter(|record| !devices(record).contains(&device.installation));
-        record
-            .map(|record| ChangeId(record.hash))
-            .into_iter()
-            .collect()
+        let record = record.map(|record| ChangeId(record.hash));
+        revoke.into_iter().chain(record).collect()
     }
 
     pub fn roster(&self) -> Roster {
@@ -421,16 +495,17 @@ impl ChangeSet {
                 title = title.max(Some((*number, Reverse(id), new)));
             }
         }
-        let records = self.records();
+        let listings = self.listings();
         let mut people = BTreeMap::new();
         for id in &stays.living {
             let stay = &stays.all[id];
             let person = people.entry(stay.owner).or_insert_with(|| Person {
                 name: stay.name.to_owned(),
                 stays: BTreeSet::new(),
-                devices: records
+                devices: listings
                     .get(&stay.owner)
-                    .map(|r| devices(r))
+                    .and_then(Listing::devices)
+                    .map(|devices| devices.iter().map(|d| d.installation_id).collect())
                     .unwrap_or_default(),
             });
             person.stays.insert(*id);
@@ -541,22 +616,24 @@ impl ChangeSet {
     fn changes(&self) -> impl Iterator<Item = (ChangeId, &Change)> {
         self.facts.iter().filter_map(|(id, fact)| match fact {
             Fact::Change(change) => Some((*id, change)),
-            Fact::Record(_) => None,
+            Fact::Record(_) | Fact::Revoke(_) => None,
         })
     }
 
-    /// Each person's newest record, by its signed sequence. The generation gives no order: it is
-    /// drawn at random on every recovery. Of two with the same sequence the smaller id wins.
-    pub fn records(&self) -> BTreeMap<PeerId, &SignedRecord> {
-        let mut newest: BTreeMap<PeerId, &SignedRecord> = BTreeMap::new();
+    /// Of everybody who signed a record or a revoke, also of those who are out.
+    pub fn listings(&self) -> BTreeMap<PeerId, Listing<'_>> {
+        let mut facts: BTreeMap<PeerId, (Vec<_>, Vec<_>)> = BTreeMap::new();
         for fact in self.facts.values() {
-            let Fact::Record(record) = fact else { continue };
-            let held = newest.entry(signer(record)).or_insert(record);
-            if position(record) > position(held) {
-                *held = record;
+            match fact {
+                Fact::Change(_) => {}
+                Fact::Record(record) => facts.entry(signer(record)).or_default().0.push(record),
+                Fact::Revoke(revoke) => facts.entry(revoke.peer_id).or_default().1.push(revoke),
             }
         }
-        newest
+        let facts = facts.into_iter();
+        facts
+            .map(|(person, (records, revokes))| (person, Listing::of(records, revokes)))
+            .collect()
     }
 }
 
@@ -605,11 +682,6 @@ impl<'a> Stays<'a> {
     }
 }
 
-/// The newest record of a person has the greatest.
-fn position(record: &SignedRecord) -> (u64, Reverse<[u8; 32]>) {
-    (record.seq, Reverse(record.hash))
-}
-
 fn signer(record: &SignedRecord) -> PeerId {
     PeerId(record.packet.public_key().to_bytes())
 }
@@ -649,7 +721,7 @@ mod tests {
 
     use super::*;
     use crate::account::{
-        AccountKeys, DeviceKind, Generation, IdentityRecord, RecordDevice, Secret32,
+        AccountKeys, DeviceKind, Generation, IdentityRecord, RecordDevice, RevokeIntent, Secret32,
         derive_account, record_packet,
     };
     use crate::group::change::found_group;
@@ -1392,6 +1464,199 @@ mod tests {
         Fact::Record(SignedRecord::new(packet, c.peer(who)).unwrap())
     }
 
+    /// The person signs that this device of its account is out.
+    fn revoke(c: &Cast, who: char, installation: u8, issued_at: u64) -> Fact {
+        let device = RecordDevice {
+            installation_id: InstallationId([installation; 32]),
+            transport_public_key: [installation; 32],
+            kind: DeviceKind::Desktop,
+        };
+        let (keys, generation) = (&c.keys[&who], Generation([1; 16]));
+        let revoke = RevokeIntent::sign(keys, generation, [0; 32], &device, issued_at);
+        Fact::Revoke(revoke.unwrap())
+    }
+
+    /// The set of these changes and facts, which come in any order.
+    fn with(c: &Cast, rng: &mut Rng, facts: &[Fact]) -> ChangeSet {
+        let changes = c.changes.iter().cloned().map(Fact::Change);
+        let mut all: Vec<_> = changes.chain(facts.iter().cloned()).collect();
+        rng.shuffle(&mut all);
+        let mut set = ChangeSet::new(c.group);
+        for fact in all {
+            set.insert(fact).unwrap();
+        }
+        set
+    }
+
+    /// The installations of a person, by their first byte.
+    fn installations(c: &Cast, set: &ChangeSet, who: char) -> Vec<u8> {
+        let person = &set.roster().people[&c.peer(who)];
+        person.devices.iter().map(|id| id.0[0]).collect()
+    }
+
+    #[test]
+    fn a_revoked_device_is_never_one_of_its_person_again() {
+        let (c, mut rng) = (Cast::base(), Rng(3));
+        let both = record(&c, 'A', 1, 100, 10, &[1, 2]);
+        let one = record(&c, 'A', 1, 200, 20, &[1]);
+        let out = revoke(&c, 'A', 2, 150);
+        // The revoked phone signs its old list again, more than once.
+        let again = [30, 40].map(|seq| record(&c, 'A', 1, 300, seq, &[1, 2]));
+        let later = record(&c, 'A', 1, 400, 50, &[1, 3]);
+        let [first, second] = &again;
+        type Case<'a> = (&'a [&'a Fact], &'a [u8], &'a Fact);
+        let cases: [Case<'_>; 7] = [
+            (&[&both, &one, first], &[1, 2], first),
+            (&[&both, &out], &[1], &both),
+            (&[&both, &one, &out], &[1], &one),
+            (&[&both, &one, &out, first, second], &[1], &one),
+            // Whoever does not have the shorter list any more.
+            (&[&out, first, second], &[1], second),
+            (&[&both, &one, &out, second, &later], &[1, 3], &later),
+            (&[&out], &[], &out),
+        ];
+        for (n, (facts, devices, counts)) in cases.into_iter().enumerate() {
+            let facts: Vec<_> = facts.iter().map(|fact| (*fact).clone()).collect();
+            for _ in 0..20 {
+                let set = with(&c, &mut rng, &facts);
+                assert_eq!(installations(&c, &set, 'A'), devices, "case {n}");
+                let reflects = set.reflectable();
+                for fact in &facts {
+                    let counts = [counts.id(), out.id()].contains(&fact.id());
+                    assert_eq!(reflects.contains(&fact.id()), counts, "case {n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_revoke_counts_for_its_signer_only() {
+        let (c, mut rng) = (Cast::base(), Rng(4));
+        let devices = record(&c, 'A', 1, 100, 10, &[1, 2]);
+        for who in ['O', 'M', 'Z'] {
+            let set = with(&c, &mut rng, &[devices.clone(), revoke(&c, who, 2, 150)]);
+            assert_eq!(installations(&c, &set, 'A'), [1, 2], "{who}");
+        }
+    }
+
+    /// One device may be revoked more than once, on two devices at the same time. That takes one place.
+    #[test]
+    fn the_16_newest_revokes_of_a_person_count() {
+        let (c, mut rng) = (Cast::base(), Rng(5));
+        let mut facts = vec![record(&c, 'A', 1, 100, 10, &[1, 2, 3, 4, 200])];
+        let revokes: Vec<_> = (2..=18)
+            .map(|n| revoke(&c, 'A', n, 100 + u64::from(n)))
+            .collect();
+        facts.extend(revokes.iter().cloned());
+        facts.extend([50, 300, 400].map(|at| revoke(&c, 'A', 18, at)));
+        let newest = facts.last().unwrap().id();
+        let set = with(&c, &mut rng, &facts);
+        assert_eq!(installations(&c, &set, 'A'), [1, 2, 200], "2 is the 17th");
+        let reflects = set.reflectable();
+        let counting: Vec<_> = facts[1..].iter().map(Fact::id).collect();
+        let counting: Vec<_> = counting.iter().filter(|id| reflects.contains(id)).collect();
+        assert_eq!(counting.len(), 16);
+        assert!(counting.contains(&&newest) && !counting.contains(&&revokes[0].id()));
+
+        // Of two from one second the smaller id counts.
+        let tied = [2, 200].map(|n| revoke(&c, 'A', n, 102));
+        facts.truncate(1);
+        facts.extend(revokes[2..].iter().cloned().chain(tied.clone()));
+        let out = if tied[0].id() < tied[1].id() { 2 } else { 200 };
+        let all = installations(&c, &with(&c, &mut rng, &facts), 'A');
+        assert_eq!([2, 200].map(|n| all.contains(&n)), [out != 2, out != 200]);
+    }
+
+    /// A Commit names what counts, and by that alone everybody finds the devices that all facts give.
+    #[test]
+    fn a_commit_gives_the_devices_of_all_facts() {
+        let mut rng = Rng(6);
+        let (mut revoked, mut kept) = (0, 0);
+        for round in 0..3_000 {
+            let mut c = Cast::base();
+            c.remove("rm", 'M', &[], 'O');
+            let mut facts = Vec::new();
+            for who in ['A', 'P', 'M'] {
+                for _ in 0..1 + rng.below(5) {
+                    let mut own = rng.some(&[1, 2, 3, 4], 1, 4);
+                    own.sort();
+                    let seq = 10 + rng.below(6) as u64;
+                    facts.push(record(&c, who, 1, 100, seq, &own));
+                }
+                for _ in 0..rng.below(4) {
+                    let (gone, at) = (rng.pick(&[1, 2, 3, 4]), 100 + rng.below(3) as u64);
+                    facts.push(revoke(&c, who, gone, at));
+                }
+            }
+            let known = rng.below(facts.len() + 1);
+            let mut held = with(&c, &mut rng, &facts[..known]).unreflected(&[]);
+            for facts in [&facts[..known], &facts[..]] {
+                let set = with(&c, &mut rng, facts);
+                let new = set.unreflected(&held);
+                let leaves = ['A', 'P', 'M'].map(|who| device(&c, who, 1));
+                let mut named = set.by_need(&held, &leaves, &[]);
+                named.sort();
+                assert_eq!(named, new, "round {round}");
+                // One that M signed is of no use, as M is out.
+                let of_m = facts
+                    .iter()
+                    .filter(|f| new.contains(&f.id()))
+                    .any(|fact| match fact {
+                        Fact::Change(_) => false,
+                        Fact::Record(record) => signer(record) == c.peer('M'),
+                        Fact::Revoke(revoke) => revoke.peer_id == c.peer('M'),
+                    });
+                assert!(!of_m, "round {round}");
+                held.extend(new);
+                held.sort();
+                let then = set.pick(&held).ok().unwrap();
+                assert!(then.roster() == set.roster(), "round {round}");
+                assert_eq!(set.unreflected(&held), [], "round {round}");
+                let all = set.roster().people[&c.peer('A')].devices.len();
+                revoked += usize::from(all < 2);
+                kept += usize::from(all > 1);
+            }
+        }
+        assert!(revoked > 500 && kept > 500, "{revoked} and {kept}");
+    }
+
+    /// The Commit may have room for the first of them only. The old list alone would let the phone in.
+    #[test]
+    fn a_revoke_is_named_before_the_record() {
+        let (c, mut rng) = (Cast::base(), Rng(8));
+        let old = record(&c, 'A', 1, 100, 10, &[1, 2]);
+        let out = revoke(&c, 'A', 2, 150);
+        let set = with(&c, &mut rng, &[old.clone(), out.clone()]);
+        let mut held: Vec<_> = c.changes.iter().map(Change::id).collect();
+        held.sort();
+        let order = set.by_need(&held, &[device(&c, 'A', 1)], &[]);
+        assert_eq!(order, [out.id(), old.id()]);
+    }
+
+    #[test]
+    fn a_revoked_device_is_told_why_it_is_out() {
+        let (c, mut rng) = (Cast::base(), Rng(9));
+        let old = record(&c, 'A', 1, 100, 10, &[1, 2]);
+        let short = record(&c, 'A', 1, 100, 20, &[1]);
+        let out = revoke(&c, 'A', 2, 150);
+        let why = |facts: &[&Fact], rng: &mut Rng| {
+            let facts: Vec<_> = facts.iter().map(|fact| (*fact).clone()).collect();
+            let set = with(&c, rng, &facts);
+            assert_eq!(set.ends(device(&c, 'A', 1)), []);
+            set.ends(device(&c, 'A', 2))
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        };
+        let ids = |facts: &[&Fact]| facts.iter().map(|f| f.id()).collect::<BTreeSet<_>>();
+        assert_eq!(why(&[&old], &mut rng), ids(&[]));
+        assert_eq!(why(&[&old, &short], &mut rng), ids(&[&short]));
+        assert_eq!(why(&[&old, &out], &mut rng), ids(&[&out]));
+        assert_eq!(why(&[&old, &short, &out], &mut rng), ids(&[&short, &out]));
+        // One that nobody revoked and no list names, and others that are out.
+        let other = revoke(&c, 'A', 3, 150);
+        assert_eq!(why(&[&old, &short, &other], &mut rng), ids(&[&short]));
+    }
+
     fn device(c: &Cast, who: char, installation: u8) -> DeviceId {
         DeviceId {
             installation: InstallationId([installation; 32]),
@@ -1477,6 +1742,11 @@ mod tests {
         assert!(lost(&base, &[old, less.clone()]));
         assert!(!lost(&base, &[less]));
         assert!(lost(&base, &[record(&base, 'A', 1, 901, 2, &[1])]));
+        // One that was revoked since. Before that it was out already.
+        let now = record(&base, 'A', 1, 850, 2, &[1]);
+        assert!(lost(&base, &[now.clone(), revoke(&base, 'A', 2, 901)]));
+        assert!(!lost(&base, &[now.clone(), revoke(&base, 'A', 2, 899)]));
+        assert!(!lost(&base, &[now, revoke(&base, 'Z', 2, 901)]));
     }
 
     #[test]

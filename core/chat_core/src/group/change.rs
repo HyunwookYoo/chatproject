@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::{
     ChangeId, GroupId, MAX_CHANGE_BYTES, MAX_NAME_BYTES, MAX_TITLE_BYTES, R, StayId, invalid,
 };
-use crate::account::{AccountKeys, PeerId, SignedRecord, random_secret};
+use crate::account::{AccountKeys, PeerId, RevokeIntent, SignedRecord, random_secret};
 use crate::message::ConversationId;
 
 const VERSION: u64 = 1;
@@ -27,6 +27,7 @@ const RENAME: u64 = 6;
 
 const FACT_CHANGE: u64 = 1;
 const FACT_RECORD: u64 = 2;
+const FACT_REVOKE: u64 = 3;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ChangeBody {
@@ -334,11 +335,17 @@ pub(super) fn signed_bytes(kind: &str, array: &[u8]) -> Vec<u8> {
     message
 }
 
-/// What a group's members collect: changes, and the account records that name their devices.
+/// What a group's members collect: changes, and what says which devices they have: account records,
+/// and the revokes of devices, as the account key signed them for the person's own ones.
 #[derive(Clone)]
 pub enum Fact {
     Change(Change),
     Record(SignedRecord),
+    Revoke(RevokeIntent),
+}
+
+pub fn revoke_id(revoke: &RevokeIntent) -> ChangeId {
+    ChangeId(Sha256::digest(revoke.to_bytes()).into())
 }
 
 impl Fact {
@@ -346,18 +353,22 @@ impl Fact {
         match self {
             Self::Change(change) => change.id(),
             Self::Record(record) => ChangeId(record.hash),
+            Self::Revoke(revoke) => revoke_id(revoke),
         }
     }
 
-    /// Reads what `decode` took before and this device stored. The signature of a change is not
-    /// checked again: every entry needs the whole set, and hundreds of signatures take longer than
-    /// the rest of the work.
+    /// Reads what `decode` took before and this device stored. The signature of a change or a revoke
+    /// is not checked again: every entry needs the whole set, and hundreds of signatures take longer
+    /// than the rest of the work.
     pub fn stored(bytes: &[u8]) -> R<Self> {
         let mut d = Decoder::new(bytes);
-        if array(&mut d)? != 2 || uint(&mut d)? != FACT_CHANGE {
-            return Self::decode(bytes);
+        let (fields, kind) = (array(&mut d)?, uint(&mut d)?);
+        let mut body = || d.bytes().map_err(|_| invalid());
+        match (fields, kind) {
+            (2, FACT_CHANGE) => Change::stored(body()?).map(Self::Change),
+            (2, FACT_REVOKE) => read_revoke(body()?).map(Self::Revoke),
+            _ => Self::decode(bytes),
         }
-        Change::stored(d.bytes().map_err(|_| invalid())?).map(Self::Change)
     }
 
     /// Canonical CBOR `[kind, bytes]`.
@@ -370,6 +381,11 @@ impl Fact {
                 let packet = record.packet.as_bytes();
                 e.u64(FACT_RECORD).unwrap().bytes(packet).unwrap()
             }
+            Self::Revoke(revoke) => e
+                .u64(FACT_REVOKE)
+                .unwrap()
+                .bytes(&revoke.to_bytes())
+                .unwrap(),
         };
         e.into_writer()
     }
@@ -388,6 +404,12 @@ impl Fact {
                 let signer = body.first_chunk().ok_or_else(invalid)?;
                 Self::Record(SignedRecord::decode(body, PeerId(*signer)).map_err(|_| invalid())?)
             }
+            FACT_REVOKE => {
+                // Like a record it names its own signer.
+                let revoke = read_revoke(body)?;
+                revoke.verify(revoke.peer_id).map_err(|_| invalid())?;
+                Self::Revoke(revoke)
+            }
             _ => return Err(invalid()),
         };
         if fact.encode() != bytes {
@@ -395,6 +417,10 @@ impl Fact {
         }
         Ok(fact)
     }
+}
+
+fn read_revoke(bytes: &[u8]) -> R<RevokeIntent> {
+    RevokeIntent::from_bytes(bytes).map_err(|_| invalid())
 }
 
 #[cfg(test)]
@@ -643,21 +669,31 @@ mod tests {
     #[test]
     fn facts_round_trip() {
         let m = keys(2);
+        let phone = RecordDevice {
+            installation_id: InstallationId([5; 32]),
+            transport_public_key: [6; 32],
+            kind: DeviceKind::Mobile,
+        };
+        let generation = Generation([1; 16]);
+        let revoke = RevokeIntent::sign(&m, generation, [4; 32], &phone, 1_800_000_000).unwrap();
+        let id = <[u8; 32]>::from(Sha256::digest(revoke.to_bytes()));
+        let revoke = Fact::Revoke(revoke);
+        assert_eq!(revoke.id().0, id);
         let record = IdentityRecord {
-            generation: Generation([1; 16]),
+            generation,
             issued_at: 1_800_000_000,
             expires_at: 1_800_000_100,
-            devices: vec![RecordDevice {
-                installation_id: InstallationId([5; 32]),
-                transport_public_key: [6; 32],
-                kind: DeviceKind::Mobile,
-            }],
+            devices: vec![phone],
         };
         let packet = record_packet(&m, &record, 1).unwrap();
         let id = <[u8; 32]>::from(Sha256::digest(packet.as_bytes()));
         let record = Fact::Record(SignedRecord::new(packet, m.peer_id()).unwrap());
         assert_eq!(record.id().0, id);
-        for fact in one_of_each().into_iter().map(Fact::Change).chain([record]) {
+        for fact in one_of_each()
+            .into_iter()
+            .map(Fact::Change)
+            .chain([record, revoke])
+        {
             let bytes = fact.encode();
             let back = Fact::decode(&bytes).unwrap();
             assert_eq!(back.id().0, fact.id().0);
@@ -668,6 +704,34 @@ mod tests {
                 bad[at] ^= 1;
                 assert!(Fact::decode(&bad).is_err(), "byte {at}");
             }
+        }
+    }
+
+    /// The account key of another person signs that this one's device is out.
+    #[test]
+    fn a_revoke_is_its_signers_own() {
+        let (o, m) = (keys(1), keys(2));
+        let phone = RecordDevice {
+            installation_id: InstallationId([5; 32]),
+            transport_public_key: [6; 32],
+            kind: DeviceKind::Mobile,
+        };
+        let revoke = RevokeIntent::sign(&o, Generation([1; 16]), [4; 32], &phone, 100).unwrap();
+        assert!(Fact::decode(&Fact::Revoke(revoke.clone()).encode()).is_ok());
+        let forged = RevokeIntent {
+            peer_id: m.peer_id(),
+            ..revoke
+        };
+        assert!(Fact::decode(&Fact::Revoke(forged).encode()).is_err());
+    }
+
+    /// Design 11: only M9 apps talk of groups, so nobody makes a kind that this one does not know.
+    #[test]
+    fn a_fact_of_an_unknown_kind_is_refused() {
+        for kind in [0, 4, 23] {
+            let bytes = [&[0x82, kind, 0x41], &[1][..]].concat();
+            assert!(Fact::decode(&bytes).is_err());
+            assert!(Fact::stored(&bytes).is_err());
         }
     }
 }

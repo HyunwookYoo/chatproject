@@ -165,9 +165,10 @@ pub(super) fn may_give(g: &Group<'_>, from: DeviceId, kind: u8) -> R<bool> {
 /// The changes, then for members (`leaves` are the current state's) the cards and joins, each part
 /// by hash. The changes come first because a device that is coming in knows from them whose cards
 /// it can take. This names only what devices with the same state and changes agree on: of the
-/// account records the newest of each person and those the state reflects, cards of devices that
-/// are in or ask, and joins that still ask. What else is here goes when each device prunes. A device
-/// whose branch lost also names its own request, which the others on that branch may have granted.
+/// account records the one of each person that counts and those the state reflects, cards of devices
+/// that are in or ask, and joins that still ask. What else is here goes when each device prunes. A
+/// device whose branch lost also names its own request, which the others on that branch may have
+/// granted.
 fn fact_entries(g: &Group<'_>, leaves: Option<&[Leaf]>) -> R<Vec<(EntryHash, Vec<u8>)>> {
     let by_hash = |bodies: Vec<Vec<u8>>| {
         let entries: BTreeMap<_, _> = bodies
@@ -530,6 +531,9 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
     // Whoever is leaving asks for no texts.
     let reads = g.phase != GroupPhase::Leaving;
     let lost = states::lost(g)?.is_some();
+    let mut listings = g.facts.listings();
+    listings.retain(|person, _| g.now.people.contains_key(person));
+    let revokes = listings.values().flat_map(|listing| &listing.revokes);
     Ok(GroupStatus {
         named,
         tip: Tip {
@@ -558,12 +562,10 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         leaves,
         facts: facts.finalize().into(),
         seen: super::entries::seen(g)?,
-        records: g
-            .facts
-            .records()
-            .into_iter()
-            .filter(|(person, _)| g.now.people.contains_key(person))
-            .map(|(_, record)| record.clone())
+        records: listings
+            .values()
+            .filter_map(|listing| listing.record.cloned())
             .collect(),
+        revokes: revokes.map(|revoke| (*revoke).clone()).collect(),
     })
 }

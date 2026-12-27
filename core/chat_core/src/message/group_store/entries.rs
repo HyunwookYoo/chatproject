@@ -612,11 +612,12 @@ pub(super) fn person(fact: &Fact) -> PeerId {
     match fact {
         Fact::Change(change) => change.signer,
         Fact::Record(record) => PeerId(record.packet.public_key().to_bytes()),
+        Fact::Revoke(revoke) => revoke.peer_id,
     }
 }
 pub(super) fn store_fact(g: &Group<'_>, fact: &Fact, body: &[u8]) -> R<()> {
     let kind = match fact {
-        Fact::Change(_) => 1,
+        Fact::Change(_) | Fact::Revoke(_) => 1,
         Fact::Record(_) => 2,
     };
     write(

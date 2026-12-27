@@ -27,7 +27,7 @@ use super::mls_store::{Fault, finish};
 use super::store::{Identity, MessageDbReply, bump, integer, sql_error};
 use super::types::{ConversationId, GroupPhase, MessageId, MessageKey, MessageView};
 use crate::account::storage::schema::LocalAccount;
-use crate::account::{PeerId, SignedRecord};
+use crate::account::{PeerId, RevokeIntent, SignedRecord};
 use crate::group::card::StateInfo;
 use crate::group::change::Fact;
 use crate::group::choose::Tip;
@@ -121,9 +121,11 @@ pub(crate) enum GroupDbOp {
         offer: Box<OpenInvite>,
         wall: u64,
     },
-    /// Newer account records of members, which name other devices.
+    /// Account records of members that count for more and name other devices, and what this
+    /// person's own devices revoked.
     Records {
         records: Vec<SignedRecord>,
+        revokes: Vec<RevokeIntent>,
         wall: u64,
     },
     /// Asks for a leaf again: this device has no state, or has lost to a branch it cannot go to.
@@ -522,8 +524,9 @@ pub struct GroupStatus {
     pub named: Option<[u8; 32]>,
     /// When this device had a session with another one last, as far as `Saw` kept it.
     pub seen: Vec<(DeviceId, u64)>,
-    /// The newest account record of each member.
+    /// The account record of each member that counts, and the members' revokes that do.
     pub(crate) records: Vec<SignedRecord>,
+    pub(crate) revokes: Vec<RevokeIntent>,
 }
 
 /// One group in one transaction.
@@ -718,10 +721,14 @@ pub(super) fn group_op(
         GroupDbOp::Learn { mine, at, reach } => {
             GroupDbReply::Mended(join::learn(&tx, local, me, mine, at, &reach)?)
         }
-        GroupDbOp::Records { records, wall } => {
+        GroupDbOp::Records {
+            records,
+            revokes,
+            wall,
+        } => {
             let (mut g, mut news) = (load()?, News::default());
-            for record in records {
-                let fact = Fact::Record(record);
+            let revokes = revokes.into_iter().map(Fact::Revoke);
+            for fact in records.into_iter().map(Fact::Record).chain(revokes) {
                 // What a person's devices are is for that person's devices to say.
                 let own = entries::person(&fact) == me.peer;
                 let entry = Entry::Fact(fact);

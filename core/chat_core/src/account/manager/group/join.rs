@@ -250,6 +250,7 @@ impl Manager {
         let wall = self.services.clock.wall_ms();
         let op = GroupDbOp::Records {
             records: newer,
+            revokes: Vec::new(),
             wall,
         };
         if let GroupDbReply::Mended(news) = self.groups_db(group, op, request).await?

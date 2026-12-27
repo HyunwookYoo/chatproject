@@ -30,6 +30,9 @@ pub(crate) const MAX_ADDS: usize = 20;
 /// Longest KeyPackage of a `card::DeviceJoin`. This app's have 463 B. Its leaf is in every Welcome,
 /// and the largest one known for 120 devices has room for 39 B more in each of them.
 pub(crate) const MAX_JOIN_PACKAGE: usize = 490;
+/// Revoked devices of a person that a group knows of. It is more than an account has devices, so a
+/// person who loses one a week is still rid of the oldest after months.
+pub(crate) const MAX_REVOKES: usize = 16;
 /// Stays that one `Remove` or `Leave` names. They take 34 B each.
 pub(crate) const MAX_NAMED_STAYS: usize = 400;
 /// How many of its newest Commits a [`choose::Tip`] names.

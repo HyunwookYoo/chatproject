@@ -75,7 +75,7 @@ CREATE TABLE group_chat (
     learned INTEGER NOT NULL CHECK(learned IN (0,1)),
     FOREIGN KEY(conversation) REFERENCES conversation(id)
 ) STRICT;
--- kind: 1 signed change, 2 account record. person is who signed it.
+-- kind: 1 signed change or revoke, 2 account record. person is who signed it.
 CREATE TABLE group_change (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     id BLOB NOT NULL CHECK(length(id)=32),

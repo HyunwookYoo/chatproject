@@ -1026,6 +1026,7 @@ mod tests {
             named: None,
             seen: Vec::new(),
             records: Vec::new(),
+            revokes: Vec::new(),
         }
     }
 

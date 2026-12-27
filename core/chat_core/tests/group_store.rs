@@ -1469,6 +1469,80 @@ async fn heads_start_at_the_join_and_stop_at_the_removal() {
 
 /// It gets what the Commits up to its removal reflect, however long ago that was, and nothing that
 /// was changed later. When it is invited again it gets everything.
+/// The lost phone holds the keys of its account, so it can sign its old list again at any time. The
+/// devices of the group may have heard of the revoke only, not of the shorter list.
+#[tokio::test]
+async fn a_revoked_device_does_not_come_back_by_its_old_list() {
+    let mut team = team(3).await;
+    let group = team.group;
+    let owner = TestPerson::new(2);
+    let lost = phone(&owner, 112, &[102, 112]).await;
+    let list = |seq| owner.record(&[102, 112], seq).entry;
+    let revoke = owner.revoke(112, 2).entry;
+    let a = &team.phones[0];
+    let take = async |entry: &[u8]| a.group_take(group, a.id, entry, 2_000).await;
+    let ask = async |wall| {
+        take(&lost.group_ask(group, wall).await.unwrap())
+            .await
+            .unwrap()
+    };
+    let handed = async |made: MadeCommit, to: &Phone| {
+        carry(group, a, to, 2_000).await.unwrap();
+        let hashes = &made.entries[..1];
+        a.group_handed(group, hashes, to.id).await.unwrap();
+    };
+    take(&list(20)).await.unwrap();
+    ask(2_000).await;
+    let made = a.group_commit(group, false, 2_000).await.unwrap();
+    handed(made.unwrap(), &team.phones[1]).await;
+    carry(group, a, &lost, 2_000).await.unwrap();
+    assert!(members(&lost, group).await.contains(&lost.id));
+
+    // Nobody else can sign it, and what somebody else signs says nothing of this phone.
+    let mut forged = revoke.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert_eq!(refused(take(&forged).await), ErrorCode::InvalidMessage);
+    take(&team.person(2).revoke(112, 2).entry).await.unwrap();
+    assert!(a.group_commit(group, true, 2_000).await.unwrap().is_none());
+
+    assert!(take(&revoke).await.unwrap().fresh);
+    assert!(!take(&revoke).await.unwrap().fresh);
+    let made = a.group_commit(group, true, 2_000).await.unwrap();
+    handed(made.expect("a Commit takes the phone out"), &team.phones[1]).await;
+    let taken = carry(group, a, &lost, 2_000).await.unwrap();
+    assert!(taken.iter().any(|taken| taken.removed_me));
+
+    for seq in [30, 40] {
+        take(&list(seq)).await.unwrap();
+        ask(seq * 100).await;
+        let made = a.group_commit(group, false, 5_000).await.unwrap();
+        assert!(made.is_none(), "there is nothing for a Commit to do");
+        a.group_prune(group, 5_000).await.unwrap();
+    }
+
+    // Who comes later hears of the revoke with the rest.
+    let (_, guest, entries, _) = team.guest(10).await;
+    for entry in &entries {
+        take(entry).await.unwrap();
+    }
+    let made = a.group_commit(group, false, 5_000).await.unwrap();
+    handed(made.unwrap(), &guest).await;
+    team.phones.push(guest);
+    for n in [0, 3] {
+        team.phones[n].restart().await;
+        let phone = &team.phones[n];
+        for entry in [&list(50), &lost.group_ask(group, 6_000).await.unwrap()] {
+            phone
+                .group_take(group, phone.id, entry, 6_000)
+                .await
+                .unwrap();
+        }
+        phone.group_commit(group, false, 6_000).await.unwrap();
+        let now = members(phone, group).await;
+        assert!(now.contains(&team.phones[1].id) && !now.contains(&lost.id));
+    }
+}
+
 #[tokio::test]
 async fn a_removed_device_gets_no_change_from_after_its_time() {
     for later in [0, 8] {

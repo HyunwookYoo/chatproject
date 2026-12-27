@@ -8,7 +8,7 @@ use crate::account::storage::StoredPlaintext;
 use crate::account::storage::migration_fixtures::group_account;
 use crate::account::{
     AccountKeys, DeviceKeys, DeviceKind, Generation, IdentityRecord, InstallationId, PeerId,
-    RecordDevice, Secret32, SignedRecord, derive_device, record_packet,
+    RecordDevice, RevokeIntent, Secret32, SignedRecord, derive_device, record_packet,
 };
 use crate::group::card::{DeviceCard, DeviceJoin};
 use crate::group::change::{Change, ChangeBody};
@@ -660,6 +660,18 @@ impl TestPerson {
         let record = group_account(self.seed, devices[0], devices, seq).1;
         Self::fact(Fact::Record(record), StayId([0; 32]))
     }
+    /// Signs that the device made from `device` is out, in seconds.
+    pub fn revoke(&self, device: u8, issued_at: u64) -> TestChange {
+        let device = derive_device(Secret32::from([device; 32])).unwrap();
+        let device = RecordDevice {
+            installation_id: device.installation_id(),
+            transport_public_key: device.transport_public_key(),
+            kind: DeviceKind::Desktop,
+        };
+        let generation = Generation([20; 16]);
+        let revoke = RevokeIntent::sign(&self.keys, generation, [0; 32], &device, issued_at);
+        Self::fact(Fact::Revoke(revoke.unwrap()), StayId([0; 32]))
+    }
     /// Accepts an invite that `by` made in its stay `from`.
     pub fn accept(
         &self,
@@ -941,7 +953,7 @@ impl Rogue {
 pub fn change_bytes(change: &TestChange) -> Vec<u8> {
     match Entry::stored_fact(&change.entry).unwrap() {
         Fact::Change(change) => change.encode(),
-        Fact::Record(_) => panic!("not a change"),
+        Fact::Record(_) | Fact::Revoke(_) => panic!("not a change"),
     }
 }
 /// A Commit's entry with other ids in place of its own.
