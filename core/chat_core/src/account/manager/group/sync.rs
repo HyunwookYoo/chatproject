@@ -1311,7 +1311,7 @@ impl Manager {
                 let op = GroupDbOp::Handed {
                     hashes,
                     by: device,
-                    wall: self.services.clock.wall_ms(),
+                    met: self.known_group(group).is_some_and(|known| known.has_met()),
                 };
                 self.groups_db(group, op, request).await?;
                 self.group_has_witness(group);
@@ -1605,7 +1605,8 @@ impl Manager {
                 if !self.serves(group, from, request).await || i64::try_from(after).is_err() {
                     return Ok(GroupReply::Refused);
                 }
-                let op = GroupDbOp::Fetched { by: from, after };
+                let met = self.known_group(group).is_some_and(|known| known.has_met());
+                let op = GroupDbOp::Fetched { by: from, after, met };
                 self.groups_db(group, op, request).await?;
                 self.group_has_witness(group);
                 let op = GroupDbOp::Heads { to: from, after };

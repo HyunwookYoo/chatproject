@@ -180,10 +180,11 @@ pub(crate) enum GroupDbOp {
         now: u64,
         wall: u64,
     },
-    /// `push`: this device pushes its texts.
+    /// `push`: this device pushes its texts. `met`: see `Known::has_met`.
     Seal {
         due: Due,
         push: bool,
+        met: bool,
         now: u64,
         wall: u64,
     },
@@ -199,11 +200,11 @@ pub(crate) enum GroupDbOp {
     Read {
         lamport: u64,
     },
-    /// Another device has these entries.
+    /// Another device has these entries. `met`, also of the next ones: see `Known::has_met`.
     Handed {
         hashes: Vec<EntryHash>,
         by: DeviceId,
-        wall: u64,
+        met: bool,
     },
     Status,
     Facts {
@@ -252,6 +253,7 @@ pub(crate) enum GroupDbOp {
     Fetched {
         by: DeviceId,
         after: u64,
+        met: bool,
     },
     /// Which of these each of the devices may have.
     Shown {
@@ -318,6 +320,7 @@ pub(crate) enum GroupDbOp {
         taken: Vec<u64>,
         not: Vec<(u64, NotTaken)>,
         back: u64,
+        met: bool,
         now: u64,
     },
     /// Nobody has the missed texts, so a line says that they are missing.
@@ -808,9 +811,10 @@ pub(super) fn group_op(
         GroupDbOp::Seal {
             due,
             push,
+            met,
             now,
             wall,
-        } => texts::seal(&load()?, due, push, (now, wall))?,
+        } => texts::seal(&load()?, due, (push, met), (now, wall))?,
         GroupDbOp::Unopened {
             from,
             after,
@@ -818,11 +822,9 @@ pub(super) fn group_op(
             any,
         } => GroupDbReply::Missed(texts::next_unopened(&load()?, from, after, to, any)?),
         GroupDbOp::Read { lamport } => GroupDbReply::Read(texts::read(&load()?, lamport)?),
-        GroupDbOp::Handed {
-            hashes,
-            by,
-            wall: _,
-        } => GroupDbReply::Handed(entries::handed(&load()?, &hashes, by)?),
+        GroupDbOp::Handed { hashes, by, met } => {
+            GroupDbReply::Handed(entries::handed(&load()?, &hashes, by, met)?)
+        }
         GroupDbOp::Status => GroupDbReply::Status(Box::new(serve::status(&load()?)?)),
         GroupDbOp::Facts { to, skip, epoch } => serve::facts(&load()?, to, skip, epoch)?,
         GroupDbOp::Heads { to, after } => serve::heads(&load()?, to, after)?,
@@ -843,8 +845,8 @@ pub(super) fn group_op(
         GroupDbOp::Missing { from, heads } => {
             GroupDbReply::Missing(entries::not_here(&load()?, from, &heads)?)
         }
-        GroupDbOp::Fetched { by, after } => {
-            GroupDbReply::Handed(serve::fetched(&load()?, by, after)?)
+        GroupDbOp::Fetched { by, after, met } => {
+            GroupDbReply::Handed(serve::fetched(&load()?, by, after, met)?)
         }
         GroupDbOp::Shown { hashes, to } => {
             GroupDbReply::Shown(serve::shown(&load()?, &hashes, &to)?)
@@ -907,8 +909,9 @@ pub(super) fn group_op(
             taken,
             not,
             back,
+            met,
             now,
-        } => GroupDbReply::Handed(queue::queued(&load()?, &taken, &not, back, now)?),
+        } => GroupDbReply::Handed(queue::queued(&load()?, (&taken, met), &not, back, now)?),
         GroupDbOp::TellMissed { wall } => {
             missed::tell(&load()?, wall)?;
             GroupDbReply::Done

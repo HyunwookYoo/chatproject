@@ -1218,6 +1218,7 @@ async fn my_other_device_may_have_been_out_too() {
     let net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
     let group = net.found(&[0, 1, 2, 3]).await;
     net.write(0, group, "are you there").await;
+    net.bring(group, 0, &[3]).await;
     net.go_on(group, 0, &[3], 17).await;
     net.go_on(group, 1, &[2], 12).await;
     net.reread(group, &[0, 1, 2, 3]).await;

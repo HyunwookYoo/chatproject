@@ -428,7 +428,7 @@ fn again(g: &Group<'_>, n: u64, most: u32, now: u64) -> R<Option<u64>> {
 /// texts that are sent with this.
 pub(super) fn queued(
     g: &Group<'_>,
-    taken: &[u64],
+    (taken, met): (&[u64], bool),
     not: &[(u64, NotTaken)],
     back: u64,
     now: u64,
@@ -456,7 +456,7 @@ pub(super) fn queued(
             "DELETE FROM group_queued WHERE conversation=?1 AND n=?2",
             row,
         )?;
-        sent.extend(entries::sent(g, hash)?);
+        sent.extend(entries::sent(g, hash, met)?);
     }
     for (n, why) in not {
         let most = match why {

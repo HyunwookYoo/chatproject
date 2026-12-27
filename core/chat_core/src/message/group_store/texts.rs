@@ -8,7 +8,7 @@
 //! | is written, and waits to be sealed | `outcome` 0 | `hash` NULL |
 //! | is sealed, and only here | `outcome` 0 | `hash` and the state it was sealed in |
 //! | is sent: another device has it (`entries::handed`) | `outcome` 1 | the same |
-//! | its branch lost (`states::lost_texts`) | as it was | `hash` NULL |
+//! | its branch lost (`states::lost_texts`), or it is `LATE` | as it was | `hash` NULL |
 //! | will not go any more (`cancel`) | `cancel_requested` 1 | no row |
 //!
 //! On the person's other devices it is one sent text, without a `group_text` row. How many have read
@@ -21,8 +21,19 @@ use super::states::{self, State};
 use super::*;
 use crate::account::random_secret;
 use crate::event::NotifyItem;
+use crate::group::KEEP_BACK;
 use crate::group::mls::{self, Mark};
+use crate::mls::MAX_PAST_EPOCHS;
 use crate::mls::payload::{ChatMessage, Content};
+
+/// A text of this device that the others may not have been able to open when they got it: they keep no key
+/// of a state that is further back than this from theirs (`states::trim`), which is this device's state
+/// now. That holds only once it has met them, or it would seal the text at each stop on its way there.
+const LATE: &str = "conversation=?1 AND sealed=1 AND EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=?1 AND e.hash=group_text.hash AND e.epoch<?2)";
+/// The first epoch that whoever is in this state still has keys of.
+fn keys_from(state: &State) -> u64 {
+    state.epoch.saturating_sub(MAX_PAST_EPOCHS as u64 + KEEP_BACK)
+}
 
 /// What this device seals next in a group.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,7 +121,7 @@ pub(super) fn write_text(
 pub(super) fn seal(
     g: &Group<'_>,
     due: Due,
-    push: bool,
+    (push, met): (bool, bool),
     (now, wall): (u64, u64),
 ) -> R<GroupDbReply> {
     let nothing = GroupDbReply::Sealed {
@@ -120,6 +131,13 @@ pub(super) fn seal(
     let Some(state) = states::current(g)?.filter(|_| may_seal(g)) else {
         return Ok(nothing);
     };
+    if met {
+        write(
+            g.tx,
+            &format!("UPDATE group_text SET hash=NULL,commit_hash=NULL WHERE {LATE}"),
+            params![g.id.0.as_slice(), integer(keys_from(&state))?],
+        )?;
+    }
     let message = match due {
         Due::Text => next_text(g)?,
         Due::Read => next_read(g, wall)?,
@@ -165,7 +183,7 @@ pub(super) fn seal(
             }
             write(
                 g.tx,
-                "UPDATE group_text SET hash=?3,commit_hash=?4 WHERE conversation=?1 AND msg_id=?2",
+                "UPDATE group_text SET hash=?3,commit_hash=?4,sealed=1 WHERE conversation=?1 AND msg_id=?2",
                 params![
                     g.id.0.as_slice(),
                     message.msg_id.0.as_slice(),
@@ -180,6 +198,18 @@ pub(super) fn seal(
         entry: Some(hash),
         more,
     })
+}
+/// The others have got this entry. If it is not `LATE` by now they can open it, and it never will be.
+pub(super) fn landed(g: &Group<'_>, hash: EntryHash) -> R<()> {
+    let Some(state) = states::current(g)? else {
+        return Ok(());
+    };
+    write(
+        g.tx,
+        "UPDATE group_text SET sealed=2 WHERE conversation=?1 AND hash=?2 AND sealed=1 AND EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=?1 AND e.hash=?2 AND e.epoch>=?3)",
+        params![g.id.0.as_slice(), hash.0.as_slice(), integer(keys_from(&state))?],
+    )?;
+    Ok(())
 }
 fn may_seal(g: &Group<'_>) -> bool {
     g.phase == GroupPhase::Member && g.now.allows(g.me)
@@ -252,6 +282,8 @@ fn next_read(g: &Group<'_>, wall: u64) -> R<Option<ChatMessage>> {
 pub struct Waiting {
     /// When the oldest text was written that is not sealed (scheduler time).
     pub text_since: Option<u64>,
+    /// There is one that has to be sealed again (`LATE`) as soon as this device has met the others.
+    pub late: bool,
     /// When the last read position was sealed (scheduler time), if there is a newer one.
     pub read_after: Option<u64>,
     /// The place in the log of the newest entry with a text that no state here opens, 0 if there is
@@ -259,10 +291,16 @@ pub struct Waiting {
     pub unopened: u64,
 }
 pub(super) fn waiting(g: &Group<'_>) -> R<Waiting> {
-    if !may_seal(g) || states::current(g)?.is_none() {
+    let Some(state) = states::current(g)?.filter(|_| may_seal(g)) else {
         return Ok(Waiting::default());
-    }
+    };
     let id = params![g.id.0.as_slice()];
+    let late = one(
+        g.tx,
+        &format!("SELECT 1 FROM group_text WHERE {LATE} LIMIT 1"),
+        params![g.id.0.as_slice(), integer(keys_from(&state))?],
+        |_| Ok(()),
+    )?;
     let since = one(
         g.tx,
         "SELECT min(written_at_ms) FROM group_text WHERE conversation=?1 AND hash IS NULL",
@@ -277,6 +315,7 @@ pub(super) fn waiting(g: &Group<'_>) -> R<Waiting> {
     )?;
     Ok(Waiting {
         text_since: since.flatten(),
+        late: late.is_some(),
         read_after: untold_read(g)?.map(|read| read.1),
         unopened: newest.unwrap_or(0).max(missed::newest(g)?),
     })

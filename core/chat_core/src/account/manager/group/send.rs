@@ -64,23 +64,29 @@ impl Known {
     /// queue did and nothing can be missing from that, so that it is sealed in the state the others are
     /// in; or until it is clear that nobody is there, which holds also while somebody fills the queue
     /// faster than it can be read.
+    ///
+    /// One that was sealed before and is late waits for the first of these only.
     pub(super) fn to_seal(&self, now: u64, linked_by: u64) -> Option<Due> {
         if self.seal_after > now {
             return None;
         }
         // A time ahead of now comes from a clock that was wrong.
         let passed = |since: u64, ms| now.checked_sub(since).is_none_or(|passed| passed >= ms);
-        let mut stands = self.stands.iter();
-        let met = stands.any(|(device, stand)| stand.gave && self.members.contains(device));
-        let met = met || self.queue_read && self.queue_whole.is_some();
-        let alone = linked_by <= now;
+        let (met, alone) = (self.has_met(), linked_by <= now);
         let texts = self.waiting.text_since;
-        if texts.is_some_and(|since| met || alone && passed(since, ALONE_MS)) {
+        let due = texts.is_some_and(|since| met || alone && passed(since, ALONE_MS));
+        if due || met && self.waiting.late {
             return Some(Due::Text);
         }
         let read = self.waiting.read_after;
         let read = read.filter(|last| (met || alone) && passed(*last, READ_EVERY_MS));
         read.map(|_| Due::Read)
+    }
+    /// Whether this device is where the others are.
+    pub(super) fn has_met(&self) -> bool {
+        let mut stands = self.stands.iter();
+        let met = stands.any(|(device, stand)| stand.gave && self.members.contains(device));
+        met || self.queue_read && self.queue_whole.is_some()
     }
     /// The walk that a device is on, or its next one if there is something to ask.
     fn walk(&self, last: Option<&Walk>) -> Option<Walk> {
@@ -125,6 +131,7 @@ impl Manager {
             let op = GroupDbOp::Seal {
                 due,
                 push,
+                met: self.known_group(group).is_some_and(|known| known.has_met()),
                 now,
                 wall,
             };

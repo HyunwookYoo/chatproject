@@ -2,13 +2,14 @@
 //! entries but has no key for them. Another device of this account or one of the writer may hand them
 //! over in plain, and if none does, one line in the conversation says that some are missing.
 use super::super::store::{TEXT_KIND, bytes, find, integer, uint};
-use super::entries::{APP, DONE, MISSED, NOT_OPENED, line, store_text};
+use super::entries::{APP, DONE, MISSED, NOT_OPENED, WAITING, line, store_text};
 use super::states::State;
 use super::*;
 use crate::account::InstallationId;
 use crate::group::mls::Mark;
 use crate::mailbox::wire::PlainRecord;
 use crate::mls::payload::{ChatMessage, Content};
+use std::collections::BTreeSet;
 
 /// `message.kind` of the line.
 const GAP_LINE: u8 = 7;
@@ -239,4 +240,40 @@ pub(super) fn tell(g: &Group<'_>, wall: u64) -> R<()> {
         params![g.id.0.as_slice()],
     )?;
     g.changed()
+}
+/// The entries from before `oldest` go now. Whoever has a text that never opened here did not come in all
+/// that time, so a line says that it is missing: one for all that go at once.
+pub(super) fn tell_gone(g: &Group<'_>, oldest: u64, wall: u64) -> R<()> {
+    let gone = rows(
+        g.tx,
+        "SELECT hash,tag FROM group_entry WHERE conversation=?1 AND kind=?2 AND state IN (?3,?4) AND tag IS NOT X'' AND recorded_at_ms<?5 ORDER BY seq",
+        params![g.id.0.as_slice(), APP, WAITING, NOT_OPENED, integer(oldest)?],
+        |r| Ok((bytes(r, 0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+    )?;
+    let me = g.now.people.get(&g.me.peer);
+    let Some(me) = me.filter(|_| g.phase == GroupPhase::Member && !gone.is_empty()) else {
+        return Ok(());
+    };
+    // Its text may be here, although no entry says so any more.
+    let here: BTreeSet<_> = rows(
+        g.tx,
+        "SELECT sender_install,sender_peer,msg_id FROM message WHERE conversation=?1 AND kind=?2",
+        params![g.id.0.as_slice(), TEXT_KIND],
+        |r| {
+            let maker = DeviceId {
+                installation: InstallationId(bytes(r, 0)?),
+                peer: PeerId(bytes(r, 1)?),
+            };
+            Ok(Mark::text(maker, MessageId(bytes(r, 2)?)).tag().to_vec())
+        },
+    )?
+    .into_iter()
+    .collect();
+    let mut gone = gone.into_iter();
+    let missing = gone.find(|(_, tag)| tag.as_ref().is_none_or(|tag| !here.contains(tag)));
+    if let Some((hash, _)) = missing {
+        line(g, GAP_LINE, g.me.peer, ChangeId(hash), &me.name, wall)?;
+        g.changed()?;
+    }
+    Ok(())
 }

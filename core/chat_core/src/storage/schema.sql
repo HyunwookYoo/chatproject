@@ -518,14 +518,15 @@ CREATE TABLE group_name (
     PRIMARY KEY(conversation,person)
 ) STRICT;
 -- This device's own texts. hash is the entry that carries the text (NULL: not sealed yet),
--- commit_hash the state it was sealed in. sealed: it was at least once, which chose the devices in
--- group_unpushed. written_at_ms is the scheduler's time.
+-- commit_hash the state it was sealed in. sealed: 1 it was at least once, which chose the devices in
+-- group_unpushed, 2 the others got this entry while they had its keys. written_at_ms is the scheduler's
+-- time.
 CREATE TABLE group_text (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
     hash BLOB CHECK(hash IS NULL OR length(hash)=32),
     commit_hash BLOB CHECK(commit_hash IS NULL OR length(commit_hash)=32),
-    sealed INTEGER NOT NULL CHECK(sealed IN (0,1) AND (sealed=1 OR hash IS NULL)),
+    sealed INTEGER NOT NULL CHECK(sealed IN (0,1,2) AND (sealed>0 OR hash IS NULL)),
     written_at_ms INTEGER NOT NULL CHECK(written_at_ms>=0),
     PRIMARY KEY(conversation,msg_id)
 ) STRICT;

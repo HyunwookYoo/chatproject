@@ -1356,6 +1356,48 @@ async fn entries_go_after_30_days_and_changes_stay() {
     assert_eq!(b.group_look(group).await.unwrap().changes, 5);
 }
 
+/// One line stands for all that go at once, and none for a read position or for a text that is here.
+#[tokio::test]
+async fn a_text_that_never_opened_leaves_a_line_when_it_goes() {
+    let team = team(2).await;
+    let group = team.group;
+    let [a, b] = &team.phones[..] else { panic!() };
+    let lines = async || {
+        let messages = b.group_look(group).await.unwrap().messages;
+        messages.into_iter().filter(|line| line.0 == 7).count()
+    };
+    let known = text(a, group, b.id, "known").await;
+    b.group_take(group, a.id, &known, 2_000).await.unwrap();
+    // Another device had it for longer, and gives it once more when nothing here says any more that it came.
+    b.group_prune(group, 2_001 + 30 * DAY).await.unwrap();
+    step(a, group).await;
+    step(b, group).await;
+    let read = a.group_seal_read(group, 5).await.unwrap();
+    let mut unopened = a.group_bodies(group, b.id, &[read]).await.unwrap();
+    unopened.push(known);
+    let later = 31 * DAY;
+    for entry in &unopened {
+        b.group_take(group, a.id, entry, later).await.unwrap();
+    }
+    assert_eq!(states_of(b, group, APP).await, [NOT_OPENED, NOT_OPENED]);
+    b.group_prune(group, later + 30 * DAY + 1).await.unwrap();
+    assert!(states_of(b, group, APP).await.is_empty());
+    assert_eq!(lines().await, 0);
+
+    let later = 70 * DAY;
+    for body in ["one", "two"] {
+        let lost = text(a, group, b.id, body).await;
+        b.group_take(group, a.id, &lost, later).await.unwrap();
+    }
+    assert_eq!(states_of(b, group, APP).await, [NOT_OPENED, NOT_OPENED]);
+    b.group_prune(group, later + 30 * DAY).await.unwrap();
+    assert_eq!(lines().await, 0);
+    for _ in 0..2 {
+        b.group_prune(group, later + 30 * DAY + 1).await.unwrap();
+        assert_eq!(lines().await, 1);
+    }
+}
+
 #[tokio::test]
 async fn an_old_account_record_does_not_come_back() {
     let team = team(2).await;

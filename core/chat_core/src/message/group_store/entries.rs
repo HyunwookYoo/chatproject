@@ -1518,7 +1518,12 @@ pub(super) fn carries(g: &Group<'_>, hash: EntryHash, maker: DeviceId, text: Mes
 }
 
 /// `by` has these entries. A queued text is then sent, and an own Commit no longer unproven.
-pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec<MessageKey>> {
+pub(super) fn handed(
+    g: &Group<'_>,
+    hashes: &[EntryHash],
+    by: DeviceId,
+    met: bool,
+) -> R<Vec<MessageKey>> {
     let mut sent = Vec::new();
     if by == g.me || !g.now.allows(by) {
         return Ok(sent);
@@ -1535,15 +1540,16 @@ pub(super) fn handed(g: &Group<'_>, hashes: &[EntryHash], by: DeviceId) -> R<Vec
         if let Some(Some(commit)) = commit {
             states::prove(g, commit)?;
         }
-        sent.extend(self::sent(g, *hash)?);
+        sent.extend(self::sent(g, *hash, met)?);
     }
     if !sent.is_empty() {
         g.changed()?;
     }
     Ok(sent)
 }
-/// Something else than this device has the entry. If it carries a queued text, that is sent now.
-pub(super) fn sent(g: &Group<'_>, hash: EntryHash) -> R<Option<MessageKey>> {
+/// Something else than this device has the entry. If it carries a queued text, that is sent now. `met`:
+/// this device is where the others are.
+pub(super) fn sent(g: &Group<'_>, hash: EntryHash, met: bool) -> R<Option<MessageKey>> {
     let text = one(
         g.tx,
         "SELECT msg_id FROM group_text WHERE conversation=?1 AND hash=?2",
@@ -1551,6 +1557,9 @@ pub(super) fn sent(g: &Group<'_>, hash: EntryHash) -> R<Option<MessageKey>> {
         |r| bytes(r, 0).map(MessageId),
     )?;
     let Some(id) = text else { return Ok(None) };
+    if met {
+        texts::landed(g, hash)?;
+    }
     let changed = write(
         g.tx,
         "UPDATE message SET outcome=1 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND outcome=0",
@@ -1615,6 +1624,7 @@ pub(super) fn prune(g: &mut Group<'_>, last: bool, wall: u64) -> R<GroupDbReply>
     });
     join::forget_keys(g.tx, &over.collect::<Vec<_>>())?;
     let kept: Vec<_> = asked.iter().map(|asked| asked.seq.to_string()).collect();
+    missed::tell_gone(g, oldest, wall)?;
     let alone = states::current(g)?.is_some_and(|state| state.unproven);
     write(
         g.tx,

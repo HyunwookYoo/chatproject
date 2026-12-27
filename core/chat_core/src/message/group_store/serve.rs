@@ -499,16 +499,17 @@ pub(super) fn shown(
 }
 /// `by` has all it may have up to `after`. Only this device's own texts and its last Commit wait for
 /// somebody to have them.
-pub(super) fn fetched(g: &Group<'_>, by: DeviceId, after: u64) -> R<Vec<MessageKey>> {
+pub(super) fn fetched(g: &Group<'_>, by: DeviceId, after: u64, met: bool) -> R<Vec<MessageKey>> {
     queue::given_up_to(g, after, by)?;
     let unproven = states::current(g)?.filter(|state| state.unproven);
     let hashes = rows(
         g.tx,
-        "SELECT t.hash FROM group_text t JOIN message m USING(conversation,msg_id) JOIN group_entry e ON e.conversation=t.conversation AND e.hash=t.hash WHERE t.conversation=?1 AND m.outgoing=1 AND m.outcome=0 AND e.seq<=?2 UNION SELECT hash FROM group_entry WHERE conversation=?1 AND kind=3 AND commit_hash=?3 AND seq<=?2",
+        "SELECT t.hash FROM group_text t JOIN message m USING(conversation,msg_id) JOIN group_entry e ON e.conversation=t.conversation AND e.hash=t.hash WHERE t.conversation=?1 AND m.outgoing=1 AND (m.outcome=0 OR ?4 AND t.sealed=1) AND e.seq<=?2 UNION SELECT hash FROM group_entry WHERE conversation=?1 AND kind=3 AND commit_hash=?3 AND seq<=?2",
         params![
             g.id.0.as_slice(),
             integer(after)?,
-            unproven.as_ref().map(|state| state.hash.0.as_slice())
+            unproven.as_ref().map(|state| state.hash.0.as_slice()),
+            met
         ],
         |r| bytes(r, 0).map(EntryHash),
     )?;
@@ -516,7 +517,7 @@ pub(super) fn fetched(g: &Group<'_>, by: DeviceId, after: u64) -> R<Vec<MessageK
         return Ok(Vec::new());
     }
     let given = shown(g, &hashes, &[by])?.remove(0);
-    handed(g, &given, by)
+    handed(g, &given, by, met)
 }
 /// The groups this device is in, comes into or leaves, and those that it left and still has a word
 /// about for the person's other devices.
