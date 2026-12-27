@@ -37,7 +37,7 @@ impl GroupNet {
         }
         let account = &self.core(a).account;
         account.connect_account(self.id(b).peer).await.unwrap();
-        self.until(async || self.linked(a, b).await).await;
+        self.connected(a, b).await;
     }
     /// Looks again and again while the clocks go on, one second at a time.
     async fn pass_until(&self, mut done: impl AsyncFnMut() -> bool) {

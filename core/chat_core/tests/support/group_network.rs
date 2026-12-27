@@ -146,10 +146,29 @@ impl GroupNet {
     async fn link(&self, a: usize, b: usize) {
         self.mend(a, b).await;
         link(self.core(a), self.core(b)).await;
+        self.dial(a, b).await;
+        self.connected(a, b).await;
+    }
+    /// Until the two have the session that `a` dials for. On a slow machine a dial can be over with
+    /// nothing to show, and then `a` tries again, as the app does.
+    async fn connected(&self, a: usize, b: usize) {
+        self.until(async || {
+            // In this order: a dial that ends in between has its session by then.
+            if !self.is_dialing(a, b).await && !self.sees(a, b).await {
+                self.dial(a, b).await;
+            }
+            self.linked(a, b).await
+        })
+        .await;
+    }
+    async fn dial(&self, a: usize, b: usize) {
         let to = self.id(b);
         let dialed = self.core(a).account.mls_test_dial(to.peer, to.installation);
         assert!(dialed.await.unwrap(), "no record to dial under");
-        self.until(async || self.linked(a, b).await).await;
+    }
+    async fn is_dialing(&self, a: usize, b: usize) -> bool {
+        let dialing = self.core(a).account.mls_test_is_dialing(self.id(b).installation);
+        dialing.await.unwrap()
     }
     async fn link_all(&self) {
         for a in 0..self.cores.len() {
