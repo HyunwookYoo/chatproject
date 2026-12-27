@@ -409,28 +409,29 @@ impl ChangeSet {
             .filter(move |c| c.signer == person && matches!(c.body, ChangeBody::Leave { .. }))
     }
 
-    /// The accepted invites of a person that count, for the `keep` of a `Remove`. Those of people who
-    /// left are among them, as others may have come by an invite of theirs. If there are too many for
-    /// one `Remove`, those come first that the people who are in depend on, one stay of each. So
-    /// nobody can keep the founder from removing them.
-    pub fn invited_by(&self, person: PeerId) -> Vec<StayId> {
+    /// The accepted invites of a person that brought in somebody of `here`, for the `keep` of a `Remove`.
+    /// Those of people who left are among them, as others may have come by an invite of theirs. If there
+    /// are too many for one `Remove`, those come first that one stay of each depends on. So nobody can
+    /// keep the founder from removing them.
+    pub fn invited_by(&self, person: PeerId, here: &BTreeSet<PeerId>) -> Vec<StayId> {
         let Some(stays) = self.stays() else {
             return Vec::new();
         };
         let origin = |id: &StayId| stays.all[id].origin.map(|(by, _)| by);
         let theirs = |id: &StayId| origin(id).is_some_and(|by| stays.all[&by].owner == person);
         let mut met = BTreeSet::from([person]);
-        let mut order = Vec::new();
-        for id in stays.begun.iter().filter(|id| stays.living.contains(id)) {
-            let mut at = met.insert(stays.all[id].owner).then_some(*id);
-            while let Some(id) = at {
+        let living = stays.begun.iter().filter(|id| stays.living.contains(id));
+        let living = living.filter(|id| here.contains(&stays.all[id].owner));
+        let (firsts, others): (Vec<&StayId>, Vec<&StayId>) =
+            living.partition(|id| met.insert(stays.all[id].owner));
+        let (mut order, mut seen) = (Vec::new(), BTreeSet::new());
+        for id in firsts.into_iter().chain(others) {
+            let mut at = Some(*id);
+            while let Some(id) = at.filter(|id| seen.insert(*id)) {
                 order.extend(theirs(&id).then_some(id));
                 at = origin(&id);
             }
         }
-        order.extend(stays.begun.iter().filter(|id| theirs(id)));
-        let mut named = BTreeSet::new();
-        order.retain(|id| named.insert(*id));
         order
     }
 
@@ -654,8 +655,6 @@ impl ChangeSet {
                         continue;
                     }
                     let Invited { by, signer, lifts } = invite;
-                    // Only the founder's first stay can bring back someone it removed.
-                    let lifts = if by == first { lifts } else { &[] };
                     all.insert(
                         stay,
                         Stay {
@@ -1003,7 +1002,7 @@ mod tests {
 
     // The 26 cases of design section 14. Each row adds to `Cast::base` and names who is a member
     // then, and whether the group has an owner.
-    const CASES: [Case; 26] = [
+    const CASES: [Case; 25] = [
         ("plain group", |_| {}, "AMOP", true),
         ("removed", |c| c.remove("rm", 'M', &[], 'O'), "AOP", true),
         (
@@ -1029,15 +1028,6 @@ mod tests {
             |c| {
                 c.remove("rm", 'M', &[], 'O');
                 c.join("m2", "a", 'M', 'A', &[]);
-            },
-            "AOP",
-            true,
-        ),
-        (
-            "an accomplice names the Remove",
-            |c| {
-                c.remove("rm", 'M', &[], 'O');
-                c.join("m2", "a", 'M', 'A', &["rm"]);
             },
             "AOP",
             true,
@@ -1266,7 +1256,8 @@ mod tests {
             match rng.below(100) {
                 0..55 => {
                     let (by, to) = (rng.pick(&stays), rng.pick(&PEOPLE));
-                    let lifts = rng.some(&["rm", "unknown"], 0, 2);
+                    let mut lifts = rng.some(&["rm", "unknown"], 0, 2);
+                    lifts.retain(|_| by == "G");
                     c.invite(label, by, to, signer, &lifts);
                     if PEOPLE[..4].contains(&to) && rng.below(10) < 8 {
                         c.accept(label, to, "h");
@@ -1506,22 +1497,25 @@ mod tests {
         }
     }
 
-    /// The founder removes A. Those come first whom A's invites still hold in the group.
+    /// The founder removes A. Only the invites are kept by which somebody with a leaf came in, one stay of
+    /// each person first.
     #[test]
     fn whom_a_person_invited_is_named_with_the_needed_ones_first() {
         let mut c = Cast::base();
         c.join("y", "a", 'Y', 'A', &[]);
         c.join("x", "a", 'X', 'A', &[]);
         c.join("z", "x", 'Z', 'X', &[]);
-        c.leave('Y', &["y"]);
+        c.join("p2", "a", 'P', 'A', &[]);
         c.leave('X', &["x"]);
         // Nobody took this one up.
         c.invite("m2", "a", 'M', 'A', &[]);
-        let invited = c.set().invited_by(c.peer('A'));
-        let needed: BTreeSet<_> = invited[..2].iter().copied().collect();
-        assert_eq!(needed, c.stays(&["p", "x"]).into_iter().collect());
-        assert_eq!(invited[2..], c.stays(&["y"])[..]);
-        assert!(c.set().invited_by(c.peer('M')).is_empty());
+        // Y has no device in the group, so it may be somebody that A made up.
+        let here = ['A', 'M', 'O', 'P', 'Z'].map(|who| c.peer(who)).into();
+        let invited = c.set().invited_by(c.peer('A'), &here);
+        assert!(invited[..2].contains(&c.stays(&["x"])[0]));
+        let all: BTreeSet<_> = invited.into_iter().collect();
+        assert_eq!(all, c.stays(&["p", "p2", "x"]).into_iter().collect());
+        assert!(c.set().invited_by(c.peer('M'), &here).is_empty());
 
         c.remove("r", 'A', &["p", "x"], 'O');
         assert_eq!(c.letters(&c.set().roster()), "MOPZ");

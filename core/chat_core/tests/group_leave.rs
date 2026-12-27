@@ -853,6 +853,59 @@ async fn a_removed_person_comes_back_only_by_the_founder() {
     }
 }
 
+#[tokio::test]
+async fn whoever_has_more_stays_than_one_change_names_leaves_them_all() {
+    let (net, group) = GroupNet::team(&[&[0], &[1]]).await;
+    let (owner, person) = (net.person(0), net.person(1));
+    for _ in 0..70 {
+        let accept = person.accept(group, "x", &owner, StayId(group.0), &[]);
+        for n in [0, 1] {
+            net.change(n, group, &accept.entry).await;
+        }
+    }
+    net.settle().await;
+    assert_eq!(net.stays(0, group, 1).await.len(), 71);
+    net.leave(1, group).await;
+    net.all_at(group, GroupPhase::Left, &[1]).await;
+    assert_eq!(net.members(0, group).await.len(), 1);
+}
+
+/// 1 invited 2, who is in, and somebody it made up, who has no device in the group.
+#[tokio::test]
+async fn a_removal_keeps_only_guests_who_are_in() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    net.meet(0, 1).await;
+    net.meet(1, 2).await;
+    let group = net.create(0, &[1]).await;
+    for (n, by) in [(1, 0), (2, 1)] {
+        if by != 0 {
+            net.invite(by, group, n).await;
+        }
+        let key = net.invite_at(n, by).await;
+        net.accept(n, key).await;
+        net.all_in(group, &[n]).await;
+        net.settle_after(500).await;
+    }
+    let (hostile, stay) = (net.person(1), net.stays(0, group, 1).await[0]);
+    let made_up = TestPerson::new(90);
+    let accept = made_up.accept(group, "made up", &hostile, stay, &[]);
+    net.change(0, group, &accept.entry).await;
+    assert_eq!(net.members(0, group).await.len(), 4);
+
+    net.remove(0, group, 1).await;
+    let left = BTreeSet::from([0, 2].map(|n| net.id(n).peer));
+    net.link(0, 2).await;
+    for n in [0, 2] {
+        net.pass_until(async || {
+            let members = net.members(n, group).await.into_iter();
+            members.map(|member| member.0).collect::<BTreeSet<_>>() == left
+        })
+        .await;
+    }
+    net.settle_after(500).await;
+    assert_eq!(net.leaves(0, group).await.len(), 2);
+}
+
 /// 0 founded it and invited 1, who invited 2 and 3. 3 has left when 1 is removed.
 #[tokio::test]
 async fn people_a_removed_person_invited_stay() {

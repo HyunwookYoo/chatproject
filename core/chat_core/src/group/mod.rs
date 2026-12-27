@@ -33,8 +33,11 @@ pub(crate) const MAX_JOIN_PACKAGE: usize = 490;
 /// Revoked devices of a person that a group knows of. It is more than an account has devices, so a
 /// person who loses one a week is still rid of the oldest after months.
 pub(crate) const MAX_REVOKES: usize = 16;
-/// Stays that one `Remove` or `Leave` names. They take 34 B each.
-pub(crate) const MAX_NAMED_STAYS: usize = 400;
+/// Stays that one `Remove` keeps. They take 34 B each.
+pub(crate) const MAX_KEPT_STAYS: usize = 400;
+/// Stays that one `Leave` names. Each stay has one that counts, so all the `Leave`s of a person are read
+/// at every step.
+pub(crate) const MAX_LEFT_STAYS: usize = 32;
 /// How many of its newest Commits a [`choose::Tip`] names.
 pub const TIP_COMMITS: usize = 32;
 /// Frame kind of `wire::GroupFrame` and `wire::GroupReply`.

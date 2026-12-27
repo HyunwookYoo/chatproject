@@ -10,7 +10,8 @@ use minicbor::{Decoder, Encoder};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ChangeId, GroupId, MAX_CHANGE_BYTES, MAX_NAME_BYTES, MAX_TITLE_BYTES, R, StayId, invalid,
+    ChangeId, GroupId, MAX_CHANGE_BYTES, MAX_LEFT_STAYS, MAX_NAME_BYTES, MAX_TITLE_BYTES, R, StayId,
+    invalid,
 };
 use crate::account::{AccountKeys, PeerId, RevokeIntent, SignedRecord, random_secret};
 use crate::message::ConversationId;
@@ -298,9 +299,10 @@ impl Change {
                     && shown(name, MAX_NAME_BYTES)
             }
             ChangeBody::Rename { title, .. } => shown(title, MAX_TITLE_BYTES),
-            ChangeBody::Invite { .. } | ChangeBody::Remove { .. } | ChangeBody::Leave { .. } => {
-                true
-            }
+            // Only the founder's first stay can bring back somebody the founder removed.
+            ChangeBody::Invite { by, lifts, .. } => lifts.is_empty() || by.0 == self.group.0,
+            ChangeBody::Leave { stays } => stays.len() <= MAX_LEFT_STAYS,
+            ChangeBody::Remove { .. } => true,
         };
         if !fine || self.encode().len() > MAX_CHANGE_BYTES {
             return Err(invalid());
@@ -664,6 +666,33 @@ mod tests {
         let name = |bytes: usize| "n".repeat(30 + bytes - used);
         assert!(both_take(group, &m, accept(&large, &name(16_384))));
         assert!(!both_take(group, &m, accept(&large, &name(16_385))));
+    }
+
+    /// Whoever names more signs several. Only what the founder signs lifts a removal.
+    #[test]
+    fn a_change_names_no_more_than_it_needs() {
+        let (o, m) = (keys(1), keys(2));
+        let (group, _) = found_group(&o, "Olive".into()).unwrap();
+        for (stays, fine) in [(32, true), (33, false)] {
+            let stays = vec![StayId([4; 32]); stays];
+            assert_eq!(both_take(group, &m, ChangeBody::Leave { stays }), fine);
+        }
+        let other = StayId([4; 32]);
+        for (by, lifts, fine) in [
+            (StayId(group.0), 1, true),
+            (other, 0, true),
+            (other, 1, false),
+        ] {
+            let mut body = invite(group, &m, o.peer_id(), lifts).body;
+            if let ChangeBody::Invite { by: from, .. } = &mut body {
+                *from = by;
+            }
+            assert_eq!(both_take(group, &m, body.clone()), fine);
+            // Also inside of what accepts it.
+            let accept = accept(&Change::seal(group, &m, body), "Olive");
+            let accept = Change::seal(group, &o, accept).encode();
+            assert_eq!(Change::decode(&accept).is_ok(), fine);
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use super::super::store::{integer, uint};
 use super::*;
 use crate::account::random_secret;
 use crate::group::change::{Change, ChangeBody};
-use crate::group::{MAX_NAMED_STAYS, StayId};
+use crate::group::{MAX_KEPT_STAYS, MAX_LEFT_STAYS, StayId};
 
 fn own(g: &Group<'_>, body: ChangeBody) -> R<Entry> {
     let change = Change::sign(g.id, &g.local.keys, body)?;
@@ -32,7 +32,7 @@ pub(super) fn leave(g: &mut Group<'_>, linked: bool, wall: u64) -> R<News> {
         // Only the founder comes in without an `Accept`, on a device that has no `Found` yet.
         stays.push(StayId(g.id.0));
     }
-    for stays in stays.chunks(MAX_NAMED_STAYS) {
+    for stays in stays.chunks(MAX_LEFT_STAYS) {
         let stays = stays.to_vec();
         let leave = own(g, ChangeBody::Leave { stays })?;
         entries::make(g, &leave, wall, &mut news)?;
@@ -78,8 +78,16 @@ pub(super) fn remove(g: &mut Group<'_>, target: PeerId, wall: u64) -> R<News> {
     if target == g.me.peer || !g.now.people.contains_key(&target) {
         return Err(CoreError::new(ErrorCode::NotAvailable, "group_not_member"));
     }
-    let mut keep = g.facts.invited_by(target);
-    keep.truncate(MAX_NAMED_STAYS);
+    // Whoever made up people keeps none of them in. A device without a state cannot tell who is in.
+    let here = match states::current(g)? {
+        Some(_) => entries::leaves(g)?
+            .into_iter()
+            .map(|leaf| leaf.device.peer)
+            .collect(),
+        None => g.now.people.keys().copied().collect(),
+    };
+    let mut keep = g.facts.invited_by(target, &here);
+    keep.truncate(MAX_KEPT_STAYS);
     let secret = random_secret()?;
     let random = secret.as_bytes().first_chunk().copied();
     let random = random.ok_or_else(corrupt)?;
@@ -144,7 +152,7 @@ pub(super) fn end_rest(g: &Group<'_>) -> R<Option<Entry>> {
             stays.push(StayId(invite.id().0));
         }
     }
-    stays.truncate(MAX_NAMED_STAYS);
+    stays.truncate(MAX_LEFT_STAYS);
     (!stays.is_empty())
         .then(|| own(g, ChangeBody::Leave { stays }))
         .transpose()
@@ -187,7 +195,7 @@ pub(super) fn finish(g: &mut Group<'_>, wall: u64) -> R<Vec<ConversationId>> {
     let mut left: Vec<_> = g.facts.leaves(me).cloned().collect();
     let mut over = Vec::from_iter(g.facts.stays_of(me).over);
     over.retain(|stay| !left.iter().any(|leave| invite::ends_one(leave, &[*stay])));
-    for stays in over.chunks(MAX_NAMED_STAYS) {
+    for stays in over.chunks(MAX_LEFT_STAYS) {
         let stays = stays.to_vec();
         left.push(Change::sign(
             g.id,
