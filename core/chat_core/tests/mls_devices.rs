@@ -816,6 +816,69 @@ async fn recovered(silent: bool) -> (Fixture, Fixture, ConversationId, u64) {
     (a2, b1, conv, epoch)
 }
 
+/// A types the phrase into a new device, which revokes A1 by that. The new device asks B1 to let it in,
+/// and B1 does so while A1 still has its leaf: B1 changes nothing by itself as long as it waits for the
+/// KeyPackage of B2.
+#[tokio::test]
+async fn a_recovered_device_is_let_in_before_the_old_leaf_goes() {
+    let (a1, b1, net, conv) = setup(&[B1, B2]).await;
+    grouped(&a1, &b1, conv).await;
+    b1.account.mls_test_hold_answers(true).await.unwrap();
+    let b2 = device(B, B2, &record(B, &[B1, B2], 0), &net).await;
+    b2.account.intro_test_hold(true).await.unwrap();
+    link(&b1, &b2).await;
+    b2.account.connect_account(b1.peer).await.unwrap();
+    settle!([&b1, &b2], asked_for_key(&b1, &b2).await >= 1);
+    let (ia1, ib1, person) = (installation(&a1).await, installation(&b1).await, a1.peer);
+    drop(a1);
+    b1.account.mls_test_close_session(ia1).await.unwrap();
+    let a2 = start_as(A, tempfile::tempdir().unwrap(), net.clone()).await;
+    let words = chat_core::account::encode_recovery(&Secret32::from([A; 32])).unwrap();
+    a2.account.recover(words, true).await.unwrap();
+    online(&a2).await;
+    a2.account.refresh_record(person).await.unwrap();
+    let ia2 = installation(&a2).await;
+    assert!(b1.account.refresh_record(person).await.is_err());
+    let new = net.packets.lock().unwrap()[&person].clone();
+    let hash = chat_core::account::record_hash(&new);
+    b1.account.confirm_remote_record(person, hash).await.unwrap();
+    link(&a2, &b1).await;
+    befriend(&a2, &b1).await;
+    conversation(&a2, &b1).await;
+    a2.account.connect_account(b1.peer).await.unwrap();
+    let first = send(&a2, &b1, 1, "from the new device").await;
+    settle!([&a2], state(&b1, conv).await.members.contains(&ia2));
+    assert!(sent_to(&a2, ib1, "join_request").await >= 1);
+    let members = state(&b1, conv).await.members;
+    assert!(members.contains(&ia1), "the old leaf went first");
+
+    link(&a2, &b2).await;
+    befriend(&b2, &a2).await;
+    b1.account.mls_test_hold_answers(false).await.unwrap();
+    let all = [&a2, &b1, &b2];
+    let second = send(&b1, &a2, 2, "from the contact").await;
+    settle!(
+        all,
+        message(&b1, first.key).await.is_some()
+            && message(&a2, second.key).await.is_some()
+            && agreed(&a2, &b1, conv).await
+            && agreed(&b2, &b1, conv).await
+            && !state(&b1, conv).await.members.contains(&ia1)
+    );
+    let third = send(&a2, &b1, 3, "once more").await;
+    let fourth = send(&b1, &a2, 4, "and back").await;
+    settle!(
+        all,
+        delivery(&a2, third.key).await == DeliveryState::Delivered
+            && delivery(&b1, fourth.key).await == DeliveryState::Delivered
+    );
+    idle(&all, 120).await;
+    assert!(agreed(&a2, &b1, conv).await && agreed(&b2, &b1, conv).await);
+    let members = state(&a2, conv).await.members;
+    assert_eq!(members, state(&b1, conv).await.members);
+    assert_eq!(members.len(), 3);
+}
+
 /// `from` dials `to` again, and the new connection takes the place of the one that they have.
 async fn replace_session(from: &Fixture, to: &Fixture) {
     let settled = async |f: &Fixture| f.account.mls_test_sessions().await.unwrap().0;
