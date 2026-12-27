@@ -826,9 +826,13 @@ async fn a_removed_person_comes_back_only_by_the_founder() {
     net.settle_after(500).await;
     // The founder removes twice, so its invite has to lift both.
     for _ in 0..2 {
+        // With a Commit of each, the one that lost would win when the person is removed once more. The
+        // device was never on that branch, so nobody could show it a Commit that takes it out.
+        net.never_commit(1, true).await;
         net.remove(0, group, 2).await;
         net.all_at(group, GroupPhase::Left, &[2]).await;
         net.settle_after(500).await;
+        net.never_commit(1, false).await;
 
         let key = net.invited_again(1, group, 2).await;
         net.accept(2, key).await;
