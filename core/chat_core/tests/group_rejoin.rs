@@ -875,6 +875,48 @@ async fn a_welcome_i_did_not_ask_for_is_ignored() {
     assert_eq!(net.rejoins(&[0, 1]).await, [0, 0]);
 }
 
+/// 1 answers the request of 2 to come in again, in a longer branch that 2 cannot follow. 2 knows or does
+/// not know that 1 was removed. 0 passes everything on.
+#[tokio::test]
+async fn a_welcome_of_a_removed_member_does_not_let_a_device_back_in() {
+    // Later than the first request of 2.
+    let wall = WALL + HOUR;
+    for removed in [true, false] {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.found(&[0, 1, 2]).await;
+        net.go_on(group, 2, &[], 7).await;
+        net.go_on(group, 1, &[], 12).await;
+        let join = net.asks_again(2, group, wall).await;
+        let removal = net.person(0).remove(group, net.core(1).peer);
+        if removed {
+            net.change(2, group, &removal.entry).await;
+        }
+        let before = net.tip(2, group).await;
+
+        let (gone, store) = (net.store(1), net.store(2));
+        let (add, old) = ([join.clone()], [net.id(2)]);
+        let made = gone.group_make(group, None, &add, &old, &[], wall).await;
+        made.unwrap();
+        let log = gone.group_heads(group, net.id(2)).await.unwrap();
+        let log: Vec<_> = log.into_iter().map(|head| head.1).collect();
+        for entry in gone.group_bodies(group, net.id(2), &log).await.unwrap() {
+            let taken = store.group_take(group, net.id(0), &entry, wall).await;
+            taken.unwrap();
+        }
+        let entries = store.group_look(group).await.unwrap().entries;
+        let welcomes = entries.iter().filter(|entry| entry.1 == WELCOME);
+        assert_eq!(welcomes.count(), 2);
+        if removed {
+            assert_eq!(net.tip(2, group).await, before);
+            net.change(0, group, &removal.entry).await;
+            assert!(net.granted(0, 2, group, &join, wall).await);
+            net.in_one_state(group, 0, &[2]).await;
+        } else {
+            assert_eq!(net.tip(2, group).await, net.tip(1, group).await);
+        }
+    }
+}
+
 /// `0` does not know that `2` came in, and nobody else is there to tell it. The state of `2` wins, so
 /// `2` may give the Commit that leads there.
 #[tokio::test]
