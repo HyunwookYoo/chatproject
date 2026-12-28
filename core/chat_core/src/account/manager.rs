@@ -3901,7 +3901,8 @@ impl Manager {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
         // Release only current authorized Blocked work before announcing a ready session.
-        if let Err(error) = self.release_message_peer(grant.peer).await {
+        let device = Some(grant.installation);
+        if let Err(error) = self.release_message_peer(grant.peer, device).await {
             conn.close(0u32.into(), b"message release failed");
             return Err(error);
         }
@@ -4640,7 +4641,9 @@ impl Manager {
     /// the conversation's group back-off ends. Without `peer`'s record the release fails here;
     /// the next session's `install_grant` does it.
     async fn release_contact(&mut self, peer: PeerId) {
-        let _ = self.release_message_peer(peer).await;
+        // The dial for a text goes to another device; the text goes to the one that is here.
+        self.stop_acquiring(peer);
+        let _ = self.release_message_peer(peer, None).await;
         self.retry_group_with(peer);
     }
     /// The conversation with `peer` stops backing off its group setup.

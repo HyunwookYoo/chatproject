@@ -557,6 +557,116 @@ async fn push_and_queue_both_for_same_unreached_device() {
     assert_eq!(alerts(&a1, conv).len(), 1);
 }
 
+/// Invite consent spec 13.6: A1 removed B and refuses its text, and A2, which has B, is off. The
+/// push and the queue entry go to A2 only.
+#[tokio::test]
+async fn device_that_removed_me_gets_no_push_and_no_queue_entry() {
+    let (mut a, b1, net, conv) = queue_accounts(&[A1, A2]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let server = queue_server(&net);
+    let proxy = proxy(&net);
+    for f in [&a1, &a2, &b1] {
+        configure(f, QUEUE_URL);
+    }
+    android(&a1, "token-a1").await;
+    android(&a2, "token-a2").await;
+    let (ia1, ia2) = (installation(&a1).await, installation(&a2).await);
+    settle!(
+        [&a1, &a2, &b1],
+        peer_queue(&b1, conv, &a1).await.flatten().is_some()
+            && peer_queue(&b1, conv, &a2).await.flatten().is_some()
+            && peer_handle(&b1, conv, ia1).await.flatten().is_some()
+            && peer_handle(&b1, conv, ia2).await.flatten().is_some()
+            && announced_by(&b1).await
+    );
+    b1.account.push_configure(config(None)).unwrap();
+    let handle = peer_handle(&b1, conv, ia2).await.flatten().unwrap();
+    let (q1, q2) = (active(&a1).await.remove(0), active(&a2).await.remove(0));
+    a1.account.delete_contact(b1.peer).await.unwrap();
+    off(&a2, &[&a1, &b1]).await;
+
+    let key = send(&b1, &a1, 1, "for A2").await.key;
+    settle!(
+        [&a1, &b1],
+        server.held(q2.queue_id) == 1 && !proxy.push_requests().is_empty()
+    );
+    settle!([&a1, &b1], outbox(&b1, key).await.attempts >= 4);
+    quiet(&[&a1, &b1]).await;
+    assert_eq!(server.held(q1.queue_id), 0);
+    let pushes = proxy.push_requests();
+    let items: Vec<_> = pushes.iter().flat_map(|r| &r.items).collect();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].handle, data_encoding::BASE64URL_NOPAD.encode(&handle));
+    assert_eq!(delivery(&b1, key).await, DeliveryState::Queued);
+}
+
+/// Invite consent spec 11, 13.6: A1 does not have B yet and refuses B1's first text; A2 takes it.
+/// A2's Welcome then brings B to A1, which announces its handle and its queue. Now A1 is off: B1's
+/// next text gives it a push and a queue entry, less than five minutes after it refused.
+#[tokio::test]
+async fn device_that_got_me_by_a_welcome_gets_push_and_queue_entry() {
+    let (ra, rb) = (week_record(A, &[A1, A2]), week_record(B, &[B1]));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let a2 = device(A, A2, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    let (server, proxy) = (queue_server(&net), proxy(&net));
+    for f in [&a1, &a2, &b1] {
+        f.account.intro_test_hold(true).await.unwrap();
+        configure(f, QUEUE_URL);
+    }
+    b1.account.push_configure(config(None)).unwrap();
+    link(&a1, &b1).await;
+    link(&a2, &b1).await;
+    befriend(&a2, &b1).await;
+    befriend(&b1, &a2).await;
+    let conv = conversation(&b1, &a2).await;
+    let ia1 = installation(&a1).await;
+    a1.account.connect_account(b1.peer).await.unwrap();
+
+    // Half a second of real time is one of the clock, so all this stays within the five minutes.
+    let start = b1.clock.monotonic_ms();
+    macro_rules! slowly {
+        ($cond:expr) => {
+            while !$cond {
+                for d in [&a1, &a2, &b1] {
+                    d.clock.advance_monotonic_ms(1_000);
+                }
+                let passed = b1.clock.monotonic_ms() - start;
+                assert!(passed < 290_000, "never: {}", stringify!($cond));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+    }
+    let first = send(&b1, &a2, 1, "first").await.key;
+    slowly!(delivery(&b1, first).await == DeliveryState::Delivered);
+    assert!(message(&a2, first).await.is_some());
+    assert!(a1.account.contacts().await.unwrap().is_empty());
+
+    link(&a1, &a2).await;
+    a2.account.mailbox_sync_now().await.unwrap();
+    slowly!(state(&a1, conv).await.group_epoch.is_some());
+    android(&a1, "token-a1").await;
+    slowly!(
+        peer_queue(&b1, conv, &a1).await.flatten().is_some()
+            && peer_handle(&b1, conv, ia1).await.flatten().is_some()
+            && queue_ref_deliveries_to(&b1, &a1).await == 0
+    );
+    let handle = peer_handle(&b1, conv, ia1).await.flatten().unwrap();
+    let handle = data_encoding::BASE64URL_NOPAD.encode(&handle);
+    let queue = active(&a1).await.remove(0);
+    network(&a1, NetworkOp::Stop).await;
+    slowly!(!ready_with(&b1, ia1));
+    send(&b1, &a2, 2, "second").await;
+    slowly!(
+        server.held(queue.queue_id) == 1
+            && proxy
+                .push_requests()
+                .iter()
+                .any(|r| r.items.iter().any(|i| i.handle == handle))
+    );
+}
+
 /// B1's own Commit adding its device B2 (in B's record, never running): the new epoch.
 async fn adds_b2(b1: &Fixture, a1: &Fixture, conv: ConversationId) -> u64 {
     b1.account
