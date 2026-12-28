@@ -2,12 +2,14 @@
 //!
 //! Every inner body is canonical CBOR `[1, op, ...]` and at most `MAX_INNER` (61,434 B), so the
 //! complete account envelope `auth::envelope(18, inner)` stays within the 61,440 B frame limit.
-//! Requests use ops 0-5 and replies ops 8-14 so a request can never be read as a reply. Decoding
+//! Requests use ops 0-5 and 16-19 and replies ops 8-14 and 24-26, so a request can never be read as
+//! a reply. Ops from 16 on are read and written by `history::wire`, by the same rules. Decoding
 //! follows `mls::wire`: the size is checked before anything is parsed, byte strings and text are
 //! borrowed (never allocated from a length claim) until their length is checked, array lengths
 //! are bounded before any element is read, and the result must re-encode to exactly the input.
 use super::PAGE_MAX_ENTRIES;
 use crate::account::{InstallationId, PeerId};
+use crate::history::wire::{self as history, HistoryFrame, HistoryReply};
 use crate::message::push_store::MAX_HANDLE;
 use crate::message::types::{ConversationId, MessageId, MessageKey};
 use crate::mls::wire::MAX_INNER;
@@ -142,6 +144,8 @@ pub enum MailboxFrame {
         handle: Option<Vec<u8>>,
         qualified: bool,
     },
+    /// About a hand-over of past conversations. An older device answers `Busy`.
+    History(HistoryFrame),
 }
 
 /// Fields of the `Announce` this version sends when qualified, and the most it reads.
@@ -189,9 +193,11 @@ pub enum MailboxReply {
     Busy,
     /// The peer is not (or no longer) one of the account's devices.
     Refused,
+    /// The answer to a `MailboxFrame::History`.
+    History(HistoryReply),
 }
 
-fn invalid() -> CoreError {
+pub(crate) fn invalid() -> CoreError {
     CoreError::new(ErrorCode::InvalidMessage, "invalid_mailbox_frame")
 }
 fn unsupported() -> CoreError {
@@ -518,6 +524,7 @@ impl MailboxFrame {
                     *qualified,
                 );
             }
+            Self::History(frame) => return frame.inner(),
         }
         finish(e)
     }
@@ -532,6 +539,9 @@ impl MailboxFrame {
     /// which refuses the five-field form (M8 spec 5.2).
     fn decode_as(inner: &[u8], announce_fields: u64) -> R<Self> {
         let (mut d, fields, op) = open(inner)?;
+        if history::REQUESTS.contains(&op) {
+            return HistoryFrame::decode(inner).map(Self::History);
+        }
         // An M6 `Announce` has no handle field (plan 2, kind 18 `Announce`), an M7 one no
         // `qualified`.
         let announce = op == OP_ANNOUNCE && (3..=announce_fields).contains(&fields);
@@ -644,6 +654,7 @@ impl MailboxReply {
             Self::NoPlain => e = start(2, OP_NO_PLAIN),
             Self::Busy => e = start(2, OP_BUSY),
             Self::Refused => e = start(2, OP_REFUSED),
+            Self::History(reply) => return reply.inner(),
         }
         finish(e)
     }
@@ -653,6 +664,9 @@ impl MailboxReply {
     }
     pub fn decode(inner: &[u8]) -> R<Self> {
         let (mut d, fields, op) = open(inner)?;
+        if history::REPLIES.contains(&op) {
+            return HistoryReply::decode(inner).map(Self::History);
+        }
         let reply = match (op, fields) {
             (OP_SYNC_RESP, 5) => {
                 let n = array(&mut d, PAGE_MAX_ENTRIES)?;

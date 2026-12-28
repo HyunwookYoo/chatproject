@@ -5,6 +5,7 @@ pub mod account;
 pub mod error;
 pub mod event;
 mod group;
+mod history;
 mod mailbox;
 pub mod runtime;
 pub mod message;

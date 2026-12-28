@@ -1461,6 +1461,8 @@ impl Manager {
                     Err(_) => MailboxReply::Busy,
                 }
             }
+            // As a device that does not know these answers, until this one can take a history.
+            Ok(MailboxFrame::History(_)) => MailboxReply::Busy,
             // Anything undecodable: the asker tries later.
             Err(_) => MailboxReply::Busy,
         };
