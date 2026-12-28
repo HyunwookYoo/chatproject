@@ -880,7 +880,8 @@ impl Manager {
     }
 
     /// The own texts of `entries` go to a mailbox now: those whose push is not decided yet (no
-    /// attempt had a result) are decided as reached by no device, and pushed (spec 6.1). Best
+    /// attempt had a result) are decided as reached by no device, and pushed (spec 6.1), but not to
+    /// a device that would drop them. Best
     /// effort: a failure leaves them to their next attempt. Nothing without a proxy.
     pub(super) async fn push_handed_off(&mut self, entries: &[HandoffEntry], request: Request) {
         if !self.push_on() || entries.is_empty() {
@@ -902,7 +903,11 @@ impl Manager {
                 };
                 let current = devices
                     .entry(entry.peer)
-                    .or_insert_with(|| self.current_installations(entry.peer))
+                    .or_insert_with(|| {
+                        let mut current = self.current_installations(entry.peer);
+                        current.retain(|device| !self.drops_texts(*device));
+                        current
+                    })
                     .clone();
                 (key, current)
             })
