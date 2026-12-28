@@ -11,12 +11,16 @@
 //! | its branch lost (`states::lost_texts`), or it is `LATE` | as it was | `hash` NULL |
 //! | will not go any more (`cancel`) | `cancel_requested` 1 | no row |
 //!
+//! The first sealing decides who gets a text. While somebody is in who came after it was written
+//! (`last_came`), it is not sealed again, as that one would get it too. Whoever was in and cannot open the
+//! first entry gets the text from a device of this account (`missed::plain`).
+//!
 //! On the person's other devices it is one sent text, without a `group_text` row. How many have read
 //! it is counted from `group_read`, which has one position for each time a person was in.
 use super::super::mls_group::signer_of;
 use super::super::mls_store::TEXT_LIMIT;
 use super::super::store::{bytes, find, integer, invalid, notify_items, uint};
-use super::entries::{self, DONE, LAMPORT_LEAD};
+use super::entries::{self, DONE, JOINED_LINE, LAMPORT_LEAD};
 use super::states::{self, State};
 use super::*;
 use crate::account::random_secret;
@@ -29,7 +33,30 @@ use crate::mls::payload::{ChatMessage, Content};
 /// A text of this device that the others may not have been able to open when they got it: they keep no key
 /// of a state that is further back than this from theirs (`states::trim`), which is this device's state
 /// now. That holds only once it has met them, or it would seal the text at each stop on its way there.
-const LATE: &str = "conversation=?1 AND sealed=1 AND EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=?1 AND e.hash=group_text.hash AND e.epoch<?2)";
+const LATE: &str = "conversation=?1 AND sealed=1 AND EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=?1 AND e.hash=group_text.hash AND e.epoch<?5) AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=group_text.msg_id AND m.lamport>?4)";
+/// The texts of this device that can be sealed now.
+const DUE: &str = "group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NULL AND (t.sealed=0 OR m.lamport>?4)";
+/// The place of the last line here that says that this person came, 0 if there is none: they were in
+/// before this device.
+pub(super) fn came(g: &Group<'_>, person: PeerId) -> R<u64> {
+    let line = one(
+        g.tx,
+        "SELECT coalesce(max(lamport),0) FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=zeroblob(32) AND kind=?3",
+        params![g.id.0.as_slice(), person.0.as_slice(), JOINED_LINE],
+        |r| uint(r, 0),
+    )?;
+    Ok(line.unwrap_or(0))
+}
+/// The place of the last such line of anybody with a leaf. This device wrote what is above it before it
+/// knew that all of them are in.
+fn last_came(g: &Group<'_>, leaves: &[Leaf]) -> R<u64> {
+    let people: BTreeSet<_> = leaves.iter().map(|leaf| leaf.device.peer).collect();
+    let mut last = 0;
+    for person in people {
+        last = last.max(came(g, person)?);
+    }
+    Ok(last)
+}
 /// The first epoch that whoever is in this state still has keys of.
 fn keys_from(state: &State) -> u64 {
     state.epoch.saturating_sub(MAX_PAST_EPOCHS as u64 + KEEP_BACK)
@@ -131,21 +158,28 @@ pub(super) fn seal(
     let Some(state) = states::current(g)?.filter(|_| may_seal(g)) else {
         return Ok(nothing);
     };
+    let leaves = entries::leaves(g)?;
+    let came = last_came(g, &leaves)?;
     if met {
         write(
             g.tx,
             &format!("UPDATE group_text SET hash=NULL,commit_hash=NULL WHERE {LATE}"),
-            params![g.id.0.as_slice(), integer(keys_from(&state))?],
+            params![
+                g.id.0.as_slice(),
+                g.me.peer.0.as_slice(),
+                g.me.installation.0.as_slice(),
+                integer(came)?,
+                integer(keys_from(&state))?
+            ],
         )?;
     }
     let message = match due {
-        Due::Text => next_text(g)?,
+        Due::Text => next_text(g, came)?,
         Due::Read => next_read(g, wall)?,
     };
     let Some(message) = message else {
         return Ok(nothing);
     };
-    let leaves = entries::leaves(g)?;
     if leaves.iter().any(|leaf| !g.now.allows(leaf.device)) {
         return Ok(GroupDbReply::Busy);
     }
@@ -193,7 +227,7 @@ pub(super) fn seal(
             )?;
         }
     }
-    let more = due == Due::Text && next_text(g)?.is_some();
+    let more = due == Due::Text && next_text(g, came)?.is_some();
     Ok(GroupDbReply::Sealed {
         entry: Some(hash),
         more,
@@ -232,14 +266,18 @@ pub(super) fn seal_app(
     Ok(entry)
 }
 
-fn next_text(g: &Group<'_>) -> R<Option<ChatMessage>> {
+/// `came`: see `last_came`.
+fn next_text(g: &Group<'_>, came: u64) -> R<Option<ChatMessage>> {
     one(
         g.tx,
-        "SELECT m.msg_id,m.lamport,m.sent_at_ms,m.body FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NULL ORDER BY m.lamport LIMIT 1",
+        &format!(
+            "SELECT m.msg_id,m.lamport,m.sent_at_ms,m.body FROM {DUE} ORDER BY m.lamport LIMIT 1"
+        ),
         params![
             g.id.0.as_slice(),
             g.me.peer.0.as_slice(),
-            g.me.installation.0.as_slice()
+            g.me.installation.0.as_slice(),
+            integer(came)?
         ],
         |r| {
             Ok(ChatMessage {
@@ -280,7 +318,7 @@ fn next_read(g: &Group<'_>, wall: u64) -> R<Option<ChatMessage>> {
 /// can do nothing about it.
 #[derive(Clone, Default)]
 pub struct Waiting {
-    /// When the oldest text was written that is not sealed (scheduler time).
+    /// When the oldest text was written that can be sealed (scheduler time).
     pub text_since: Option<u64>,
     /// There is one that has to be sealed again (`LATE`) as soon as this device has met the others.
     pub late: bool,
@@ -290,21 +328,34 @@ pub struct Waiting {
     /// none.
     pub unopened: u64,
 }
-pub(super) fn waiting(g: &Group<'_>) -> R<Waiting> {
+/// `leaves` are the current state's.
+pub(super) fn waiting(g: &Group<'_>, leaves: &[Leaf]) -> R<Waiting> {
     let Some(state) = states::current(g)?.filter(|_| may_seal(g)) else {
         return Ok(Waiting::default());
     };
     let id = params![g.id.0.as_slice()];
+    let came = integer(last_came(g, leaves)?)?;
     let late = one(
         g.tx,
         &format!("SELECT 1 FROM group_text WHERE {LATE} LIMIT 1"),
-        params![g.id.0.as_slice(), integer(keys_from(&state))?],
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice(),
+            came,
+            integer(keys_from(&state))?
+        ],
         |_| Ok(()),
     )?;
     let since = one(
         g.tx,
-        "SELECT min(written_at_ms) FROM group_text WHERE conversation=?1 AND hash IS NULL",
-        id,
+        &format!("SELECT min(t.written_at_ms) FROM {DUE}"),
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice(),
+            came
+        ],
         |r| Ok(r.get::<_, Option<i64>>(0)?.map(i64::unsigned_abs)),
     )?;
     let newest = one(
@@ -408,7 +459,7 @@ pub(super) fn end_reads(tx: &Transaction<'_>, group: GroupId, person: Option<Pee
     )?;
     Ok(())
 }
-/// After a change: the reads of whoever went end, and whoever is back reads what comes from now on.
+/// After a change: the reads of whoever went end, and whoever came reads what comes from now on.
 /// This person's own position stays one: it is told to the others, who would take a new one for a read.
 pub(super) fn follow_people(g: &Group<'_>, before: &Roster) -> R<()> {
     let went = |person: &&PeerId| !g.now.people.contains_key(person);
@@ -417,12 +468,10 @@ pub(super) fn follow_people(g: &Group<'_>, before: &Roster) -> R<()> {
     }
     let came = |person: &&PeerId| **person != g.me.peer && !before.people.contains_key(person);
     for person in g.now.people.keys().filter(came) {
-        // The stay before may count no more. Whoever has read here was in.
-        let was_in = !g.facts.stays_of(*person).over.is_empty();
         write(
             g.tx,
-            "INSERT INTO group_read SELECT id,?2,lamport_max,lamport_max FROM conversation WHERE id=?1 AND (?3 OR EXISTS(SELECT 1 FROM group_read WHERE conversation=?1 AND person=?2)) ON CONFLICT DO NOTHING",
-            params![g.id.0.as_slice(), person.0.as_slice(), was_in],
+            "INSERT INTO group_read SELECT id,?2,lamport_max,lamport_max FROM conversation WHERE id=?1 ON CONFLICT DO NOTHING",
+            params![g.id.0.as_slice(), person.0.as_slice()],
         )?;
     }
     Ok(())

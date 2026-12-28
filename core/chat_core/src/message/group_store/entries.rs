@@ -45,7 +45,7 @@ pub(super) const UNREADABLE: u8 = 5;
 /// The holder of a group text's `mailbox_notify` row. No device has this id.
 pub(crate) const NOTIFIER: InstallationId = InstallationId([0; 32]);
 /// `message.kind` of the lines a change makes.
-const JOINED_LINE: u8 = 3;
+pub(super) const JOINED_LINE: u8 = 3;
 const LEFT_LINE: u8 = 4;
 const REMOVED_LINE: u8 = 5;
 const RENAMED_LINE: u8 = 6;
