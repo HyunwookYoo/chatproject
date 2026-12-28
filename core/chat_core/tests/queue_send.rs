@@ -637,6 +637,110 @@ async fn push_and_queue_both_for_same_unreached_device() {
     assert_eq!(alerts(&a1, conv).len(), 1);
 }
 
+/// Two new contacts whose devices have both made the group of the conversation. One group stays, and
+/// the other device joins it, but only once the `Welcome`s go. Until then no device can open what the
+/// other seals. Those that announce their queue and push handle in that time (`stays`, `leaves`) must
+/// not lose them: afterwards each device is known to the other, and a text finds it with its app closed.
+async fn announced_while_groups_cross(stays: bool, leaves: bool) {
+    let (ra, rb) = (week_record(A, &[A1]), week_record(B, &[B1]));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let (server, proxy) = (queue_server(&net), proxy(&net));
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    link(&a1, &b1).await;
+    befriend(&a1, &b1).await;
+    befriend(&b1, &a1).await;
+    a1.account.connect_account(b1.peer).await.unwrap();
+    let conv = conversation(&b1, &a1).await;
+    conversation(&a1, &b1).await;
+    // Both know the queue server from the start, as an app does: without one a device takes no
+    // address. The mode keeps a device from having a queue before it announces.
+    for f in [&a1, &b1] {
+        configure(f, QUEUE_URL);
+        f.account.set_queue_mode(QueueMode::Never).await.unwrap();
+    }
+    quiet(&[&a1, &b1]).await;
+    for f in [&a1, &b1] {
+        f.account.mls_test_hold_delivery(true).await.unwrap();
+    }
+    let store = async |f: &Fixture| f.account.storage_test_fixture().messages().await.unwrap();
+    let (ma, mb) = (store(&a1).await, store(&b1).await);
+    let (ka, kb) = (
+        ma.mls_key_package().await.unwrap(),
+        mb.mls_key_package().await.unwrap(),
+    );
+    let of_a = ma.mls_create_group(conv, b1.peer, vec![kb], NOW * 1000).await.unwrap();
+    let of_b = mb.mls_create_group(conv, a1.peer, vec![ka], NOW * 1000).await.unwrap();
+    let both = if of_a.first_commit_hash < of_b.first_commit_hash {
+        [&a1, &b1]
+    } else {
+        [&b1, &a1]
+    };
+
+    let announce = async |during: bool| {
+        for (f, early) in both.into_iter().zip([stays, leaves]) {
+            if early == during {
+                f.account.set_queue_mode(QueueMode::Auto).await.unwrap();
+                android(f, &format!("token {:?}", f.peer)).await;
+            }
+        }
+    };
+    announce(true).await;
+    // Every frame was refused at least once.
+    for (f, early) in both.into_iter().zip([stays, leaves]) {
+        settle!(both, {
+            let sent = push_state(f).await.deliveries;
+            let refused: Vec<_> = sent.iter().filter(|d| d.attempts >= 1).map(|d| d.kind).collect();
+            !early || refused == [1, 2]
+        });
+    }
+    for f in both {
+        f.account.mls_test_hold_delivery(false).await.unwrap();
+    }
+    settle!(both, agreed(&a1, &b1, conv).await);
+    announce(false).await;
+    for (f, from) in [(&a1, &b1), (&b1, &a1)] {
+        let id = installation(from).await;
+        settle!(
+            both,
+            peer_queue(f, conv, from).await.flatten().is_some()
+                && peer_handle(f, conv, id).await.flatten().is_some()
+                && push_state(from).await.deliveries.is_empty()
+        );
+    }
+
+    for (n, (from, to)) in [(&a1, &b1), (&b1, &a1)].into_iter().enumerate() {
+        let handle = BASE64URL_NOPAD.encode(&own_tag_handle(to, conv).await.unwrap());
+        let queue = active(to).await.remove(0);
+        off(to, &[from]).await;
+        let key = send(from, to, n as u8 + 1, "to a closed app").await.key;
+        let wire = sealed_wire(from, key).await;
+        settle!(
+            [from],
+            entries_in(&server, &queue).iter().any(|e| e.frame == wire)
+                && proxy.push_requests().iter().any(|r| r.items.iter().any(|i| i.handle == handle))
+        );
+        online(to).await;
+        link(&a1, &b1).await;
+        settle!(both, delivery(from, key).await == DeliveryState::Delivered);
+    }
+}
+
+#[tokio::test]
+async fn both_announce_while_groups_cross() {
+    announced_while_groups_cross(true, true).await;
+}
+
+#[tokio::test]
+async fn device_whose_group_stays_announces_while_groups_cross() {
+    announced_while_groups_cross(true, false).await;
+}
+
+#[tokio::test]
+async fn device_that_leaves_its_group_announces_while_groups_cross() {
+    announced_while_groups_cross(false, true).await;
+}
+
 /// Invite consent spec 13.6: A1 removed B and refuses its text, and A2, which has B, is off. The
 /// push and the queue entry go to A2 only.
 #[tokio::test]
@@ -1567,5 +1671,63 @@ async fn own_phone_that_just_left_gets_a_queue_entry() {
             delivery(&pc, key).await == DeliveryState::Delivered
         );
         phone.gets_an_entry(&pc, &b1, offline).await;
+    }
+}
+
+/// A1 made a group that B1 never joined, and has announced its handle and its queue there. One of the
+/// two (`a_deletes`) deletes the other, adds it again, at once or `later`, and writes to it. B1 gets A1's
+/// handle and queue address like a new contact, without waiting for new ones, and A1 asks for no other
+/// handle.
+async fn deleted_and_added_again(a_deletes: bool, later: bool) {
+    let (ra, rb) = (week_record(A, &[A1]), week_record(B, &[B1]));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let (_server, proxy) = (queue_server(&net), proxy(&net));
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    link(&a1, &b1).await;
+    befriend(&a1, &b1).await;
+    befriend(&b1, &a1).await;
+    a1.account.connect_account(b1.peer).await.unwrap();
+    let conv = conversation(&b1, &a1).await;
+    let all = [&a1, &b1];
+    configure(&a1, QUEUE_URL);
+    configure(&b1, QUEUE_URL);
+    android(&a1, "token-a1").await;
+    a1.account.mls_test_hold_delivery(true).await.unwrap();
+    ensure(&a1, b1.peer).await;
+    settle!(all, {
+        let sent = push_state(&a1).await.deliveries;
+        let refused = sent.iter().filter(|d| d.attempts >= 1);
+        refused.map(|d| d.kind).collect::<Vec<_>>() == [1, 2]
+    });
+
+    let (me, other) = if a_deletes { (&a1, &b1) } else { (&b1, &a1) };
+    me.account.delete_contact(other.peer).await.unwrap();
+    a1.account.mls_test_hold_delivery(false).await.unwrap();
+    if later {
+        quiet(&all).await;
+    }
+    befriend(me, other).await;
+    send(me, other, 1, "again").await;
+    let id = installation(&a1).await;
+    settle!(
+        all,
+        peer_handle(&b1, conv, id).await.flatten().is_some()
+            && peer_queue(&b1, conv, &a1).await.flatten().is_some()
+    );
+    assert_eq!(proxy.handle_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn contact_i_added_again_gets_my_handle_and_queue_at_once() {
+    for later in [false, true] {
+        deleted_and_added_again(true, later).await;
+    }
+}
+
+#[tokio::test]
+async fn contact_that_added_me_again_gets_my_handle_and_queue_at_once() {
+    for later in [false, true] {
+        deleted_and_added_again(false, later).await;
     }
 }

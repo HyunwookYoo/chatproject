@@ -104,6 +104,90 @@ async fn renewal_after_seven_days_only() {
     assert_eq!(proxy.handle_requests().len(), 2);
 }
 
+/// A1 has push on and a contact C that has its handle. Then it gets a new contact B, also with push on.
+/// Each looks at its handles while there is no group yet, and the next such check is an hour away. The
+/// first text makes the group: from then on each has the other's handle. C gets nothing again.
+#[tokio::test]
+async fn new_contact_gets_a_handle_when_the_group_is_made() {
+    let records = [(A, A1), (B, B1), (C, C1)].map(|(acct, seed)| (acct, record(acct, &[seed], 0)));
+    let net = backend(&records);
+    let proxy = proxy(&net);
+    let a1 = device(A, A1, &records[0].1, &net).await;
+    let b1 = device(B, B1, &records[1].1, &net).await;
+    let c1 = device(C, C1, &records[2].1, &net).await;
+    let ids = [installation(&a1).await, installation(&b1).await];
+    let all = [&a1, &b1, &c1];
+    let mut convs = Vec::new();
+    for x in [&c1, &b1] {
+        android(x, &format!("token {:?}", x.peer)).await;
+        link(&a1, x).await;
+        befriend(&a1, x).await;
+        befriend(x, &a1).await;
+        a1.account.connect_account(x.peer).await.unwrap();
+        convs.push(conversation(&a1, x).await);
+        conversation(x, &a1).await;
+        if x.peer == c1.peer {
+            grouped(&a1, &c1, convs[0]).await;
+            android(&a1, "token-a1").await;
+            settle!(all, peer_handle(&c1, convs[0], ids[0]).await.flatten().is_some());
+        }
+    }
+    let [with_c, with_b] = convs[..] else { panic!() };
+    quiet(&all).await;
+    let c_has = peer_rows(&c1).await;
+    let asked = proxy.handle_requests().len();
+    assert_eq!(peer_handle(&b1, with_b, ids[0]).await, None);
+
+    send(&a1, &b1, 1, "first").await;
+    settle!(
+        all,
+        peer_handle(&b1, with_b, ids[0]).await.flatten().is_some()
+            && peer_handle(&a1, with_b, ids[1]).await.flatten().is_some()
+    );
+    quiet(&all).await;
+    // One for each side of the new conversation.
+    assert_eq!(proxy.handle_requests().len(), asked + 2);
+    assert_eq!(peer_rows(&c1).await, c_has);
+    assert_ne!(with_c, with_b);
+}
+
+/// The proxy cannot be reached when it is to issue a handle. It is asked again soon, but less and less
+/// often, and the contact gets the handle soon after the proxy is back. A refusal waits for the hourly
+/// check.
+#[tokio::test]
+async fn proxy_that_is_down_is_asked_again_soon() {
+    for (error, asked) in [
+        (PushError::Network, 6..=12),
+        (PushError::Status(502), 6..=12),
+        (PushError::Status(400), 1..=1),
+    ] {
+        let (a1, b1, net, conv) = setup(&[B1]).await;
+        let all = [&a1, &b1];
+        grouped(&a1, &b1, conv).await;
+        let proxy = proxy(&net);
+        proxy.fail(Some(error));
+        android(&a1, "token-a1").await;
+        for _ in 0..200 {
+            step(&all, 3_000).await;
+        }
+        let tries = proxy.handle_requests().len();
+        assert!(asked.contains(&tries), "{tries} requests in 10 min after {error:?}");
+        if tries == 1 {
+            continue;
+        }
+        proxy.fail(None);
+        let a1_id = installation(&a1).await;
+        let mut rounds = 0;
+        while peer_handle(&b1, conv, a1_id).await.flatten().is_none() {
+            rounds += 1;
+            assert!(rounds < 300, "no handle 15 min after the proxy came back");
+            step(&all, 3_000).await;
+        }
+        quiet(&all).await;
+        assert_eq!(proxy.handle_requests().len(), tries + 1);
+    }
+}
+
 /// Review Focus 3: a new token issues every conversation's handle again, and each peer gets
 /// the new one.
 #[tokio::test]
@@ -283,6 +367,289 @@ async fn renewal_reaches_offline_contact_through_my_mailbox() {
         peer_handle(&b1, conv, a1_id).await == Some(Some(handle.clone()))
     );
     assert!(!proxy.handle_requests().is_empty());
+}
+
+/// `a1` and `b1` each make a group of the conversation, and no device of `all` delivers a `Welcome`
+/// until the test lets it. No other device has a group. A1's has `with_a1` too. The one of `stays`
+/// would stay.
+async fn groups_apart(
+    a1: &Fixture,
+    b1: &Fixture,
+    all: &[&Fixture],
+    conv: ConversationId,
+    with_a1: Option<&Fixture>,
+    stays: PeerId,
+) {
+    let store = async |f: &Fixture| f.account.storage_test_fixture().messages().await.unwrap();
+    for f in all {
+        f.account.mls_test_hold_delivery(true).await.unwrap();
+        store(f).await.mls_drop_group(conv).await.unwrap();
+    }
+    let (ma, mb) = (store(a1).await, store(b1).await);
+    loop {
+        let ka = ma.mls_key_package().await.unwrap();
+        let mut in_a = vec![mb.mls_key_package().await.unwrap()];
+        if let Some(f) = with_a1 {
+            in_a.push(store(f).await.mls_key_package().await.unwrap());
+        }
+        let of_a = ma.mls_create_group(conv, b1.peer, in_a, NOW * 1000).await.unwrap();
+        let of_b = mb.mls_create_group(conv, a1.peer, vec![ka], NOW * 1000).await.unwrap();
+        // The smaller first-Commit hash stays.
+        if (of_a.first_commit_hash < of_b.first_commit_hash) == (stays == a1.peer) {
+            return;
+        }
+        ma.mls_drop_group(conv).await.unwrap();
+        mb.mls_drop_group(conv).await.unwrap();
+    }
+}
+
+/// Moves the clocks of `all` by `ms`, and lets each device look at them.
+async fn step(all: &[&Fixture], ms: u64) {
+    for f in all {
+        f.clock.advance_monotonic_ms(ms);
+    }
+    for f in all {
+        let _ = f.account.snapshot().await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+/// A1 and B1 stay in different groups for good. A1's handle is sent again and again at first, as B1
+/// could still join, but that ends after about a day.
+#[tokio::test]
+async fn handle_that_nobody_can_open_is_given_up() {
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    let _proxy = proxy(&net);
+    groups_apart(&a1, &b1, &[&a1, &b1], conv, None, a1.peer).await;
+    android(&a1, "token-a1").await;
+    settle!([&a1, &b1], push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
+    let (mut rounds, mut tries) = (0, 0);
+    while let Some(row) = push_state(&a1).await.deliveries.first() {
+        (rounds, tries) = (rounds + 1, row.attempts);
+        assert!(rounds < 900, "still sent after {tries} tries");
+        step(&[&a1, &b1], 300_000).await;
+    }
+    assert!((200..300).contains(&tries), "{tries} tries");
+    // Nothing is queued again by the hourly check.
+    for _ in 0..20 {
+        step(&[&a1, &b1], 300_000).await;
+        assert!(push_state(&a1).await.deliveries.is_empty());
+    }
+}
+
+/// A1 hands its new handle to its mailbox A2, and then its group loses to that of B1. A1 seals the
+/// handle again in B1's group and brings it to B1 itself. Nobody can open what A2 has, so after a while
+/// A2 sends it once an hour only, but a text, which A1 may still replace, as often as before. That stays
+/// so when B1 is away.
+#[tokio::test]
+async fn mailbox_seldom_tries_a_handle_of_a_lost_group() {
+    let (a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let [a1, a2] = <[Fixture; 2]>::try_from(a).ok().unwrap();
+    let _proxy = proxy(&net);
+    let (a1_id, a2_id) = (installation(&a1).await, installation(&a2).await);
+    let all = [&a1, &a2, &b1];
+    groups_apart(&a1, &b1, &all, conv, None, b1.peer).await;
+    a1.account.message_test_hold_scheduler(true).await.unwrap();
+    let text = send(&a1, &b1, 1, "of a lost group").await.key;
+    android(&a1, "token-a1").await;
+    settle!(all, push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
+    a2.account.set_mailbox(true).await.unwrap();
+    let fixture = a1.account.storage_test_fixture();
+    fixture.mailbox_mark(a2_id, true, NOW * 1000).await.unwrap();
+    a1.account.mailbox_background().await.unwrap();
+    let handed = async || mailbox(&a2).await.handoff_rows;
+    settle!(
+        all,
+        handed().await.len() == 2
+            && handed().await.iter().all(|r| r.attempts >= 1)
+            && message(&a2, text).await.is_some()
+    );
+    let old = handed().await;
+    // From here A1 hands nothing over: that would replace the old handle.
+    a1.account.mls_test_bar(a2_id, true).await.unwrap();
+    a1.account.mls_test_close_session(a2_id).await.unwrap();
+
+    for f in [&a1, &b1] {
+        f.account.mls_test_hold_delivery(false).await.unwrap();
+    }
+    settle!(
+        [&a1, &b1],
+        peer_handle(&b1, conv, a1_id).await.flatten().is_some()
+            && push_state(&a1).await.deliveries.is_empty()
+    );
+    let _a1 = stop(a1);
+    // The tries of the text, and those of the handle.
+    let tries = async || {
+        let rows = handed().await;
+        assert!(rows.iter().zip(&old).all(|(now, old)| now.ciphertext == old.ciphertext));
+        let (text, handle): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.msg_id == text.id);
+        (text[0].attempts, handle[0].attempts)
+    };
+    let hours = async |on: &[&Fixture], hours: u32| {
+        let before = tries().await;
+        for _ in 0..hours * 120 {
+            step(on, 30_000).await;
+        }
+        let after = tries().await;
+        (after.0 - before.0, after.1 - before.1)
+    };
+    let (_, handle) = hours(&[&a2, &b1], 2).await;
+    assert!(handle > 100, "{handle} tries of the handle");
+    hours(&[&a2, &b1], 3).await;
+    let (text, handle) = hours(&[&a2, &b1], 4).await;
+    assert!(text > 200, "{text} tries of the text");
+    assert!((3..=5).contains(&handle), "{handle} tries of the handle");
+    let b1_id = installation(&b1).await;
+    let _b1 = stop(b1);
+    a2.account.mls_test_close_session(b1_id).await.unwrap();
+    let (text, handle) = hours(&[&a2], 4).await;
+    assert!(text > 200, "{text} tries of the text with B1 away");
+    assert!((3..=5).contains(&handle), "{handle} tries of the handle with B1 away");
+}
+
+/// B1 deleted A1, and has refused A1's handle for an hour. Then B1 goes off.
+async fn deleted_by_a_contact_that_left() -> (Fixture, tempfile::TempDir, Arc<Backend>, ConversationId) {
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    grouped(&a1, &b1, conv).await;
+    let _proxy = proxy(&net);
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    android(&a1, "token-a1").await;
+    for _ in 0..120 {
+        step(&[&a1, &b1], 30_000).await;
+    }
+    assert!(push_state(&a1).await.deliveries[0].attempts >= 9);
+    let b1_id = installation(&b1).await;
+    let b1 = stop(b1);
+    a1.account.mls_test_close_session(b1_id).await.unwrap();
+    (a1, b1, net, conv)
+}
+
+#[tokio::test]
+async fn contact_that_deleted_me_is_not_dialed_for_a_handle() {
+    let (a1, _b1, _net, _conv) = deleted_by_a_contact_that_left().await;
+    let to_b1 = derive_device(Secret32::from([B1; 32])).unwrap().transport_public_key();
+    let network = a1.slot.network().unwrap();
+    let before = network.account_dials_for_test(to_b1);
+    for _ in 0..120 {
+        step(&[&a1], 30_000).await;
+    }
+    assert_eq!(network.account_dials_for_test(to_b1) - before, 0);
+    assert_eq!(push_state(&a1).await.deliveries.len(), 1);
+}
+
+/// A1 does not look for B1, but still has the handle for it.
+#[tokio::test]
+async fn contact_that_deleted_me_and_adds_me_again_gets_the_handle() {
+    let (a1, b1, net, conv) = deleted_by_a_contact_that_left().await;
+    let b1 = start_as(B, b1, net).await;
+    link(&a1, &b1).await;
+    let a1_id = installation(&a1).await;
+    assert_eq!(peer_handle(&b1, conv, a1_id).await.flatten(), None);
+    befriend(&b1, &a1).await;
+    settle!(
+        [&a1, &b1],
+        peer_handle(&b1, conv, a1_id).await.flatten().is_some()
+            && push_state(&a1).await.deliveries.is_empty()
+    );
+}
+
+/// B1 did not get what A1 said in a group that is lost: its handle, or that push is off. The group that
+/// A1 makes when it joins again finds none tells B1.
+#[tokio::test]
+async fn group_made_after_a_rejoin_tells_what_the_lost_one_did_not() {
+    for off in [false, true] {
+        let (a1, b1, net, conv) = setup(&[B1]).await;
+        let all = [&a1, &b1];
+        grouped(&a1, &b1, conv).await;
+        let _proxy = proxy(&net);
+        let a1_id = installation(&a1).await;
+        let has_handle = async || peer_handle(&b1, conv, a1_id).await.flatten().is_some();
+        if off {
+            android(&a1, "token-a1").await;
+            settle!(all, has_handle().await && push_state(&a1).await.deliveries.is_empty());
+        }
+        groups_apart(&a1, &b1, &all, conv, None, a1.peer).await;
+        if off {
+            a1.account.push_set_enabled(false).await.unwrap();
+        } else {
+            android(&a1, "token-a1").await;
+        }
+        settle!(all, push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
+        assert_eq!(has_handle().await, off);
+
+        let store = b1.account.storage_test_fixture().messages().await.unwrap();
+        store.mls_drop_group(conv).await.unwrap();
+        for f in all {
+            f.account.mls_test_hold_delivery(false).await.unwrap();
+        }
+        assert!(a1.account.mls_test_rejoin(b1.peer).await.unwrap());
+        settle!(all, agreed(&a1, &b1, conv).await);
+        settle!(all, has_handle().await != off);
+    }
+}
+
+/// B1 has A1's handle from a group they had. A1 turns push off while each of them has a group of its
+/// own, and A1's is the one that is lost. B1 still learns that it must not push to A1 any more.
+#[tokio::test]
+async fn push_turned_off_in_a_lost_group_is_told_after_the_join() {
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    grouped(&a1, &b1, conv).await;
+    let _proxy = proxy(&net);
+    let a1_id = installation(&a1).await;
+    android(&a1, "token-a1").await;
+    settle!(
+        [&a1, &b1],
+        peer_handle(&b1, conv, a1_id).await.flatten().is_some()
+            && push_state(&a1).await.deliveries.is_empty()
+    );
+    groups_apart(&a1, &b1, &[&a1, &b1], conv, None, b1.peer).await;
+    a1.account.push_set_enabled(false).await.unwrap();
+    settle!([&a1, &b1], push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
+    assert!(peer_handle(&b1, conv, a1_id).await.flatten().is_some());
+
+    for f in [&a1, &b1] {
+        f.account.mls_test_hold_delivery(false).await.unwrap();
+    }
+    settle!([&a1, &b1], agreed(&a1, &b1, conv).await);
+    settle!(
+        [&a1, &b1],
+        peer_handle(&b1, conv, a1_id).await == Some(None)
+            && push_state(&a1).await.deliveries.is_empty()
+    );
+}
+
+/// B1 leaves its own group for one that A1 made for both devices of A. B1's handle, which it sealed in
+/// its own group, reaches both of them.
+#[tokio::test]
+async fn both_devices_of_a_contact_get_the_handle_after_the_join() {
+    let (a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let [a1, a2] = <[Fixture; 2]>::try_from(a).ok().unwrap();
+    let _proxy = proxy(&net);
+    let b1_id = installation(&b1).await;
+    let all = [&a1, &a2, &b1];
+    // Each has to get it from B1: they do not read each other's log.
+    for f in [&a1, &a2] {
+        f.account.mailbox_test_halt_after(0).await.unwrap();
+    }
+    groups_apart(&a1, &b1, &all, conv, Some(&a2), a1.peer).await;
+    android(&b1, "token-b1").await;
+    settle!(all, {
+        let sent = push_state(&b1).await.deliveries;
+        sent.len() == 2 && sent.iter().all(|d| d.attempts >= 1)
+    });
+    for f in [&a1, &a2] {
+        assert_eq!(peer_handle(f, conv, b1_id).await, None);
+    }
+
+    for f in all {
+        f.account.mls_test_hold_delivery(false).await.unwrap();
+    }
+    settle!(
+        all,
+        peer_handle(&a1, conv, b1_id).await.flatten().is_some()
+            && peer_handle(&a2, conv, b1_id).await.flatten().is_some()
+            && push_state(&b1).await.deliveries.is_empty()
+    );
 }
 
 /// Spec 5.2: an Android device's own-device handle rides its `Announce`, and my other device
