@@ -850,6 +850,8 @@ DROP TABLE history_take;
 DROP TABLE history_head;
 DROP TABLE history_start;
 DROP INDEX message_sent;
+DROP INDEX message_unsent;
+DROP INDEX message_line;
 ";
 const V8_DOWNGRADE: &str = "
 DROP TABLE group_chat;
@@ -1794,8 +1796,8 @@ impl Fixture {
     pub fn upgrade_v8(root: &Path, p: Arc<dyn KeyProtector>) -> Result<UpgradeProbe, CoreError> {
         upgrade_only(root, p, crate::storage::migration::upgrade_v8_to_v9)
     }
-    /// Rewrite a closed, migrated store into the exact v9 shape: the history tables and the index on
-    /// `message.sent_at_ms` go away. Every other row stays, groups included.
+    /// Rewrite a closed, migrated store into the exact v9 shape: the history tables and the
+    /// indexes on `message` that came with them go away. Every other row stays, groups included.
     pub fn downgrade_to_v9(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
             let tx = c.transaction().map_err(probe_error)?;

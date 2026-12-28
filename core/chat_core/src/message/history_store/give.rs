@@ -639,36 +639,19 @@ pub(super) fn rows(here: &Here<'_>) -> R<Vec<GiveRow>> {
     Ok(gives)
 }
 
+/// `CROSS JOIN` reads the outbox first. SQLite would read all messages, as it does not know that they are more.
+const IN_OUTBOX: &str = "SELECT count(*) FROM outbox CROSS JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE m.kind<>9";
 /// Own texts that no other device sends and that somebody else may still get: those in the outbox, also if
 /// they show as sent, and those of groups that nobody has yet. An answer to an invite (kind 9) is no text
 /// that a person can see. What was written alone in a group goes to nobody else (`texts::alone`).
 pub(super) fn unsent(here: &Here<'_>) -> R<u32> {
-    let mut unsent = here
+    let mut unsent: u32 = here
         .tx
-        .query_row(
-            "SELECT count(*) FROM outbox JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE m.kind<>9",
-            [],
-            |r| r.get(0),
-        )
+        .query_row(IN_OUTBOX, [], |r| r.get(0))
         .map_err(sql_error)?;
-    let open = list(
-        here.tx,
-        "SELECT t.conversation,t.msg_id,t.hash IS NOT NULL FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?1 AND m.sender_install=?2 AND m.msg_id=t.msg_id WHERE m.outcome=0 AND m.cancel_requested=0 AND (t.hash IS NOT NULL OR t.sealed<2) ORDER BY t.conversation",
-        params![
-            here.me.peer.0.as_slice(),
-            here.me.installation.0.as_slice()
-        ],
-        |r| {
-            let sealed: bool = r.get(2)?;
-            Ok((ConversationId(bytes(r, 0)?), MessageId(bytes(r, 1)?), sealed))
-        },
-    )?;
-    for texts in open.chunk_by(|one, next| one.0 == next.0) {
-        let g = Group::load(here.tx, texts[0].0, here.local, here.me.into())?;
-        for (_, id, sealed) in texts {
-            let alone = *sealed && texts::alone(&g, here.me.installation, *id)?;
-            unsent += u32::from(!alone);
-        }
+    for group in texts::unsent_groups(here.tx, here.me.installation)? {
+        let g = Group::load(here.tx, group, here.local, here.me.into())?;
+        unsent += texts::unsent(&g)?;
     }
     Ok(unsent)
 }
@@ -705,6 +688,17 @@ mod tests {
             group[0].contains("USING INDEX group_entry_tag"),
             "{group:?}"
         );
+    }
+
+    /// It is counted while the person writes, and there can be many messages.
+    #[test]
+    fn unsent_texts_are_counted_from_the_outbox() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../../storage/schema.sql"))
+            .unwrap();
+        let plan = plan(&c, IN_OUTBOX, []);
+        assert!(plan[0].starts_with("SCAN outbox"), "{plan:?}");
+        assert!(plan[1].starts_with("SEARCH m "), "{plan:?}");
     }
 
     #[test]

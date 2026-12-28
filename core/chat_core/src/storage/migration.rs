@@ -814,7 +814,7 @@ fn rebuild_as_v9(c: &mut Connection) -> R<()> {
     })
 }
 
-/// The history tables and the index on `message.sent_at_ms`, `storage_meta` rebuilt as v10. No other
+/// The history tables and three indexes on `message`, `storage_meta` rebuilt as v10. No other
 /// table is rebuilt, so every `message.rowid` stays. Any failure rolls back to an intact v9 database.
 /// A v9 app opening the result rejects it as corrupt (version != 9).
 pub(crate) fn upgrade_v9_to_v10(c: &mut Connection) -> R<()> {
@@ -1152,7 +1152,7 @@ mod tests {
                  CREATE TABLE queue_local(id,mode);
                  CREATE TABLE queue_own(queue_id);
                  CREATE TABLE conversation(id,peer,lamport_max,local_prev_hash,change_revision,unread);
-                 CREATE TABLE message(id,sent_at_ms);
+                 CREATE TABLE message(id,conversation,sender_install,sent_at_ms,outgoing,outcome,cancel_requested);
                  CREATE TABLE outbox(msg_id);
                  PRAGMA user_version=6;",
             )

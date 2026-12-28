@@ -1263,7 +1263,7 @@ async fn an_upgraded_v10_is_a_fresh_v10() {
     Fixture::open(fresh.path(), p.clone()).await.unwrap().close().await;
     let a = Fixture::probe_database(upgraded.path(), p.clone()).unwrap();
     let b = Fixture::probe_database(fresh.path(), p).unwrap();
-    for name in ["history_give", "history_skip", "history_take", "history_head", "history_start", "message_sent"] {
+    for name in ["history_give", "history_skip", "history_take", "history_head", "history_start", "message_sent", "message_unsent", "message_line"] {
         assert!(a.schema.iter().any(|(n, _)| n == name), "{name}");
     }
     assert_eq!(a.schema, b.schema);

@@ -60,6 +60,11 @@ CREATE TABLE history_start (
 ) STRICT;
 -- History goes from the newest text to the oldest.
 CREATE INDEX message_sent ON message(sent_at_ms);
+-- The own texts that nobody has yet, and the lines about who came into a group or went (group_store::texts).
+-- Both are few among many messages. SQLite reads the row itself for a column of the condition that is not in
+-- the index too.
+CREATE INDEX message_unsent ON message(conversation,sender_install,sent_at_ms,outgoing,outcome,cancel_requested) WHERE outgoing=1 AND outcome=0 AND cancel_requested=0;
+CREATE INDEX message_line ON message(conversation) WHERE kind IN (3,4,5);
 
 -- storage_meta: only the schema_version CHECK changes, so the table is rebuilt.
 CREATE TABLE storage_meta_v10 (

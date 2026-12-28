@@ -512,7 +512,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The first start after the update builds the index on `message(sent_at_ms)`, and the app shows nothing
+/// The first start after the update builds three indexes on `message`, and the app shows nothing
 /// before that. Beside it an open of the same database without an upgrade, as an app does each time.
 ///
 /// What limits it: the storage worker reads and decrypts the whole table with a cache of 2 MB. The file
@@ -559,6 +559,29 @@ async fn first_open() {
 const GROUPS: u32 = 5;
 /// The texts that a hand-over gives. Those of a group's own log lines (kind 8) and failed ones do not go.
 const GIVEN: &str = "message WHERE kind=1 AND outcome<>3";
+
+/// A group that nobody else has been in, with `texts` texts of the old device. None of them ever counts as
+/// sent.
+async fn fill_alone(net: &GroupNet, texts: u32) -> GroupId {
+    let (old, group) = (net.core(OLD), net.found(&[OLD]).await);
+    let (me, device) = (hex(&net.id(OLD).peer.0), hex(&net.id(OLD).installation.0));
+    let id = hex(&group.0);
+    let numbers =
+        format!("WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<{texts})");
+    let text = "CAST(printf('%016d',i) AS BLOB)";
+    for sql in [
+        format!(
+            "{numbers} INSERT INTO message SELECT X'{id}',X'{me}',X'{device}',{text},i,zeroblob(32),zeroblob(32),{WALL}+i,{WALL}+i,'{} '||i,1,0,NULL,NULL,1,0,NULL,NULL,X'',1 FROM t",
+            "가".repeat(20)
+        ),
+        format!(
+            "{numbers} INSERT INTO group_text SELECT X'{id}',{text},CAST(printf('%032d',i) AS BLOB),zeroblob(32),1,1 FROM t"
+        ),
+    ] {
+        run(old, &sql).await;
+    }
+    group
+}
 
 /// `GROUPS` groups of these devices with `texts` texts in all, all in the old device. One in five is its own.
 /// They are from the same time as the 1:1 texts of `fill`. The rows are copies of a real one, so a real log
@@ -709,6 +732,20 @@ async fn long_logs_hold_the_turn() {
     old.account.history().give(to).await.unwrap();
     let unsent = async || store.history_op(HistoryDbOp::Unsent).await.unwrap();
     timed("unsent count", unsent).await;
+    let alone = fill_alone(&net, texts / 5).await;
+    timed("unsent count, as many texts written alone", unsent).await;
+    // Ten people came after that.
+    let lines = format!(
+        "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<10)
+         INSERT INTO message SELECT X'{0}',CAST(printf('%032d',i) AS BLOB),zeroblob(32),CAST(printf('%016d',i) AS BLOB),{texts}+i,zeroblob(32),zeroblob(32),{WALL}*2,{WALL}*2,'x',0,0,NULL,NULL,1,0,NULL,NULL,X'',3 FROM t",
+        hex(&alone.0)
+    );
+    run(old, &lines).await;
+    timed("unsent count, and then ten people came", unsent).await;
+    for table in ["message", "group_text"] {
+        let id = hex(&alone.0);
+        run(old, &format!("DELETE FROM {table} WHERE conversation=X'{id}'")).await;
+    }
 
     // Read once and not with each page: this counts the unsent texts too.
     let rows = store.history_op(HistoryDbOp::Rows).await.unwrap();
