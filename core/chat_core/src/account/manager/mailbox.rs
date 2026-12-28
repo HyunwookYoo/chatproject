@@ -1736,7 +1736,8 @@ impl Manager {
     /// Spec 7, as a mailbox: each due handed-off ciphertext is sent as it is (kind 17 `App`) to
     /// its peer over a ready session, one attempt per ciphertext at a time, in a spawned task
     /// (Ruling 17). With no session the attempt counts as failed and the peer's devices are
-    /// dialed (`start_dial`). The table is read only when something may be due.
+    /// dialed (`start_dial`). A device that refuses texts is passed over while there is another
+    /// one to ask (invite consent spec 13.6). The table is read only when something may be due.
     async fn poll_handoffs(&mut self, request: Request) {
         let now = self.schedule_now();
         let woken = std::mem::take(&mut self.messages.mailbox.woken);
@@ -1764,10 +1765,12 @@ impl Manager {
                 continue;
             }
             let ct_hash: [u8; 32] = Sha256::digest(&entry.ciphertext).into();
+            let others = self.refused_by(entry.peer, &[]);
             let session = self
                 .mls_sessions()
                 .into_iter()
                 .filter(|s| s.grant.peer == entry.peer)
+                .filter(|s| !others || !self.refuses_texts(s.grant.installation))
                 .min_by_key(|s| self.outdated_now(s.grant.installation));
             let Some(session) = session else {
                 self.dial_peer(entry.peer, now, request);
@@ -1815,8 +1818,13 @@ impl Manager {
         }
         let mailbox = self.auth.send.clone();
         let ticket = request.ticket;
+        let introducing = self.intro_pending(session.grant.peer);
         tokio::spawn(async move {
-            let answer = super::mls::exchange(&session, &body).await;
+            let answer = match super::mls::exchange(&session, &body).await {
+                // Not added yet while the introduction is on its way: no refusal.
+                Ok(MlsReply::ContactRequired) if introducing => Ok(MlsReply::Busy),
+                answer => answer,
+            };
             let _ = mailbox
                 .send(Input::Mailbox(MailboxEvent {
                     ticket,
@@ -1834,7 +1842,8 @@ impl Manager {
     }
 
     /// A text handed off to this mailbox goes into the queues of the devices of `peer` its
-    /// attempt did not reach, as its origin's own attempts put it (M8 spec 8.2).
+    /// attempt did not reach, as its origin's own attempts put it (M8 spec 8.2), but not into that
+    /// of a device that would drop it.
     async fn queue_handed_off(
         &mut self,
         (origin, conversation, msg_id): HandoffKey,
@@ -1851,18 +1860,22 @@ impl Manager {
             installation: origin,
             id: msg_id,
         };
+        let mut reached = reached.to_vec();
+        let devices = self.current_installations(peer);
+        reached.extend(devices.into_iter().filter(|i| self.drops_texts(*i)));
         let reach = super::messages::Reach {
             key,
             peer,
             receipt: false,
-            reached: reached.to_vec(),
+            reached,
         };
         self.queue_put(&reach, request).await;
     }
 
     /// Dials the devices of `peer` (as its record here lists them) that have no session, unless
     /// that was done within `HANDOFF_DIAL_GAP_MS`; a session that comes up makes what was
-    /// handed over for the peer due.
+    /// handed over for the peer due. As in `poll_handoffs`, not one that refuses texts while there
+    /// is another.
     fn dial_peer(&mut self, peer: PeerId, now: u64, request: Request) {
         let dialed = &mut self.messages.mailbox.dialed;
         if dialed
@@ -1872,6 +1885,7 @@ impl Manager {
             return;
         }
         dialed.insert(peer, now);
+        let others = self.refused_by(peer, &[]);
         let Some(record) = self.local().ok().and_then(|local| {
             local
                 .remote
@@ -1887,7 +1901,9 @@ impl Manager {
             .iter()
             .map(|d| d.installation_id)
             .filter(|i| {
-                self.dial_target(peer, &record, *i).is_some() && !self.ready_session(peer, *i)
+                self.dial_target(peer, &record, *i).is_some()
+                    && !self.ready_session(peer, *i)
+                    && !(others && self.refuses_texts(*i))
             })
             .collect();
         for installation in targets {
@@ -1912,16 +1928,24 @@ impl Manager {
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
             return;
         };
+        let mut next = false;
         let outcome = match answer {
             Ok(MlsReply::Ack { ct_hash: acked })
                 if acked == ct_hash && self.grant_authorized(grant) =>
             {
+                self.has_me(grant.installation);
                 HandoffOutcome::Acked {
                     receiver: grant.installation,
                 }
             }
             Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(grant) => {
                 HandoffOutcome::Stop { class, epoch }
+            }
+            Ok(MlsReply::ContactRequired)
+                if self.grant_authorized(grant) && !self.intro_pending(grant.peer) =>
+            {
+                next = self.refused_by(grant.peer, &[grant.installation]);
+                HandoffOutcome::Retry
             }
             _ => HandoffOutcome::Retry,
         };
@@ -1947,6 +1971,10 @@ impl Manager {
             wall: self.services.clock.wall_ms(),
         };
         let _ = self.mailbox_db(op, request).await;
+        if next {
+            // Now and not after the back-off, with the peer's next device.
+            self.mailbox_wake(session.grant.peer);
+        }
         self.passes_over(&session);
     }
 

@@ -749,13 +749,13 @@ impl Manager {
             }
         }
     }
-    fn refuses_texts(&self, device: InstallationId) -> bool {
+    pub(super) fn refuses_texts(&self, device: InstallationId) -> bool {
         let refused = self.messages.refused.get(&device);
         refused.is_some_and(|(_, until)| self.schedule_now() < *until)
     }
     /// Whether `device` would drop a text it finds on a server, so that none goes there for it: it
     /// refuses texts, or it did and is here, where the next try asks it.
-    fn drops_texts(&self, device: InstallationId) -> bool {
+    pub(super) fn drops_texts(&self, device: InstallationId) -> bool {
         self.refuses_texts(device)
             || (self.messages.refused.contains_key(&device)
                 && self.mls_session_for(device).is_some())
