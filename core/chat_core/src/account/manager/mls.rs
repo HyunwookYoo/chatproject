@@ -1714,6 +1714,9 @@ impl Manager {
         // A conversation with a group gets its queue at the next poll (spec 6.3).
         self.queue_changed();
         self.push_seal_soon();
+        // The last check of the push handles found no group here, and the next one is up to an hour
+        // away. It asks only for a handle that is missing or old.
+        self.push_renew_soon();
         // Rows that backed off while waiting for the group become due at this time.
         let now = self.schedule_now();
         let _ = self

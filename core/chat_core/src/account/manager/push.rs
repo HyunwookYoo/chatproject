@@ -6,8 +6,8 @@
 //!   group has a tag of its own; a conversation without a handle, or with one issued
 //!   `RENEW_AFTER_MS` ago, gets a new one from `/handle`. So does the own-device handle of an
 //!   Android device with another own device (it rides the kind 18 `Announce`). Checked right
-//!   after `push_configure` and `push_set_token`, on `push_renew_due`, and every
-//!   `RENEW_CHECK_MS` while the core runs.
+//!   after `push_configure` and `push_set_token`, when a conversation gets a group, on
+//!   `push_renew_due`, and every `RENEW_CHECK_MS` while the core runs.
 //! * The `/handle` requests run in a spawned task, one after another, and stop at the first
 //!   failure; nothing waits on them inside a transaction or an actor turn. Their result is
 //!   stored by one short transaction, and only if push did not go off and the token did not

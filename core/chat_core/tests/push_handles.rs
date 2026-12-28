@@ -104,6 +104,53 @@ async fn renewal_after_seven_days_only() {
     assert_eq!(proxy.handle_requests().len(), 2);
 }
 
+/// A1 has push on and a contact C that has its handle. Then it gets a new contact B, also with push on.
+/// Each looks at its handles while there is no group yet, and the next such check is an hour away. The
+/// first text makes the group: from then on each has the other's handle. C gets nothing again.
+#[tokio::test]
+async fn new_contact_gets_a_handle_when_the_group_is_made() {
+    let records = [(A, A1), (B, B1), (C, C1)].map(|(acct, seed)| (acct, record(acct, &[seed], 0)));
+    let net = backend(&records);
+    let proxy = proxy(&net);
+    let a1 = device(A, A1, &records[0].1, &net).await;
+    let b1 = device(B, B1, &records[1].1, &net).await;
+    let c1 = device(C, C1, &records[2].1, &net).await;
+    let ids = [installation(&a1).await, installation(&b1).await];
+    let all = [&a1, &b1, &c1];
+    let mut convs = Vec::new();
+    for x in [&c1, &b1] {
+        android(x, &format!("token {:?}", x.peer)).await;
+        link(&a1, x).await;
+        befriend(&a1, x).await;
+        befriend(x, &a1).await;
+        a1.account.connect_account(x.peer).await.unwrap();
+        convs.push(conversation(&a1, x).await);
+        conversation(x, &a1).await;
+        if x.peer == c1.peer {
+            grouped(&a1, &c1, convs[0]).await;
+            android(&a1, "token-a1").await;
+            settle!(all, peer_handle(&c1, convs[0], ids[0]).await.flatten().is_some());
+        }
+    }
+    let [with_c, with_b] = convs[..] else { panic!() };
+    quiet(&all).await;
+    let c_has = peer_rows(&c1).await;
+    let asked = proxy.handle_requests().len();
+    assert_eq!(peer_handle(&b1, with_b, ids[0]).await, None);
+
+    send(&a1, &b1, 1, "first").await;
+    settle!(
+        all,
+        peer_handle(&b1, with_b, ids[0]).await.flatten().is_some()
+            && peer_handle(&a1, with_b, ids[1]).await.flatten().is_some()
+    );
+    quiet(&all).await;
+    // One for each side of the new conversation.
+    assert_eq!(proxy.handle_requests().len(), asked + 2);
+    assert_eq!(peer_rows(&c1).await, c_has);
+    assert_ne!(with_c, with_b);
+}
+
 /// Review Focus 3: a new token issues every conversation's handle again, and each peer gets
 /// the new one.
 #[tokio::test]
