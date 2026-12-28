@@ -1501,7 +1501,7 @@ fn hold_lookups(backend: &Backend, peer: PeerId) -> Arc<tokio::sync::Notify> {
 
 /// A text to a peer whose record this device holds goes out under that record at once (spec
 /// 2.5, 14.1): A's lookup of B's record is held, and the text is delivered meanwhile. When the
-/// held lookup then returns a newer record of B without the device the session was made with,
+/// held lookup then returns the record of B's recovery, without the device the session was made with,
 /// A takes it as it takes that record from any lookup: held as a conflict, the session with
 /// that device ended, and the next text to B blocked.
 #[tokio::test]
@@ -1515,7 +1515,7 @@ async fn held_lookup_leaves_a_text_under_the_stored_record_delivered() {
         "A did not look B's record up beside the dial"
     );
     // B's other device took the place of the one A's session is with.
-    let removed = packet(2, &[13], 2, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+    let removed = packet(2, &[13], 9, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
     backend.packets.lock().unwrap().insert(b.peer, removed);
     let ended = not_ready(&a, b.peer, ib);
     backend.lookup_holds.lock().unwrap().clear();

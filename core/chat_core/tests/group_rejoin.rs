@@ -1617,12 +1617,8 @@ impl Lost {
     /// The PC meets the others, and tells them.
     async fn is_told(&self) {
         let net = &self.net;
-        // The contact's user confirms the shorter list.
         let (account, person) = (&net.core(0).account, net.id(1).peer);
-        assert!(account.refresh_record(person).await.is_err());
-        let shorter = net.backend.packets.lock().unwrap()[&person].clone();
-        let hash = chat_core::account::record_hash(&shorter);
-        account.confirm_remote_record(person, hash).await.unwrap();
+        account.refresh_record(person).await.unwrap();
         for n in [0, 3] {
             net.link(1, n).await;
         }
@@ -1667,16 +1663,10 @@ impl Lost {
         let person = self.net.id(2).peer;
         let shown = self.net.backend.packets.lock().unwrap()[&person].clone();
         let old = self.net.lists(&shown, 2);
-        // What it finds is a conflict for a contact, whose user has to look at it. For the others it
-        // is one record more.
-        let looked = account.refresh_record(person).await;
-        assert_eq!(looked.is_err(), old && n == 0);
-        if n == 0 && old {
-            let mut records = self.net.core(n).view().await.remote_records.into_iter();
-            let held = records.find(|record| record.peer == person).unwrap();
-            let hash = chat_core::account::record_hash(&shown);
-            assert_eq!(held.conflict_hash, Some(hash));
-        }
+        // It lists a revoked device, so it is no news, also for a contact. Its user is not asked.
+        account.refresh_record(person).await.unwrap();
+        let records = self.net.core(n).view().await.remote_records;
+        assert!(records.iter().all(|r| r.conflict_hash.is_none()));
         for (a, b) in [(2, n), (n, 2)] {
             link(self.net.core(a), self.net.core(b)).await;
             let to = self.net.id(b);

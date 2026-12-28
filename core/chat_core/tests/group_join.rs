@@ -609,12 +609,9 @@ async fn my_other_device_and_a_device_linked_later_get_in() {
     }
     net.link(1, 3).await;
     net.all_in(group, &[3]).await;
-    // The session with the one who invited ended, whose user confirms the new device list.
+    // The one who invited takes the new device list.
     let (inviter, peer) = (&net.core(0).account, net.id(1).peer);
-    let signed = net.backend.packets.lock().unwrap()[&peer].clone();
-    assert!(inviter.refresh_record(peer).await.is_err());
-    let hash = chat_core::account::record_hash(&signed);
-    inviter.confirm_remote_record(peer, hash).await.unwrap();
+    inviter.refresh_record(peer).await.unwrap();
     net.link(0, 1).await;
     assert_eq!(net.members(3, group).await, members);
     let all = BTreeSet::from([0, 1, 2, 3].map(|n| net.id(n)));
@@ -717,8 +714,11 @@ async fn a_device_dropped_by_mistake_comes_back() {
     net.settle_after(500).await;
     net.dial_freely(&[0, 1, 2]).await;
     let person = net.id(1).peer;
+    // The dropped device does not hear of it in between. It would forget the group then.
+    net.cut(0, 2).await;
+    net.cut(1, 2).await;
     publish(&net.backend, 2, &record(2, &[101], 1));
-    assert!(net.core(0).account.refresh_record(person).await.is_err());
+    net.core(0).account.refresh_record(person).await.unwrap();
     let left = BTreeSet::from([net.id(0), net.id(1)]);
     net.pass_until(async || net.leaves(0, group).await == left)
         .await;
@@ -727,7 +727,10 @@ async fn a_device_dropped_by_mistake_comes_back() {
     for n in [1, 2] {
         net.core(n).account.refresh_record(person).await.unwrap();
     }
-    let _ = net.core(0).account.refresh_record(person).await;
+    net.core(0).account.refresh_record(person).await.unwrap();
+    net.settle().await;
+    net.link(1, 2).await;
+    net.link(2, 0).await;
     let all = BTreeSet::from([net.id(0), net.id(1), net.id(2)]);
     net.pass_until(async || net.leaves(0, group).await == all && net.leaves(2, group).await == all)
         .await;
@@ -745,7 +748,7 @@ async fn a_record_that_found_no_place_is_kept_later() {
     publish(&net.backend, 2, &record(2, &[101, 102], 1));
     let store = net.store(0);
     store.group_full_once().await.unwrap();
-    assert!(net.core(0).account.refresh_record(person).await.is_err());
+    net.core(0).account.refresh_record(person).await.unwrap();
     let new = TestPerson::of_account(2).device(102);
     net.pass_until(async || {
         let status = store.group_status(group).await.unwrap();
@@ -860,7 +863,11 @@ async fn a_recovered_account_keeps_its_old_device_out() {
     net.core(1).account.refresh_record(person).await.unwrap();
     let old = chat_core::account::parse_record(&shown(&net), person, late).unwrap();
     assert_eq!(old.devices[0].installation_id, net.id(1).installation);
-    assert!(net.core(0).account.refresh_record(person).await.is_err());
+    // The recovery revoked that device, so its list is no news, however new it is.
+    let account = &net.core(0).account;
+    account.refresh_record(person).await.unwrap();
+    let records = net.core(0).view().await.remote_records;
+    assert!(records.iter().all(|r| r.conflict_hash.is_none()));
     link(net.core(1), net.core(0)).await;
     link(net.core(0), net.core(1)).await;
     let to = net.id(0);

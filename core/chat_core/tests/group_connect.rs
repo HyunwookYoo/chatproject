@@ -964,6 +964,26 @@ async fn the_groups_that_had_no_session_are_first_after_a_start() {
     assert_eq!(met.len(), 24);
 }
 
+impl GroupNet {
+    /// The user of `n` confirms a record of this contact with the same devices and another generation.
+    /// So the one that the contact's devices go by is for that user to look at, once it is newer.
+    async fn confirms_another_generation(&self, n: usize, contact: usize) {
+        let account = self.cores[contact].account;
+        let own = self.cores.iter().filter(|core| core.account == account);
+        let own: Vec<_> = own.map(|core| core.seed).collect();
+        publish(&self.backend, account, &recovered(account, &own, 1));
+        self.confirm_shown(&self.backend, n, contact).await;
+        publish(&self.backend, account, &self.records[&account]);
+    }
+    async fn confirm_shown(&self, network: &Backend, n: usize, contact: usize) {
+        let (account, person) = (&self.core(n).account, self.id(contact).peer);
+        assert!(account.refresh_record(person).await.is_err());
+        let shown = network.packets.lock().unwrap()[&person].clone();
+        let hash = chat_core::account::record_hash(&shown);
+        account.confirm_remote_record(person, hash).await.unwrap();
+    }
+}
+
 /// Between a contact's new account record and the user's confirmation a session carries the groups and
 /// nothing else, whoever asks.
 #[tokio::test]
@@ -976,7 +996,8 @@ async fn a_contact_with_an_unconfirmed_record_has_a_session_for_groups_only() {
     net.tell(1, 0, 2).await;
     net.dial_freely(&[0, 1]).await;
 
-    let linked = record(2, &[101, 150], 1);
+    net.confirms_another_generation(0, 1).await;
+    let linked = record(2, &[101, 150], 2);
     publish(&net.backend, 2, &linked);
     net.renew(1).await;
     let person = net.id(1).peer;
@@ -1037,8 +1058,8 @@ async fn a_contact_with_an_unconfirmed_record_has_a_session_for_groups_only() {
     .await;
 }
 
-/// The user of the phone (1) and the PC (2) has everybody else as a contact, and the account record
-/// of these other devices changed. The user confirmed that on the phone, and not on the PC, which has
+/// The user of the phone (1) and the PC (2) has everybody else as a contact, whose account has
+/// another generation now. The user confirmed that on the phone, and not on the PC, which has
 /// its sessions for the group alone. Theirs with the PC are older than the ones with the phone.
 async fn confirmed_on_the_phone(contacts: &[usize], direct: bool) -> GroupNet {
     let people: [&[usize]; 2] = [contacts, &[1, 2]];
@@ -1055,7 +1076,10 @@ async fn confirmed_on_the_phone(contacts: &[usize], direct: bool) -> GroupNet {
         net.tell(2, 0, 9).await;
     }
     let seeds: Vec<_> = contacts.iter().map(|n| net.cores[*n].seed).collect();
-    let changed = record(1, &[&seeds[..], &[150]].concat(), 1);
+    for n in [1, 2] {
+        net.confirms_another_generation(n, 0).await;
+    }
+    let changed = record(1, &[&seeds[..], &[150]].concat(), 2);
     publish(&net.backend, 1, &changed);
     let person = net.id(0).peer;
     for n in contacts {
@@ -1294,9 +1318,9 @@ async fn a_changed_record_needs_a_new_proof() {
         net.reread(group, &[0]).await;
         net.pass_until(async || !net.with(0).await.contains(&2))
             .await;
-        // For a contact the 1:1 session is as it was. The user hears of the record another way.
-        assert_eq!(net.sees(0, 2).await, contact);
-        assert_eq!(net.with(0).await.contains(&1), contact);
+        // A contact's newer list counts for 1:1 too, also if only the group has it.
+        assert!(!net.sees(0, 2).await);
+        assert!(!net.with(0).await.contains(&1));
         if !contact {
             net.until(async || !net.sees(1, 0).await).await;
         }
@@ -1313,28 +1337,28 @@ async fn a_changed_record_needs_a_new_proof() {
         if !contact {
             continue;
         }
-        let person = net.id(1).peer;
-        let signed = net.backend.packets.lock().unwrap()[&person].clone();
-        let hash = chat_core::account::record_hash(&signed);
-        let account = &net.core(0).account;
-        account.confirm_remote_record(person, hash).await.unwrap();
         net.pass_until(async || net.sees(0, 1).await).await;
-        // The revoked device goes on dialing, and its old record raises no doubt again.
-        let dials = net.dials(2, 100);
+        // The removed device dials again, and its old record raises no doubt.
+        let (dials, to) = (net.dials(2, 100), net.id(0));
+        let dialed = net.core(2).account.mls_test_dial(to.peer, to.installation);
+        assert!(dialed.await.unwrap());
         net.pass_until(async || net.dials(2, 100) > dials).await;
         net.go_on(5).await;
+        assert!(!net.sees(0, 2).await);
         assert!(net.sees(0, 1).await);
     }
 }
 
-/// A contact's device shows a record that is newer than what the user confirmed, and older than the
-/// one that the group has. The user hears of the change.
+/// A contact's device shows a record of another generation that is newer than what the user confirmed,
+/// and older than the one that the group has. The user hears of it.
 #[tokio::test]
 async fn a_change_is_told_also_when_the_group_knows_a_newer_one() {
     let mut net = GroupNet::new(&[&[0], &[1]]).await;
     let backend = net.apart(0, None).await;
     let group = net.found(&[0, 1]).await;
     net.meet(0, 1).await;
+    publish(&backend, 2, &recovered(2, &[101], 1));
+    net.confirm_shown(&backend, 0, 1).await;
     // A lookup brings no record, so only the device itself can show the change.
     backend.packets.lock().unwrap().remove(&net.id(1).peer);
     let later = net.person(1).published(&record(2, &[101, 150, 151], 100));
@@ -1347,7 +1371,7 @@ async fn a_change_is_told_also_when_the_group_knows_a_newer_one() {
     assert!(conflict().await.is_none());
 
     // From here on the device may show the change by itself.
-    publish(&net.backend, 2, &record(2, &[101, 150], 1));
+    publish(&net.backend, 2, &record(2, &[101, 150], 2));
     net.renew(1).await;
     net.lose(0, 1).await;
     let to = net.id(0);
