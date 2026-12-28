@@ -119,7 +119,7 @@ impl Messages {
                 rejoin: None,
                 joined_with: None,
                 now,
-                wall: now,
+                giving: Giving { wall: now, ..Giving::default() },
             },
         );
         match self.mls(op).await? {

@@ -930,7 +930,8 @@ impl Manager {
     ) -> Result<GroupReply, CoreError> {
         let gives = matches!(
             op,
-            GroupOp::ApplyCommit { .. }
+            GroupOp::Join { .. }
+                | GroupOp::ApplyCommit { .. }
                 | GroupOp::JoinRequest { .. }
                 | GroupOp::Commit { .. }
                 | GroupOp::Reprocess { .. }
@@ -3141,7 +3142,7 @@ impl Manager {
                     rejoin: self.messages.mls.rejoins.get(&conversation).copied(),
                     joined_with: self.messages.mls.joined_with.get(&conversation).copied(),
                     now,
-                    wall: self.services.clock.wall_ms(),
+                    giving: self.giving(),
                 };
                 let GroupReply::Outcome(outcome) = self.group_db(conversation, op, request).await?
                 else {

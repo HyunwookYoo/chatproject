@@ -94,7 +94,6 @@ pub(crate) struct PushDue {
     pub conversation: ConversationId,
     pub recipient: InstallationId,
     pub kind: FrameKind,
-    pub msg_id: MessageId,
     pub wire: Vec<u8>,
 }
 
@@ -433,7 +432,7 @@ pub(crate) enum PushDbOp {
         conversation: ConversationId,
         recipient: InstallationId,
         kind: FrameKind,
-        msg_id: MessageId,
+        wire: Vec<u8>,
         outcome: Delivery,
         now: u64,
     },
@@ -660,12 +659,12 @@ pub(super) fn push_op(
             conversation,
             recipient,
             kind,
-            msg_id,
+            wire,
             outcome,
             now,
         } => PushDbReply::Count(delivered(
             c,
-            (conversation, recipient, kind, msg_id),
+            (conversation, recipient, kind, &wire),
             outcome,
             now,
             fault,
@@ -1168,13 +1167,13 @@ pub(super) fn announced_handle(
     .map_err(sql)
 }
 
-/// How the frame `msg_id` of `kind` sent to `recipient` ended: taken (its row goes), or tried
-/// again later with the M4 back-off. A frame replaced meanwhile (a newer one of the same kind)
-/// is another row, left as it is; a row of the other kind is never touched. Returns the rows
-/// changed.
+/// How the frame `wire` of `kind` sent to `recipient` ended: taken (its row goes), or tried
+/// again later with the M4 back-off. A frame replaced meanwhile (a newer one of the same kind, or
+/// the same message sealed again in another group) is another row, left as it is; a row of the
+/// other kind is never touched. Returns the rows changed.
 fn delivered(
     c: &mut Connection,
-    (conversation, recipient, kind, msg_id): (ConversationId, InstallationId, FrameKind, MessageId),
+    (conversation, recipient, kind, wire): (ConversationId, InstallationId, FrameKind, &[u8]),
     outcome: Delivery,
     now: u64,
     fault: Fault,
@@ -1183,20 +1182,20 @@ fn delivered(
     let key = params![
         conversation.0.as_slice(),
         recipient.0.as_slice(),
-        msg_id.0.as_slice(),
+        wire,
         kind.value()
     ];
     let changed = match outcome {
         Delivery::Acked | Delivery::Settled => tx
             .execute(
-                "DELETE FROM push_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?4 AND msg_id=?3",
+                "DELETE FROM push_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?4 AND wire=?3",
                 key,
             )
             .map_err(sql)?,
         Delivery::Retry => {
             let attempts: Option<u64> = tx
                 .query_row(
-                    "SELECT attempts FROM push_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?4 AND msg_id=?3",
+                    "SELECT attempts FROM push_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?4 AND wire=?3",
                     key,
                     |r| uint(r, 0),
                 )
@@ -1208,11 +1207,11 @@ fn delivered(
                     let attempts = attempts.saturating_add(1).min(u64::from(u32::MAX));
                     let next = now.saturating_add(super::scheduler::retry_delay(attempts));
                     tx.execute(
-                        "UPDATE push_delivery SET attempts=?4,next_retry_at_ms=?5 WHERE conversation=?1 AND recipient_install=?2 AND kind=?6 AND msg_id=?3",
+                        "UPDATE push_delivery SET attempts=?4,next_retry_at_ms=?5 WHERE conversation=?1 AND recipient_install=?2 AND kind=?6 AND wire=?3",
                         params![
                             conversation.0.as_slice(),
                             recipient.0.as_slice(),
-                            msg_id.0.as_slice(),
+                            wire,
                             integer(attempts)?,
                             integer(next)?,
                             kind.value()
@@ -1259,7 +1258,7 @@ fn due(c: &Connection, now: u64, recipients: &[InstallationId]) -> R<PushDbReply
     } else {
         let reachable = vec!["?"; recipients.len()].join(",");
         let mut q = c
-            .prepare(&format!("SELECT conversation,recipient_install,kind,msg_id,wire FROM push_delivery WHERE kind IN (1,2) AND next_retry_at_ms<=? AND recipient_install IN ({reachable}) ORDER BY next_retry_at_ms,conversation,recipient_install,kind LIMIT {DUE_MAX}"))
+            .prepare(&format!("SELECT conversation,recipient_install,kind,wire FROM push_delivery WHERE kind IN (1,2) AND next_retry_at_ms<=? AND recipient_install IN ({reachable}) ORDER BY next_retry_at_ms,conversation,recipient_install,kind LIMIT {DUE_MAX}"))
             .map_err(sql)?;
         let mut values: Vec<rusqlite::types::Value> = vec![now_value.into()];
         values.extend(recipients.iter().map(|r| r.0.to_vec().into()));
@@ -1268,8 +1267,7 @@ fn due(c: &Connection, now: u64, recipients: &[InstallationId]) -> R<PushDbReply
                 conversation: ConversationId(bytes(r, 0)?),
                 recipient: InstallationId(bytes(r, 1)?),
                 kind: frame_kind(r, 2)?,
-                msg_id: MessageId(bytes(r, 3)?),
-                wire: r.get(4)?,
+                wire: r.get(3)?,
             })
         })
         .map_err(sql)?
@@ -2006,18 +2004,18 @@ pub(super) mod tests {
         c.execute_batch(include_str!("../storage/schema.sql"))
             .unwrap();
         let (conv, to) = (ConversationId([1; 32]), InstallationId([2; 32]));
-        let (handle_id, queue_id) = (MessageId([3; 16]), MessageId([4; 16]));
-        for (kind, id) in [
-            (FrameKind::PushHandle, handle_id),
-            (FrameKind::QueueRef, queue_id),
+        let (handle_frame, queue_frame) = ([3].as_slice(), [4].as_slice());
+        for (kind, frame) in [
+            (FrameKind::PushHandle, handle_frame),
+            (FrameKind::QueueRef, queue_frame),
         ] {
             c.execute(
-                "INSERT INTO push_delivery VALUES(?1,?2,?3,?4,x'01',0,0,0)",
+                "INSERT INTO push_delivery VALUES(?1,?2,?3,zeroblob(16),?4,0,0,0)",
                 params![
                     conv.0.as_slice(),
                     to.0.as_slice(),
                     kind.value(),
-                    id.0.as_slice()
+                    frame
                 ],
             )
             .unwrap();
@@ -2031,13 +2029,13 @@ pub(super) mod tests {
                 .collect()
         };
         use super::super::mls_store::NO_FAULT;
-        // The handle's msg_id under the other kind names no row.
-        let wrong = (conv, to, FrameKind::QueueRef, handle_id);
+        // The handle's frame under the other kind names no row.
+        let wrong = (conv, to, FrameKind::QueueRef, handle_frame);
         assert_eq!(
             delivered(&mut c, wrong, Delivery::Acked, 5, NO_FAULT).unwrap(),
             0
         );
-        let queue = (conv, to, FrameKind::QueueRef, queue_id);
+        let queue = (conv, to, FrameKind::QueueRef, queue_frame);
         assert_eq!(
             delivered(&mut c, queue, Delivery::Retry, 5, NO_FAULT).unwrap(),
             1
@@ -2048,7 +2046,14 @@ pub(super) mod tests {
             1
         );
         assert_eq!(rows(&c), [(1, 0)]);
-        let handle = (conv, to, FrameKind::PushHandle, handle_id);
+        // The answer to a frame that was replaced: the same message, sealed again.
+        let replaced = (conv, to, FrameKind::PushHandle, [5].as_slice());
+        assert_eq!(
+            delivered(&mut c, replaced, Delivery::Settled, 5, NO_FAULT).unwrap(),
+            0
+        );
+        assert_eq!(rows(&c), [(1, 0)]);
+        let handle = (conv, to, FrameKind::PushHandle, handle_frame);
         assert_eq!(
             delivered(&mut c, handle, Delivery::Acked, 5, NO_FAULT).unwrap(),
             1

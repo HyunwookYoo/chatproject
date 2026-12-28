@@ -65,7 +65,7 @@ use crate::message::{
         PushTo, RenewPlan, Tagged, TaggedOf,
     },
     store::{MessageDbOp, MessageDbReply},
-    types::{ConversationId, MessageId, MessageKey},
+    types::{ConversationId, MessageKey},
 };
 use crate::mls::{
     group::{CLASS_NO_GROUP, MAX_MLS_MESSAGE_BYTES},
@@ -239,7 +239,7 @@ pub(crate) enum PushEvent {
         conversation: ConversationId,
         recipient: InstallationId,
         kind: FrameKind,
-        msg_id: MessageId,
+        wire: Vec<u8>,
         outcome: Delivery,
     },
     /// The proxy answered `gone` for these handles of a `/push` (see `PushBatch`).
@@ -1314,7 +1314,7 @@ impl Manager {
                 conversation,
                 recipient,
                 kind,
-                msg_id,
+                wire,
                 outcome,
             } => {
                 let push = &mut self.messages.push;
@@ -1327,7 +1327,7 @@ impl Manager {
                     conversation,
                     recipient,
                     kind,
-                    msg_id,
+                    wire,
                     outcome,
                     now: self.schedule_now(),
                 };
@@ -2031,15 +2031,16 @@ impl Drop for NetworkUse {
 }
 
 /// What a routing frame's (`PushHandle`, `QueueRef`) delivery attempt's answer means for its
-/// queued row: a Commit's (`delivery_outcome`), except that a recipient without the group yet is
-/// tried again (epoch 0: one with another group may never open it). Unlike a text, the frame goes
-/// with no `Welcome` ahead of it, and the group's own delivery may not have brought one yet (E2E
-/// m8: a slow phone); dropped, it would be lost until the next frame, a queue's 7 days on.
+/// queued row: a Commit's (`delivery_outcome`), except that a recipient without the group yet, or
+/// with another one, is tried again. Unlike a text, the frame goes with no `Welcome` ahead of it,
+/// and the group's own delivery may not have brought one yet (E2E m8: a slow phone); dropped, it
+/// would be lost until the next frame, a queue's 7 days on. If this device is the one that changes
+/// groups, it seals the frame again there (`mls_group::join`).
 fn routing_outcome(result: &Result<MlsReply, ErrorCode>) -> Delivery {
     match result {
         Ok(MlsReply::DecryptFailed {
             class: CLASS_NO_GROUP,
-            epoch: 0,
+            ..
         }) => Delivery::Retry,
         result => super::mls::delivery_outcome(result),
     }
@@ -2070,7 +2071,7 @@ fn push_launch(
                 conversation: row.conversation,
                 recipient: row.recipient,
                 kind: row.kind,
-                msg_id: row.msg_id,
+                wire: row.wire,
                 outcome,
             }))
             .await;

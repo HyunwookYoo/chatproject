@@ -46,7 +46,8 @@ const HOLD_JOIN_REQUEST: u8 = 3;
 /// `[tag][first_commit_hash 32][sender peer 32][conversation peer 32]` before the frame body.
 const HOLD_HEADER: usize = 97;
 
-/// What a device that a Commit adds gets from this one (`give`) needs beside the tables.
+/// What the devices that share a new group with this one get from it (`give`) needs beside the
+/// tables.
 #[derive(Default)]
 pub(crate) struct Giving {
     /// The server that this device's queues are on.
@@ -88,7 +89,7 @@ pub(crate) enum GroupOp {
         /// SHA-256 of the Welcome this device joined the current group with, if known.
         joined_with: Option<[u8; 32]>,
         now: u64,
-        wall: u64,
+        giving: Giving,
     },
     /// Whether a Welcome from this account's own device `sender_install` may bring in a
     /// conversation with someone who is not a contact (spec 4.4a). Read only: the Welcome is
@@ -701,7 +702,7 @@ pub(super) fn group_op(
             rejoin,
             joined_with,
             now,
-            wall,
+            giving,
         } => GroupReply::Outcome(join(
             c,
             identity,
@@ -712,7 +713,7 @@ pub(super) fn group_op(
                 sender_peer,
                 hold: true,
                 now,
-                wall,
+                wall: giving.wall,
             },
             Welcome {
                 sender_install,
@@ -721,6 +722,7 @@ pub(super) fn group_op(
                 rejoin,
                 joined_with,
             },
+            &giving,
             fault,
         )?),
         GroupOp::OwnWelcome {
@@ -1213,6 +1215,7 @@ fn judge_own_welcome(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join(
     c: &mut Connection,
     identity: Identity,
@@ -1220,6 +1223,7 @@ fn join(
     conversation: ConversationId,
     arrival: Arrival,
     welcome: Welcome<'_>,
+    giving: &Giving,
     fault: Fault,
 ) -> R<Outcome> {
     check_conversation(identity, arrival.peer, conversation)?;
@@ -1293,6 +1297,12 @@ fn join(
                 )?;
                 if replacing {
                     unseal_unacked(&tx, conversation)?;
+                    // Nobody who is in this group can open the frames of the other one.
+                    tx.execute(
+                        "DELETE FROM push_delivery WHERE conversation=?1",
+                        params![conversation.0.as_slice()],
+                    )
+                    .map_err(sql)?;
                 }
                 let frame = MlsFrame::Welcome {
                     conversation,
@@ -1307,6 +1317,10 @@ fn join(
                     &frame,
                     arrival.now,
                 )?;
+                // What this device announced before was sealed in a group that it is not in now.
+                let mut others = group_members(&tx, conversation)?;
+                others.retain(|i| *i != identity.installation);
+                give(&tx, identity, local, conversation, arrival.peer, &others, arrival.now, giving)?;
                 finish(tx, fault)?;
                 true
             }
@@ -1582,9 +1596,9 @@ fn plan(
     }))
 }
 
-/// A Commit gave `added` new leaves in the conversation with `peer`: what this device sealed
-/// before does not open there, so its `PushHandle` and `QueueRef` are sealed for them once more,
-/// in the transaction of the Commit (M9 spec 16).
+/// A Commit gave `added` new leaves in the conversation with `peer`, or this device joined their
+/// group: what it sealed before does not open there, so its `PushHandle` and `QueueRef` are sealed
+/// for them once more, in the transaction of the Commit or the join (M9 spec 16).
 #[allow(clippy::too_many_arguments)]
 fn give(
     tx: &Transaction<'_>,
@@ -2080,6 +2094,7 @@ fn reprocess_one(
                 rejoin: None,
                 joined_with: None,
             },
+            giving,
             NO_FAULT,
         ),
         (
