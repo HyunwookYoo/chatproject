@@ -350,6 +350,63 @@ async fn handle_that_nobody_can_open_is_given_up() {
     }
 }
 
+/// A1 hands its new handle to its mailbox A2, and then its group loses to that of B1. A1 seals the
+/// handle again in B1's group and brings it to B1 itself. Nobody can open what A2 has, so A2 stops
+/// sending it after a while, but not a text, which A1 may still replace.
+#[tokio::test]
+async fn mailbox_gives_up_a_handle_of_a_lost_group() {
+    let (a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let [a1, a2] = <[Fixture; 2]>::try_from(a).ok().unwrap();
+    let _proxy = proxy(&net);
+    let (a1_id, a2_id) = (installation(&a1).await, installation(&a2).await);
+    let all = [&a1, &a2, &b1];
+    groups_apart(&a1, &b1, &all, conv, b1.peer).await;
+    a1.account.message_test_hold_scheduler(true).await.unwrap();
+    let text = send(&a1, &b1, 1, "of a lost group").await.key;
+    android(&a1, "token-a1").await;
+    settle!(all, push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
+    a2.account.set_mailbox(true).await.unwrap();
+    let fixture = a1.account.storage_test_fixture();
+    fixture.mailbox_mark(a2_id, true, NOW * 1000).await.unwrap();
+    a1.account.mailbox_background().await.unwrap();
+    let handed = async || mailbox(&a2).await.handoff_rows;
+    settle!(
+        all,
+        handed().await.len() == 2
+            && handed().await.iter().all(|r| r.attempts >= 1)
+            && message(&a2, text).await.is_some()
+    );
+    let old = handed().await;
+    // From here A1 hands nothing over: that would replace the old handle.
+    a1.account.mls_test_bar(a2_id, true).await.unwrap();
+    a1.account.mls_test_close_session(a2_id).await.unwrap();
+
+    for f in [&a1, &b1] {
+        f.account.mls_test_hold_delivery(false).await.unwrap();
+    }
+    settle!(
+        [&a1, &b1],
+        peer_handle(&b1, conv, a1_id).await.flatten().is_some()
+            && push_state(&a1).await.deliveries.is_empty()
+    );
+    let _a1 = stop(a1);
+    let due = async || {
+        let mut rows = handed().await;
+        assert!(rows.iter().zip(&old).all(|(now, old)| now.ciphertext == old.ciphertext));
+        rows.retain(|r| r.next_retry_at_ms < i64::MAX as u64);
+        rows.into_iter().map(|r| r.msg_id).collect::<Vec<_>>()
+    };
+    assert_eq!(due().await.len(), 2);
+    let mut rounds = 0;
+    while due().await.len() == 2 {
+        rounds += 1;
+        assert!(rounds < 900, "still sent");
+        step(&[&a2, &b1], 30_000).await;
+    }
+    assert_eq!(due().await, [text.id]);
+    assert!(rounds > 250, "{rounds} rounds");
+}
+
 /// Spec 5.2: an Android device's own-device handle rides its `Announce`, and my other device
 /// keeps it; an M6 `Announce` (three fields) still decodes.
 #[tokio::test]

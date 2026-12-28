@@ -41,7 +41,8 @@
 //! back-off capped at `MAILBOX_MAX_DELAY_MS`) and logs how it ended as a note for the origin:
 //! `Delivered`, or `HandoffStop` when the peer could not open it, which the origin takes as its
 //! own decrypt failure (only the origin re-encrypts). A peer without the group yet is tried
-//! again. The origin keeps retrying too; the peer drops the duplicate.
+//! again, with a push handle or queue address up to `REFUSED_TRIES` times. The origin keeps
+//! retrying too; the peer drops the duplicate.
 //!
 //! The mailbox role (spec 8.4): a device set as a mailbox (`set_mailbox`) tells my other devices
 //! with `Announce`, when it changes and on every session with one that becomes ready, again
@@ -153,6 +154,9 @@ pub(crate) struct Runtime {
     handoff_due: bool,
     /// Handed-off ciphertexts being tried now.
     sending: BTreeSet<HandoffKey>,
+    /// Handed-off ciphertexts (SHA-256) a peer without their group refused, and how often since the
+    /// start.
+    refused: BTreeMap<HandoffKey, ([u8; 32], u64)>,
     /// Scheduler time handed-off ciphertexts are next due (`None`: read the table to know;
     /// `u64::MAX`: none is).
     handoff_at: Option<u64>,
@@ -1946,7 +1950,17 @@ impl Manager {
                 ..
             }) if self.grant_authorized(grant) => {
                 no_group = true;
-                HandoffOutcome::Retry
+                let key = (origin, conversation, msg_id);
+                let refused = self.messages.mailbox.refused.entry(key).or_insert((ct_hash, 0));
+                if refused.0 != ct_hash {
+                    *refused = (ct_hash, 0);
+                }
+                refused.1 += 1;
+                if refused.1 < super::push::REFUSED_TRIES {
+                    HandoffOutcome::Retry
+                } else {
+                    HandoffOutcome::Refused
+                }
             }
             Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(grant) => {
                 HandoffOutcome::Stop { class, epoch }
@@ -1969,8 +1983,12 @@ impl Manager {
             // frame is not put in twice.
             HandoffOutcome::Retry if no_group => None,
             HandoffOutcome::Retry => Some(Vec::new()),
-            HandoffOutcome::Stop { .. } => None,
+            HandoffOutcome::Stop { .. } | HandoffOutcome::Refused => None,
         };
+        if matches!(outcome, HandoffOutcome::Acked { .. } | HandoffOutcome::Stop { .. }) {
+            let key = (origin, conversation, msg_id);
+            self.messages.mailbox.refused.remove(&key);
+        }
         if let Some(reached) = reached {
             let key = (origin, conversation, msg_id);
             self.queue_handed_off(key, grant.peer, &reached, request)

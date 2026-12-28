@@ -469,6 +469,10 @@ pub(crate) enum HandoffOutcome {
     /// No answer, `Busy`, no session, or not in the group yet: tried again after the back-off
     /// (capped at 30 s).
     Retry,
+    /// Not in the group after many tries: a message is tried again, and a push handle or queue
+    /// address is not. This device tells them apart by the message, which it has from the origin's
+    /// log.
+    Refused,
 }
 
 /// Most handed-off ciphertexts one `HandoffDue` returns.
@@ -1330,7 +1334,14 @@ fn handoff_result(
             })?;
             Ok(1)
         }
-        HandoffOutcome::Retry => {
+        HandoffOutcome::Refused if !has_message(tx, identity, origin, conversation, msg_id)? => tx
+            .execute(
+                "UPDATE mailbox_handoff SET next_retry_at_ms=?4 WHERE origin_install=?1 AND conversation=?2 AND msg_id=?3",
+                params![origin.0.as_slice(), conversation.0.as_slice(), msg_id.0.as_slice(), STOPPED],
+            )
+            .map(|n| n as u64)
+            .map_err(sql),
+        HandoffOutcome::Retry | HandoffOutcome::Refused => {
             let attempts = attempts.saturating_add(1).min(u64::from(u32::MAX));
             let next = now.saturating_add(retry_delay_capped(attempts, MAILBOX_MAX_DELAY_MS));
             tx.execute(
@@ -1471,6 +1482,27 @@ fn serve_page(
         next_seq,
         more,
     })
+}
+
+/// Whether message `msg_id` that `origin` of this account sent is here.
+fn has_message(
+    tx: &Transaction,
+    identity: Identity,
+    origin: InstallationId,
+    conversation: ConversationId,
+    msg_id: MessageId,
+) -> R<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4)",
+        params![
+            conversation.0.as_slice(),
+            identity.peer.0.as_slice(),
+            origin.0.as_slice(),
+            msg_id.0.as_slice()
+        ],
+        |r| r.get(0),
+    )
+    .map_err(sql)
 }
 
 /// A note pulled from another own device's log (spec 6.4, 7). `Delivered`: the message of this
