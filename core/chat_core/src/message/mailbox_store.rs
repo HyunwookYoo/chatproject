@@ -1817,6 +1817,41 @@ mod tests {
             .unwrap();
         c
     }
+    /// With no other device of mine nothing holds an entry back. The text that a device was sent a
+    /// copy of is pushed from its entry when no answer comes, also after a restart, which prunes.
+    #[test]
+    fn prune_keeps_the_ciphertext_of_an_open_copy() {
+        let mut c = fresh();
+        for id in [1u8, 2] {
+            c.execute(
+                "INSERT INTO mailbox_store(conversation,sender_peer,sender_install,kind,msg_id,hash,body,recorded_at_ms) VALUES(zeroblob(32),zeroblob(32),zeroblob(32),1,?1,?2,x'01',5)",
+                params![[id; 16], [id; 32]],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO group_unpushed VALUES(zeroblob(32),?1,zeroblob(32),zeroblob(32),5)",
+            params![[1u8; 16]],
+        )
+        .unwrap();
+        let mut left = || {
+            let tx = c.transaction().unwrap();
+            prune(&tx, 5).unwrap();
+            let ids: Vec<Vec<u8>> = tx
+                .prepare("SELECT msg_id FROM mailbox_store")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            tx.execute("DELETE FROM group_unpushed", []).unwrap();
+            tx.commit().unwrap();
+            ids
+        };
+        assert_eq!(left(), [[1; 16]]);
+        assert!(left().is_empty());
+    }
+
     #[test]
     fn service_permissions_round_trip_independently_of_queue_mode() {
         let mut c = fresh();

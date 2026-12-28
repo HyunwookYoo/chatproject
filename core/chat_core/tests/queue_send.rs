@@ -1037,3 +1037,92 @@ async fn text_taken_directly_gets_no_receipt_for_its_queue_copy() {
     assert_eq!(items_into(&server, &a1, qb), 0);
     assert_eq!(texts_from(&a1, conv, b1.peer).await.len(), 1);
 }
+
+/// A's devices `pc`, which B1's attempts go to, and `phone`, which gets copies. Each has a handle and a
+/// queue that B1 keeps.
+struct PcAndPhone {
+    pc: Fixture,
+    phone: Fixture,
+    b1: Fixture,
+    conv: ConversationId,
+    net: Arc<Backend>,
+    server: Arc<FakeQueueServer>,
+    proxy: Arc<FakePushProxy>,
+    /// The phone's.
+    queue: QueueOwnRow,
+    handle: Vec<u8>,
+}
+
+async fn pc_and_phone() -> PcAndPhone {
+    let (mut a, b1, net, conv) = queue_accounts(&[A1, A2]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let server = queue_server(&net);
+    let proxy = proxy(&net);
+    for f in [&a1, &a2, &b1] {
+        configure(f, QUEUE_URL);
+    }
+    android(&a1, "token-a1").await;
+    android(&a2, "token-a2").await;
+    let (i1, i2) = (installation(&a1).await, installation(&a2).await);
+    settle!(
+        [&a1, &a2, &b1],
+        peer_queue(&b1, conv, &a1).await.flatten().is_some()
+            && peer_queue(&b1, conv, &a2).await.flatten().is_some()
+            && peer_handle(&b1, conv, i1).await.flatten().is_some()
+            && peer_handle(&b1, conv, i2).await.flatten().is_some()
+            && announced_by(&b1).await
+    );
+    b1.account.push_configure(config(None)).unwrap();
+    let (_, sessions) = b1.account.mls_test_sessions().await.unwrap();
+    let first = sessions.into_iter().find(|s| s.0 == i1 || s.0 == i2);
+    let (pc, phone) = if first.unwrap().0 == i1 {
+        (a1, a2)
+    } else {
+        (a2, a1)
+    };
+    let queue = active(&phone).await.remove(0);
+    let handle = own_tag_handle(&phone, conv).await.unwrap();
+    PcAndPhone {
+        pc,
+        phone,
+        b1,
+        conv,
+        net,
+        server,
+        proxy,
+        queue,
+        handle,
+    }
+}
+
+/// The handles that texts were pushed to, in order.
+fn pushed_to(proxy: &FakePushProxy) -> Vec<String> {
+    let requests = proxy.push_requests().into_iter();
+    requests
+        .flat_map(|request| request.items)
+        .filter(|item| matches!(item.kind, push_wire::PushItemKind::Cipher { .. }))
+        .map(|item| item.handle)
+        .collect()
+}
+
+/// The phone left the network a moment ago, so its session still looks ready and it is sent a copy.
+/// It does not answer, and is told by a push and by its queue.
+#[tokio::test]
+async fn phone_that_just_left_gets_one_push_and_one_queue_entry() {
+    let all = pc_and_phone().await;
+    let (pc, b1) = (&all.pc, &all.b1);
+    let _phone = stop(all.phone);
+    let key = send(b1, pc, 1, "are you there").await.key;
+    settle!(
+        [pc, b1],
+        delivery(b1, key).await == DeliveryState::Delivered && message(pc, key).await.is_some()
+    );
+    settle!(
+        [pc, b1],
+        all.server.held(all.queue.queue_id) == 1 && !pushed_to(&all.proxy).is_empty()
+    );
+    quiet(&[pc, b1]).await;
+    assert_eq!(pushed_to(&all.proxy), [BASE64URL_NOPAD.encode(&all.handle)]);
+    assert_eq!(items_into(&all.server, b1, all.queue.queue_id), 1);
+    assert_eq!(all.server.held(all.queue.queue_id), 1);
+}
