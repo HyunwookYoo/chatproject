@@ -2438,6 +2438,9 @@ impl Manager {
                     accepted_hash: r.accepted.hash,
                     conflict_hash: r.conflict.as_ref().map(|c| c.hash),
                     conflict: r.conflict.as_ref().map(|c| c.record.clone()),
+                    conflict_returns: r.conflict.as_ref().is_some_and(|c| {
+                        c.record.devices.iter().any(|d| self.is_out(r.peer, d.installation_id))
+                    }),
                     cached: self.auth.registry.0.lock().unwrap().iter().any(|s| s.grant.peer == r.peer && s.cached && s.ready && s.conn.close_reason().is_none() && self.grant_authorized(&s.grant)),
                 }).collect();
                 view.publish_intents.push(local.intent);
@@ -3273,7 +3276,7 @@ impl Manager {
         }
         self.remote_entry(grant.peer).is_some_and(|r| {
             r.conflict.is_none() && r.accepted.seq >= r.floor && grant.valid(&r.accepted, &[], now)
-        }) && !self.is_removed(grant.peer, grant.installation)
+        }) && !self.is_out(grant.peer, grant.installation)
     }
     /// `peer`'s record as this device holds it: in account state, or in memory while the
     /// account is not known (`strangers`).
@@ -3360,7 +3363,7 @@ impl Manager {
             };
             if remote.conflict.is_some()
                 || remote.accepted.seq < remote.floor
-                || self.is_removed(grant.peer, grant.installation)
+                || self.is_out(grant.peer, grant.installation)
             {
                 return true;
             }
@@ -3452,11 +3455,13 @@ impl Manager {
         for contact in &mut local.contacts {
             let accepted = |records: &[super::connection::RemoteRecord]| {
                 let at = records.binary_search_by_key(&contact.peer, |r| r.peer);
-                at.ok().map(|at| records[at].accepted.record.clone())
+                at.ok().map(|at| records[at].accepted.clone())
             };
             // The first list of a contact is all news, so it shows nothing.
-            if let (Some(before), Some(after)) = (accepted(&local.remote), accepted(&remote)) {
-                contact.list_changed(&before, &after);
+            if let (Some(before), Some(after)) = (accepted(&local.remote), accepted(&remote))
+                && before.hash != after.hash
+            {
+                contact.list_changed(&before.record, &after.record);
             }
         }
         local.remote = remote;
@@ -3889,7 +3894,7 @@ impl Manager {
         installation: InstallationId,
     ) -> Option<[u8; 32]> {
         let local = self.local().ok()?;
-        let revoked = self.is_removed(peer, installation)
+        let revoked = self.is_revoked(peer, installation)
             || peer == local.keys.peer_id()
                 && local
                     .records
@@ -4568,7 +4573,7 @@ impl Manager {
     /// memory into account state, then `release_contact`.
     async fn add_contact(
         &mut self,
-        contact: super::contacts::Contact,
+        mut contact: super::contacts::Contact,
         claim: Option<[u8; 16]>,
         request: Request,
     ) -> Result<(), CoreError> {
@@ -4588,6 +4593,11 @@ impl Manager {
         if let Some(record) = held {
             left = self.give_place(&mut remote, record, true)?;
         }
+        let accepted = remote
+            .iter()
+            .find(|r| r.peer == peer)
+            .map(|r| &r.accepted.record);
+        contact.keep_out(self.revoked_of(peer), accepted);
         self.commit_local(request, |l| {
             if let Some(nonce) = claim {
                 l.invites.bind(nonce, peer);

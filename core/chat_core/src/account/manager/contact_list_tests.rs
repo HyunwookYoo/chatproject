@@ -255,6 +255,10 @@ async fn a_device_that_left_the_list_asks_when_it_comes_back() {
             let held = &h.manager.local().unwrap().remote[0];
             assert_eq!(held.accepted.hash, lists[2].hash, "{step}");
             assert_eq!(held.conflict.as_ref().unwrap().hash, back.hash, "{step}");
+            assert!(
+                h.manager.view().remote_records[0].conflict_returns,
+                "{step}"
+            );
         }
     }
     // The newest list needs nobody any more, so the question is over.

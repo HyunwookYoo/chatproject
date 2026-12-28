@@ -2241,7 +2241,7 @@ impl Manager {
         }
         let follow = matches!(what, DialFor::Group);
         let record = if follow { self.member_record(peer) } else { self.held_record(peer) };
-        let Some(record) = record else {
+        let Some(record) = record.filter(|_| follow || !self.is_out(peer, installation)) else {
             return false;
         };
         let Some(id) = self
@@ -2456,8 +2456,8 @@ impl Manager {
     }
 
     /// The account to dial `recipient` under: this one if its record lists the device (none if
-    /// this account revoked it), else the conversation's `peer` if its record lists it (none if a
-    /// contact revoked it).
+    /// this account revoked it), else the conversation's `peer` if its record lists it (none if it
+    /// is out).
     pub(super) fn recipient_account(
         &self,
         peer: PeerId,
@@ -2483,12 +2483,12 @@ impl Manager {
             .remote
             .iter()
             .find(|r| r.peer == peer)
-            .filter(|r| lists(&r.accepted) && !self.is_removed(peer, recipient))
+            .filter(|r| lists(&r.accepted) && !self.is_out(peer, recipient))
             .map(|_| peer)
     }
 
     /// The current devices of `peer` as this device holds its record: those its accepted
-    /// record lists, without the ones a contact revoked, and for this account without the ones it
+    /// record lists, without the ones of a contact that are out, and for this account without the ones it
     /// revoked (by installation or transport key, as the group's leaf vetting drops them).
     pub(super) fn current_installations(&self, peer: PeerId) -> Vec<InstallationId> {
         let Ok(local) = self.local() else {
@@ -2518,7 +2518,7 @@ impl Manager {
                 })
             })
             .map(|d| d.installation_id)
-            .filter(|installation| !self.is_removed(peer, *installation))
+            .filter(|installation| !self.is_out(peer, *installation))
             .collect()
     }
 
@@ -2535,9 +2535,9 @@ impl Manager {
                 hash.update(remote.peer.0);
                 hash.update(remote.accepted.hash);
             }
-        }
-        for device in self.all_revoked() {
-            hash.update(device.installation.0);
+            for out in local.contacts.iter().flat_map(|c| &c.left) {
+                hash.update(out.0);
+            }
         }
         let mut sessions: Vec<([u8; 32], [u8; 32])> = self
             .mls_sessions()

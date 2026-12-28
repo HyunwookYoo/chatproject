@@ -9,6 +9,7 @@ use super::*;
 use crate::account::InstallationId;
 use crate::account::auth::AuthGrant;
 use crate::account::connection::{Input, MAX_REMOTE, Out, RemoteRecord, Session};
+use crate::account::contacts::Contact;
 use crate::account::publication::SignedRecord;
 use crate::group::roster::{Revoked, Roster, newest_revokes, rank, revoked};
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
@@ -406,19 +407,36 @@ impl Manager {
         let revoked = groups.filter_map(|known| known.revoked.get(&peer));
         revoked.flatten().copied().collect()
     }
-    /// The same of everybody.
-    pub(super) fn all_revoked(&self) -> BTreeSet<DeviceId> {
-        let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
-        let revoked = groups.flat_map(|known| &known.revoked);
-        let devices = revoked.flat_map(|(peer, devices)| {
-            devices.iter().map(|installation| DeviceId { peer: *peer, installation: *installation })
-        });
-        devices.collect()
-    }
-    /// Whether `peer`, a contact, revoked that device. The accepted list may still name it, as the
-    /// device can sign a newer one. It gets nothing 1:1 all the same.
-    pub(super) fn is_removed(&self, peer: PeerId, installation: InstallationId) -> bool {
+    /// Whether `peer`, a contact, revoked that device, as the groups know.
+    pub(super) fn is_revoked(&self, peer: PeerId, installation: InstallationId) -> bool {
         self.is_contact(peer) && self.revoked_of(peer).contains(&installation)
+    }
+    /// Whether this app knows that a device of `peer`, a contact, is out. The accepted list may still
+    /// name it, as the device can sign a newer one. It gets nothing 1:1 all the same.
+    pub(super) fn is_out(&self, peer: PeerId, installation: InstallationId) -> bool {
+        let contacts = self.local().map_or(&[][..], |local| &local.contacts);
+        let mut contacts = contacts.iter().filter(|c| c.peer == peer);
+        contacts.any(|c| c.left.contains(&installation)) || self.is_revoked(peer, installation)
+    }
+    /// Keeps in the contacts which of their devices a group says are revoked, as that has to outlive
+    /// the group.
+    async fn keep_revoked(&mut self, revoked: &Revoked, request: Request) -> Result<(), CoreError> {
+        let local = self.local()?;
+        let news = |c: &Contact| {
+            revoked
+                .get(&c.peer)
+                .is_some_and(|devices| devices.iter().any(|d| !c.left.contains(d)))
+        };
+        if !local.contacts.iter().any(news) {
+            return Ok(());
+        }
+        let mut contacts = local.contacts.clone();
+        for contact in contacts.iter_mut().filter(|c| news(c)) {
+            let held = local.remote.iter().find(|r| r.peer == contact.peer);
+            let revoked = revoked[&contact.peer].iter().copied();
+            contact.keep_out(revoked, held.map(|r| &r.accepted.record));
+        }
+        self.commit_contacts(contacts, request).await
     }
     /// Which devices no list of `peer` brings back by itself. The groups do not go by `left`: all
     /// members agree on who is in, and only this app saw that.
@@ -633,7 +651,11 @@ impl Manager {
         if queues_change {
             self.queue_changed();
         }
-        let mut kept = self.mend_records(group, &status, request).await;
+        // As soon as they are read: the store keeps nothing of a group that is over.
+        let mut kept = self.keep_revoked(&revoked(&status.revokes), request).await;
+        if kept.is_ok() {
+            kept = self.mend_records(group, &status, request).await;
+        }
         if kept.is_ok() {
             kept = self.keep_member_records(status.records, request).await;
         }

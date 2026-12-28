@@ -1635,6 +1635,117 @@ async fn a_contacts_revoked_phone_gets_no_text_under_a_newer_old_list() {
     net.pass_until(async || message(net.core(1), key).await.is_some()).await;
 }
 
+/// The contact (1) revoked the phone (2), whose newer list still names it. This person (0) heard of that
+/// in a group and left it since. The phone gets no 1:1 text all the same, also after a restart, until
+/// this person lets it in again.
+#[tokio::test]
+async fn a_revoke_outlives_the_group_that_told_of_it() {
+    let mut net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
+    net.meet(0, 1).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.direct(0, 1).await;
+    let person = net.id(1).peer;
+    let old = record(2, &[101, 102], 5);
+    publish(&net.backend, 2, &old);
+    net.core(0).account.refresh_record(person).await.unwrap();
+    net.stop(1).await;
+    let revoke = net.person(1).revoke(102, NOW);
+    net.change(0, group, &revoke.entry).await;
+    net.reread(group, &[0]).await;
+    net.link(0, 3).await;
+    net.core(0).account.groups().leave(group).await.unwrap();
+    net.pass_until(async || net.phase(0, group).await == Some(GroupPhase::Left))
+        .await;
+
+    for restart in [false, true] {
+        if restart {
+            net.stop(0).await;
+            net.start(0).await;
+        }
+        assert_eq!(
+            accepted(&net, 0, 1).await,
+            chat_core::account::record_hash(&old)
+        );
+        let key = send(net.core(0), net.core(2), u8::from(restart), "secret")
+            .await
+            .key;
+        for (from, to) in [(0, 2), (2, 0)] {
+            let to = net.id(to);
+            let _ = net
+                .core(from)
+                .account
+                .mls_test_dial(to.peer, to.installation)
+                .await
+                .unwrap();
+            net.go_on(10).await;
+            assert!(!net.sees(0, 2).await, "{restart}");
+        }
+        assert!(message(net.core(2), key).await.is_none(), "{restart}");
+        let state = delivery(net.core(0), key).await;
+        assert!(!matches!(
+            state,
+            DeliveryState::Delivered | DeliveryState::Blocked
+        ));
+    }
+
+    // It signs its list again. Now that is for this person to look at.
+    let again = record(2, &[101, 102], 6);
+    publish(&net.backend, 2, &again);
+    let account = &net.core(0).account;
+    assert!(account.refresh_record(person).await.is_err());
+    account
+        .confirm_remote_record(person, chat_core::account::record_hash(&again))
+        .await
+        .unwrap();
+    net.link(0, 2).await;
+    let key = send(net.core(0), net.core(2), 9, "to a phone that is in again")
+        .await
+        .key;
+    net.pass_until(async || message(net.core(2), key).await.is_some())
+        .await;
+}
+
+/// The same if the person of the phone (2) became a contact only after the revoke, just before the
+/// founder (0) took that person out of the group, which then knows none of the person's devices.
+#[tokio::test]
+async fn a_revoke_from_before_the_contact_outlives_the_group() {
+    for revoked in [false, true] {
+        let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+        let group = net.found(&[0, 1, 2]).await;
+        if revoked {
+            let revoke = net.person(2).revoke(102, NOW);
+            net.change(0, group, &revoke.entry).await;
+            net.reread(group, &[0]).await;
+        }
+        let account = &net.core(0).account;
+        net.core(2)
+            .account
+            .contact_test_add(net.id(0).peer)
+            .await
+            .unwrap();
+        account.contact_test_add(net.id(2).peer).await.unwrap();
+        account
+            .groups()
+            .remove(group, net.id(2).peer)
+            .await
+            .unwrap();
+        net.settle().await;
+
+        let key = send(net.core(0), net.core(2), 1, "secret").await.key;
+        link(net.core(0), net.core(2)).await;
+        let to = net.id(2);
+        let _ = net
+            .core(0)
+            .account
+            .mls_test_dial(to.peer, to.installation)
+            .await
+            .unwrap();
+        net.go_on(10).await;
+        assert_eq!(net.sees(0, 2).await, !revoked);
+        assert_eq!(message(net.core(2), key).await.is_none(), revoked);
+    }
+}
+
 /// One group knows that the contact (1) revoked the phone (2), and another one only has the list that the
 /// phone signed later, without the PC. Whichever is read first at a start, that list does not count.
 #[tokio::test]

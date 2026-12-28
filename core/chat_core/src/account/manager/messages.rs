@@ -2039,7 +2039,7 @@ impl Manager {
             && Self::local_authorized_at(local, now)
             && local.contacts.iter().any(|c| c.peer == a.peer)
             && a.snapshot.as_ref().is_none_or(|snapshot| {
-                !self.is_removed(a.peer, snapshot.installation) && local
+                !self.is_out(a.peer, snapshot.installation) && local
                     .records
                     .accepted
                     .as_ref()
@@ -2816,7 +2816,7 @@ impl Manager {
         let record = self.held_record(a.peer).ok_or(code)?;
         let listed = record.record.devices.iter().any(|d| {
             d.installation_id == installation && d.transport_public_key == snapshot.transport
-        }) && !self.is_removed(a.peer, installation);
+        }) && !self.is_out(a.peer, installation);
         if a.phase != AcquisitionPhase::Proof(installation)
             || listed && (a.renewed || record.hash == snapshot.remote)
         {

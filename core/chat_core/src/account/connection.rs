@@ -27,6 +27,8 @@ pub struct RemoteRecordView {
     pub accepted_hash: [u8; 32],
     pub conflict_hash: Option<[u8; 32]>,
     pub conflict: Option<super::IdentityRecord>,
+    /// `conflict` names a device of a contact that is out (`Contact::left`).
+    pub conflict_returns: bool,
     /// Provenance of a current live proof, never authorization by itself.
     pub cached: bool,
 }
@@ -51,7 +53,7 @@ struct RemoteRecordComparison {
 pub(crate) struct Out {
     /// The groups know that this account revoked them.
     pub(crate) revoked: BTreeSet<InstallationId>,
-    /// They left the accepted list (`Contact::left`).
+    /// This app knows that they are out (`Contact::left`).
     pub(crate) left: BTreeSet<InstallationId>,
 }
 /// What another record of an account means beside the accepted one (spec 2026-12-28, 2).

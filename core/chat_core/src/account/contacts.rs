@@ -7,7 +7,7 @@ use crate::CoreError;
 use minicbor::{Decoder, Encoder, data::Type};
 use zeroize::{Zeroize, Zeroizing};
 pub(crate) const MAX_CONTACTS: usize = 1000;
-/// Of a contact, the devices that left last. A list has at most 5.
+/// Of a contact, the devices that are out since last. A list has at most 5.
 const MAX_LEFT: usize = 16;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Contact {
@@ -17,8 +17,10 @@ pub(crate) struct Contact {
     pub known_installation: Option<InstallationId>,
     pub new_device: bool,
     pub intro: Option<PendingIntro>,
-    /// The devices that this app saw leave the accepted list, the last one last. Only the user lets one
-    /// of them in again. The groups do not go by this: they agree on what everybody there can see.
+    /// The devices that this app knows are out, the last one last: it saw them leave the accepted list,
+    /// or a group said that the contact revoked them (`keep_out`). The accepted list may still name one
+    /// of those. Only the user lets one in again. The groups do not go by this: they agree on what
+    /// everybody there can see.
     pub left: Vec<InstallationId>,
 }
 impl Zeroize for Contact {
@@ -43,15 +45,15 @@ impl Drop for Contact {
 }
 impl Contact {
     /// Shows that there is a new device if `after`, the list that is accepted now, names one that
-    /// `before` did not and that did not leave earlier (`left`), and keeps which ones leave with it.
+    /// `before` did not and that was not out (`left`), and keeps which ones leave with it. Only the user
+    /// takes a list that names one that is out (`RemoteRecord::weigh`), so that it is in from now on.
     pub(crate) fn list_changed(&mut self, before: &IdentityRecord, after: &IdentityRecord) {
         let lists = |list: &IdentityRecord, id| list.devices.iter().any(|d| d.installation_id == id);
         let known = |id| lists(before, id) || self.left.contains(&id);
         let added = after.devices.iter().find(|d| !known(d.installation_id));
         self.left.retain(|id| !lists(after, *id));
         let gone = before.devices.iter().map(|d| d.installation_id);
-        self.left.extend(gone.filter(|id| !lists(after, *id)));
-        self.left.drain(..self.left.len().saturating_sub(MAX_LEFT));
+        self.keep_out(gone.filter(|id| !lists(after, *id)), Some(after));
         let Some(added) = added else {
             return;
         };
@@ -59,6 +61,25 @@ impl Contact {
         // Stored together (`decode`).
         let known = before.devices.first().unwrap_or(added);
         self.known_installation.get_or_insert(known.installation_id);
+    }
+    /// These devices are out. If there are too many, the first one gives way that `accepted` does not
+    /// name: it is in no list that counts.
+    pub(crate) fn keep_out(
+        &mut self,
+        devices: impl IntoIterator<Item = InstallationId>,
+        accepted: Option<&IdentityRecord>,
+    ) {
+        for id in devices {
+            if !self.left.contains(&id) {
+                self.left.push(id);
+            }
+        }
+        let named =
+            |id| accepted.is_some_and(|list| list.devices.iter().any(|d| d.installation_id == id));
+        while self.left.len() > MAX_LEFT {
+            let first = self.left.iter().position(|id| !named(*id));
+            self.left.remove(first.unwrap_or(0));
+        }
     }
     pub(crate) fn view(&self, device_verified: bool) -> ContactView {
         ContactView {
@@ -321,6 +342,19 @@ mod tests {
         c.new_device = false;
         c.list_changed(&list(&[100]), &list(&[7, 100]));
         assert!(!c.new_device && !c.left.contains(&InstallationId([7; 32])));
+
+        // Whoever has the account key can revoke as many as it likes. The one in the list stays out.
+        let mut c = contact(1);
+        for n in 1..=40 {
+            c.keep_out(
+                [n, n].map(|n| InstallationId([n; 32])),
+                Some(&list(&[3, 100])),
+            );
+        }
+        let left: Vec<_> = c.left.iter().map(|id| id.0[0]).collect();
+        assert_eq!(left, Vec::from_iter([3].into_iter().chain(26..=40)));
+        c.list_changed(&list(&[3, 100]), &list(&[100]));
+        assert_eq!(c.left.len(), 16, "3 twice");
     }
     #[test]
     fn private_contact_owner_and_complete_encoding_reserve() {

@@ -555,7 +555,7 @@ impl Manager {
     pub(in crate::account::manager) fn grants_groups_only(&self, grant: &AuthGrant) -> bool {
         let now = self.services.clock.unix_seconds();
         !self.grant_authorized(grant)
-            && !self.is_removed(grant.peer, grant.installation)
+            && !self.is_revoked(grant.peer, grant.installation)
             && self
                 .unconfirmed_record(grant.peer)
                 .is_some_and(|r| grant.valid(&r, &[], now))
