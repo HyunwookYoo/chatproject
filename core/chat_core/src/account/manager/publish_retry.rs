@@ -32,6 +32,7 @@ pub(super) enum Attempt {
     /// My record is in conflict. `reconcile` holds every lookup while it is, so only the user's
     /// `Resolve` or `RepublishAccepted` ends it, or, after a refused renewal with no signed
     /// record behind it (`PublishRetry::recheck`), a lookup that finds another device's renewal.
+    /// Any lookup ends one that is none by M3 5.1 (`drop_old_conflict`).
     Conflict,
     Published,
     Observed,

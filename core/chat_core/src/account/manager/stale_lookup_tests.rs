@@ -367,8 +367,8 @@ async fn stale_lookup_remote_uses_cached_provenance_without_installing_grant() {
 
 #[tokio::test]
 async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
-    // Every row must retain evidence rather than use the accepted cache, but for an expired older
-    // copy, which is no evidence.
+    // Every row must retain evidence rather than use the accepted cache, but for my own record with
+    // a lower seq, which is history, and a contact's expired older copy.
     for case in [
         "equal",
         "generation",
@@ -398,20 +398,12 @@ async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
         let candidate = signed(&local.keys, &record, seq);
         let mut h = Harness::new(local, Some(candidate.packet.clone())).await;
         let result = h.manager.publication(Action::Refresh).await;
-        if case == "expired" {
+        if seq == OLD_SEQ {
             result.unwrap();
-            assert!(h.manager.local().unwrap().records.conflict.is_none());
-            assert!(h.manager.local_authorized());
+            assert!(h.manager.local().unwrap().records.conflict.is_none(), "{case}");
+            assert!(h.manager.local_authorized(), "{case}");
         } else {
-            assert_eq!(
-                result.unwrap_err().code,
-                if case == "future" {
-                    ErrorCode::AccountRestricted
-                } else {
-                    ErrorCode::RecordConflict
-                },
-                "{case}"
-            );
+            assert_eq!(result.unwrap_err().code, ErrorCode::RecordConflict, "{case}");
             assert_eq!(
                 h.manager
                     .local()
@@ -927,13 +919,13 @@ async fn a_saved_conflict_with_an_older_packet_heals_when_a_lookup_gets_no_answe
 /// record comes in after it.
 #[tokio::test]
 async fn an_older_packet_does_not_end_or_replace_another_conflict() {
-    for case in ["membership", "generation", "equal", "add_waits"] {
+    for case in ["membership", "generation", "equal"] {
         let mut local = local_fixture(1);
         local.records.tombstones.clear();
         let accepted = local.records.accepted.as_ref().unwrap().clone();
         let older = signed(&local.keys, &accepted.record, OLD_SEQ);
         let mut record = accepted.record.clone();
-        let mut seq = OLD_SEQ - 1;
+        let mut seq = ACCEPTED_SEQ + 1;
         match case {
             "membership" => record.devices[0].kind = DeviceKind::Mobile,
             "generation" => record.generation = Generation([9; 16]),
@@ -941,17 +933,10 @@ async fn an_older_packet_does_not_end_or_replace_another_conflict() {
                 record.issued_at += 1;
                 seq = ACCEPTED_SEQ;
             }
-            "add_waits" => local.records.pending.push(PacketIntent {
-                signed: signed(&local.keys, &accepted.record, ACCEPTED_SEQ + 20),
-                base_hash: Some(accepted.hash),
-                operation: PacketOperation::Add,
-                status: PacketStatus::Held,
-                revoke_nonce: None,
-                recipients: None,
-            }),
             _ => unreachable!(),
         }
         let held = signed(&local.keys, &record, seq);
+        local.records.observed_seq = seq;
         local.records.conflict = Some(held.clone());
         local.records.state = PublicationState::Conflict;
         let mut h = Harness::new(local, Some(older.packet.clone())).await;
@@ -967,9 +952,7 @@ async fn an_older_packet_does_not_end_or_replace_another_conflict() {
             assert_eq!(result.unwrap_err().code, ErrorCode::RecordConflict, "{case} {step}");
             let records = &h.manager.local().unwrap().records;
             assert_eq!(records.state, PublicationState::Conflict, "{case} {step}");
-            if case != "add_waits" {
-                assert_eq!(records.conflict.as_ref().unwrap().hash, held.hash, "{case} {step}");
-            }
+            assert_eq!(records.conflict.as_ref().unwrap().hash, held.hash, "{case} {step}");
             assert!(!h.manager.local_authorized(), "{case} {step}");
         }
         h.no_effects();

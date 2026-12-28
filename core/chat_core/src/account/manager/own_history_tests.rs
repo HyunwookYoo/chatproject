@@ -172,6 +172,46 @@ async fn history_is_no_base_for_a_revoke() {
     }
 }
 
+/// The place where a new list is staged asks whether the last lookup found the accepted record.
+/// No caller has to: a refresh that finds nothing also ends well.
+#[tokio::test]
+async fn a_new_list_is_staged_only_on_a_list_that_the_last_lookup_found() {
+    fn stage_add(h: &Harness) -> Result<(), ErrorCode> {
+        let local = h.manager.local().unwrap();
+        let new = crate::account::derive_device(Secret32::from([42; 32])).unwrap();
+        let cert = crate::account::sign_cert(&local.keys, &new, DeviceKind::Desktop, NOW).unwrap();
+        let mut records = local.records.clone();
+        let base = records.accepted.as_ref().unwrap().hash;
+        let generation = records.generation;
+        records.stage_add(local, &cert, base, generation, NOW).map(|_| ()).map_err(|e| e.code)
+    }
+    let local = linked_fixture();
+    let accepted = local.records.accepted.clone().unwrap();
+    let old = history(&local, "same");
+    let renewed = signed(&local.keys, &accepted.record, ACCEPTED_SEQ + 1);
+    let mut h = Harness::new(local, None).await;
+    assert_eq!(stage_add(&h), Err(ErrorCode::RecordUnavailable), "no lookup yet");
+    for (case, answer) in [("older copy", Some(&old)), ("nothing", None), ("no answer", None)] {
+        finds(&h, &accepted);
+        assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+        assert_eq!(stage_add(&h), Ok(()), "{case}");
+        *h.backend.lookup.lock().unwrap() = answer.map(|a| a.packet.clone());
+        h.backend.unavailable.store(case == "no answer", Ordering::SeqCst);
+        assert_eq!(refresh(&mut h).await.is_ok(), case != "no answer", "{case}");
+        assert_eq!(stage_add(&h), Err(ErrorCode::RecordUnavailable), "{case}");
+        h.backend.unavailable.store(false, Ordering::SeqCst);
+    }
+    // A renewal that another device shows is taken, but no lookup found it yet.
+    finds(&h, &accepted);
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    let request = h.manager.ready().unwrap();
+    h.manager.apply_record_change(&renewed, request).await.unwrap();
+    assert_eq!(stage_add(&h), Err(ErrorCode::RecordUnavailable));
+    finds(&h, &renewed);
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    assert_eq!(stage_add(&h), Ok(()));
+}
+
 /// One of my devices that shows history when it authenticates starts no conflict and gets no
 /// session by it.
 #[tokio::test]

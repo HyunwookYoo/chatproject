@@ -1997,8 +1997,8 @@ impl Manager {
 
     /// A lookup for holds came back. A fresh list (found and accepted unchanged or newer; for
     /// this account, found and equal to the accepted record) settles the holds: what is still
-    /// unknown is dropped. A failed lookup, an absent record, a conflict, or a newer own record
-    /// not accepted yet keeps them for the next try or record change.
+    /// unknown is dropped. A failed lookup, an absent record, an older copy, a conflict, or a
+    /// newer own record not accepted yet keeps them for the next try or record change.
     async fn looked_up(
         &mut self,
         peer: PeerId,
@@ -2020,6 +2020,7 @@ impl Manager {
                 .await
                 .is_ok()
                 && found
+                && !self.auth.cached_lookups.contains(&peer)
         };
         self.reprocess(peer, fresh, request).await;
     }
