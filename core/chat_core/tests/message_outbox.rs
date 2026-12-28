@@ -431,6 +431,8 @@ async fn same_wire_after_lost_ack_and_crash() {
         .unwrap()
         .receipt_retry;
     assert_eq!(progress, Some((2, NOW * 1000 + 2000)));
+    // The new session makes the receipt due. It stays here to be looked at.
+    b.account.message_test_hold_scheduler(true).await.unwrap();
     let a = tokio::time::timeout(Duration::from_secs(5), reopen(a, backend, NOW))
         .await
         .unwrap();

@@ -774,6 +774,12 @@ impl Manager {
             }
         }
     }
+    /// The person is back. Contacts without a good record are looked up again, but for those whose
+    /// last lookup is less than `gap` ago: a desktop comes back at each window focus.
+    pub(super) fn end_lookup_rests(&mut self, gap: Duration) {
+        let (now, gap) = (self.schedule_now(), gap.as_millis() as u64);
+        self.messages.lookups.retain(|_, tried| tried.rests(now, gap, gap));
+    }
     pub(super) fn refuses_texts(&self, device: InstallationId) -> bool {
         let refused = self.messages.refused.get(&device);
         refused.is_some_and(|(_, until)| self.schedule_now() < *until)
@@ -2155,7 +2161,8 @@ impl Manager {
         if !self.current(request) {
             return Err(unavailable(ErrorCode::StorageLocked));
         }
-        // The person may look at the app now.
+        // The person may look at the app now: on iOS each return to it is a resume. Android and a
+        // desktop call `nudge`.
         self.messages.lookups.clear();
         let repo = self.message_repo()?;
         if !self.messages.recovered {

@@ -585,7 +585,8 @@ impl AccountHandle {
         self.send(|reply| Command::Refresh(peer, reply)).await
     }
     /// The app came back: tries my record now unless an attempt ended less than
-    /// `NUDGE_MIN_GAP` ago, then no sooner than that. Does nothing once my record is observed.
+    /// `NUDGE_MIN_GAP` ago, then no sooner than that. Does nothing for it once it is observed.
+    /// Contacts that were not looked up for as long need no more rest.
     pub async fn nudge_record(&self) -> Result<(), CoreError> {
         self.send(Command::Nudge).await
     }
@@ -1868,6 +1869,7 @@ impl Manager {
     /// A resume: tries now, or once `NUDGE_MIN_GAP` after the last attempt ended, whichever is
     /// later; nothing on an observed account. A desktop's focus churn adds no attempt.
     fn nudge(&mut self, reply: oneshot::Sender<Result<(), CoreError>>) {
+        self.end_lookup_rests(publish_retry::NUDGE_MIN_GAP);
         if self.observed() {
             let _ = reply.send(Ok(()));
             return;

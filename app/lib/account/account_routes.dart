@@ -102,9 +102,11 @@ class _AccountRoutesState extends State<AccountRoutes>
       unawaited(_cancel());
     }
     // Android and desktop only: iOS resumes the account natively, and that resume already tries (spec 4.2).
+    // With a good record of mine the core only looks for contacts it waits for.
     final phase = model.snapshot?.phase;
     if (state == AppLifecycleState.resumed &&
-        (phase == a.AccountPhase.localReady ||
+        (phase == a.AccountPhase.active ||
+            phase == a.AccountPhase.localReady ||
             phase == a.AccountPhase.publishPending ||
             phase == a.AccountPhase.pendingImport ||
             model.snapshot?.pendingPairTransactions.isNotEmpty == true) &&

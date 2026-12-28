@@ -724,6 +724,24 @@ async fn the_rest_of_a_contact_ends_with_a_new_text_a_retry_and_a_start() {
     }
 }
 
+/// The person comes back to the app on Android or a desktop. It looks for the contact at once, but a
+/// desktop says so at each window focus, and those that come one after the other start no more lookups.
+#[tokio::test]
+async fn the_rest_of_a_contact_ends_when_the_person_comes_back() {
+    let (a, _dir, net, _) = contact_is_gone(3, true).await;
+    pass(&a, 4 * 3_600, 90).await;
+    let rest = lookups(&net);
+    pass(&a, 600, 30).await;
+    assert_eq!(lookups(&net), rest, "it does not rest");
+    a.account.nudge_record().await.unwrap();
+    is_looked_up_at_once(&net, rest).await;
+    for _ in 0..10 {
+        a.account.nudge_record().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert_eq!(lookups(&net), rest + 1);
+}
+
 /// Without an answer nobody knows whether the contact is back.
 #[tokio::test]
 async fn a_contact_is_looked_up_soon_after_the_servers_come_back() {
