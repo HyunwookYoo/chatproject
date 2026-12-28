@@ -219,6 +219,12 @@ impl Store {
         ))
         .await;
     }
+    /// The other device gets what the device log has from now on.
+    async fn knows_the_other_device(&self) {
+        let messages = self.messages().await.unwrap();
+        let devices = vec![self.to.installation];
+        messages.mailbox_devices(devices, 0).await.unwrap();
+    }
     async fn invite(&self, text: &Text, n: u8, state: u8, expires_at: u64) {
         self.run(&format!(
             "INSERT INTO group_invite VALUES({},{},{},{},{},{},'hike',X'8261616162',2,X'0102',{expires_at},{state},{},0)",
@@ -307,6 +313,15 @@ impl Store {
             }
         }
     }
+    /// Everything of the last step, as it goes at `now`.
+    async fn last(&self, now: u64) -> Vec<HistoryText> {
+        let page = self.page(ID, HistoryAt::Last { after: 0 }, now).await;
+        let HistoryDbReply::Page(page) = page else {
+            panic!("no page")
+        };
+        assert_eq!((page.next, page.failed), (None, 0));
+        texts(page.items)
+    }
     async fn all(&self) -> Vec<HistoryItem> {
         let pages = self.pages(HistoryAt::Heads { after: None }).await;
         pages.into_iter().flat_map(|page| page.items).collect()
@@ -314,12 +329,16 @@ impl Store {
     async fn texts(&self) -> Vec<HistoryText> {
         texts(self.all().await)
     }
+    /// The heads of the first step.
     async fn heads(&self) -> Vec<HistoryHead> {
-        let items = self.all().await.into_iter();
+        let pages = self.pages(HistoryAt::Heads { after: None }).await;
+        let end = Some(HistoryAt::Texts { before: None });
+        let step = 1 + pages.iter().position(|page| page.next == end).unwrap();
+        let items = pages.into_iter().take(step).flat_map(|page| page.items);
         items
-            .filter_map(|item| match item {
-                HistoryItem::Head(head) => Some(head),
-                HistoryItem::Text(_) => None,
+            .map(|item| match item {
+                HistoryItem::Head(head) => head,
+                HistoryItem::Text(_) => panic!("no head"),
             })
             .collect()
     }
@@ -404,6 +423,23 @@ async fn nothing_goes_without_permission() {
     assert_eq!(store.first(OTHER_ID, NOW).await, gone);
     store.stop().await;
     assert_eq!(store.row().await, row, "what is done stays done");
+}
+
+#[tokio::test]
+async fn a_smaller_count_does_not_replace_a_larger_one() {
+    let store = store().await;
+    store.give().await;
+    for (got, given) in [(5, 5), (3, 5), (6, 6)] {
+        let page = HistoryDbOp::Page {
+            to: store.to.installation,
+            id: ID,
+            at: HistoryAt::Heads { after: None },
+            got,
+            now: NOW,
+        };
+        store.ask(page).await;
+        assert_eq!(store.row().await.given, given);
+    }
 }
 
 #[tokio::test]
@@ -566,7 +602,7 @@ async fn own_texts_go_by_how_they_stand() {
         .collect();
     expected[6].over_mls = true;
     let mut got = store.texts().await;
-    got.reverse();
+    got.sort_by_key(|text| text.lamport);
     assert_eq!(bodies(&got), bodies(&expected));
     assert_eq!(got, expected);
     assert_eq!(store.row().await.total, 8);
@@ -689,9 +725,7 @@ async fn what_sync_will_bring_goes_last() {
     for text in &put[..3] {
         store.log(text).await;
     }
-    let messages = store.messages().await.unwrap();
-    let devices = vec![store.to.installation];
-    messages.mailbox_devices(devices, 0).await.unwrap();
+    store.knows_the_other_device().await;
     for text in &put[3..] {
         store.log(text).await;
     }
@@ -708,6 +742,7 @@ async fn what_sync_will_bring_goes_last() {
     assert_eq!(store.row().await.total, 6);
 
     // A new permission starts from what is so now.
+    let messages = store.messages().await.unwrap();
     messages
         .mailbox_page(store.to.installation, 6, 0)
         .await
@@ -747,6 +782,7 @@ async fn a_text_that_came_after_the_start_goes() {
     let store = store().await;
     let talk = store.direct(1).await;
     store.put(&[Text::from(friend(1), talk, 1)]).await;
+    store.knows_the_other_device().await;
     store.give().await;
     // Newer than all others, and older.
     let new = Text::from(friend(1), talk, 9);
@@ -768,6 +804,131 @@ async fn a_text_that_came_after_the_start_goes() {
         ("in the group", true),
     ];
     assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn a_text_that_is_sealed_between_two_pages_goes_last() {
+    let store = store().await;
+    let group = store.group_create("hike", "me", 1_000).await.unwrap();
+    // Nobody has this one yet, so it can lose its branch and wait again.
+    store.group_seal(group, "sealed").await.unwrap();
+    store.group_write(group, 5, "waits").await.unwrap();
+    store.give().await;
+    assert_eq!(store.row().await.total, 1);
+    assert_eq!(store.texts().await.len(), 1);
+    let early = store.pages(HistoryAt::Texts { before: None }).await;
+    assert_eq!(early[0].items, [], "both wait for the end");
+    store.group_seal_next(group).await.unwrap().unwrap();
+    let last = store.last(NOW).await;
+    let seen: Vec<_> = last.iter().map(|text| (&*text.body, text.late)).collect();
+    assert_eq!(seen, [("sealed", false), ("waits", false)]);
+}
+
+#[tokio::test]
+async fn a_text_that_may_not_go_at_the_end_does_not() {
+    let store = store().await;
+    let talk = store.direct(1).await;
+    let group = store.group_create("hike", "me", 1_000).await.unwrap();
+    let direct = Text::sent(store.me, talk, 1, 1);
+    store.put(&[direct]).await;
+    store.group_seal(group, "sealed").await.unwrap();
+    store.group_write(group, 5, "waits").await.unwrap();
+    store.give().await;
+    assert_ne!(store.first(ID, NOW).await, HistoryDbReply::Gone);
+    let cancel = "UPDATE message SET cancel_requested=1 WHERE body<>'waits'";
+    store.run(cancel).await;
+    let pages = store.pages(HistoryAt::Texts { before: None }).await;
+    assert!(pages.iter().all(|page| page.items.is_empty()));
+}
+
+/// An invite that can be answered goes with the usual sync, and in the end as what came of it.
+#[tokio::test]
+async fn an_invite_that_is_answered_or_expires_goes_without_an_alert() {
+    let store = store().await;
+    let talk = store.direct(1).await;
+    let invite = |n| Text {
+        kind: INVITE,
+        ..Text::from(friend(1), talk, n)
+    };
+    let put = [invite(1), invite(2), invite(3), invite(4), invite(5)];
+    store.put(&put[..4]).await;
+    store.knows_the_other_device().await;
+    // The log has the second one and the last one.
+    store.log(&put[1]).await;
+    for (n, expires_at) in [(0, NOW + 9), (1, NOW + 9), (2, NOW + 1), (3, NOW + 9)] {
+        store.invite(&put[n], n as u8, 0, expires_at).await;
+    }
+    store.give().await;
+    let early = store.pages(HistoryAt::Texts { before: None }).await;
+    assert!(early.iter().all(|page| page.items.is_empty()));
+
+    store.put(&put[4..]).await;
+    store.log(&put[4]).await;
+    store.invite(&put[4], 4, 0, NOW + 9).await;
+    let answer = format!(
+        "UPDATE group_invite SET state=1 WHERE msg_id IN ({},{},{})",
+        hex(&put[0].key.id.0),
+        hex(&put[1].key.id.0),
+        hex(&put[4].key.id.0)
+    );
+    store.run(&answer).await;
+    let last = store.last(NOW + 1).await;
+    let seen: Vec<_> = last
+        .iter()
+        .map(|text| (&*text.body, text.invite.as_ref().unwrap().state, text.late))
+        .collect();
+    let expected = [
+        ("text 1", 1, false),
+        ("text 2", 1, false),
+        ("text 3", 0, false),
+        ("text 5", 1, false),
+    ];
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn what_cannot_be_read_is_left_out_and_counted() {
+    let store = store().await;
+    let talk = store.direct(1).await;
+    let whole = store.group_create("hike", "me", NOW).await.unwrap();
+    let broken = store.group_create("climb", "me", NOW).await.unwrap();
+    store.group_seal(broken, "sealed in it").await.unwrap();
+    let invite = |n| Text {
+        kind: INVITE,
+        ..Text::from(friend(1), talk, n)
+    };
+    let put = [
+        invite(1),
+        Text::from(friend(1), talk, 2),
+        invite(3),
+        Text::from(friend(1), whole, 4),
+        Text::from(friend(1), broken, 5),
+    ];
+    store.put(&put).await;
+    store.invite(&put[0], 1, 1, NOW).await;
+    store.invite(&put[2], 3, 1, NOW).await;
+    store.run("UPDATE group_invite SET names=X'FF'").await;
+    let spoil = format!(
+        "UPDATE group_change SET body=X'FF' WHERE conversation={}",
+        hex(&broken.0)
+    );
+    store.run(&spoil).await;
+    store.give().await;
+
+    let pages = store.pages(HistoryAt::Heads { after: None }).await;
+    let failed: Vec<_> = pages.iter().map(|page| page.failed).collect();
+    assert_eq!(failed, [1, 2, 0]);
+    let heads: BTreeSet<_> = pages[0]
+        .items
+        .iter()
+        .map(|item| match item {
+            HistoryItem::Head(head) => head.conversation,
+            HistoryItem::Text(_) => panic!("no head"),
+        })
+        .collect();
+    assert_eq!(heads, BTreeSet::from([talk, whole]));
+    let got = texts(pages.into_iter().flat_map(|page| page.items).collect());
+    assert_eq!(bodies(&got), ["text 5", "text 4", "text 2", "sealed in it"]);
 }
 
 fn starts(head: &HistoryHead) -> Vec<StartLine> {
@@ -921,6 +1082,75 @@ async fn a_group_that_was_left_keeps_its_names() {
     };
     assert_eq!(rest.items, [HistoryItem::Head(heads[2].clone())]);
     assert_eq!(rest.next, Some(HistoryAt::Texts { before: None }));
+}
+
+/// Without its head the other device could not tell whose conversation it is.
+#[tokio::test]
+async fn a_conversation_that_began_after_the_heads_comes_with_its_head() {
+    let store = store().await;
+    store.give().await;
+    assert_eq!(store.heads().await, []);
+    let talk = store.direct(1).await;
+    store.put(&[Text::sent(store.me, talk, 1, 1)]).await;
+    let group = store.group_create("hike", "me", 1_000).await.unwrap();
+    store.group_seal(group, "hello").await.unwrap();
+    // More people than one head names, and two texts of each.
+    let person = |n: u32| {
+        let mut peer = [6; 32];
+        peer[..4].copy_from_slice(&n.to_be_bytes());
+        DeviceId {
+            installation: InstallationId([6; 32]),
+            peer: PeerId(peer),
+        }
+    };
+    let put: Vec<_> = (2..=901)
+        .map(|n| Text::from(person(n % 450), group, n))
+        .collect();
+    store.put(&put).await;
+    let names: Vec<_> = (0..450)
+        .map(|n| {
+            let peer = hex(&person(n).peer.0);
+            format!("({},{peer},'person {n}')", hex(&group.0))
+        })
+        .collect();
+    store
+        .run(&format!("INSERT INTO group_name VALUES{}", names.join(",")))
+        .await;
+
+    let pages = store.pages(HistoryAt::Last { after: 0 }).await;
+    assert!(pages.len() > 1);
+    let mut got = Vec::new();
+    let mut at = HistoryAt::Last { after: 0 };
+    for page in pages {
+        // It also holds for a page that is asked for again.
+        let again = store.page(ID, at, NOW).await;
+        assert_eq!(again, HistoryDbReply::Page(page.clone()));
+        let mut named = BTreeSet::new();
+        for item in page.items {
+            match item {
+                HistoryItem::Head(head) => match head.of {
+                    HeadOf::Direct { peer } => {
+                        assert_eq!((head.conversation, peer), (talk, friend(1).peer));
+                        named.insert((talk, store.me.peer));
+                    }
+                    HeadOf::Group { title, names, .. } => {
+                        assert_eq!((head.conversation, &*title), (group, "hike"));
+                        named.extend(names.into_iter().map(|(peer, _)| (group, peer)));
+                    }
+                },
+                HistoryItem::Text(text) => {
+                    let key = text.key;
+                    assert!(named.contains(&(key.conversation, key.sender)));
+                    got.push(key);
+                }
+            }
+        }
+        if let Some(next) = page.next {
+            at = next;
+        }
+    }
+    let keys: BTreeSet<_> = got.iter().copied().collect();
+    assert_eq!((got.len(), keys.len()), (902, 902));
 }
 
 #[tokio::test]

@@ -490,9 +490,10 @@ impl HistoryReply {
 }
 
 /// Fills a page from `items`. Each comes with the place after it, where the next page goes on.
-/// `end` is the place after all of them. An item that no page can carry is left out and counted.
+/// `end` is the place after all of them. An item that no page can carry is left out and counted, and so
+/// is one that could not be read (`None`).
 pub(crate) fn page(
-    items: impl Iterator<Item = (HistoryItem, HistoryAt)>,
+    items: impl Iterator<Item = (Option<HistoryItem>, HistoryAt)>,
     end: Option<HistoryAt>,
 ) -> HistoryPage {
     let mut page = HistoryPage {
@@ -502,10 +503,14 @@ pub(crate) fn page(
     };
     let mut used = 0;
     for (item, after) in items {
-        let size = ENTRY_HEAD + item_inner(&item).len();
-        if size > ROOM {
+        let size = |item| ENTRY_HEAD + item_inner(item).len();
+        let size = item.as_ref().map_or(0, size);
+        let Some(item) = item.filter(|_| size <= ROOM) else {
             page.failed += 1;
-        } else if page.items.len() == PAGE_ITEMS || used + size > ROOM {
+            page.next = Some(after);
+            continue;
+        };
+        if page.items.len() == PAGE_ITEMS || used + size > ROOM {
             // There is an item in the page, so `next` is a place.
             return page;
         } else {
@@ -957,9 +962,10 @@ mod tests {
     /// Items with their places. The place of the first one is 1.
     fn placed(
         items: impl IntoIterator<Item = HistoryItem>,
-    ) -> impl Iterator<Item = (HistoryItem, HistoryAt)> {
+    ) -> impl Iterator<Item = (Option<HistoryItem>, HistoryAt)> {
         items
             .into_iter()
+            .map(Some)
             .zip((1..).map(|after| HistoryAt::Last { after }))
     }
     fn reads_back(page: &HistoryPage) {
@@ -973,7 +979,7 @@ mod tests {
         let before = |n: u64| HistoryAt::Texts {
             before: Some((1_000 - n, n)),
         };
-        let texts = (1..=10).map(|n| (text("a".repeat(16_384)), before(n)));
+        let texts = (1..=10).map(|n| (Some(text("a".repeat(16_384))), before(n)));
         let part = page(texts, None);
         reads_back(&part);
         assert_eq!(part.items.len(), 3);
@@ -986,7 +992,7 @@ mod tests {
         };
         let longest = (60_900..61_434)
             .rev()
-            .map(|len| page([(invite(len, None), next)].into_iter(), Some(next)))
+            .map(|len| page([(Some(invite(len, None)), next)].into_iter(), Some(next)))
             .find(|page| page.failed == 0)
             .unwrap();
         assert_eq!(longest.items.len(), 1);
@@ -1032,6 +1038,26 @@ mod tests {
         let part = page(placed(items), None);
         assert_eq!((part.items.len(), part.failed), (3, 1));
         assert_eq!(part.next, Some(HistoryAt::Last { after: 4 }));
+    }
+
+    #[test]
+    fn an_item_that_could_not_be_read_is_counted_once() {
+        // The last one is left out after the page was full.
+        let items = [
+            vec![None],
+            vec![Some(direct()); 512],
+            vec![None, Some(direct())],
+        ];
+        let items: Vec<_> = items
+            .concat()
+            .into_iter()
+            .zip((1..).map(|after| HistoryAt::Last { after }))
+            .collect();
+        let part = page(items.iter().cloned(), None);
+        assert_eq!((part.items.len(), part.failed), (512, 2));
+        assert_eq!(part.next, Some(HistoryAt::Last { after: 514 }));
+        let rest = page(items.into_iter().skip(514), None);
+        assert_eq!((rest.items.len(), rest.failed, rest.next), (1, 0, None));
     }
 
     #[test]

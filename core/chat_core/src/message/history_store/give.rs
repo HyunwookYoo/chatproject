@@ -2,12 +2,13 @@
 //!
 //! A row of `history_give` with state 0, 1 or 4 is the permission. `max_row` is the end of what was
 //! here when it was given, and `history_skip` has what of that the usual sync brings the other
-//! device. Those texts and the ones above `max_row` go last.
+//! device, or what may go only later. Those texts and the ones above `max_row` go last.
 use super::super::group_store::{Group, one, rows as list, serve, view, write};
 use super::super::store::{bytes, integer, sql_error, uint};
 use super::super::types::{ConversationId, GroupPhase, MessageId, MessageKey};
 use super::{GiveRow, Here, HistoryDbReply, R};
 use crate::account::{InstallationId, PeerId};
+use crate::group::mls::Mark;
 use crate::group::{DeviceId, EntryHash};
 use crate::history::service::HistorySummary;
 use crate::history::wire::page as fill;
@@ -18,7 +19,8 @@ use crate::history::{
 use crate::{CoreError, ErrorCode};
 use minicbor::Decoder;
 use rusqlite::{Row, named_params, params};
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Most names in one part of a group's head.
 const NAMES: usize = 200;
@@ -42,15 +44,31 @@ const GIVEN: &str = "m.kind BETWEEN 1 AND 7
 const COLUMNS: &str = "m.rowid,m.conversation,m.sender_peer,m.sender_install,m.msg_id,m.kind,m.lamport,m.prev_hash,m.payload_hash,m.sent_at_ms,m.recv_at_ms,m.body,m.delivered_at_ms,m.read_at_ms,m.seen_local,
     EXISTS(SELECT 1 FROM processed_ct p WHERE p.codec=2 AND p.sender_peer=m.sender_peer AND p.sender_install=m.sender_install AND p.hash=m.payload_hash)";
 
-/// The usual sync has a message that came after the start.
-const SYNCED: &str = "(m.conversation,m.sender_peer,m.sender_install,m.msg_id) IN (SELECT conversation,sender_peer,sender_install,msg_id FROM mailbox_store WHERE kind=1 AND msg_id IS NOT NULL)
-    OR (m.conversation,m.sender_peer,m.sender_install,m.msg_id) IN (SELECT conversation,maker_peer,maker_install,msg_id FROM group_entry WHERE kind=2 AND maker_peer IS NOT NULL AND msg_id IS NOT NULL)";
-
 /// The texts below a place, newest first. There is no limit: whoever reads stops when the page is full.
 fn texts_sql() -> String {
     format!(
         "SELECT {COLUMNS},0 FROM message m WHERE (m.sent_at_ms,m.rowid)<(:sent_at,:row) AND m.rowid<=:max AND NOT EXISTS(SELECT 1 FROM history_skip s WHERE s.installation=:to AND s.row=m.rowid) AND {GIVEN} ORDER BY m.sent_at_ms DESC,m.rowid DESC"
     )
+}
+
+/// The texts that came since the start. `text` reads of each whether the other device still gets it from
+/// the device log. An invite goes only when it is answered or has expired, so nobody hears of it.
+fn since_sql() -> String {
+    format!(
+        "SELECT {COLUMNS},m.kind<>2 AND (m.conversation,m.sender_peer,m.sender_install,m.msg_id) IN (SELECT conversation,sender_peer,sender_install,msg_id FROM mailbox_store WHERE seq>=(SELECT next_seq FROM mailbox_cursor WHERE installation=:to) AND kind=1 AND msg_id IS NOT NULL) FROM message m WHERE m.rowid>:after AND {GIVEN} ORDER BY m.rowid"
+    )
+}
+/// Whether the log of a group has a text, by the mark of its entry.
+const IN_GROUP: &str = "SELECT 1 FROM group_entry WHERE conversation=?1 AND length(tag)=16 AND tag=?2 AND kind=2 AND msg_id IS NOT NULL LIMIT 1";
+
+/// `None` for what is stored wrong: the rest goes without it.
+fn readable<T>(read: R<T>) -> R<Option<T>> {
+    match read {
+        Err(e) if !matches!(e.code, ErrorCode::StorageUncertain | ErrorCode::StorageFull) => {
+            Ok(None)
+        }
+        read => read.map(Some),
+    }
 }
 
 pub(super) fn summary(here: &Here<'_>, now: u64) -> R<HistorySummary> {
@@ -96,7 +114,7 @@ pub(super) fn give(
     )?;
     write(
         tx,
-        "INSERT OR IGNORE INTO history_skip SELECT c.installation,m.rowid FROM mailbox_cursor c JOIN mailbox_store s ON s.seq>=c.next_seq JOIN message m ON m.conversation=s.conversation AND m.sender_peer=s.sender_peer AND m.sender_install=s.sender_install AND m.msg_id=s.msg_id WHERE c.installation=?1 AND s.kind=1",
+        "INSERT OR IGNORE INTO history_skip SELECT c.installation,m.rowid,1 FROM mailbox_cursor c JOIN mailbox_store s ON s.seq>=c.next_seq JOIN message m ON m.conversation=s.conversation AND m.sender_peer=s.sender_peer AND m.sender_install=s.sender_install AND m.msg_id=s.msg_id WHERE c.installation=?1 AND s.kind=1",
         params![to.0.as_slice()],
     )?;
     let groups = list(
@@ -106,8 +124,18 @@ pub(super) fn give(
         |r| bytes(r, 0).map(ConversationId),
     )?;
     for group in groups {
-        skip_group(here, group, to)?;
+        // The usual sync brings nothing of a group that does not load.
+        readable(skip_group(here, group, to))?;
     }
+    // What may not go now may go before the end. An own text that no member has yet can lose its branch
+    // and wait again.
+    write(
+        tx,
+        &format!(
+            "INSERT OR IGNORE INTO history_skip SELECT :to,m.rowid,0 FROM message m WHERE m.kind BETWEEN 1 AND 7 AND (NOT ({GIVEN}) OR (m.outgoing=1 AND m.outcome=0 AND EXISTS(SELECT 1 FROM group_text t WHERE t.conversation=m.conversation AND t.msg_id=m.msg_id)))"
+        ),
+        named_params! {":to": to.0.as_slice(), ":now": integer(now)?},
+    )?;
     Ok(HistoryDbReply::Given(id))
 }
 
@@ -131,7 +159,7 @@ fn skip_group(here: &Here<'_>, group: ConversationId, to: InstallationId) -> R<(
         if shown.contains(&hash) {
             write(
                 here.tx,
-                "INSERT OR IGNORE INTO history_skip VALUES(?1,?2)",
+                "INSERT OR IGNORE INTO history_skip VALUES(?1,?2,1)",
                 params![to.0.as_slice(), row],
             )?;
         }
@@ -171,7 +199,7 @@ pub(super) fn page(
     Ok(HistoryDbReply::Page(page?))
 }
 
-type Placed = (HistoryItem, HistoryAt);
+type Placed = (Option<HistoryItem>, HistoryAt);
 /// As `fill`, of items that may fail to be read.
 fn page_of(items: impl Iterator<Item = R<Placed>>, end: Option<HistoryAt>) -> R<HistoryPage> {
     let mut failed = None;
@@ -190,44 +218,39 @@ fn heads(here: &Here<'_>, after: Option<(ConversationId, u32)>, now: u64) -> R<H
             "SELECT c.id,c.peer,c.lamport_max FROM conversation c WHERE c.id>=:from AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=c.id AND {GIVEN}) ORDER BY c.id"
         ),
         named_params! {":from": from.as_slice(), ":now": integer(now)?},
-        |r| {
-            let peer: Option<Vec<u8>> = r.get(1)?;
-            let peer = peer.map(|_| bytes(r, 1).map(PeerId)).transpose()?;
-            Ok((ConversationId(bytes(r, 0)?), peer, uint(r, 2)?))
-        },
+        talk,
     )?;
     let parts = talks
         .into_iter()
-        .flat_map(
-            |(conversation, peer, lamport_max)| match parts(here, conversation, peer, now) {
-                Err(e) => vec![Err(e)],
-                Ok((last_at_ms, parts)) => (0..)
-                    .zip(parts)
-                    .filter(|(part, _)| after.is_none_or(|after| (conversation, *part) > after))
-                    .map(|(part, of)| {
-                        let head = HistoryHead {
-                            conversation,
-                            lamport_max,
-                            last_at_ms,
-                            of,
-                        };
-                        let after = Some((conversation, part));
-                        Ok((HistoryItem::Head(head), HistoryAt::Heads { after }))
-                    })
-                    .collect(),
-            },
-        );
+        .flat_map(|talk| match readable(parts(here, talk, now)) {
+            Err(e) => vec![Err(e)],
+            Ok(parts) => (0..)
+                .zip(parts.map_or(vec![None], |parts| parts.into_iter().map(Some).collect()))
+                .filter(|(part, _)| after.is_none_or(|after| (talk.0, *part) > after))
+                .map(|(part, head)| {
+                    let after = Some((talk.0, part));
+                    Ok((head.map(HistoryItem::Head), HistoryAt::Heads { after }))
+                })
+                .collect(),
+        });
     page_of(parts, Some(HistoryAt::Texts { before: None }))
 }
 
-/// When the last text of a conversation was sent, and the parts of its head.
+/// A conversation, the other person of a 1:1 one, and its `lamport_max`.
+type Talk = (ConversationId, Option<PeerId>, u64);
+fn talk(r: &Row<'_>) -> rusqlite::Result<Talk> {
+    let peer: Option<Vec<u8>> = r.get(1)?;
+    let peer = peer.map(|_| bytes(r, 1).map(PeerId)).transpose()?;
+    Ok((ConversationId(bytes(r, 0)?), peer, uint(r, 2)?))
+}
+
+/// The head of a conversation, in parts.
 fn parts(
     here: &Here<'_>,
-    conversation: ConversationId,
-    peer: Option<PeerId>,
+    (conversation, peer, lamport_max): Talk,
     now: u64,
-) -> R<(u64, Vec<HeadOf>)> {
-    let last_at = one(
+) -> R<Vec<HistoryHead>> {
+    let last_at_ms = one(
         here.tx,
         &format!(
             "SELECT m.sent_at_ms FROM message m WHERE m.conversation=:id AND {GIVEN} ORDER BY m.lamport DESC,m.sender_install DESC,m.msg_id DESC LIMIT 1"
@@ -240,7 +263,26 @@ fn parts(
         Some(peer) => vec![HeadOf::Direct { peer }],
         None => group_parts(here, conversation)?,
     };
-    Ok((last_at, parts))
+    let parts = parts.into_iter().map(|of| HistoryHead {
+        conversation,
+        lamport_max,
+        last_at_ms,
+        of,
+    });
+    Ok(parts.collect())
+}
+
+/// The head of a conversation with the name of `sender` alone.
+fn head_for(parts: &[HistoryHead], sender: PeerId) -> Option<HistoryHead> {
+    let mut head = parts.first()?.clone();
+    if let HeadOf::Group { names, .. } = &mut head.of {
+        let all = parts.iter().flat_map(|part| match &part.of {
+            HeadOf::Group { names, .. } => &names[..],
+            HeadOf::Direct { .. } => &[],
+        });
+        *names = all.filter(|name| name.0 == sender).cloned().collect();
+    }
+    Some(head)
 }
 
 fn group_parts(here: &Here<'_>, group: ConversationId) -> R<Vec<HeadOf>> {
@@ -324,36 +366,92 @@ fn texts(
     let items = found.map(|found| {
         let (row, text) = found.map_err(sql_error)?;
         let before = Some((text.sent_at_ms, row));
-        Ok((with_card(here, text)?, HistoryAt::Texts { before }))
+        Ok((
+            readable(with_card(here, text))?,
+            HistoryAt::Texts { before },
+        ))
     });
     page_of(items, Some(HistoryAt::Last { after: 0 }))
 }
 
 /// What was put off, and then what came since the start: a rowid only grows.
+///
+/// A conversation that began here after the heads went has none on the other device. Nobody keeps which
+/// ones those are, so on each page the first text of a sender in a conversation comes after a head. That
+/// has no other name, so there is always room for the text beside it and each page gets further.
 fn last(here: &Here<'_>, to: InstallationId, after: u64, max: i64, now: u64) -> R<HistoryPage> {
-    let (after, now) = (integer(after)?, integer(now)?);
     let put_off = format!(
-        "SELECT {COLUMNS},1 FROM history_skip s CROSS JOIN message m ON m.rowid=s.row WHERE s.installation=:to AND s.row>:after AND {GIVEN} ORDER BY s.row"
-    );
-    let since = format!(
-        "SELECT {COLUMNS},{SYNCED} FROM message m WHERE m.rowid>:after AND {GIVEN} ORDER BY m.rowid"
+        "SELECT {COLUMNS},s.late=1 AND m.kind<>2 FROM history_skip s CROSS JOIN message m ON m.rowid=s.row WHERE s.installation=:to AND s.row>:after AND {GIVEN} ORDER BY s.row"
     );
     let mut put_off = here.tx.prepare_cached(&put_off).map_err(sql_error)?;
-    let mut since = here.tx.prepare_cached(&since).map_err(sql_error)?;
+    let mut since = here.tx.prepare_cached(&since_sql()).map_err(sql_error)?;
+    let (from, at) = (integer(after)?, integer(now)?);
     let put_off = put_off
         .query_map(
-            named_params! {":to": to.0.as_slice(), ":after": after, ":now": now},
+            named_params! {":to": to.0.as_slice(), ":after": from, ":now": at},
             text,
         )
         .map_err(sql_error)?;
     let since = since
-        .query_map(named_params! {":after": after.max(max), ":now": now}, text)
+        .query_map(
+            named_params! {":to": to.0.as_slice(), ":after": from.max(max), ":now": at},
+            text,
+        )
         .map_err(sql_error)?;
-    let items = put_off.chain(since).map(|found| {
-        let (after, text) = found.map_err(sql_error)?;
-        Ok((with_card(here, text)?, HistoryAt::Last { after }))
+    let mut place = after;
+    let (mut heads, mut said) = (BTreeMap::new(), BTreeSet::new());
+    let mut placed = |found: rusqlite::Result<_>| -> R<Vec<Placed>> {
+        let (row, mut text): (u64, HistoryText) = found.map_err(sql_error)?;
+        let (conversation, sender) = (text.key.conversation, text.key.sender);
+        let mut items = Vec::new();
+        if said.insert((conversation, sender)) {
+            let parts = match heads.entry(conversation) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => new.insert(parts_of(here, conversation, now)?),
+            };
+            let head = head_for(parts, sender).map(HistoryItem::Head);
+            items.extend(head.map(|head| (Some(head), HistoryAt::Last { after: place })));
+        }
+        text.late = text.late || row > max.unsigned_abs() && in_group(here, &text.key)?;
+        place = row;
+        items.push((
+            readable(with_card(here, text))?,
+            HistoryAt::Last { after: row },
+        ));
+        Ok(items)
+    };
+    let items = put_off.chain(since).flat_map(|found| match placed(found) {
+        Ok(items) => items.into_iter().map(Ok).collect(),
+        Err(e) => vec![Err(e)],
     });
     page_of(items, None)
+}
+/// Nothing if the group does not load. A device that lacks the group counts its texts.
+fn parts_of(here: &Here<'_>, conversation: ConversationId, now: u64) -> R<Vec<HistoryHead>> {
+    let talk = one(
+        here.tx,
+        "SELECT c.id,c.peer,c.lamport_max FROM conversation c WHERE c.id=?1",
+        params![conversation.0.as_slice()],
+        talk,
+    )?;
+    let parts = talk.map(|talk| readable(parts(here, talk, now)));
+    Ok(parts.transpose()?.flatten().unwrap_or_default())
+}
+fn in_group(here: &Here<'_>, key: &MessageKey) -> R<bool> {
+    let maker = DeviceId {
+        installation: key.installation,
+        peer: key.sender,
+    };
+    let found = one(
+        here.tx,
+        IN_GROUP,
+        params![
+            key.conversation.0.as_slice(),
+            Mark::text(maker, key.id).tag()
+        ],
+        |_| Ok(()),
+    )?;
+    Ok(found.is_some())
 }
 
 fn or_none(r: &Row<'_>, n: usize) -> rusqlite::Result<Option<u64>> {
@@ -521,7 +619,36 @@ fn unsent(here: &Here<'_>) -> R<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, Params};
+
+    /// The steps of the plan for a query.
+    fn plan(c: &Connection, sql: &str, values: impl Params) -> Vec<String> {
+        let mut statement = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps = statement.query_map(values, |r| r.get(3)).unwrap();
+        steps.collect::<Result<_, _>>().unwrap()
+    }
+
+    /// Both logs can be long, and the storage writer waits for this.
+    #[test]
+    fn whether_a_log_has_a_text_does_not_read_the_log() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../../storage/schema.sql"))
+            .unwrap();
+        let place = named_params! {":to": [1u8; 32].as_slice(), ":after": 0, ":now": 0};
+        let since = plan(&c, &since_sql(), place);
+        for step in [
+            "SEARCH m USING INTEGER PRIMARY KEY (rowid>?)",
+            "SEARCH mailbox_store USING INTEGER PRIMARY KEY (rowid>?)",
+        ] {
+            assert!(since.iter().any(|s| s == step), "{since:?}");
+        }
+        let group = params![[1u8; 32].as_slice(), [1u8; 16].as_slice()];
+        let group = plan(&c, IN_GROUP, group);
+        assert!(
+            group[0].contains("USING INDEX group_entry_tag"),
+            "{group:?}"
+        );
+    }
 
     #[test]
     fn a_page_does_not_sort_the_table() {
@@ -541,13 +668,7 @@ mod tests {
             ":to": [1u8; 32].as_slice(),
             ":now": 0
         };
-        let plan: Vec<String> = c
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", texts_sql()))
-            .unwrap()
-            .query_map(place, |r| r.get(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let plan = plan(&c, &texts_sql(), place);
         assert!(
             plan[0].contains("SEARCH m USING INDEX message_sent"),
             "{plan:?}"

@@ -16,10 +16,12 @@ CREATE TABLE history_give (
     lost INTEGER NOT NULL CHECK(lost BETWEEN 0 AND 4294967295),
     ended_at_ms INTEGER CHECK((ended_at_ms IS NULL) = (state IN (0,1,4)) AND (ended_at_ms IS NULL OR ended_at_ms>=0))
 ) STRICT;
--- Messages, by message.rowid, that the usual sync brings that device. They go last.
+-- Messages, by message.rowid, that go last. late: the usual sync brings them to that device. The others
+-- may not go yet, or may still have to be sealed again.
 CREATE TABLE history_skip (
     installation BLOB NOT NULL CHECK(length(installation)=32),
     row INTEGER NOT NULL CHECK(row>=1),
+    late INTEGER NOT NULL CHECK(late IN (0,1)),
     PRIMARY KEY(installation,row)
 ) STRICT;
 -- One row for each own device that gives this one its history. state: as in history_give, but 4 is
