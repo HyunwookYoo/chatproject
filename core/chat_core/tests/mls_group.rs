@@ -199,14 +199,13 @@ async fn revoked_setup(hold: bool) -> (Fixture, Fixture, Fixture, Arc<Backend>, 
         );
     }
     assert_eq!(state(&b1, conv).await.members.len(), 3);
+    // A1 is out of reach from here on.
+    let ia1 = installation(&a1).await;
+    b1.account.mls_test_bar(ia1, true).await.unwrap();
+    b1.account.mls_test_close_session(ia1).await.unwrap();
     // A's devices now list only A1.
-    let revoked = record(A, &[A1], 1);
-    publish(&net, A, &revoked);
-    assert!(b1.account.refresh_record(a1.peer).await.is_err());
-    b1.account
-        .confirm_remote_record(a1.peer, chat_core::account::record_hash(&revoked))
-        .await
-        .unwrap();
+    publish(&net, A, &record(A, &[A1], 1));
+    b1.account.refresh_record(a1.peer).await.unwrap();
     (a1, a2, b1, net, conv)
 }
 
@@ -218,7 +217,7 @@ async fn peer_can_remove_my_revoked_device_while_i_am_offline() {
         installation(&a2).await,
         installation(&b1).await,
     );
-    // B1 removes A2 on its own; A1 is unreachable (the review closed B1's sessions with A).
+    // B1 removes A2 on its own; A1 is unreachable.
     settle!([&b1], state(&b1, conv).await.group_epoch == Some(2));
     let s = state(&b1, conv).await;
     assert_eq!(sorted(s.members.clone()), sorted(vec![i1, ib]));
@@ -263,6 +262,22 @@ async fn unknown_device_setup(
     ConversationId,
     SignedPacket,
 ) {
+    unknown_device_in(record(A, &[A1, A2], 1), revert, block_lookup).await
+}
+/// `unknown_device_setup` with `new` as A's record that has A2.
+async fn unknown_device_in(
+    new: SignedPacket,
+    revert: bool,
+    block_lookup: bool,
+) -> (
+    Fixture,
+    Fixture,
+    Fixture,
+    Fixture,
+    Arc<Backend>,
+    ConversationId,
+    SignedPacket,
+) {
     let (old, rb) = (record(A, &[A1], 0), record(B, &[B1, B2], 0));
     let net = backend(&[(A, old.clone()), (B, rb.clone())]);
     let a1 = device(A, A1, &old, &net).await;
@@ -285,18 +300,18 @@ async fn unknown_device_setup(
         agreed(&b1, &b2, conv).await && agreed(&b1, &a1, conv).await
     );
 
-    let new = record(A, &[A1, A2], 1);
     publish(&net, A, &new);
     let a2 = device(A, A2, &new, &net).await;
     link(&a2, &b2).await;
     befriend(&a2, &b1).await;
-    assert!(b2.account.refresh_record(a1.peer).await.is_err());
-    b2.account
-        .confirm_remote_record(a1.peer, chat_core::account::record_hash(&new))
-        .await
-        .unwrap();
+    if b2.account.refresh_record(a1.peer).await.is_err() {
+        b2.account
+            .confirm_remote_record(a1.peer, chat_core::account::record_hash(&new))
+            .await
+            .unwrap();
+    }
     b2.account.mls_test_hold_delivery(true).await.unwrap();
-    // A2 dials B2 (A1 still presents the old record, which B2 would take as a conflict).
+    // A2 dials B2.
     a2.account.connect_account(b2.peer).await.unwrap();
     settle!([&b2], state(&b2, conv).await.group_epoch == Some(2));
     if revert {
@@ -312,9 +327,25 @@ async fn unknown_device_setup(
     (a1, a2, b1, b2, net, conv, new)
 }
 
+/// B1 holds the Commit, looks A up and applies it under the new list. Nobody is asked.
 #[tokio::test]
 async fn unknown_device_commit_is_held_then_applied_after_lookup() {
-    let (_a1, a2, b1, b2, _net, conv, new) = unknown_device_setup(false, false).await;
+    let (_a1, a2, b1, b2, _net, conv, _new) = unknown_device_setup(false, false).await;
+    let ia2 = installation(&a2).await;
+    settle!([&b1, &b2], state(&b1, conv).await.group_epoch == Some(2));
+    assert!(b1.account.mls_test_held_total().await.unwrap() >= 1);
+    let s = state(&b1, conv).await;
+    assert_eq!(s.holds, 0);
+    assert!(s.members.contains(&ia2));
+    let records = b1.view().await.remote_records;
+    assert!(records.iter().all(|r| r.conflict_hash.is_none()));
+}
+
+#[tokio::test]
+async fn unknown_device_commit_is_held_then_applied_after_review() {
+    // A recovered the account, so the list has another generation.
+    let new = packet(A, &[A1, A2], 77, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+    let (_a1, a2, b1, b2, _net, conv, new) = unknown_device_in(new, false, false).await;
     let ia2 = installation(&a2).await;
     // B1 holds the Commit and looks A up; the new list is a record change to review.
     settle!(
@@ -420,6 +451,33 @@ async fn unknown_device_join_request_is_looked_up() {
     assert_eq!(state(&b1, conv).await.group_epoch, Some(1));
     // A refused JoinRequest is no reason for B1 to leave its group.
     assert_eq!(b1.account.mls_test_rejoin_total().await.unwrap(), 0);
+}
+
+/// A lookup that finds only an older copy of A's record says nothing new, so it does not drop
+/// what waits for A's list: a device that the newer list has may have sent it.
+#[tokio::test]
+async fn an_older_copy_is_no_fresh_list_for_a_held_join_request() {
+    let (a1, b1, net, conv) = two_party(&[A1], &[B1]).await;
+    let mb = b1.account.storage_test_fixture().messages().await.unwrap();
+    let k9 = chat_core::storage_fixture::mls_detached_key_package(a1.peer, [29; 32]);
+    let older = packet(A, &[A1], A, NOW - 1, NOW + 599, (NOW - 1) * 1_000_000);
+    publish(&net, A, &older);
+    let from_cache = || {
+        let events = b1.events.0.lock().unwrap();
+        events.iter().filter(|e| matches!(e, CoreEvent::AccountCacheUsed { .. })).count()
+    };
+    let before = from_cache();
+    assert_eq!(
+        mb.mls_join_request(conv, a1.peer, a1.peer, k9, NOW * 1000)
+            .await
+            .unwrap(),
+        "held"
+    );
+    settle!([&b1], from_cache() > before);
+    assert_eq!(state(&b1, conv).await.holds, 1);
+    // The record itself settles it.
+    publish(&net, A, &record(A, &[A1], 0));
+    settle!([&b1], state(&b1, conv).await.holds == 0);
 }
 
 /// A1 and B1 in a group at epoch 1, nothing left to deliver.

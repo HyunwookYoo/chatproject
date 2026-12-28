@@ -106,8 +106,11 @@ pub struct PublishProgress {
 pub struct RemoteRecordView {
     pub peer: Vec<u8>,
     pub accepted_generation: Vec<u8>,
+    pub accepted_hash: Vec<u8>,
     pub conflict_hash: Option<Vec<u8>>,
     pub conflict: Option<RecordView>,
+    /// `conflict` names a device again that was taken out of the contact's list.
+    pub conflict_returns: bool,
     pub cached: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +314,14 @@ pub async fn contacts() -> Result<Vec<ContactView>, CoreError> {
 pub async fn confirm_safety(peer: Vec<u8>, digest: Vec<u8>) -> Result<(), CoreError> {
     handle()?
         .confirm_safety(chat_core::account::PeerId(id(peer)?), id(digest)?)
+        .await
+        .map_err(Into::into)
+}
+/// Puts away the notice that the contact has a new device, until the next one. `shown` is the
+/// `accepted_hash` it was shown with: with another list by now the notice stays.
+pub async fn dismiss_new_device(peer: Vec<u8>, shown: Vec<u8>) -> Result<(), CoreError> {
+    handle()?
+        .dismiss_new_device(chat_core::account::PeerId(id(peer)?), id(shown)?)
         .await
         .map_err(Into::into)
 }

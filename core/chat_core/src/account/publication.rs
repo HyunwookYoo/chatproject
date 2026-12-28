@@ -170,6 +170,8 @@ pub(crate) struct SignedRecord {
     pub(crate) record: IdentityRecord,
     pub(crate) hash: [u8; 32],
     pub(crate) seq: u64,
+    /// The last lookup of my record found this one. In memory only (`RecordState::confirmed_base`).
+    confirmed: bool,
 }
 impl SignedRecord {
     pub(crate) fn new(packet: SignedPacket, peer: PeerId) -> Result<Self, CoreError> {
@@ -180,6 +182,7 @@ impl SignedRecord {
             packet,
             record,
             seq,
+            confirmed: false,
         })
     }
     pub(crate) fn decode(bytes: &[u8], peer: PeerId) -> Result<Self, CoreError> {
@@ -275,6 +278,24 @@ fn full() -> CoreError {
 }
 
 impl RecordState {
+    /// The accepted record as the base of a new list. Every add and revoke is staged on this: a
+    /// lookup that finds nothing, an older copy, or no answer confirms no list (M3 5.1).
+    fn confirmed_base(&self) -> Result<&SignedRecord, CoreError> {
+        let base = self.accepted.as_ref().ok_or_else(blocked)?;
+        if !base.confirmed {
+            return Err(CoreError::new(
+                ErrorCode::RecordUnavailable,
+                "The last lookup did not find the accepted record",
+            ));
+        }
+        Ok(base)
+    }
+    /// A lookup of my record came back: until `reconcile` takes what it found, it confirms nothing.
+    pub(crate) fn unconfirm(&mut self) {
+        if let Some(accepted) = &mut self.accepted {
+            accepted.confirmed = false;
+        }
+    }
     pub(crate) fn stage_add(
         &mut self,
         local: &LocalAccount,
@@ -301,6 +322,7 @@ impl RecordState {
         }) {
             return Ok(base.hash);
         }
+        let base = self.confirmed_base()?;
         if base.hash != base_hash || !self.pending.is_empty() {
             return Err(conflict());
         }
@@ -437,10 +459,90 @@ impl RecordState {
                 .as_ref()
                 .is_some_and(|accepted| self.same_shape(found, accepted))
     }
+    /// `found` is history: its seq is lower than that of my accepted record, or it is that record
+    /// itself after a higher seq was seen. It is never a conflict and gives no authority, whatever
+    /// it lists (M3 5.1). My next packet goes above every seq seen.
+    pub(crate) fn is_history(&self, found: &SignedRecord) -> bool {
+        self.accepted.as_ref().is_some_and(|accepted| {
+            found.seq < accepted.seq
+                || found.hash == accepted.hash && accepted.seq < self.observed_seq
+        })
+    }
+    /// `found` is a later copy of the list that my waiting recovery replaces: that list is known,
+    /// `found` has its generation and is from before the replacement. Another generation is
+    /// another recovery, or this one (M3 5.1).
+    fn is_replaced(&self, found: &SignedRecord, now: u64) -> bool {
+        let ([pending], Some(replaced)) = (self.pending.as_slice(), &self.accepted) else {
+            return false;
+        };
+        pending.operation == PacketOperation::Replacement
+            && found.current(now)
+            && found.record.generation == replaced.record.generation
+            && found.record.generation != self.generation
+            && replaced.seq < found.seq
+            && (self.observed_seq..pending.signed.seq).contains(&found.seq)
+    }
+    /// Takes `found` (`is_replaced`) as the base of the replacement that waits.
+    fn take_replaced(
+        &mut self,
+        found: SignedRecord,
+        local: &LocalAccount,
+        now: u64,
+    ) -> Result<(), CoreError> {
+        self.observed_seq = found.seq;
+        self.accepted = Some(found);
+        self.revoke_replaced(local, now)
+    }
+    /// The person confirmed that the devices of the accepted record, which a recovery replaces,
+    /// are out. This device is never one of them.
+    fn revoke_replaced(&mut self, local: &LocalAccount, now: u64) -> Result<(), CoreError> {
+        let Some(old) = &self.accepted else {
+            return Ok(());
+        };
+        for device in &old.record.devices {
+            let id = device.installation_id;
+            if id != local.device.installation_id()
+                && !self.tombstones.iter().any(|t| t.target_installation == id)
+            {
+                let generation = old.record.generation;
+                let revoke = RevokeIntent::sign(&local.keys, generation, old.hash, device, now)?;
+                self.tombstones.push(revoke);
+            }
+        }
+        Ok(())
+    }
+    /// Ends a held conflict that is none (`is_history`, `is_replaced`), as earlier versions saved
+    /// it. What was held with it goes out as it was signed, a revoke after its notification, so a
+    /// packet that the network had refused is refused again.
+    pub(crate) fn drop_old_conflict(
+        &mut self,
+        local: &LocalAccount,
+        now: u64,
+    ) -> Result<(), CoreError> {
+        let Some(held) = self.conflict.clone() else {
+            return Ok(());
+        };
+        if self.is_replaced(&held, now) {
+            self.take_replaced(held, local, now)?;
+        } else if !self.is_history(&held) {
+            return Ok(());
+        }
+        self.conflict = None;
+        for pending in &mut self.pending {
+            pending.status = if pending.revoke_nonce.is_some() {
+                PacketStatus::AwaitingNotification
+            } else {
+                PacketStatus::Ready
+            };
+        }
+        self.state = PublicationState::LocalBlocked;
+        self.restrict_pending(local);
+        Ok(())
+    }
     /// Ruling R30: another of my devices shows, as its authentication evidence, an older record
     /// of the accepted shape (`same_shape`, lower seq) — it has not observed a renewal this
-    /// device took already. Stale: ignored, never a conflict. Lookups keep holding a lower seq
-    /// (M3 5.1).
+    /// device took already. Stale: ignored, never a conflict. For any older record see
+    /// `is_history`.
     pub(crate) fn is_stale_renewal(&self, found: &SignedRecord) -> bool {
         self.conflict.is_none()
             && self
@@ -729,9 +831,13 @@ impl RecordState {
             {
                 self.observed_seq = self.observed_seq.max(found.seq);
                 self.accepted = Some(found);
+            } else if self.is_replaced(&found, now) {
+                self.take_replaced(found, local, now)?;
             } else {
                 return Err(self.hold(found, now));
             }
+            // Each branch above leaves the found record as the accepted one.
+            self.accepted.as_mut().unwrap().confirmed = true;
         } else if self.conflict.is_some() {
             #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
             {
@@ -755,7 +861,7 @@ impl RecordState {
             if !self.pending.is_empty() {
                 return Err(conflict());
             }
-            let base = self.accepted.as_ref().ok_or_else(blocked)?;
+            let base = self.confirmed_base()?;
             if !base.current(now)
                 || base.record.is_expired(now)
                 || !self.owns(&base.record, local)
@@ -793,8 +899,16 @@ impl RecordState {
                 // A completed lookup has reconciled the same base (or absence).
                 // Renew only the already-approved exact membership, at a new seq.
                 let old = self.clone();
+                // Another device in the list may have changed it since.
+                let drop_add = self.confirmed_base().is_err()
+                    && self.accepted.as_ref().is_some_and(|a| a.record.devices.len() > 1);
                 let pending = std::mem::take(&mut self.pending);
                 for intent in pending {
+                    if intent.operation == PacketOperation::Add && drop_add {
+                        // A new signature is a new add. The accepted list goes on below, and the
+                        // person links the device again.
+                        continue;
+                    }
                     if let Err(error) = self.allocate(
                         local,
                         intent.signed.record,
@@ -808,8 +922,10 @@ impl RecordState {
                     self.pending.last_mut().unwrap().recipients = intent.recipients;
                 }
             }
-            self.state = PublicationState::Pending;
-            return Ok(());
+            if !self.pending.is_empty() {
+                self.state = PublicationState::Pending;
+                return Ok(());
+            }
         }
         let (record, operation) = if let Some(base) = &self.accepted {
             if self.owns(&base.record, local) {
@@ -846,15 +962,8 @@ impl RecordState {
         let result = self.allocate(local, record, operation, None, now);
         if result.is_err() {
             self.state = PublicationState::LocalBlocked;
-        } else if operation == PacketOperation::Replacement
-            && let Some(old) = &self.accepted
-        {
-            // The person confirmed that the devices of the record it replaces are out.
-            for device in &old.record.devices {
-                let generation = old.record.generation;
-                let revoke = RevokeIntent::sign(&local.keys, generation, old.hash, device, now)?;
-                self.tombstones.push(revoke);
-            }
+        } else if operation == PacketOperation::Replacement {
+            self.revoke_replaced(local, now)?;
         }
         result
     }
@@ -1088,7 +1197,6 @@ fn optional_bytes<const N: usize>(d: &mut Decoder<'_>) -> Result<Option<[u8; N]>
         Ok(Some(wire::bytes(d)?))
     }
 }
-
 /// The one "same authority" rule for two signed packets of one account (Rulings R28, R30,
 /// R35): the same generation, and `found` lists exactly `base`'s devices less those revoked in
 /// `tombstones` (pass none for another account). Seq, issue and expiry times may differ; what

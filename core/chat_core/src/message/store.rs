@@ -555,6 +555,7 @@ pub(crate) fn execute(
         }
         MessageDbOp::Due(now, excluded, cursors) => due(c, identity, now, excluded, cursors),
         MessageDbOp::RecoverScheduler(now) => {
+            release_waits(c, local, #[cfg(all(feature = "test-hooks", debug_assertions))] fault)?;
             let tx = c.transaction().map_err(sql_error)?;
             let now = integer(now)?;
             // Called only once by a new Manager before any local launch. A mailbox's outbox
@@ -2498,6 +2499,22 @@ fn due(
     ))
 }
 
+/// Earlier versions blocked a text for `Account` when an account record was only over. Such texts of
+/// contacts are due again, but none while the own record or the contact's is in conflict.
+fn release_waits(c:&mut Connection,local:&LocalAccount,
+    #[cfg(all(feature="test-hooks",debug_assertions))] fault:Option<crate::storage::worker::CommitFault>) -> R<()> {
+    let own=&local.records;
+    if own.conflict.is_some() || own.state==crate::account::PublicationState::Conflict || own.removed(local) {return Ok(());}
+    let held:Vec<(PeerId,MessageKey)>=c.prepare("SELECT v.peer,m.conversation,m.sender_peer,m.sender_install,m.msg_id FROM outbox o JOIN message m USING(conversation,sender_peer,sender_install,msg_id) JOIN conversation v ON v.id=o.conversation WHERE o.dispatch_state=2 AND m.block_reason=1 AND v.peer IS NOT NULL")
+        .and_then(|mut s|s.query_map([],|r|Ok((PeerId(bytes(r,0)?),MessageKey{conversation:ConversationId(bytes(r,1)?),sender:PeerId(bytes(r,2)?),installation:InstallationId(bytes(r,3)?),id:MessageId(bytes(r,4)?)})))?.collect())
+        .map_err(sql_error)?;
+    for (peer,key) in held {
+        if local.contacts.iter().any(|c|c.peer==peer) && !local.remote.iter().any(|r|r.peer==peer && r.conflict.is_some()) {
+            release_blocked(c,peer,Some(key),#[cfg(all(feature="test-hooks",debug_assertions))] fault)?;
+        }
+    }
+    Ok(())
+}
 fn release_blocked(c:&mut Connection,peer:PeerId,key:Option<MessageKey>,
     #[cfg(all(feature="test-hooks",debug_assertions))] fault:Option<crate::storage::worker::CommitFault>) -> R<()> {
     let tx=c.transaction().map_err(sql_error)?;

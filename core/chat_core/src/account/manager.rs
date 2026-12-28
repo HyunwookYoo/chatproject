@@ -172,6 +172,7 @@ enum Command {
     ContactTestAdd(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Contacts(oneshot::Sender<Result<Vec<super::ContactView>, CoreError>>),
     ConfirmSafety(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
+    DismissNewDevice(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
     DeleteContact(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Connect(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Prepare(oneshot::Sender<Result<CandidateInfo, CoreError>>),
@@ -294,6 +295,7 @@ impl Command {
             | Self::Resolve(_, reply)
             | Self::RepublishAccepted(_, reply)
             | Self::ConfirmSafety(_, _, reply)
+            | Self::DismissNewDevice(_, _, reply)
             | Self::DeleteContact(_, reply) => {
                 let _ = reply.send(Err(error));
             }
@@ -536,6 +538,12 @@ impl AccountHandle {
         self.send(|reply| Command::ConfirmSafety(peer, digest, reply))
             .await
     }
+    /// The user saw that `peer` has a new device, while `shown` was the hash of its accepted list:
+    /// `ContactView::new_device` ends until the next one. With another list by now it stays, as that
+    /// may have a device that nobody saw yet.
+    pub async fn dismiss_new_device(&self, peer: PeerId, shown: [u8; 32]) -> Result<(), CoreError> {
+        self.send(|reply| Command::DismissNewDevice(peer, shown, reply)).await
+    }
     /// Deletes `peer` as a contact on this device (invite consent spec 13); not a contact: done.
     pub async fn delete_contact(&self, peer: PeerId) -> Result<(), CoreError> {
         self.send(|reply| Command::DeleteContact(peer, reply)).await
@@ -585,7 +593,8 @@ impl AccountHandle {
         self.send(|reply| Command::Refresh(peer, reply)).await
     }
     /// The app came back: tries my record now unless an attempt ended less than
-    /// `NUDGE_MIN_GAP` ago, then no sooner than that. Does nothing once my record is observed.
+    /// `NUDGE_MIN_GAP` ago, then no sooner than that. Does nothing for it once it is observed.
+    /// Contacts that were not looked up for as long need no more rest.
     pub async fn nudge_record(&self) -> Result<(), CoreError> {
         self.send(Command::Nudge).await
     }
@@ -1529,6 +1538,7 @@ impl Manager {
                         Command::ContactTestAdd(peer,reply) => {let result=self.contact_test_add(peer).await;let _=reply.send(result);}
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
+                        Command::DismissNewDevice(peer,shown,reply) => {let result=self.dismiss_new_device(peer,shown).await;let _=reply.send(result);}
                         Command::DeleteContact(peer,reply) => {let result=self.delete_contact(peer).await;let _=reply.send(result);}
                         Command::Connect(peer,reply) => {self.auth.connects.push_back(super::connection::Connecting::new(peer,queued.ticket,reply));}
                         Command::Prepare(reply) => { let result = self.prepare().await; let _ = reply.send(result); }
@@ -1866,8 +1876,10 @@ impl Manager {
         }) && !self.receipt_waits()
     }
     /// A resume: tries now, or once `NUDGE_MIN_GAP` after the last attempt ended, whichever is
-    /// later; nothing on an observed account. A desktop's focus churn adds no attempt.
+    /// later; on an observed account only the lookup rests of contacts end. A desktop's focus churn
+    /// adds no attempt.
     fn nudge(&mut self, reply: oneshot::Sender<Result<(), CoreError>>) {
+        self.end_lookup_rests(publish_retry::NUDGE_MIN_GAP);
         if self.observed() {
             let _ = reply.send(Ok(()));
             return;
@@ -2002,6 +2014,10 @@ impl Manager {
         self.ensure_ready(request)?;
         let old_accepted = self.local()?.records.accepted.as_ref().map(|r| r.hash);
         if self.local()?.records.encode() == records.encode() {
+            // Nothing to store; only what is kept in memory may differ.
+            if let Some(AccountState::Active(local)) = &mut self.state {
+                local.records = records;
+            }
             return Ok(());
         }
         let revision = self
@@ -2268,19 +2284,27 @@ impl Manager {
         lookup: Result<super::Lookup, CoreError>,
     ) -> Result<(), CoreError> {
         self.ensure_ready(request)?;
+        let now = self.services.clock.unix_seconds();
+        let mut records = self.local()?.records.clone();
+        records.unconfirm();
+        if matches!(action, Action::Refresh) {
+            records.drop_old_conflict(self.local()?, now)?;
+        }
+        self.commit_records(records, request).await?;
         let local = self.publishable(action)?;
         let peer = local.keys.peer_id();
-        let now = self.services.clock.unix_seconds();
-        if local.records.pending.is_empty()
-            && Self::local_authorized_at(local, now)
-            && let Ok(super::Lookup::Found(packet)) = &lookup
-            && let Ok(candidate) = super::publication::SignedRecord::new(packet.clone(), peer)
-            && Self::stale_lookup(&candidate, local.records.accepted.as_ref().unwrap(), now)
-        {
-            // This lookup supplies no fresh publication base. Keep valid local
-            // authority without observing the old packet or persisting changes.
-            return Err(unavailable(ErrorCode::RecordUnavailable));
-        }
+        let history = matches!(&lookup, Ok(super::Lookup::Found(packet))
+            if super::publication::SignedRecord::new(packet.clone(), peer)
+                .is_ok_and(|found| local.records.is_history(&found)));
+        let lookup = match action {
+            // History says no more than a lookup that finds nothing (M3 5.1).
+            Action::Refresh if history => Ok(super::Lookup::CompletedAbsent),
+            // It is no fresh base for a change to the list.
+            Action::Revoke(_) if history && local.records.conflict.is_none() => {
+                return Err(unavailable(ErrorCode::RecordUnavailable));
+            }
+            _ => lookup,
+        };
         if matches!(action, Action::Refresh)
             && matches!(lookup, Ok(super::Lookup::CompletedAbsent))
             && local.records.pending.is_empty()
@@ -2503,8 +2527,12 @@ impl Manager {
                 view.remote_records = local.remote.iter().map(|r| super::RemoteRecordView {
                     peer: r.peer,
                     accepted_generation: r.accepted.record.generation,
+                    accepted_hash: r.accepted.hash,
                     conflict_hash: r.conflict.as_ref().map(|c| c.hash),
                     conflict: r.conflict.as_ref().map(|c| c.record.clone()),
+                    conflict_returns: r.conflict.as_ref().is_some_and(|c| {
+                        c.record.devices.iter().any(|d| self.is_out(r.peer, d.installation_id))
+                    }),
                     cached: self.auth.registry.0.lock().unwrap().iter().any(|s| s.grant.peer == r.peer && s.cached && s.ready && s.conn.close_reason().is_none() && self.grant_authorized(&s.grant)),
                 }).collect();
                 view.publish_intents.push(local.intent);
@@ -3305,20 +3333,31 @@ mod tests {
 }
 
 impl Manager {
-    fn stale_lookup(
-        candidate: &super::publication::SignedRecord,
-        accepted: &super::publication::SignedRecord,
-        now: u64,
-    ) -> bool {
-        candidate.seq < accepted.seq
-            && super::publication::same_shape(candidate, accepted, &[])
-            && candidate.current(now)
-            && !candidate.record.is_expired(now)
-            && accepted.current(now)
-            && !accepted.record.is_expired(now)
-    }
     fn local_authorized(&self) -> bool {
         self.ready().is_ok() && self.local().is_ok_and(|local| Self::local_authorized_at(local,self.services.clock.unix_seconds()))
+    }
+    /// Whether this device only waits for a good record of its own: the last one is over, or too new
+    /// for this clock, or none is published yet. A conflict and a removed device are no wait.
+    fn own_record_over(&self) -> bool {
+        let now = self.services.clock.unix_seconds();
+        self.local().is_ok_and(|local| {
+            let records = &local.records;
+            records.conflict.is_none()
+                && records.state != PublicationState::Conflict
+                && !records.removed(local)
+                && records.accepted.as_ref().is_none_or(|r| !r.current(now) || r.record.is_expired(now))
+        })
+    }
+    /// The same for a record that a text to `peer` needs: the own one, or `peer`'s.
+    fn record_over(&self, peer: PeerId) -> bool {
+        let now = self.services.clock.unix_seconds();
+        self.own_record_over()
+            || self.local_authorized()
+                && self.remote_entry(peer).is_some_and(|r| {
+                    r.conflict.is_none()
+                        && r.accepted.seq >= r.floor
+                        && (!r.accepted.current(now) || r.accepted.record.is_expired(now))
+                })
     }
     fn local_authorized_at(local: &LocalAccount, now:u64) -> bool {
         let Some(record)=&local.records.accepted else {return false;};
@@ -3352,7 +3391,7 @@ impl Manager {
         }
         self.remote_entry(grant.peer).is_some_and(|r| {
             r.conflict.is_none() && r.accepted.seq >= r.floor && grant.valid(&r.accepted, &[], now)
-        })
+        }) && !self.is_out(grant.peer, grant.installation)
     }
     /// `peer`'s record as this device holds it: in account state, or in memory while the
     /// account is not known (`strangers`).
@@ -3437,7 +3476,10 @@ impl Manager {
             let Some(remote) = self.remote_entry(grant.peer) else {
                 return true;
             };
-            if remote.conflict.is_some() || remote.accepted.seq < remote.floor {
+            if remote.conflict.is_some()
+                || remote.accepted.seq < remote.floor
+                || self.is_out(grant.peer, grant.installation)
+            {
                 return true;
             }
             &remote.accepted
@@ -3525,6 +3567,18 @@ impl Manager {
         let AccountState::Active(local) = &mut state else {
             unreachable!()
         };
+        for contact in &mut local.contacts {
+            let accepted = |records: &[super::connection::RemoteRecord]| {
+                let at = records.binary_search_by_key(&contact.peer, |r| r.peer);
+                at.ok().map(|at| records[at].accepted.clone())
+            };
+            // The first list of a contact is all news, so it shows nothing.
+            if let (Some(before), Some(after)) = (accepted(&local.remote), accepted(&remote))
+                && before.hash != after.hash
+            {
+                contact.list_changed(&before.record, &after.record);
+            }
+        }
         local.remote = remote;
         local.revision = revision;
         let result = self.persist(&state, request).await;
@@ -3583,14 +3637,15 @@ impl Manager {
             return Ok(());
         }
         let now = self.services.clock.unix_seconds();
+        let out = self.out_of(peer);
         let mut remote = self.local()?.remote.clone();
         let stranger = self.auth.strangers.iter().position(|r| r.peer == peer);
         let mut left = None;
         let result = if let Some(existing) = remote.iter_mut().find(|r| r.peer == peer) {
-            existing.observe(signed, now)
+            existing.observe(signed, now, &out)
         } else if !durable {
             let result = match stranger {
-                Some(at) => self.auth.strangers[at].observe(signed, now),
+                Some(at) => self.auth.strangers[at].observe(signed, now, &out),
                 None => {
                     self.prune_strangers();
                     let first = super::connection::RemoteRecord::first(peer, signed, now);
@@ -3605,7 +3660,7 @@ impl Manager {
             let (entry, result) = match stranger {
                 Some(at) => {
                     let mut entry = self.auth.strangers[at].clone();
-                    let result = entry.observe(signed, now);
+                    let result = entry.observe(signed, now, &out);
                     (entry, result)
                 }
                 None => (super::connection::RemoteRecord::first(peer, signed, now), Ok(())),
@@ -3640,6 +3695,10 @@ impl Manager {
         let mut remote = self.local()?.remote.clone();
         let entry = remote.iter_mut().find(|r| r.peer == peer)
             .ok_or_else(|| unavailable(ErrorCode::RecordUnavailable))?;
+        if entry.conflict.is_none() && entry.accepted.hash == hash {
+            // Taken without a question while the user looked at it.
+            return Ok(());
+        }
         let now = self.services.clock.unix_seconds();
         if !reviewed || signed.hash != hash || signed.seq < entry.floor
             || !signed.current(now) || signed.record.is_expired(now) {
@@ -3730,6 +3789,23 @@ impl Manager {
         self.start_remote_lookup(ticket, backend, peer, super::connection::LookupFor::Alongside);
         Some(record)
     }
+    /// Drops a conflict held for `peer` that is only an old record, as earlier versions saved it.
+    /// That gives no authority to an expired record.
+    async fn drop_old_remote_conflict(
+        &mut self,
+        peer: PeerId,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let out = self.out_of(peer);
+        for held in self.auth.strangers.iter_mut().filter(|r| r.peer == peer) {
+            held.drop_old(&out);
+        }
+        let mut remote = self.local()?.remote.clone();
+        if remote.iter_mut().any(|r| r.peer == peer && r.drop_old(&out)) {
+            self.commit_remote(remote, request).await?;
+        }
+        Ok(())
+    }
     /// Takes the lookup of `peer`'s record, as `observe_remote` with `durable`.
     async fn finish_remote_record(
         &mut self, peer: PeerId, lookup: Result<super::Lookup, CoreError>, request: Request,
@@ -3737,24 +3813,20 @@ impl Manager {
     ) -> Result<super::publication::SignedRecord, CoreError> {
         self.ensure_ready(request)?;
         self.auth.cached_lookups.remove(&peer);
+        self.drop_old_remote_conflict(peer, request).await?;
         let cached;
         match lookup {
             Ok(super::Lookup::Found(packet)) => {
                 let signed = super::publication::SignedRecord::new(packet, peer)?;
-                let now = self.services.clock.unix_seconds();
-                cached = self.remote_entry(peer).is_some_and(|r| {
-                    r.conflict.is_none()
-                        && r.accepted.seq >= r.floor
-                        && Self::stale_lookup(&signed, &r.accepted, now)
-                });
-                if !cached {
-                    let observed = self.observe_remote(peer, signed, request, durable).await;
-                    if let Err(error) = &observed && error.code == ErrorCode::RecordConflict {
-                        use std::io::Write;
-                        let _ = writeln!(std::io::stderr().lock(), "record_conflict remote_observation source=lookup");
-                    }
-                    observed?;
+                let hash = signed.hash;
+                let observed = self.observe_remote(peer, signed, request, durable).await;
+                if let Err(error) = &observed && error.code == ErrorCode::RecordConflict {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr().lock(), "record_conflict remote_observation source=lookup");
                 }
+                observed?;
+                // An old record is nothing new, as if the lookup had found nothing (M3 5.1).
+                cached = self.remote_entry(peer).is_some_and(|r| r.accepted.hash != hash);
             }
             Ok(super::Lookup::CompletedAbsent) | Err(_) => {
                 cached = true;
@@ -3929,7 +4001,7 @@ impl Manager {
         })
     }
     /// The transport key of the device `installation` in `record` (`peer`'s), unless it is this
-    /// device or a device this account revoked.
+    /// device or a device that is revoked.
     fn dial_target(
         &self,
         peer: PeerId,
@@ -3937,12 +4009,13 @@ impl Manager {
         installation: InstallationId,
     ) -> Option<[u8; 32]> {
         let local = self.local().ok()?;
-        let revoked = peer == local.keys.peer_id()
-            && local
-                .records
-                .tombstones
-                .iter()
-                .any(|t| t.target_installation == installation);
+        let revoked = self.is_revoked(peer, installation)
+            || peer == local.keys.peer_id()
+                && local
+                    .records
+                    .tombstones
+                    .iter()
+                    .any(|t| t.target_installation == installation);
         record
             .record
             .devices
@@ -3973,21 +4046,10 @@ impl Manager {
             conn.close(0u32.into(), b"account restricted");
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
-        if let Err(error) = self.observe_contact_device(grant.peer, grant.installation).await {
-            conn.close(0u32.into(), b"contact persistence failed");
-            return Err(error);
-        }
-        if let Err(error) = self.check_message_proof(proof_owner) {
-            conn.close(0u32.into(), b"stale message proof");
-            return Err(error);
-        }
-        if !self.grant_authorized(&grant) {
-            conn.close(0u32.into(), b"account restricted");
-            return Err(unavailable(ErrorCode::AccountRestricted));
-        }
         // Release only current authorized Blocked work before announcing a ready session.
         let device = Some(grant.installation);
-        if let Err(error) = self.release_message_peer(grant.peer, device).await {
+        let for_text = proof_owner.is_some();
+        if let Err(error) = self.release_message_peer(grant.peer, device, for_text).await {
             conn.close(0u32.into(), b"message release failed");
             return Err(error);
         }
@@ -4348,7 +4410,7 @@ impl Manager {
             if request.ticket != handshake.ticket {
                 return Err(unavailable(ErrorCode::StorageLocked));
             }
-            if let Some(signed) = evidence.filter(|signed| !self.is_outdated(peer, signed)) {
+            if let Some(signed) = evidence {
                 let local = self.local()?;
                 if local.keys.peer_id() == peer && local.records.is_stale_renewal(&signed) {
                     stale_own = Some(request);
@@ -4399,9 +4461,10 @@ impl Manager {
             self.observe_remote(peer, signed, request, durable).await
         }
     }
-    /// Takes what a device showed of this account's record. A list with a device that this account
-    /// revoked is no news: the lost device can sign its old list again and dial with it at any
-    /// time, and must not close this account's other sessions by that.
+    /// Takes what a device showed of this account's record. History (`is_history`) is no news. A
+    /// list with a device that this account revoked is none either: the lost device can sign its
+    /// old list again and dial with it at any time, and must not close this account's other
+    /// sessions by that.
     async fn apply_record_change(
         &mut self,
         signed: &super::publication::SignedRecord,
@@ -4412,15 +4475,18 @@ impl Manager {
             .accepted
             .as_ref()
             .ok_or_else(|| unavailable(ErrorCode::AccountRestricted))?;
-        let result = if records.conflict.is_none() && signed.hash == previous.hash
-            || records.is_stale_renewal(signed)
+        let result = if records.conflict.is_none()
+            && (signed.hash == previous.hash || records.is_history(signed))
             || records.accept_own(signed, self.services.clock.unix_seconds())
             || records.lists_revoked(&signed.record)
         {
             Ok(())
         } else {
+            // As in `hold`, an older record does not take the place of a held conflict.
             records.observed_seq = records.observed_seq.max(signed.seq);
-            records.conflict = Some(signed.clone());
+            if records.conflict.as_ref().is_none_or(|c| signed.seq >= c.seq) {
+                records.conflict = Some(signed.clone());
+            }
             records.state = PublicationState::Conflict;
             for pending in &mut records.pending {
                 pending.status = PacketStatus::Held;
@@ -4623,7 +4689,7 @@ impl Manager {
     /// memory into account state, then `release_contact`.
     async fn add_contact(
         &mut self,
-        contact: super::contacts::Contact,
+        mut contact: super::contacts::Contact,
         claim: Option<[u8; 16]>,
         request: Request,
     ) -> Result<(), CoreError> {
@@ -4643,6 +4709,11 @@ impl Manager {
         if let Some(record) = held {
             left = self.give_place(&mut remote, record, true)?;
         }
+        let accepted = remote
+            .iter()
+            .find(|r| r.peer == peer)
+            .map(|r| &r.accepted.record);
+        contact.keep_out(self.revoked_of(peer), accepted);
         self.commit_local(request, |l| {
             if let Some(nonce) = claim {
                 l.invites.bind(nonce, peer);
@@ -4672,6 +4743,7 @@ impl Manager {
             known_installation: None,
             new_device: false,
             intro: None,
+            left: Vec::new(),
         };
         self.add_contact(contact, None, request).await
     }
@@ -4722,13 +4794,14 @@ impl Manager {
         self.stop_group_setup(conversation);
         Ok(())
     }
-    /// Both accounts have each other now (spec 10): the texts `peer` refused may go again, and
-    /// the conversation's group back-off ends. Without `peer`'s record the release fails here;
-    /// the next session's `install_grant` does it.
+    /// Both accounts have each other now (spec 10): the texts `peer` refused may go again, what was
+    /// handed over for it is due, and the conversation's group back-off ends. Without `peer`'s record
+    /// the release fails here; the next session's `install_grant` does it.
     async fn release_contact(&mut self, peer: PeerId) {
         // The dial for a text goes to another device; the text goes to the one that is here.
         self.stop_acquiring(peer);
-        let _ = self.release_message_peer(peer, None).await;
+        let _ = self.release_message_peer(peer, None, false).await;
+        self.mailbox_wake(peer);
         self.retry_group_with(peer);
     }
     /// The conversation with `peer` stops backing off its group setup.
@@ -4789,6 +4862,7 @@ impl Manager {
             known_installation: Some(preview.issuing_cert.installation_id),
             new_device: false,
             intro: Some(intro),
+            left: Vec::new(),
         };
         self.add_contact(contact.clone(), None, request).await?;
         Ok(self.contact_view(&contact))
@@ -4810,23 +4884,16 @@ impl Manager {
         contact.verified_digest = Some(digest);
         self.commit_contacts(contacts, request).await
     }
-    async fn observe_contact_device(
-        &mut self,
-        peer: PeerId,
-        installation: InstallationId,
-    ) -> Result<(), CoreError> {
+    async fn dismiss_new_device(&mut self, peer: PeerId, shown: [u8; 32]) -> Result<(), CoreError> {
         let request = self.ready()?;
-        let mut contacts = self.local()?.contacts.clone();
-        let Some(c) = contacts.iter_mut().find(|c| c.peer == peer) else {
-            return Ok(());
-        };
-        if c.known_installation == Some(installation) {
+        if self.remote_entry(peer).is_none_or(|r| r.accepted.hash != shown) {
             return Ok(());
         }
-        // Invite baseline is only a comparison hint. This path requires a fresh
-        // authorized B3 proof, and the notice remains sticky across later proofs.
-        c.new_device |= c.known_installation.is_some();
-        c.known_installation = Some(installation);
+        let mut contacts = self.local()?.contacts.clone();
+        let Some(contact) = contacts.iter_mut().find(|c| c.peer == peer && c.new_device) else {
+            return Ok(());
+        };
+        contact.new_device = false;
         self.commit_contacts(contacts, request).await
     }
 }

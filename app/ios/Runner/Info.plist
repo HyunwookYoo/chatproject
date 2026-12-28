@@ -34,6 +34,11 @@
 	<false/>
 	<key>CFBundleURLTypes</key>
 	<array><dict><key>CFBundleURLSchemes</key><array><string>chatproject</string></array></dict></array>
+	<!-- The export answer given in App Store Connect on 2026-12-28: standard algorithms only, no
+	     distribution in France. Before a release in France, or with an algorithm of our own, answer
+	     the questions there again and change this. -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>

@@ -82,6 +82,13 @@ class ScreenClient implements AccountClient {
     check();
   }
 
+  final dismissed = <(List<int>, List<int>)>[];
+  @override
+  Future<void> dismissNewDevice(List<int> peer, List<int> shown) async {
+    dismissed.add((List.of(peer), List.of(shown)));
+    check();
+  }
+
   int nudged = 0;
   Completer<void>? nudgeWait;
   @override
@@ -400,6 +407,8 @@ void main() {
         a.RemoteRecordView(
           peer: peer,
           acceptedGeneration: Uint8List(16),
+          acceptedHash: Uint8List(32),
+          conflictReturns: false,
           conflictHash: hash,
           cached: false,
           conflict: a.RecordView(
@@ -420,6 +429,24 @@ void main() {
       await t.tap(find.textContaining('상대 A'));
       await t.pumpAndSettle();
       expect(find.textContaining('계정 세대가 바뀌었어요'), findsOneWidget);
+      const returns = '전에 목록에서 빠졌던 기기가 다시 들어 있어요. 상대에게 직접 확인해 주세요.';
+      expect(find.text(returns), findsNothing);
+      final shown = c.remoteRecords.single;
+      c.remoteRecords = [
+        a.RemoteRecordView(
+          peer: peer,
+          acceptedGeneration: shown.conflict!.generation,
+          acceptedHash: Uint8List(32),
+          conflictReturns: true,
+          conflictHash: hash,
+          cached: false,
+          conflict: shown.conflict,
+        ),
+      ];
+      c.emit();
+      await t.pumpAndSettle();
+      expect(find.textContaining('계정 세대가 바뀌었어요'), findsNothing);
+      expect(find.text(returns), findsOneWidget);
       await tapText(t, '이 목록 확인');
       c.failure = r.ErrorCode.recordConflict;
       await tapText(t, '확인한 목록 적용');
@@ -465,6 +492,8 @@ void main() {
         a.RemoteRecordView(
           peer: aPeer,
           acceptedGeneration: Uint8List(16),
+          acceptedHash: Uint8List(32),
+          conflictReturns: false,
           cached: true,
         ),
       ];
@@ -1032,18 +1061,22 @@ void main() {
     expect(c.nudged, 1);
     expect(c.refreshed, isEmpty);
   });
-  testWidgets('resume on iOS leaves my record to the native resume', (t) async {
-    final c = ScreenClient()
-      ..phase = a.AccountPhase.localReady
-      ..localPeer = Uint8List.fromList(List.filled(32, 4));
-    await mountAccount(t, c);
-    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-    await t.pumpAndSettle();
-    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    await t.pumpAndSettle();
-    expect(c.nudged, 0);
-    expect(c.refreshed, isEmpty);
-  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+  testWidgets(
+    'resume on iOS leaves my record to the native resume',
+    (t) async {
+      final c = ScreenClient()
+        ..phase = a.AccountPhase.localReady
+        ..localPeer = Uint8List.fromList(List.filled(32, 4));
+      await mountAccount(t, c);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await t.pumpAndSettle();
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      expect(c.nudged, 0);
+      expect(c.refreshed, isEmpty);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
   const unavailable = '기기 목록을 확인할 수 없어요. 연결 상태를 확인해 주세요.';
   ScreenClient waiting() => ScreenClient()
     ..phase = a.AccountPhase.localReady
@@ -1087,6 +1120,7 @@ void main() {
       reason: 'other failures still show',
     );
   });
+  // The core looks nothing up for a record that is good. It looks for contacts it waits for.
   testWidgets('resume_when_active_does_not_refresh', (t) async {
     final c = ScreenClient()..phase = a.AccountPhase.active;
     await mountAccount(t, c);
@@ -1095,7 +1129,7 @@ void main() {
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pumpAndSettle();
     expect(c.refreshed, isEmpty);
-    expect(c.nudged, 0);
+    expect(c.nudged, 1);
   });
   testWidgets('active does not offer overwrite recovery', (t) async {
     final c = ScreenClient()..phase = a.AccountPhase.active;

@@ -11,12 +11,13 @@ account.AccountView view(
   BigInt revision, {
   account.AccountPhase phase = account.AccountPhase.unconfigured,
   List<account.ContactView> contacts = const [],
+  List<account.RemoteRecordView> remoteRecords = const [],
 }) => account.AccountView(
   revision: revision,
   phase: phase,
   devices: [],
   contacts: contacts,
-  remoteRecords: [],
+  remoteRecords: remoteRecords,
   publishIntents: [],
   publication: account.PublicationView(
     canRepublishAccepted: false,
@@ -44,6 +45,13 @@ class FakeAccountClient implements AccountClient {
   Future<void> republishAcceptedRecord(List<int> acceptedHash) async {
     republishedHashes.add(List.of(acceptedHash));
     await republishWait?.future;
+    if (commandError != null) throw commandError!;
+  }
+
+  final dismissed = <(List<int>, List<int>)>[];
+  @override
+  Future<void> dismissNewDevice(List<int> peer, List<int> shown) async {
+    dismissed.add((List.of(peer), List.of(shown)));
     if (commandError != null) throw commandError!;
   }
 

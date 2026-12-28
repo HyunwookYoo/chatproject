@@ -7,7 +7,7 @@
 //! contact end then (M3), and what is here lets a session for kind 19 go on under the new record.
 use super::*;
 use crate::account::auth;
-use crate::account::connection::{NO_PLACE, RemoteRecord};
+use crate::account::connection::NO_PLACE;
 use crate::account::manager::mls::{CardRelay, DIAL_RETRY_MS, DialFor, LOOKUP_RETRY_MS};
 use crate::group::{GROUP_LINKS, MAX_GROUP_LINKS};
 use crate::mls::wire::{MlsFrame, MlsReply};
@@ -102,21 +102,21 @@ pub fn targets(
 
 /// The last try of something, and how often it failed since it went well last.
 #[derive(Clone, Copy, Default)]
-struct Try {
+pub struct Try {
     at: u64,
-    misses: u32,
+    pub misses: u32,
     /// The other device or this one had no place for a session since then.
     left: bool,
 }
 impl Try {
     /// Tries again. Nobody knows yet whether that is a miss, so it counts as one.
-    fn again(&mut self, now: u64) {
+    pub fn again(&mut self, now: u64) {
         self.at = now;
         self.misses = self.misses.saturating_add(1);
         self.left = false;
     }
     /// Whether the next one waits. The time doubles with each miss after the first one.
-    fn rests(&self, now: u64, first: u64, most: u64) -> bool {
+    pub fn rests(&self, now: u64, first: u64, most: u64) -> bool {
         let times = 1u64.checked_shl(self.misses.saturating_sub(1));
         let rest = first.saturating_mul(times.unwrap_or(u64::MAX)).min(most);
         now < self.at.saturating_add(rest)
@@ -223,6 +223,11 @@ impl Manager {
     pub(super) async fn choose(&mut self, request: Request) -> Result<(), CoreError> {
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         if !self.messages.group.dials.0 {
+            return Ok(());
+        }
+        // Without a good record of its own this device can dial nobody, and perhaps no server answers. That
+        // is no try of anybody.
+        if !self.local_authorized() {
             return Ok(());
         }
         let Some(epoch) = self.shared.network.online_epoch() else {
@@ -525,9 +530,7 @@ impl Manager {
             }
             return;
         }
-        if let Some(record) = evidence
-            && !self.is_outdated(peer, &record)
-        {
+        if let Some(record) = evidence {
             // A contact's user has to look at some of these. The groups do not wait for that.
             let _ = self.observe_remote(peer, *record, request, true).await;
         }
@@ -557,6 +560,7 @@ impl Manager {
     pub(in crate::account::manager) fn grants_groups_only(&self, grant: &AuthGrant) -> bool {
         let now = self.services.clock.unix_seconds();
         !self.grant_authorized(grant)
+            && !self.is_revoked(grant.peer, grant.installation)
             && self
                 .unconfirmed_record(grant.peer)
                 .is_some_and(|r| grant.valid(&r, &[], now))
@@ -627,8 +631,7 @@ impl Manager {
         let record =
             auth::payload(body, 2).map_err(|_| unavailable(ErrorCode::AccountRestricted))?;
         let record = SignedRecord::decode(&record, peer)?;
-        if !self.is_outdated(peer, &record)
-            && let Err(error) = self.observe_remote(peer, record, request, true).await
+        if let Err(error) = self.observe_remote(peer, record, request, true).await
             && error.code != ErrorCode::RecordConflict
         {
             return Err(error);
@@ -823,24 +826,6 @@ impl Manager {
         let newest = newest.max_by_key(|record| rank(record, &revoked))?;
         let now = self.services.clock.unix_seconds();
         (newest.current(now) && !newest.record.is_expired(now)).then_some(newest)
-    }
-    /// Whether a device of a contact who shares a group showed an account record older than what this
-    /// account has of that contact. A device that lags behind or was revoked does that, and it dials
-    /// for the group again and again. It says nothing new, so it must not raise a conflict or take the
-    /// place of the record that waits for the user. What only the group has does not count: the user
-    /// did not hear of that, and has to hear of a change.
-    pub(in crate::account::manager) fn is_outdated(
-        &self,
-        peer: PeerId,
-        shown: &SignedRecord,
-    ) -> bool {
-        let remote = self.local().ok().map(|local| local.remote.iter());
-        let known = remote.into_iter().flatten().find(|r| r.peer == peer);
-        let newer = |r: &RemoteRecord| {
-            let mut held = r.conflict.iter().chain([&r.accepted]);
-            held.any(|held| shown.seq < held.seq)
-        };
-        self.is_contact(peer) && self.group_shared(peer) && known.is_some_and(newer)
     }
     /// The record that a device of `peer` is dialed under for a group. That of somebody who has no leaf
     /// here, perhaps because another branch gave it, may be only in the group.

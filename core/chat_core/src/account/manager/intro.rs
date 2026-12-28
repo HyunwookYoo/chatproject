@@ -66,6 +66,7 @@ impl Manager {
             known_installation: Some(from.installation),
             new_device: false,
             intro: None,
+            left: Vec::new(),
         };
         let claim = (invite.usage == InviteUse::Single).then_some(nonce);
         if self.add_contact(contact, claim, request).await.is_err() {

@@ -935,6 +935,63 @@ async fn mutual_scans_converge_without_events() {
     );
 }
 
+/// Two people who scanned each other text at once, and each has made a group of its own before it
+/// heard of the other's. One of the two groups stays, and its `Welcome` may take a while. Until
+/// it is there neither text can be opened, however often it is sealed again: both wait for it,
+/// and both arrive.
+#[tokio::test]
+async fn crossed_first_texts_wait_for_the_group_that_stays() {
+    let (a1, b1, _net) = strangers().await;
+    befriend(&a1, &b1).await;
+    befriend(&b1, &a1).await;
+    settle!(
+        [&a1, &b1],
+        !introducing(&a1, b1.peer).await && !introducing(&b1, a1.peer).await
+    );
+    let conv = conversation(&a1, &b1).await;
+    for d in [&a1, &b1] {
+        d.account.mls_test_hold_delivery(true).await.unwrap();
+    }
+    let (ma, mb) = (
+        a1.account.storage_test_fixture().messages().await.unwrap(),
+        b1.account.storage_test_fixture().messages().await.unwrap(),
+    );
+    let (ka, kb) = (
+        ma.mls_key_package().await.unwrap(),
+        mb.mls_key_package().await.unwrap(),
+    );
+    ma.mls_create_group(conv, b1.peer, vec![kb], NOW * 1000).await.unwrap();
+    mb.mls_create_group(conv, a1.peer, vec![ka], NOW * 1000).await.unwrap();
+
+    let (ab, ba) = (
+        send(&a1, &b1, 1, "a to b").await,
+        send(&b1, &a1, 2, "b to a").await,
+    );
+    // Each text is refused again and again, for longer than a device without a group waits
+    // before it asks for one (30 s; the sixth try is 31 s after the first).
+    settle!(
+        [&a1, &b1],
+        outbox(&a1, ab.key).await.attempts >= 7 && outbox(&b1, ba.key).await.attempts >= 7
+    );
+    for (d, key) in [(&a1, ab.key), (&b1, ba.key)] {
+        assert_ne!(delivery(d, key).await, DeliveryState::Failed);
+        let tried = d.account.message_test_outbox(key).await.unwrap().attempt;
+        assert_eq!(tried, Some("decrypt_failed"));
+        // It has a group: it does not ask to be let into the other one.
+        let frames = d.account.mls_test_sent_frames().await.unwrap();
+        assert!(!frames.iter().any(|f| f == "join_request"), "{frames:?}");
+    }
+
+    for d in [&a1, &b1] {
+        d.account.mls_test_hold_delivery(false).await.unwrap();
+    }
+    settle!(
+        [&a1, &b1],
+        delivery(&a1, ab.key).await == DeliveryState::Delivered
+            && delivery(&b1, ba.key).await == DeliveryState::Delivered
+    );
+}
+
 /// Spec 11: the inviter's other device B2 learns A from B1's Welcome (4.4a), with no alias and no
 /// event, and stores A's later text. Only B1 announces A.
 #[tokio::test]

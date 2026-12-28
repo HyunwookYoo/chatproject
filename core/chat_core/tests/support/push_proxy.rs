@@ -23,6 +23,8 @@ struct FakePushProxy {
     pushes: Mutex<Vec<PushRequest>>,
     /// While true, `/handle` requests wait before they reach the router.
     hold: tokio::sync::watch::Sender<bool>,
+    /// While set, `/handle` requests end with this.
+    fails: Mutex<Option<PushError>>,
 }
 
 impl FakePushProxy {
@@ -44,6 +46,7 @@ impl FakePushProxy {
             handles: Mutex::new(Vec::new()),
             pushes: Mutex::new(Vec::new()),
             hold: tokio::sync::watch::channel(false).0,
+            fails: Mutex::new(None),
         })
     }
     /// Every `/handle` request so far, in order.
@@ -55,6 +58,9 @@ impl FakePushProxy {
     }
     fn hold(&self, held: bool) {
         self.hold.send_replace(held);
+    }
+    fn fail(&self, error: Option<PushError>) {
+        *self.fails.lock().unwrap() = error;
     }
     /// What a handle this proxy issued says.
     fn open(&self, handle: &[u8]) -> HandlePlain {
@@ -88,6 +94,9 @@ async fn call<T: serde::Serialize, U: serde::de::DeserializeOwned>(
 impl PushProxy for FakePushProxy {
     fn handle(&self, request: HandleRequest) -> PushFuture<HandleResponse> {
         self.handles.lock().unwrap().push(request.clone());
+        if let Some(error) = *self.fails.lock().unwrap() {
+            return Box::pin(async move { Err(error) });
+        }
         let app = self.app.clone();
         let mut hold = self.hold.subscribe();
         Box::pin(async move {

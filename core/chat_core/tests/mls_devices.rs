@@ -803,7 +803,7 @@ async fn recovered(silent: bool) -> (Fixture, Fixture, ConversationId, u64) {
     let (ia1, person) = (installation(&a1).await, a1.peer);
     drop(a1);
     b1.account.mls_test_close_session(ia1).await.unwrap();
-    let new = record(A, &[A2], 1);
+    let new = packet(A, &[A2], 77, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
     publish(&net, A, &new);
     let a2 = device(A, A2, &new, &net).await;
     a2.account.intro_test_hold(silent).await.unwrap();
@@ -1309,12 +1309,13 @@ async fn connect_fails_when_another_device_shows_a_conflicting_record() {
     let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
     let a1 = device(A, A1, &ra, &net).await;
     let b1 = device(B, B1, &rb, &net).await;
-    // A2 runs under a newer record of A's that lists only A2, on a record network that does not
+    // A recovered the account on A2, which runs under that record on a record network that does not
     // have the published one (a partition), so it never sees it and keeps presenting its own. It
     // looks its record up again within seconds (first-publish spec 4.2), so being offline only at
     // start would not keep it apart.
     let partition = backend(&[(B, rb.clone())]);
-    let a2 = device(A, A2, &record(A, &[A2], 1), &partition).await;
+    let new = packet(A, &[A2], 77, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+    let a2 = device(A, A2, &new, &partition).await;
     link(&a1, &b1).await;
     link(&a2, &b1).await;
     befriend(&a1, &b1).await;

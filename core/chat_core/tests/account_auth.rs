@@ -835,14 +835,18 @@ async fn explicit_remote_review_recovers_membership_and_generation_without_old_d
         let old = backend.packets.lock().unwrap().get(&b.peer).unwrap().clone();
         let next = packet(2, &[13], generation, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
         backend.packets.lock().unwrap().insert(b.peer, next.clone());
-        assert!(a.account.refresh_record(b.peer).await.is_err());
+        // Only another generation is for the user to look at.
+        let asks = generation != 2;
+        assert_eq!(a.account.refresh_record(b.peer).await.is_err(), asks);
         reload(&a).await;
         let hash = chat_core::account::record_hash(&next);
         let view = a.view().await;
         let conflict = view.remote_records.iter().find(|r| r.peer == b.peer).unwrap();
-        assert_eq!(conflict.conflict_hash, Some(hash));
-        assert_eq!(conflict.conflict.as_ref().unwrap().generation, Generation([generation; 16]));
-        a.account.confirm_remote_record(b.peer, hash).await.unwrap();
+        assert_eq!(conflict.conflict_hash, asks.then_some(hash));
+        if asks {
+            assert_eq!(conflict.conflict.as_ref().unwrap().generation, Generation([generation; 16]));
+            a.account.confirm_remote_record(b.peer, hash).await.unwrap();
+        }
         assert!(a.account.contacts().await.unwrap()[0].device_unverified);
         a.slot.network().unwrap().execute(NetworkOp::Start).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -859,10 +863,10 @@ async fn explicit_remote_review_recovers_membership_and_generation_without_old_d
         let contact = a.account.contacts().await.unwrap().remove(0);
         assert!(contact.verified && contact.new_device && !contact.device_unverified);
         backend.packets.lock().unwrap().insert(b.peer, old.clone());
-        assert!(a.account.refresh_record(b.peer).await.is_err());
+        a.account.refresh_record(b.peer).await.unwrap();
         assert!(a.account.confirm_remote_record(b.peer, chat_core::account::record_hash(&old)).await.is_err());
         backend.packets.lock().unwrap().insert(b.peer, next.clone());
-        assert!(a.account.refresh_record(b.peer).await.is_err());
+        a.account.refresh_record(b.peer).await.unwrap();
         a.account.confirm_remote_record(b.peer, hash).await.unwrap();
         let newest = packet(2, &[14], generation, NOW + 2, NOW + 602, (NOW + 2) * 1_000_000);
         backend.packets.lock().unwrap().insert(b.peer, newest);
@@ -1746,9 +1750,18 @@ async fn cross_account_public_controls_bind_peer_and_preserve_observation_floor(
         let (mut send, _recv) = conn.open_bi().await.unwrap();
         send_control(&mut send, &control(2, unexpected.as_bytes())).await;
         send.finish().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), conn.closed())
-            .await
-            .unwrap();
+        if mode == "rollback" {
+            // An older record says nothing, so the session goes on and takes the next one.
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send_control(&mut send, &control(2, renewal.as_bytes())).await;
+            send.finish().unwrap();
+            let _ = read_control(&mut recv).await;
+            assert!(conn.close_reason().is_none());
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .unwrap();
+        }
         let (accepted, floor) = durable_remote(&a, b_peer).await.unwrap();
         assert_eq!(accepted.as_slice(), renewal.as_bytes().as_ref());
         let expected_floor = if mode == "future" {
@@ -1764,6 +1777,32 @@ async fn cross_account_public_controls_bind_peer_and_preserve_observation_floor(
         raw.close().await;
     }
 }
+/// A device that shows an older record connects under the accepted one, also if its own has expired by
+/// this clock. What it shows gives nothing: an expired accepted record lets nobody in.
+#[tokio::test]
+async fn an_older_expired_record_neither_ends_nor_gives_a_session() {
+    let own = packet(1, &[11], 1, NOW, NOW + 900, NOW * 1_000_000);
+    let current = packet(2, &[12], 2, NOW, NOW + 600, NOW * 1_000_000);
+    let older = packet(2, &[12, 13], 2, NOW - 600, NOW + 60, (NOW - 600) * 1_000_000);
+    let peer = derive_account(&Secret32::from([2; 32])).unwrap().peer_id();
+    let backend = Arc::new(Backend::default());
+    for (seed, signed) in [(1, &own), (2, &current)] {
+        let peer = derive_account(&Secret32::from([seed; 32])).unwrap().peer_id();
+        backend.packets.lock().unwrap().insert(peer, signed.clone());
+    }
+    let a = Fixture::new(1, 11, &own, backend).await;
+    a.account.contact_test_add(peer).await.unwrap();
+    a.account.refresh_record(peer).await.unwrap();
+    a.clock.set_unix_seconds(NOW + 60);
+    let (raw, conn) = raw_peer(&a, 2, 12, older.clone()).await;
+    assert!(conn.close_reason().is_none());
+    let (accepted, floor) = durable_remote(&a, peer).await.unwrap();
+    assert_eq!(accepted.as_slice(), current.as_bytes().as_ref());
+    assert_eq!(floor, NOW * 1_000_000);
+    assert!(a.view().await.remote_records.iter().all(|r| r.conflict_hash.is_none()));
+    raw.close().await;
+}
+
 #[tokio::test]
 async fn contact_device_status_requires_live_fresh_proof_and_preserves_safety() {
     let (a, b, backend) = pair().await;
@@ -1797,7 +1836,8 @@ async fn contact_device_status_requires_live_fresh_proof_and_preserves_safety() 
     a.account.connect_account(b.peer).await.unwrap();
     let contact = a.account.contacts().await.unwrap().remove(0);
     assert!(!contact.device_unverified);
-    assert!(contact.new_device);
+    // It is the first list of this contact, so nothing in it is news.
+    assert!(!contact.new_device);
     assert!(contact.verified);
     assert_eq!(contact.alias, "local");
     let duplicate = a
@@ -1809,7 +1849,7 @@ async fn contact_device_status_requires_live_fresh_proof_and_preserves_safety() 
     reload(&a).await;
     let offline = a.account.contacts().await.unwrap().remove(0);
     assert!(offline.device_unverified);
-    assert!(offline.new_device);
+    assert!(!offline.new_device);
     assert!(offline.verified);
 
     let c_packet = packet(3, &[14], 3, NOW, NOW + 600, NOW * 1_000_000);

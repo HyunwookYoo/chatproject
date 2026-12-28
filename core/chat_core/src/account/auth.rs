@@ -131,12 +131,15 @@ mod tests {
         assert!(refused(
             grant_record(&local, other.peer_id(), &theirs, &theirs_newer, None).map(|r| r.hash)
         ));
+        // An older one says nothing, whatever it lists: what is held stands.
+        let other_list = sign(&other, &record(2, &[7, 9], 999), 999_999);
+        let shown = grant_record(&local, other.peer_id(), &theirs, &other_list, None);
+        assert_eq!(shown.unwrap().hash, theirs.hash);
         let none = BTreeSet::new();
         let followed = grant_record(&local, other.peer_id(), &theirs, &theirs_newer, Some(&none));
         assert_eq!(followed.unwrap().hash, theirs_newer.hash);
-        assert!(refused(
-            grant_record(&local, other.peer_id(), &theirs_newer, &theirs, Some(&none)).map(|r| r.hash)
-        ));
+        let shown = grant_record(&local, other.peer_id(), &theirs_newer, &theirs, Some(&none));
+        assert_eq!(shown.unwrap().hash, theirs_newer.hash);
         // The newer one lists a device that the account revoked before.
         let shorter = sign(&other, &record(1, &[7], 1000), 1_000_000);
         let revoked = BTreeSet::from([device(8).installation_id]);
@@ -475,7 +478,10 @@ async fn finish(
     let exchanged = SignedRecord::decode(&packet, expected)?;
     // Identity-signature/canonical evidence survives a denied installation proof.
     *evidence = Some(exchanged.clone());
-    super::parse_record(&exchanged.packet, expected, clock.unix_seconds())?;
+    // An old record of another account gives nothing here, so it may also have expired.
+    if expected == local.keys.peer_id() || exchanged.seq >= record.seq {
+        super::parse_record(&exchanged.packet, expected, clock.unix_seconds())?;
+    }
     let record = grant_record(local, expected, record, &exchanged, follow)?;
     if remote.generation != record.record.generation {
         return Err(AuthCheck::Record.refuse());
@@ -537,7 +543,9 @@ async fn finish(
 /// my own account, a record of the same shape (`RecordState::same_shape`) at another seq is the
 /// same authority: the newer of the two, which the caller takes from the evidence (or keeps)
 /// right after. An equal seq with another packet is a same-seq conflict (M3 5.2), refused; so is
-/// any other difference, and any difference for another account. With `follow` the account shares a
+/// any other difference. A device of another account that shows an older record says nothing new,
+/// whatever that lists: the record held stands. A newer one is refused, for the caller to observe.
+/// With `follow` the account shares a
 /// group, and any record of it that the peer shows and that counts for more (`rank`) is taken, as
 /// the groups do: only the account's own key signs one. It has the devices that the groups know
 /// the account revoked.
@@ -552,6 +560,9 @@ fn grant_record<'a>(
         return Ok(exchanged);
     }
     if exchanged.hash == record.hash {
+        return Ok(record);
+    }
+    if expected != local.keys.peer_id() && exchanged.seq < record.seq {
         return Ok(record);
     }
     if expected != local.keys.peer_id() || !local.records.same_shape(exchanged, record) {

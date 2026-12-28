@@ -1,10 +1,10 @@
 #![cfg(all(feature = "test-hooks", debug_assertions))]
 use chat_core::account::{
     AccountHandle, AccountPhase, AccountServices, FlowId, Lookup, PairDirection, PairPhase,
-    PairTestStop, PeerId, RecordBackend, RecordFuture, Secret32, StoreId, TxId, clock::FakeClock,
+    PairTestStop, PeerId, PublicationState, RecordBackend, RecordFuture, Secret32, StoreId, TxId, clock::FakeClock,
     storage::KeyProtector,
 };
-use chat_core::{CoreConfig, CoreError, CoreSlot, EventBus, NetworkOp, NetworkReply};
+use chat_core::{CoreConfig, CoreError, CoreSlot, ErrorCode, EventBus, NetworkOp, NetworkReply};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -1883,3 +1883,285 @@ async fn another_generation_ends_the_wait() {
 
 #[path = "support/sql_account_store.rs"]
 mod sql_store;
+
+/// The network as the existing device sees it: after a number of lookups it answers `answer`
+/// to all others. The new device keeps the plain `Backend`.
+struct Answers {
+    net: Arc<Backend>,
+    then: Mutex<Option<(usize, Option<pkarr::SignedPacket>)>>,
+    /// So many lookups get no answer before `then` takes over.
+    unanswered: std::sync::atomic::AtomicUsize,
+    /// How many lookups `then` answered.
+    given: std::sync::atomic::AtomicUsize,
+}
+impl Answers {
+    fn after(&self, lookups: usize, answer: Option<pkarr::SignedPacket>) {
+        *self.then.lock().unwrap() = Some((lookups, answer));
+    }
+}
+impl RecordBackend for Answers {
+    fn lookup(&self, p: PeerId) -> RecordFuture<'_, Lookup> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match &mut *self.then.lock().unwrap() {
+            Some((0, _)) if self.unanswered.load(SeqCst) > 0 => {
+                self.unanswered.fetch_sub(1, SeqCst);
+                let code = chat_core::ErrorCode::RecordUnavailable;
+                return Box::pin(async move { Err(CoreError::new(code, "no answer")) });
+            }
+            Some((0, answer)) => {
+                self.given.fetch_add(1, SeqCst);
+                let answer = answer.clone();
+                return Box::pin(async { Ok(answer.map_or(Lookup::CompletedAbsent, Lookup::Found)) });
+            }
+            Some((left, _)) => *left -= 1,
+            None => {}
+        }
+        self.net.lookup(p)
+    }
+    fn publish<'a>(&'a self, p: &'a pkarr::SignedPacket) -> RecordFuture<'a, ()> {
+        self.net.publish(p)
+    }
+}
+/// An account whose record was renewed once, a device to link, and the older copy.
+async fn renewed() -> (Fixture, Fixture, Arc<Answers>, pkarr::SignedPacket) {
+    let net = Arc::new(Backend::default());
+    let seen = Arc::new(Answers {
+        net: net.clone(),
+        then: Mutex::default(),
+        unanswered: Default::default(),
+        given: Default::default(),
+    });
+    let e = Fixture::new(true, seen.clone()).await;
+    let n = Fixture::new(false, net).await;
+    for f in [&e, &n] {
+        f.clock.set_unix_seconds(NOW + 24 * 3600);
+    }
+    let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    let older = seen.net.packets.lock().unwrap()[&peer].clone();
+    for _ in 0..2 {
+        e.a.refresh_record(peer).await.unwrap();
+    }
+    assert_eq!(packets(&seen.net).len(), 2);
+    (e, n, seen, older)
+}
+/// The different packets put so far, oldest first.
+fn packets(net: &Backend) -> Vec<Vec<u8>> {
+    let mut all = net.publication_packets.lock().unwrap().clone();
+    let mut seen = std::collections::BTreeSet::new();
+    all.retain(|p| seen.insert(p.clone()));
+    all
+}
+/// The lookup after the receipt gets no answer `unanswered` times, and then finds an older copy or
+/// nothing. No list goes out, and the link finishes by itself once a lookup finds the record.
+async fn waits_for_the_record(unanswered: usize, older: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (e, n, seen, copy) = renewed().await;
+    let flow = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, flow).await;
+    seen.unanswered.store(unanswered, SeqCst);
+    // The approval finds the record, the lookups after the receipt do not.
+    seen.after(1, older.then_some(copy));
+    e.a.pair_approve(flow).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while seen.given.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the receipt is looked at again");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(packets(&seen.net).len(), 2, "older={older}: no list went out");
+    assert_eq!(e.a.snapshot().await.unwrap().publication.pending_count, 0, "older={older}");
+    assert_eq!(e.a.pair_view().await.unwrap().unwrap().phase, PairPhase::ReceiptVerified);
+
+    *seen.then.lock().unwrap() = None;
+    all_active(&[&n]).await;
+    assert_eq!(packets(&seen.net).len(), 3, "older={older}");
+}
+
+/// A device is added only to a list that the lookup confirmed.
+#[tokio::test]
+async fn a_device_is_added_only_to_a_confirmed_list() {
+    for older in [true, false] {
+        waits_for_the_record(0, older).await;
+    }
+}
+
+/// No answer, then nothing, then the record: a waiting link does not stall on the way.
+#[tokio::test]
+async fn a_waiting_link_finishes_when_the_record_is_found_again() {
+    waits_for_the_record(1, false).await;
+}
+
+/// A list change that is already signed goes on without a confirmed list: it was made on one.
+#[tokio::test]
+async fn a_staged_add_goes_on_when_the_lookup_finds_nothing() {
+    let (e, n, seen, _) = renewed().await;
+    let flow = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, flow).await;
+    e.a.pair_test_stop(PairTestStop::EBeforePublish).await.unwrap();
+    // The approval and the lookup after the receipt find the record, no later lookup does.
+    seen.after(2, None);
+    e.a.pair_approve(flow).await.unwrap();
+    reached(&e.a, PairTestStop::EBeforePublish).await;
+    let tx = e.a.snapshot().await.unwrap().pending_pair_transactions[0];
+    let flow = existing_offer(&e, &n, tx).await;
+    confirm_wait(&e, &n, flow).await;
+    e.a.pair_approve(flow).await.unwrap();
+    active(&n).await;
+    assert_ne!(e.a.pair_view().await.unwrap().unwrap().phase, PairPhase::Observed);
+    assert_eq!(packets(&seen.net).len(), 3, "the add is signed once");
+}
+
+/// `e` links `n` and sees it in the list.
+async fn link(e: &Fixture, n: &Fixture) {
+    let flow = fresh(e, n, None).await;
+    confirm_wait(e, n, flow).await;
+    e.a.pair_approve(flow).await.unwrap();
+    active(n).await;
+    refresh(e).await.unwrap();
+    e.a.pair_cancel(flow).await.unwrap();
+}
+/// `e` adds `n`, which finds itself in the list. `e` does not find that list, and is then off for
+/// longer than a record lasts, while the others renew the list.
+async fn off_after_a_missed_add(e: Fixture, seen: &Answers, n: &Fixture, others: &[&Fixture]) -> Fixture {
+    let flow = fresh(&e, n, None).await;
+    confirm_wait(&e, n, flow).await;
+    // The approval and the lookup after the receipt find the record, no later lookup does.
+    seen.after(2, None);
+    e.a.pair_approve(flow).await.unwrap();
+    active(n).await;
+    for f in others {
+        confirm_list(f).await.unwrap();
+    }
+    for day in 2..=9 {
+        for f in [&[n], others].concat() {
+            f.clock.set_unix_seconds(NOW + day * 24 * 3600);
+            for _ in 0..2 {
+                refresh(f).await.unwrap();
+            }
+        }
+    }
+    e.clock.set_unix_seconds(NOW + 9 * 24 * 3600 + 60);
+    e.restart().await
+}
+async fn refresh(f: &Fixture) -> Result<(), ErrorCode> {
+    let peer = f.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    f.a.refresh_record(peer).await.map_err(|e| e.code)
+}
+/// The person confirms the list that another device changed.
+async fn confirm_list(f: &Fixture) -> Result<(), ErrorCode> {
+    assert_eq!(refresh(f).await, Err(ErrorCode::RecordConflict));
+    let hash = f.a.snapshot().await.unwrap().publication.conflict_hash.unwrap();
+    f.a.confirm_record_conflict(hash).await.map_err(|e| e.code)?;
+    refresh(f).await
+}
+/// The state of the list, and how many devices it names.
+async fn list(f: &Fixture) -> (PublicationState, usize) {
+    let list = f.a.snapshot().await.unwrap().publication;
+    (list.state, list.accepted.unwrap().devices.len())
+}
+
+/// Only this device was in the list, so nobody revoked anything: the add is signed again, and the
+/// new device, which was active all the time, stays in the list.
+#[tokio::test]
+async fn an_expired_add_to_a_list_of_one_keeps_the_new_device() {
+    let (e, n, seen, _) = renewed().await;
+    let e = off_after_a_missed_add(e, &seen, &n, &[]).await;
+    refresh(&e).await.unwrap();
+    *seen.then.lock().unwrap() = None;
+    for f in [&e, &n] {
+        f.clock.set_unix_seconds(NOW + 9 * 24 * 3600 + 120);
+        refresh(f).await.unwrap();
+        assert_eq!(list(f).await, (PublicationState::Observed, 2));
+    }
+}
+
+/// Another device in the list may have revoked one meanwhile: the add is dropped. The new device is
+/// out, and only a new installation of it can be linked again.
+#[tokio::test]
+async fn an_expired_add_to_a_longer_list_is_dropped() {
+    let (e, third, seen, _) = renewed().await;
+    link(&e, &third).await;
+    let n = Fixture::with_clock(false, seen.net.clone(), Arc::new(FakeClock::new(NOW + 24 * 3600, 0))).await;
+    let e = off_after_a_missed_add(e, &seen, &n, &[&third]).await;
+    refresh(&e).await.unwrap();
+    *seen.then.lock().unwrap() = None;
+    refresh(&e).await.unwrap();
+    assert_eq!(list(&e).await, (PublicationState::Observed, 2));
+
+    for f in [&n, &third] {
+        f.clock.set_unix_seconds(NOW + 9 * 24 * 3600 + 120);
+    }
+    assert_eq!(confirm_list(&n).await, Err(ErrorCode::AccountRestricted));
+    assert_eq!(confirm_list(&third).await, Ok(()));
+    assert!(n.a.discard_pending_import().await.is_err());
+    assert!(n.a.pair_begin(PairDirection::NewDisplays, None).await.is_err());
+
+    for f in [&third, &e] {
+        refresh(f).await.unwrap();
+        assert_eq!(list(f).await, (PublicationState::Observed, 2));
+    }
+    let clock = Arc::new(FakeClock::new(NOW + 9 * 24 * 3600 + 120, 0));
+    let again = Fixture::with_clock(false, seen.net.clone(), clock).await;
+    link(&e, &again).await;
+    assert_eq!(list(&e).await, (PublicationState::Observed, 3));
+}
+
+/// The same, but the add never reached the network, so the new device waits: the person discards
+/// that and links it again.
+#[tokio::test]
+async fn a_device_whose_add_expired_is_linked_again() {
+    let (e, third, seen, _) = renewed().await;
+    link(&e, &third).await;
+    let n = Fixture::with_clock(false, seen.net.clone(), Arc::new(FakeClock::new(NOW + 24 * 3600, 0))).await;
+    let hold = &seen.net.hold_publish;
+    let flow = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, flow).await;
+    hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.a.pair_test_stop(PairTestStop::EBeforePublish).await.unwrap();
+    e.a.pair_approve(flow).await.unwrap();
+    reached(&e.a, PairTestStop::EBeforePublish).await;
+    seen.after(0, None);
+    for f in [&e, &n] {
+        f.clock.set_unix_seconds(NOW + 10 * 24 * 3600);
+    }
+    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    e.a.refresh_record(peer).await.unwrap();
+    *seen.then.lock().unwrap() = None;
+    e.a.refresh_record(peer).await.unwrap();
+    let list = e.a.snapshot().await.unwrap().publication;
+    assert_eq!((list.pending_count, list.accepted.unwrap().devices.len()), (0, 2));
+
+    n.a.discard_pending_import().await.unwrap();
+    let flow = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, flow).await;
+    e.a.pair_approve(flow).await.unwrap();
+    active(&n).await;
+    assert_eq!(n.a.snapshot().await.unwrap().publication.accepted.unwrap().devices.len(), 3);
+}
+
+/// The list has the device already: a second receipt changes nothing, so it needs no lookup.
+#[tokio::test]
+async fn a_device_in_the_list_is_observed_when_the_lookup_finds_nothing() {
+    let (e, n, seen, _) = renewed().await;
+    let flow = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, flow).await;
+    e.a.pair_approve(flow).await.unwrap();
+    active(&n).await;
+    let tx = n.a.pair_view().await.unwrap().unwrap().transaction.unwrap();
+    let (e, n) = (e.restart().await, n.restart().await);
+    let flow = fresh(&e, &n, Some(tx)).await;
+    confirm_wait(&e, &n, flow).await;
+    seen.after(0, None);
+    e.a.pair_approve(flow).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while e.a.pair_view().await.unwrap().unwrap().phase != PairPhase::Observed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(packets(&seen.net).len(), 3);
+}
