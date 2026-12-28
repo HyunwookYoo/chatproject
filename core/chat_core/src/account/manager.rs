@@ -3320,8 +3320,8 @@ impl Manager {
     fn local_authorized(&self) -> bool {
         self.ready().is_ok() && self.local().is_ok_and(|local| Self::local_authorized_at(local,self.services.clock.unix_seconds()))
     }
-    /// Whether this device only waits for a good record of its own: the last one is over, or none is
-    /// published yet. A conflict and a removed device are no wait.
+    /// Whether this device only waits for a good record of its own: the last one is over, or too new
+    /// for this clock, or none is published yet. A conflict and a removed device are no wait.
     fn own_record_over(&self) -> bool {
         let now = self.services.clock.unix_seconds();
         self.local().is_ok_and(|local| {
@@ -3329,7 +3329,7 @@ impl Manager {
             records.conflict.is_none()
                 && records.state != PublicationState::Conflict
                 && !records.removed(local)
-                && records.accepted.as_ref().is_none_or(|r| r.record.is_expired(now))
+                && records.accepted.as_ref().is_none_or(|r| !r.current(now) || r.record.is_expired(now))
         })
     }
     /// The same for a record that a text to `peer` needs: the own one, or `peer`'s.
@@ -3340,7 +3340,7 @@ impl Manager {
                 && self.remote_entry(peer).is_some_and(|r| {
                     r.conflict.is_none()
                         && r.accepted.seq >= r.floor
-                        && r.accepted.record.is_expired(now)
+                        && (!r.accepted.current(now) || r.accepted.record.is_expired(now))
                 })
     }
     fn local_authorized_at(local: &LocalAccount, now:u64) -> bool {
@@ -4030,7 +4030,8 @@ impl Manager {
         }
         // Release only current authorized Blocked work before announcing a ready session.
         let device = Some(grant.installation);
-        if let Err(error) = self.release_message_peer(grant.peer, device).await {
+        let for_text = proof_owner.is_some();
+        if let Err(error) = self.release_message_peer(grant.peer, device, for_text).await {
             conn.close(0u32.into(), b"message release failed");
             return Err(error);
         }
@@ -4775,7 +4776,7 @@ impl Manager {
     async fn release_contact(&mut self, peer: PeerId) {
         // The dial for a text goes to another device; the text goes to the one that is here.
         self.stop_acquiring(peer);
-        let _ = self.release_message_peer(peer, None).await;
+        let _ = self.release_message_peer(peer, None, false).await;
         self.retry_group_with(peer);
     }
     /// The conversation with `peer` stops backing off its group setup.

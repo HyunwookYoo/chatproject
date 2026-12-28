@@ -455,8 +455,8 @@ async fn same_wire_after_lost_ack_and_crash() {
             .await
             .unwrap()
             .receipt_retry,
-        progress,
-        "duplicate text must preserve the existing obligation's retry progress"
+        Some((2, NOW * 1000)),
+        "duplicate text must preserve the existing obligation's tries, and the new session makes it due"
     );
     let rows = b
         .account
