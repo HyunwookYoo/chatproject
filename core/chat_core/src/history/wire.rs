@@ -1,7 +1,8 @@
 //! The history messages of frame kind 18, `[1, op, ...]`: requests use ops 16-19 and replies ops
 //! 24-26.
 //!
-//! `mailbox::wire` passes these ops on to here, and its decoding rules hold here too.
+//! `mailbox::wire` passes these ops on to here, and its decoding rules hold here too, but for the
+//! items of a page: one that this build cannot read is left out and counted.
 use std::ops::RangeInclusive;
 
 use minicbor::data::Type;
@@ -333,6 +334,103 @@ fn take_item(d: &mut Decoder<'_>) -> R<HistoryItem> {
     })
 }
 
+/// What is still to come in an array, a map or a tag.
+enum Open {
+    Items(u64),
+    /// Of an endless array.
+    Endless,
+    /// Of an endless map, before a key and before its value.
+    Key,
+    Value,
+}
+/// Passes over one item, whatever it is. `Decoder::skip` would also take a break where none belongs.
+fn skip(d: &mut Decoder<'_>) -> R<()> {
+    let mut open = Vec::new();
+    loop {
+        let begun = match d.datatype().map_err(|_| invalid())? {
+            Type::Array | Type::ArrayIndef => {
+                let items = d.array().map_err(|_| invalid())?;
+                items.map_or(Open::Endless, Open::Items)
+            }
+            Type::Map | Type::MapIndef => {
+                let pairs = d.map().map_err(|_| invalid())?;
+                pairs.map_or(Open::Key, |n| Open::Items(n.saturating_mul(2)))
+            }
+            Type::Tag => {
+                d.tag().map_err(|_| invalid())?;
+                Open::Items(1)
+            }
+            Type::Break => {
+                let Some(Open::Endless | Open::Key) = open.pop() else {
+                    return Err(invalid());
+                };
+                d.set_position(d.position() + 1);
+                Open::Items(0)
+            }
+            _ => {
+                d.skip().map_err(|_| invalid())?;
+                Open::Items(0)
+            }
+        };
+        if !matches!(begun, Open::Items(0)) {
+            open.push(begun);
+            continue;
+        }
+        // An item has ended, and with it all that it was the last one of.
+        loop {
+            match open.last_mut() {
+                None => return Ok(()),
+                Some(Open::Items(1)) => {
+                    open.pop();
+                    continue;
+                }
+                Some(Open::Items(n)) => *n -= 1,
+                Some(Open::Endless) => {}
+                Some(at @ Open::Key) => *at = Open::Value,
+                Some(at @ Open::Value) => *at = Open::Key,
+            }
+            break;
+        }
+    }
+}
+
+/// The item that these bytes are, if this build can read it.
+fn read_item(bytes: &[u8]) -> Option<HistoryItem> {
+    let item = take_item(&mut Decoder::new(bytes)).ok()?;
+    let mut e = Encoder::new(Vec::new());
+    put_item(&mut e, &item);
+    (e.into_writer() == bytes).then_some(item)
+}
+/// Reads the page in `inner` after its op. An item that this build cannot read, as a newer one may
+/// send, is left out and counted: the page would be the same if it was asked for again.
+fn take_page(d: &mut Decoder<'_>, inner: &[u8]) -> R<HistoryPage> {
+    let count = array(d, PAGE_ITEMS)?;
+    let first = d.position();
+    let mut items = Vec::new();
+    for _ in 0..count {
+        let at = d.position();
+        skip(d)?;
+        items.extend(read_item(&inner[at..d.position()]));
+    }
+    let raw = &inner[first..d.position()];
+    let next = maybe(d, take_at)?;
+    let failed: u32 = small(d)?;
+    let mut e = start(5, RE_PAGE);
+    e.array(count as u64).unwrap();
+    e.writer_mut().extend_from_slice(raw);
+    put_maybe(&mut e, next.as_ref(), put_at);
+    e.u32(failed).unwrap();
+    if *finish(e) != *inner {
+        return Err(invalid());
+    }
+    let left_out = (count - items.len()) as u32;
+    Ok(HistoryPage {
+        items,
+        next,
+        failed: failed.saturating_add(left_out),
+    })
+}
+
 impl HistoryFrame {
     /// The canonical CBOR body, without the account envelope.
     pub(crate) fn inner(&self) -> Zeroizing<Vec<u8>> {
@@ -434,11 +532,7 @@ impl HistoryReply {
         let (mut d, fields, op) = open(inner)?;
         let d = &mut d;
         let reply = match (op, fields) {
-            (RE_PAGE, 5) => Self::Page(HistoryPage {
-                items: list(d, PAGE_ITEMS, take_item)?,
-                next: maybe(d, take_at)?,
-                failed: small(d)?,
-            }),
+            (RE_PAGE, 5) => return take_page(d, inner).map(Self::Page),
             (RE_GONE, 2) => Self::Gone,
             (RE_LATER, 2) => Self::Later,
             _ => return Err(invalid()),
@@ -617,13 +711,6 @@ mod tests {
         replies.extend(places().map(|at| page(Vec::new(), Some(at))));
         replies
     }
-    fn page_of(item: HistoryItem) -> HistoryReply {
-        HistoryReply::Page(HistoryPage {
-            items: vec![item],
-            next: None,
-            failed: 0,
-        })
-    }
 
     #[test]
     fn every_history_message_reads_back_as_it_was() {
@@ -690,6 +777,35 @@ mod tests {
         frames.chain(replies).collect()
     }
 
+    fn item_bytes(item: &HistoryItem) -> Vec<u8> {
+        let mut e = Encoder::new(Vec::new());
+        put_item(&mut e, item);
+        e.into_writer()
+    }
+    /// A page as another build may send it: its items are any bytes.
+    fn page_bytes(items: &[Vec<u8>], next: Option<HistoryAt>, failed: u32) -> Vec<u8> {
+        let mut e = start(5, RE_PAGE);
+        e.array(items.len() as u64).unwrap();
+        e.writer_mut().extend(items.concat());
+        put_maybe(&mut e, next.as_ref(), put_at);
+        e.u32(failed).unwrap();
+        e.into_writer()
+    }
+    fn read_page(inner: &[u8]) -> R<HistoryPage> {
+        match MailboxReply::decode(inner)? {
+            MailboxReply::History(HistoryReply::Page(page)) => Ok(page),
+            _ => panic!("not a page"),
+        }
+    }
+    /// Whether the item is read. If not, it must be left out of a page that is read.
+    fn item_reads(item: Vec<u8>) -> bool {
+        let inner = page_bytes(&[item], None, 0);
+        let page = read_page(&inner).unwrap();
+        assert_eq!(page.items.len() + page.failed as usize, 1);
+        assert_eq!(page.failed == 0, reply_reads(&inner));
+        page.failed == 0
+    }
+
     #[test]
     fn what_is_not_canonical_is_refused() {
         for (inner, reads) in messages() {
@@ -707,7 +823,47 @@ mod tests {
         assert!(frame_reads(&[&req[..], &[5]].concat()));
         assert!(!frame_reads(&[&req[..], &[0x18, 5]].concat()));
 
-        let reads = |text: HistoryText| reply_reads(&page_of(HistoryItem::Text(text)).inner());
+        // The frame of a page: the head of its items, `next` and `failed`, beside a wrong item.
+        let page = |parts: [&[u8]; 3]| {
+            let inner = [&[0x85, 1, 0x18, 24], parts[0], &[0], parts[1], parts[2]].concat();
+            MailboxReply::decode(&inner).is_ok()
+        };
+        assert!(page([&[0x81], &[0x82, 2, 5], &[2]]));
+        assert!(!page([&[0x98, 1], &[0x82, 2, 5], &[2]]), "long head");
+        assert!(!page([&[0x9f], &[0xff, 0x82, 2, 5], &[2]]), "endless items");
+        assert!(!page([&[0x82], &[0x82, 2, 5], &[2]]), "an item too few");
+        assert!(!page([&[0x81], &[0x82, 2, 0x18, 5], &[2]]), "long place");
+        assert!(!page([&[0x81], &[0x82, 3, 5], &[2]]), "unknown step");
+        assert!(!page([&[0x81], &[0x82, 2, 5], &[0x18, 2]]), "long count");
+        assert!(!page([
+            &[0x81],
+            &[0x82, 2, 5],
+            &[0x1b, 0, 0, 0, 1, 0, 0, 0, 0]
+        ]));
+        assert!(!page([&[0x81], &[0x82, 2, 5], &[2, 0]]), "trailing");
+
+        // An item is left out alone.
+        let head = item_bytes(&direct());
+        assert!(item_reads(head.clone()));
+        assert!(
+            !item_reads([&[0x85, 0x18, 0], &head[2..]].concat()),
+            "long tag"
+        );
+        let lamport = [0x19, 1, 44];
+        assert_eq!(head[36..39], lamport);
+        let long = [&head[..36], &[0x1a, 0, 0, 1, 44], &head[39..]].concat();
+        assert!(!item_reads(long), "long integer");
+        assert!(!item_reads([&[0x98, 5], &head[1..]].concat()), "long head");
+        assert!(
+            !item_reads([&[0x9f], &head[1..], &[0xff]].concat()),
+            "endless"
+        );
+        assert!(
+            !item_reads([&[0x86], &head[1..], &[0]].concat()),
+            "a field more"
+        );
+
+        let reads = |text: HistoryText| item_reads(item_bytes(&HistoryItem::Text(text)));
         for kind in 0..=9 {
             let text = HistoryText {
                 kind,
@@ -726,7 +882,7 @@ mod tests {
         assert!(!reads(sent(LAST + 1)));
 
         let reads = |title: usize, name: usize| {
-            reply_reads(&page_of(group(&"t".repeat(title), &"n".repeat(name))).inner())
+            item_reads(item_bytes(&group(&"t".repeat(title), &"n".repeat(name))))
         };
         assert!(reads(128, 64));
         assert!(!reads(129, 64));
@@ -737,7 +893,7 @@ mod tests {
                 unreachable!()
             };
             change(&mut text);
-            reply_reads(&page_of(HistoryItem::Text(text)).inner())
+            item_reads(item_bytes(&HistoryItem::Text(text)))
         };
         assert!(reads(|_| ()));
         assert!(reads(|text| text.invite = None));
@@ -754,29 +910,120 @@ mod tests {
             |text| text.invite.as_mut().unwrap().names = vec!["n".into(); 51]
         ));
 
-        let many = |count| {
-            HistoryReply::Page(HistoryPage {
-                items: vec![direct(); count],
-                next: None,
-                failed: 0,
-            })
+        let many = |item: Vec<u8>, count| read_page(&page_bytes(&vec![item; count], None, 0));
+        assert_eq!(many(head.clone(), 512).unwrap().items.len(), 512);
+        assert!(many(head, 513).is_err());
+        assert_eq!(many(vec![0], 512).unwrap().failed, 512);
+        assert!(many(vec![0], 513).is_err());
+    }
+
+    #[test]
+    fn one_wrong_item_leaves_the_others() {
+        let good = [direct(), text("hidden text".into())];
+        let [first, last] = good.each_ref().map(item_bytes);
+        let mut newer = plain_text("a".into());
+        newer.kind = 8;
+        let next = Some(HistoryAt::Last { after: 7 });
+        for wrong in [
+            // Unknown tags, the second with more fields than any item of this build.
+            vec![0x82, 7, 0x61, b'a'],
+            [&[0x98, 30, 3][..], &[0; 29]].concat(),
+            item_bytes(&HistoryItem::Text(newer)),
+            vec![0x80],
+            vec![5],
+            vec![0xf6],
+        ] {
+            let read = |items: &[Vec<u8>], failed| read_page(&page_bytes(items, next, failed));
+            let items = [first.clone(), wrong.clone(), last.clone()];
+            let page = read(&items, 2).unwrap();
+            assert_eq!(page.items, good);
+            assert_eq!((page.next, page.failed), (next, 3));
+            // Nothing but wrong ones, and a count that cannot grow.
+            let page = read(&[wrong.clone(), wrong], u32::MAX).unwrap();
+            assert_eq!((page.items.len(), page.next), (0, next));
+            assert_eq!(page.failed, u32::MAX);
+        }
+    }
+
+    #[test]
+    fn an_unknown_item_is_passed_over_whatever_is_in_it() {
+        let read = |item: &[u8]| {
+            let items = [item.to_vec(), item_bytes(&direct())];
+            read_page(&page_bytes(&items, None, 0))
         };
-        assert!(reply_reads(&many(512).inner()));
-        assert!(!reply_reads(&many(513).inner()));
+        // `[_ {_ "a": [1, (_ h'07')]}, 1(1.5), {1: 2}]`
+        let mixed = [
+            0x9f, 0xbf, 0x61, b'a', 0x82, 1, 0x5f, 0x41, 7, 0xff, 0xff, 0xc1, 0xf9, 0x3e, 0, 0xa1,
+            1, 2, 0xff,
+        ];
+        let deep = |head: u8, end: &[u8]| [&vec![head; 30_000][..], end].concat();
+        for item in [
+            &mixed[..],
+            &deep(0x81, &[0]),
+            &deep(0xc1, &[0]),
+            &deep(0x9f, &[0xff; 30_000]),
+        ] {
+            let page = read(item).unwrap();
+            assert_eq!((page.items, page.failed), (vec![direct()], 1));
+        }
+        for broken in [
+            // Breaks where none belongs, and an endless array without one.
+            &[0xff][..],
+            &[0x82, 1, 0xff],
+            &[0x9f, 0x82, 1, 0xff],
+            &[0xbf, 1, 0xff],
+            &[0xc1, 0xff],
+            &[0x9f],
+            // A reserved head, and an integer among the parts of a byte string.
+            &[0x1c],
+            &[0x5f, 1, 0xff],
+            // Lengths with nothing behind them.
+            &[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            &[0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            &[0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            &deep(0x81, &[]),
+        ] {
+            assert!(
+                read(broken).is_err(),
+                "{:02x?}",
+                &broken[..broken.len().min(9)]
+            );
+        }
+    }
+
+    /// Whether `page` is `whole` without some items, which it counts.
+    fn left_out(page: &MailboxReply, whole: &MailboxReply) -> bool {
+        use HistoryReply::Page;
+        use MailboxReply::History;
+        let (History(Page(page)), History(Page(whole))) = (page, whole) else {
+            return false;
+        };
+        let mut rest = whole.items.iter();
+        page.items.len() < whole.items.len()
+            && page.items.len() + page.failed as usize == whole.items.len() + whole.failed as usize
+            && page
+                .items
+                .iter()
+                .all(|item| rest.any(|other| other == item))
+            && page.next == whole.next
     }
 
     #[test]
     fn damaged_bytes_never_panic_and_never_read_as_something_else() {
         for (inner, reads) in messages() {
+            let whole = MailboxReply::decode(&inner);
             for at in 0..inner.len() {
                 assert!(!reads(&inner[..at]), "cut at {at}");
+                assert!(MailboxReply::decode(&inner[..at]).is_err(), "cut at {at}");
                 for value in [inner[at] ^ (1 << (at % 8)), 0xff, 0x9b, 0x5b] {
                     let mut bad = inner.clone();
                     bad[at] = value;
                     let frame = MailboxFrame::decode(&bad);
                     assert!(frame.is_err() || frame_reads(&bad), "byte {at}");
-                    let reply = MailboxReply::decode(&bad);
-                    assert!(reply.is_err() || reply_reads(&bad), "byte {at}");
+                    if let Ok(reply) = MailboxReply::decode(&bad) {
+                        let known = whole.as_ref().is_ok_and(|whole| left_out(&reply, whole));
+                        assert!(known || reply_reads(&bad), "byte {at}");
+                    }
                 }
             }
         }

@@ -167,7 +167,7 @@ pub struct HistoryPage {
     pub items: Vec<HistoryItem>,
     /// What to ask for next. `None`: that was all.
     pub next: Option<HistoryAt>,
-    /// Items left out because no page can carry them.
+    /// Items left out: no page can carry them, or this device could not read them.
     pub failed: u32,
 }
 
