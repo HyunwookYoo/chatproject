@@ -1083,3 +1083,6 @@ mod retained_republish_tests;
 
 #[path = "intro_tests.rs"]
 mod intro_tests;
+
+#[path = "own_history_tests.rs"]
+mod own_history_tests;

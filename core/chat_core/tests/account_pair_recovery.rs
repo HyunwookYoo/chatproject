@@ -1380,3 +1380,141 @@ async fn resume_key_transition_cancellation_returns_no_display_or_session() {
 
 #[path = "support/sql_account_store.rs"]
 mod sql_store;
+
+/// The network as the existing device sees it: after a number of lookups it answers `answer`
+/// to all others. The new device keeps the plain `Backend`.
+struct Answers {
+    net: Arc<Backend>,
+    then: Mutex<Option<(usize, Option<pkarr::SignedPacket>)>>,
+}
+impl Answers {
+    fn after(&self, lookups: usize, answer: Option<pkarr::SignedPacket>) {
+        *self.then.lock().unwrap() = Some((lookups, answer));
+    }
+}
+impl RecordBackend for Answers {
+    fn lookup(&self, p: PeerId) -> RecordFuture<'_, Lookup> {
+        match &mut *self.then.lock().unwrap() {
+            Some((0, answer)) => {
+                let answer = answer.clone();
+                return Box::pin(async { Ok(answer.map_or(Lookup::CompletedAbsent, Lookup::Found)) });
+            }
+            Some((left, _)) => *left -= 1,
+            None => {}
+        }
+        self.net.lookup(p)
+    }
+    fn publish<'a>(&'a self, p: &'a pkarr::SignedPacket) -> RecordFuture<'a, ()> {
+        self.net.publish(p)
+    }
+}
+/// An account whose record was renewed once, a device to link, and the older copy.
+async fn renewed() -> (Fixture, Fixture, Arc<Answers>, pkarr::SignedPacket) {
+    let net = Arc::new(Backend::default());
+    let seen = Arc::new(Answers { net: net.clone(), then: Mutex::default() });
+    let e = Fixture::new(true, seen.clone()).await;
+    let n = Fixture::new(false, net).await;
+    for f in [&e, &n] {
+        f.clock.set_unix_seconds(NOW + 24 * 3600);
+    }
+    let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    let older = seen.net.packets.lock().unwrap()[&peer].clone();
+    for _ in 0..2 {
+        e.a.refresh_record(peer).await.unwrap();
+    }
+    assert_eq!(packets(&seen.net).len(), 2);
+    (e, n, seen, older)
+}
+/// The different packets put so far, oldest first.
+fn packets(net: &Backend) -> Vec<Vec<u8>> {
+    let mut all = net.publication_packets.lock().unwrap().clone();
+    let mut seen = std::collections::BTreeSet::new();
+    all.retain(|p| seen.insert(p.clone()));
+    all
+}
+async fn session_ended(f: &Fixture) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.a.pair_view().await.unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the pair session must end");
+}
+
+/// A device is added only to a list that the lookup confirmed. Linking goes on when it is started
+/// again and the lookup finds the record.
+#[tokio::test]
+async fn a_device_is_added_only_to_a_confirmed_list() {
+    for older in [true, false] {
+        let (e, n, seen, copy) = renewed().await;
+        let flow = fresh(&e, &n, None).await;
+        confirm_wait(&e, &n, flow).await;
+        // The approval finds the record, the lookup after the receipt does not.
+        seen.after(1, older.then_some(copy));
+        e.a.pair_approve(flow).await.unwrap();
+        session_ended(&e).await;
+        assert_eq!(packets(&seen.net).len(), 2, "older={older}: no list went out");
+        let mut disk = DiskBoundary::default();
+        let e = e.restart_edit(|store| disk = DiskBoundary::read(store)).await;
+        assert_eq!(disk.stage, Some(1), "older={older}");
+        assert!(disk.receipt && !disk.add && disk.publication.is_none(), "older={older}");
+
+        *seen.then.lock().unwrap() = None;
+        let flow = existing_offer(&e, &n, disk.tx.unwrap()).await;
+        confirm_wait(&e, &n, flow).await;
+        e.a.pair_approve(flow).await.unwrap();
+        active(&n).await;
+        assert_eq!(packets(&seen.net).len(), 3, "older={older}");
+    }
+}
+
+/// A list change that is already signed goes on without a confirmed list: it was made on one.
+#[tokio::test]
+async fn a_staged_add_goes_on_when_the_lookup_finds_nothing() {
+    let (e, n, seen, _) = renewed().await;
+    let flow = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, flow).await;
+    e.a.pair_test_stop(PairTestStop::EBeforePublish).await.unwrap();
+    // The approval and the lookup after the receipt find the record, no later lookup does.
+    seen.after(2, None);
+    e.a.pair_approve(flow).await.unwrap();
+    reached(&e.a, PairTestStop::EBeforePublish).await;
+    let tx = e.a.snapshot().await.unwrap().pending_pair_transactions[0];
+    let flow = existing_offer(&e, &n, tx).await;
+    confirm_wait(&e, &n, flow).await;
+    e.a.pair_approve(flow).await.unwrap();
+    active(&n).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while e.a.pair_view().await.unwrap().unwrap().phase != PairPhase::PublishPending {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(packets(&seen.net).len(), 3, "the add is signed once");
+}
+
+/// The list has the device already: a second receipt changes nothing, so it needs no lookup.
+#[tokio::test]
+async fn a_device_in_the_list_is_observed_when_the_lookup_finds_nothing() {
+    let (e, n, seen, _) = renewed().await;
+    let flow = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, flow).await;
+    e.a.pair_approve(flow).await.unwrap();
+    active(&n).await;
+    let tx = n.a.pair_view().await.unwrap().unwrap().transaction.unwrap();
+    let (e, n) = (e.restart().await, n.restart().await);
+    let flow = fresh(&e, &n, Some(tx)).await;
+    confirm_wait(&e, &n, flow).await;
+    seen.after(0, None);
+    e.a.pair_approve(flow).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while e.a.pair_view().await.unwrap().unwrap().phase != PairPhase::Observed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(packets(&seen.net).len(), 3);
+}
