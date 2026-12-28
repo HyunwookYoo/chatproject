@@ -646,7 +646,7 @@ async fn retry_only_releases_current_resolvable_blocked_and_never_recreates_term
     contacts(&b, &a).await;
     // The released retry is delivered automatically.
     a.account.message_test_hold_scheduler(false).await.unwrap();
-    repo.retry_send(m.key, NOW * 1000).await.unwrap();
+    a.account.messages().retry_send(m.key).await.unwrap();
     wait_state(&a, m.key, DeliveryState::Delivered).await;
     assert_eq!(
         repo.retry_send(m.key, NOW * 1000).await.unwrap().state,

@@ -671,6 +671,53 @@ async fn text_no_device_takes_is_held_and_not_asked_again() {
     until!(held(&a1, key).await && app_ciphertexts(&a1).await.len() - before == 4);
 }
 
+/// Spec 13.6: both devices of B removed A, the text is held, and B2 goes off. A new session with
+/// B1 lets the text go once more: B1 refuses again and the text is held again, as is a new one.
+/// B2 did refuse, so nothing waits for it.
+#[tokio::test]
+async fn text_stays_held_when_a_device_that_refused_goes_off() {
+    let (a1, b1, b2, _conv) = two_devices().await;
+    for b in [&b1, &b2] {
+        b.account.delete_contact(a1.peer).await.unwrap();
+    }
+    let key = send(&a1, &b1, 1, "1").await.key;
+    until!(held(&a1, key).await);
+    gone(&b2, &a1).await;
+
+    let before = app_ciphertexts(&a1).await.len();
+    let ib1 = installation(&b1).await;
+    a1.account.mls_test_close_session(ib1).await.unwrap();
+    until!(!connected(&a1, &b1).await && !connected(&b1, &a1).await);
+    b1.account.connect_account(a1.peer).await.unwrap();
+    until!(app_ciphertexts(&a1).await.len() == before + 1 && held(&a1, key).await);
+
+    let new = send(&a1, &b1, 2, "2").await.key;
+    until!(held(&a1, new).await);
+    assert!(held(&a1, key).await);
+    assert_eq!(app_ciphertexts(&a1).await.len(), before + 2, "B1 was asked for each");
+}
+
+/// Spec 13.6: both devices of B removed A and the text is held. B2 adds A back, which nothing tells
+/// A1, and has no session with it. The user's retry reaches B2 too: it is dialed and takes the text.
+#[tokio::test]
+async fn retry_asks_a_device_without_a_session_too() {
+    let (a1, b1, b2, _conv) = two_devices().await;
+    for b in [&b1, &b2] {
+        b.account.delete_contact(a1.peer).await.unwrap();
+    }
+    let key = send(&a1, &b1, 1, "1").await.key;
+    until!(held(&a1, key).await);
+    b2.account.intro_test_hold(true).await.unwrap();
+    befriend(&b2, &a1).await;
+    let ib2 = installation(&b2).await;
+    a1.account.mls_test_close_session(ib2).await.unwrap();
+    until!(!connected(&a1, &b2).await);
+
+    a1.account.messages().retry_send(key).await.unwrap();
+    until!(delivery(&a1, key).await == DeliveryState::Delivered);
+    assert!(bodies(&b2, a1.peer).await.contains(&"1".to_string()));
+}
+
 /// Spec 13.6: B1 removed A and B2 is off. The text waits as for anyone who is off, and B1 is not
 /// asked again meanwhile. It goes to B2 once that is there.
 #[tokio::test]

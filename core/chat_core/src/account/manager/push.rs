@@ -796,7 +796,7 @@ impl Manager {
         if let Some(frame) = frame
             && self.message_contact(peer).is_ok()
             && (theirs || mine)
-            && !self.refuses_texts(to)
+            && !self.drops_texts(to)
         {
             self.queue_put_late(key, to, frame.to_vec(), request).await;
             push.extend((theirs && self.push_on()).then_some(to));
@@ -1339,6 +1339,9 @@ impl Manager {
                 };
                 let CopyLeft { key, to, .. } = copy.to;
                 self.messages.push.copying.remove(&(key, to));
+                if matches!(answer, Ok(MlsReply::Ack { .. })) {
+                    self.has_me(to);
+                }
                 if has_answered(&answer) {
                     self.end_copy(key, to, Vec::new(), request).await;
                 } else {

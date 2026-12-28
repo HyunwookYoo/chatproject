@@ -2657,7 +2657,12 @@ impl Manager {
                         self.mark_outdated(answered, installation);
                     }
                 }
-                (Answer::Reply(Ok(_)), true) => self.speaks_mls(installation),
+                (Answer::Reply(Ok(reply)), true) => {
+                    if matches!(reply, MlsReply::KeyPackage(_) | MlsReply::Ack { .. }) {
+                        self.has_me(installation);
+                    }
+                    self.speaks_mls(installation);
+                }
                 _ => {}
             }
         }
@@ -3324,6 +3329,7 @@ impl Manager {
             && let Some(carrier) = carrier
         {
             self.speaks_mls(carrier);
+            self.has_me(carrier);
         }
         match result {
             Ok(MessageDbReply::Opened(reply)) => {
