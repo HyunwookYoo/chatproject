@@ -34,9 +34,10 @@ type R<T> = Result<T, CoreError>;
 const DUE_MAX: i64 = 16;
 /// Most unreachable recipients one `UnreachableDue` returns.
 const UNREACHABLE_MAX: i64 = 64;
-/// A frame refused this often (about 9 min of connection) is worth no dial of its own: it goes when
-/// there is a session anyway, or when the recipient joins the group (`joined`).
-const DIAL_TRIES: u64 = 10;
+/// A frame refused this often (about 9 min of connection), for want of the group or of the contact, is
+/// worth no dial of its own: it goes when there is a session anyway, or when the recipient joins the
+/// group (`joined`).
+pub(crate) const DIAL_TRIES: u64 = 10;
 
 /// This device's `push_local` row.
 #[derive(Clone)]
@@ -1204,7 +1205,7 @@ fn delivered(
             match attempts {
                 Some(attempts) => {
                     // The M4 receipt back-off: 1 s doubling to 5 min.
-                    // No answer, or `Busy`, does not say that the group is missing, so it grows the
+                    // No answer, or `Busy`, is no refusal (`push::routing_outcome`), so it grows the
                     // wait (up to 4 min) and reaches no limit.
                     let counts = outcome == Delivery::Refused || attempts < DIAL_TRIES - 1;
                     let attempts = attempts.saturating_add(counts.into()).min(u64::from(u32::MAX));

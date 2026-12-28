@@ -500,6 +500,52 @@ async fn mailbox_seldom_tries_a_handle_of_a_lost_group() {
     assert!((3..=5).contains(&handle), "{handle} tries of the handle");
 }
 
+/// B1 deleted A1, and has refused A1's handle for an hour. Then B1 goes off.
+async fn deleted_by_a_contact_that_left() -> (Fixture, tempfile::TempDir, Arc<Backend>, ConversationId) {
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    grouped(&a1, &b1, conv).await;
+    let _proxy = proxy(&net);
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    android(&a1, "token-a1").await;
+    for _ in 0..120 {
+        step(&[&a1, &b1], 30_000).await;
+    }
+    assert!(push_state(&a1).await.deliveries[0].attempts >= 9);
+    let b1_id = installation(&b1).await;
+    let b1 = stop(b1);
+    a1.account.mls_test_close_session(b1_id).await.unwrap();
+    (a1, b1, net, conv)
+}
+
+#[tokio::test]
+async fn contact_that_deleted_me_is_not_dialed_for_a_handle() {
+    let (a1, _b1, _net, _conv) = deleted_by_a_contact_that_left().await;
+    let to_b1 = derive_device(Secret32::from([B1; 32])).unwrap().transport_public_key();
+    let network = a1.slot.network().unwrap();
+    let before = network.account_dials_for_test(to_b1);
+    for _ in 0..120 {
+        step(&[&a1], 30_000).await;
+    }
+    assert_eq!(network.account_dials_for_test(to_b1) - before, 0);
+    assert_eq!(push_state(&a1).await.deliveries.len(), 1);
+}
+
+/// A1 does not look for B1, but still has the handle for it.
+#[tokio::test]
+async fn contact_that_deleted_me_and_adds_me_again_gets_the_handle() {
+    let (a1, b1, net, conv) = deleted_by_a_contact_that_left().await;
+    let b1 = start_as(B, b1, net).await;
+    link(&a1, &b1).await;
+    let a1_id = installation(&a1).await;
+    assert_eq!(peer_handle(&b1, conv, a1_id).await.flatten(), None);
+    befriend(&b1, &a1).await;
+    settle!(
+        [&a1, &b1],
+        peer_handle(&b1, conv, a1_id).await.flatten().is_some()
+            && push_state(&a1).await.deliveries.is_empty()
+    );
+}
+
 /// B1 did not get what A1 said in a group that is lost: its handle, or that push is off. The group that
 /// A1 makes when it joins again finds none tells B1.
 #[tokio::test]

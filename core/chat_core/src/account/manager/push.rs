@@ -62,8 +62,8 @@ use crate::message::{
     group_store::entries::REFUSED,
     mls_group::Delivery,
     push_store::{
-        CopyLeft, FirstAttempt, FrameKind, Issued, PushBatch, PushDbOp, PushDbReply, PushDue,
-        PushTo, RenewPlan, Tagged, TaggedOf,
+        CopyLeft, DIAL_TRIES, FirstAttempt, FrameKind, Issued, PushBatch, PushDbOp, PushDbReply,
+        PushDue, PushTo, RenewPlan, Tagged, TaggedOf,
     },
     store::{MessageDbOp, MessageDbReply},
     types::{ConversationId, MessageKey},
@@ -2082,12 +2082,16 @@ impl Drop for NetworkUse {
 /// different groups for good, so that ends after `REFUSED_TRIES`. `attempts`: the tries before this
 /// one, counted from the start again when the recipient takes its `Welcome` (`push_joined`) or a
 /// newer frame takes the row.
+///
+/// A recipient that has deleted this contact may add it again, so the frame stays. It is not dialed for
+/// the frame after `DIAL_TRIES`.
 fn routing_outcome(result: &Result<MlsReply, ErrorCode>, attempts: u64) -> Delivery {
     match result {
         Ok(MlsReply::DecryptFailed {
             class: CLASS_NO_GROUP,
             ..
         }) if attempts.saturating_add(1) < REFUSED_TRIES => Delivery::Refused,
+        Ok(MlsReply::ContactRequired) if attempts < DIAL_TRIES => Delivery::Refused,
         result => super::mls::delivery_outcome(result),
     }
 }
@@ -2149,6 +2153,10 @@ mod tests {
             assert_eq!(routing_outcome(&refused, REFUSED_TRIES - 2), Delivery::Refused);
             assert_eq!(routing_outcome(&refused, REFUSED_TRIES - 1), Delivery::Settled);
         }
+        let deleted = Ok(MlsReply::ContactRequired);
+        assert_eq!(routing_outcome(&deleted, DIAL_TRIES - 1), Delivery::Refused);
+        assert_eq!(routing_outcome(&deleted, DIAL_TRIES), Delivery::Retry);
+        assert_eq!(routing_outcome(&deleted, REFUSED_TRIES), Delivery::Retry);
         let silent = Err(ErrorCode::NetworkTimeout);
         assert_eq!(routing_outcome(&silent, REFUSED_TRIES), Delivery::Retry);
     }

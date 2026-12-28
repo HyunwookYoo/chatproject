@@ -225,8 +225,8 @@ pub(crate) enum Delivery {
     Settled,
     /// Try again after the back-off.
     Retry,
-    /// As `Retry`, of a routing frame that the recipient has no group for (yet). Only these tries
-    /// bring the frame to its limits (`push_store::delivered`).
+    /// As `Retry`, of a routing frame that the recipient has no group for (yet), or refuses as it has
+    /// deleted this contact. Only these tries bring the frame to its limits (`push_store::delivered`).
     Refused,
 }
 
