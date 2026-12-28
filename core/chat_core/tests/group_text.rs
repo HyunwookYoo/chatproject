@@ -784,10 +784,20 @@ async fn a_text_that_went_out_is_not_sealed_again_for_whoever_comes_later() {
         let key = net.text(0, group, 1, "for 1").await;
         net.pass(12_000, 1_000).await;
         if !at_once {
+            // 1 takes the text before 0 has all that 1 gives. Only after that is it final.
+            let account = &net.core(0).account;
+            let slow = Duration::from_millis(300);
+            account.group_test_slow(slow).await.unwrap();
             net.link(0, 1).await;
             net.settle().await;
+            account.group_test_slow(Duration::ZERO).await.unwrap();
         }
         assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+        net.until(async || {
+            let status = net.store(0).group_status(group).await;
+            !status.unwrap().waiting.unsure
+        })
+        .await;
         net.cut(0, 1).await;
         net.admit(group, 0, &[2]).await;
         net.commits(group, 0, &[1, 2], 11).await;
@@ -804,6 +814,38 @@ async fn a_text_that_went_out_is_not_sealed_again_for_whoever_comes_later() {
         assert_eq!(net.sealed(0, group).await.0, 1, "{at_once}");
         assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
     }
+}
+
+/// The first guest of 0 gets into the group and takes the text before it says where it stands. The text is
+/// sent once 0 has all that the guest gives.
+#[tokio::test]
+async fn a_text_that_the_first_guest_took_is_sent() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0]).await;
+    let (store, person) = (net.store(0), net.person(1));
+    let accept = person.accept(group, "guest", &net.person(0), StayId(group.0), &[]);
+    let record = person.published(&net.records[&net.cores[1].account]);
+    let ask = net.store(1).group_ask(group, WALL).await.unwrap();
+    for entry in [accept.entry, record.entry, ask] {
+        let taken = store.group_take(group, net.id(0), &entry, WALL).await;
+        taken.unwrap();
+    }
+    let made = store.group_commit(group, false, WALL).await.unwrap();
+    // Nothing waits any more for somebody who has that Commit, so 0 does not look again for it.
+    let commit = &made.unwrap().entries[..1];
+    let handed = store.group_handed(group, commit, net.id(1)).await;
+    handed.unwrap();
+    net.reread(group, &[0, 1]).await;
+    let key = net.text(0, group, 1, "to the guest").await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(0, group).await.0, 1);
+    let slow = Duration::from_millis(500);
+    net.core(0).account.group_test_slow(slow).await.unwrap();
+    net.link(0, 1).await;
+    net.until(async || !net.texts(1, group).await.is_empty()).await;
+    net.until(async || net.state_of(0, key).await == DeliveryState::SentDirect)
+        .await;
+    assert_eq!(net.sealed(0, group).await.0, 1);
 }
 
 /// Nobody had the text of 0 when 2 came in and the group went on, so it has not gone out yet: 1, who was

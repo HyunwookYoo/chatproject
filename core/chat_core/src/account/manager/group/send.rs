@@ -119,6 +119,17 @@ impl Known {
     fn has_whole_queue(&self) -> bool {
         self.queue_read && self.queue_whole.is_some()
     }
+    /// This device's queue has nothing more in it (`Manager::group_queue_read`).
+    pub(super) fn queue_ended(&mut self, whole: Option<(u64, u64)>) {
+        let had_met = self.has_met_others();
+        (self.queue_read, self.queue_whole) = (true, whole);
+        self.has_met_since(had_met);
+    }
+    /// If this device is where the others are only now, it now shows whether what they took before is sent
+    /// (`Waiting::unsure`). That takes another look.
+    pub(super) fn has_met_since(&mut self, had_met: bool) {
+        self.stale |= !had_met && self.has_met_others();
+    }
     /// The walk that a device is on, or its next one if there is something to ask.
     fn walk(&self, last: Option<&Walk>) -> Option<Walk> {
         let to = self.waiting.unopened;
