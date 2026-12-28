@@ -650,8 +650,9 @@ pub(super) fn unsent(here: &Here<'_>) -> R<u32> {
         .query_row(IN_OUTBOX, [], |r| r.get(0))
         .map_err(sql_error)?;
     for group in texts::unsent_groups(here.tx, here.me.installation)? {
-        let g = Group::load(here.tx, group, here.local, here.me.into())?;
-        unsent += texts::unsent(&g)?;
+        let count = Group::load(here.tx, group, here.local, here.me.into());
+        let count = readable(count.and_then(|g| texts::unsent(&g)))?;
+        unsent += count.unwrap_or(0);
     }
     Ok(unsent)
 }

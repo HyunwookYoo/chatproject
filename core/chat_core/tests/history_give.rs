@@ -1041,8 +1041,13 @@ async fn what_cannot_be_read_is_left_out_and_counted() {
         invite(3),
         Text::from(friend(1), whole, 4),
         Text::from(friend(1), broken, 5),
+        Text::sent(store.me, whole, 6, 0),
     ];
     store.put(&put).await;
+    let waits = format!("{},{},NULL,NULL,0,0", hex(&whole.0), hex(&put[5].key.id.0));
+    store
+        .run(&format!("INSERT INTO group_text VALUES({waits})"))
+        .await;
     store.invite(&put[0], 1, 1, NOW).await;
     store.invite(&put[2], 3, 1, NOW).await;
     store.run("UPDATE group_invite SET names=X'FF'").await;
@@ -1052,6 +1057,10 @@ async fn what_cannot_be_read_is_left_out_and_counted() {
     );
     store.run(&spoil).await;
     store.give().await;
+    // The one that waits in the other group. Without the rows no hand-over goes on.
+    assert_eq!(store.row().await.unsent, 1);
+    let unsent = store.ask(HistoryDbOp::Unsent).await;
+    assert_eq!(unsent, HistoryDbReply::Unsent(1));
 
     let pages = store.pages(HistoryAt::Heads { after: None }).await;
     let failed: Vec<_> = pages.iter().map(|page| page.failed).collect();
@@ -1067,6 +1076,11 @@ async fn what_cannot_be_read_is_left_out_and_counted() {
     assert_eq!(heads, BTreeSet::from([talk, whole]));
     let got = texts(pages.into_iter().flat_map(|page| page.items).collect());
     assert_eq!(bodies(&got), ["text 5", "text 4", "text 2", "sealed in it"]);
+
+    // An error of the database itself is none of that.
+    store.run("ALTER TABLE group_change RENAME TO gone").await;
+    let unsent = store.history_op(HistoryDbOp::Unsent).await;
+    assert_eq!(unsent.unwrap_err().code, ErrorCode::StorageUncertain);
 }
 
 fn starts(head: &HistoryHead) -> Vec<StartLine> {
@@ -1405,27 +1419,40 @@ async fn unsent_leaves_out_what_was_written_alone() {
         line(2, JOINED),
         mine(3),
         mine(4),
-        line(5, LEFT),
-        mine(6),
+        Text::sent(store.me, group, 5, 1),
+        line(6, LEFT),
         mine(7),
         mine(8),
+        mine(9),
+        mine(10),
     ];
     store.put(&put).await;
-    // The last three: for nobody, not sealed yet, and cancelled.
+    // 5 is sent, but not final. The last four: for nobody, not sealed yet, cancelled, and one whose branch
+    // lost.
     for (text, hash, sealed) in [
         (&put[0], Some([1; 32]), 1),
         (&put[2], Some([3; 32]), 1),
         (&put[3], Some([4; 32]), 2),
-        (&put[5], None, 2),
-        (&put[6], None, 0),
-        (&put[7], Some([8; 32]), 1),
+        (&put[4], Some([5; 32]), 1),
+        (&put[6], None, 2),
+        (&put[7], None, 0),
+        (&put[8], Some([9; 32]), 1),
+        (&put[9], None, 1),
     ] {
         let hash = hash.map_or("NULL".into(), |hash| hex(&hash));
-        let row = format!("{},{},{hash},NULL,{sealed},0", hex(&group.0), hex(&text.key.id.0));
-        store.run(&format!("INSERT INTO group_text VALUES({row})")).await;
+        let row = format!(
+            "{},{},{hash},NULL,{sealed},0",
+            hex(&group.0),
+            hex(&text.key.id.0)
+        );
+        store
+            .run(&format!("INSERT INTO group_text VALUES({row})"))
+            .await;
     }
-    store.run("UPDATE message SET cancel_requested=1 WHERE body='text 8'").await;
+    store
+        .run("UPDATE message SET cancel_requested=1 WHERE body='text 9'")
+        .await;
     store.give().await;
-    // 3 and 4, which friend(1) was in for, and 7.
-    assert_eq!(store.row().await.unsent, 3);
+    // 3 and 4, which friend(1) was in for, 8 and 10.
+    assert_eq!(store.row().await.unsent, 4);
 }
