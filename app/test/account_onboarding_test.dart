@@ -82,6 +82,13 @@ class ScreenClient implements AccountClient {
     check();
   }
 
+  final dismissed = <(List<int>, List<int>)>[];
+  @override
+  Future<void> dismissNewDevice(List<int> peer, List<int> shown) async {
+    dismissed.add((List.of(peer), List.of(shown)));
+    check();
+  }
+
   int nudged = 0;
   Completer<void>? nudgeWait;
   @override
@@ -400,6 +407,7 @@ void main() {
         a.RemoteRecordView(
           peer: peer,
           acceptedGeneration: Uint8List(16),
+          acceptedHash: Uint8List(32),
           conflictHash: hash,
           cached: false,
           conflict: a.RecordView(
@@ -465,6 +473,7 @@ void main() {
         a.RemoteRecordView(
           peer: aPeer,
           acceptedGeneration: Uint8List(16),
+          acceptedHash: Uint8List(32),
           cached: true,
         ),
       ];
@@ -1032,18 +1041,22 @@ void main() {
     expect(c.nudged, 1);
     expect(c.refreshed, isEmpty);
   });
-  testWidgets('resume on iOS leaves my record to the native resume', (t) async {
-    final c = ScreenClient()
-      ..phase = a.AccountPhase.localReady
-      ..localPeer = Uint8List.fromList(List.filled(32, 4));
-    await mountAccount(t, c);
-    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-    await t.pumpAndSettle();
-    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    await t.pumpAndSettle();
-    expect(c.nudged, 0);
-    expect(c.refreshed, isEmpty);
-  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+  testWidgets(
+    'resume on iOS leaves my record to the native resume',
+    (t) async {
+      final c = ScreenClient()
+        ..phase = a.AccountPhase.localReady
+        ..localPeer = Uint8List.fromList(List.filled(32, 4));
+      await mountAccount(t, c);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await t.pumpAndSettle();
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      expect(c.nudged, 0);
+      expect(c.refreshed, isEmpty);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
   const unavailable = '기기 목록을 확인할 수 없어요. 연결 상태를 확인해 주세요.';
   ScreenClient waiting() => ScreenClient()
     ..phase = a.AccountPhase.localReady

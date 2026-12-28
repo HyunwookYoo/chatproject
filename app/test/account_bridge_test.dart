@@ -26,7 +26,7 @@ class _SecretReplyApi implements RustLibApi {
   int pairs = 0;
   int subscriptions = 0;
   List<int>? connectedPeer;
-  List<int>? dismissedPeer;
+  (List<int>, List<int>)? dismissed;
   (List<int>, List<int>)? confirmedRemote;
   @override
   Future<void> crateApiAccountConnectAccount({required List<int> peer}) async {
@@ -36,8 +36,9 @@ class _SecretReplyApi implements RustLibApi {
   @override
   Future<void> crateApiAccountDismissNewDevice({
     required List<int> peer,
+    required List<int> shown,
   }) async {
-    dismissedPeer = List.of(peer);
+    dismissed = (List.of(peer), List.of(shown));
   }
 
   @override
@@ -123,8 +124,9 @@ void main() {
     final hash = List<int>.filled(32, 9);
     expect(await model.connectAccount(peer), isTrue);
     expect(api.connectedPeer, peer);
-    expect(await model.dismissNewDevice(peer), isTrue);
-    expect(api.dismissedPeer, peer);
+    expect(await model.dismissNewDevice(peer, hash), isTrue);
+    expect(api.dismissed!.$1, peer);
+    expect(api.dismissed!.$2, hash);
     expect(await model.confirmRemoteRecord(peer, hash), isTrue);
     expect(api.confirmedRemote!.$1, peer);
     expect(api.confirmedRemote!.$2, hash);

@@ -11,6 +11,7 @@ import '../push/notification_settings_screen.dart';
 import '../push/push_model.dart';
 import '../src/rust/api/account.dart' as a;
 import 'account_model.dart';
+import 'new_device_notice.dart';
 import 'publish_status.dart';
 import 'sensitive_screen.dart';
 import 'invite_links.dart';
@@ -438,7 +439,8 @@ class _AccountRoutesState extends State<AccountRoutes>
         ),
         Text(_contact!.verified ? '안전번호 확인됨' : '안전번호 미확인'),
         if (_contact!.introducing) const Text('상대에게 연락처 추가를 알리는 중이에요.'),
-        if (_contact!.newDevice) const Text('새 기기가 있어요'),
+        if (_contact!.newDevice)
+          NewDeviceNotice(model: model, peer: selectedPeer),
         if (remote?.cached == true)
           const Text('저장된 기기 목록으로 인증했어요. 최신 공개 목록은 확인하지 못했어요.'),
         if (remote?.conflict case final a.RecordView conflict)

@@ -230,8 +230,8 @@ class AccountModel extends ChangeNotifier {
   ) => _result(() => client.safetyDisplay(local, peer));
   Future<bool> confirmSafety(List<int> peer, List<int> digest) =>
       _command(() => client.confirmSafety(peer, digest));
-  Future<bool> dismissNewDevice(List<int> peer) =>
-      _command(() => client.dismissNewDevice(peer));
+  Future<bool> dismissNewDevice(List<int> peer, List<int> shown) =>
+      _command(() => client.dismissNewDevice(peer, shown));
   Future<bool> deleteContact(List<int> peer) =>
       _command(() => client.deleteContact(peer));
   Future<bool> connectAccount(List<int> peer) =>

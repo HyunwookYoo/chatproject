@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../../account/new_device_notice.dart';
 import '../../group/invite_card.dart';
 import '../../src/rust/api/account.dart' show ContactView;
 import '../../theme/tokens.dart';
@@ -32,6 +33,9 @@ class ConversationScreen extends StatefulWidget {
 class _ConversationScreenState extends State<ConversationScreen> {
   MessageModel get model => widget.model;
 
+  /// The last try to put the notice of a new device away failed.
+  bool _closeFailed = false;
+
   /// Null after the contact was deleted: the history stays, nothing can be
   /// sent (invite consent spec 13.1).
   ContactView? get _contact => model.account.snapshot?.contacts
@@ -51,6 +55,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
     if (oldWidget.model != model || !listEquals(oldWidget.peer, widget.peer)) {
       oldWidget.model.removeListener(_changed);
       model.addListener(_changed);
+      _closeFailed = false;
       unawaited(model.openConversation(widget.peer));
     }
   }
@@ -167,15 +172,21 @@ class _ConversationScreenState extends State<ConversationScreen> {
             if (view?.newDevice ?? false)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const Expanded(child: Text('새 기기가 있어요')),
-                    TextButton(
-                      onPressed: model.account.busy
-                          ? null
-                          : () => model.account.dismissNewDevice(widget.peer),
-                      child: const Text('닫기'),
+                    NewDeviceNotice(
+                      model: model.account,
+                      peer: widget.peer,
+                      onClosed: (closed) {
+                        if (mounted) setState(() => _closeFailed = !closed);
+                      },
                     ),
+                    if (_closeFailed)
+                      Semantics(
+                        liveRegion: true,
+                        child: const Text('닫지 못했어요. 다시 시도해 주세요.'),
+                      ),
                   ],
                 ),
               ),

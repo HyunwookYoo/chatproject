@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Uint8List;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:chat_app/src/rust/api/account.dart' as a;
+import 'package:chat_app/src/rust/api/chat.dart' as r;
 import 'account_onboarding_test.dart' show ScreenClient, mountAccount, tapText;
 
 final _alias = find.widgetWithText(TextField, '내가 부를 이름');
@@ -182,7 +183,7 @@ void main() {
     'selected contact status follows the coherent account projection',
     (t) async {
       final c = ScreenClient()..phase = a.AccountPhase.active;
-      await mountAccount(t, c);
+      final m = await mountAccount(t, c);
       await tapText(t, '초대 붙여넣기');
       await t.enterText(find.byType(TextField), 'PUBLIC_INVITE');
       await tapText(t, '초대 확인');
@@ -201,10 +202,24 @@ void main() {
           introducing: false,
         ),
       ];
+      final list = Uint8List.fromList(List.filled(32, 9));
+      c.remoteRecords = [
+        a.RemoteRecordView(
+          peer: previous.peerId,
+          acceptedGeneration: Uint8List(16),
+          acceptedHash: list,
+          cached: false,
+        ),
+      ];
       c.emit();
       await t.pumpAndSettle();
       expect(find.text('안전번호 확인됨'), findsOneWidget);
-      expect(find.text('새 기기가 있어요'), findsOneWidget);
+      expect(find.text('상대에게 새 기기가 있어요'), findsOneWidget);
+      c.failure = r.ErrorCode.storageFull;
+      await tapText(t, '닫기');
+      expect(c.dismissed.single.$1, previous.peerId);
+      expect(c.dismissed.single.$2, list);
+      expect(find.text(m.error!), findsOneWidget);
     },
   );
 

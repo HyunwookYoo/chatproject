@@ -62,17 +62,27 @@ class ConversationFixture {
     fixture.view(BigInt.from(3), phase: account.AccountPhase.locked),
   );
 
-  /// What the core says about the devices of contact 2, and that 3 has a new one.
-  void newDevice(int revision, {required bool shown}) => accounts.applySnapshot(
-    fixture.view(
-      BigInt.from(revision),
-      phase: account.AccountPhase.localReady,
-      contacts: [
-        contact(2, newDevice: shown),
-        contact(3, newDevice: true),
-      ],
-    ),
-  );
+  /// What the core says about the devices of contact 2, whose list has the hash `list`, and that 3 has a
+  /// new one.
+  void newDevice(int revision, {required bool shown, int list = 9}) =>
+      accounts.applySnapshot(
+        fixture.view(
+          BigInt.from(revision),
+          phase: account.AccountPhase.localReady,
+          contacts: [
+            contact(2, newDevice: shown),
+            contact(3, newDevice: true),
+          ],
+          remoteRecords: [
+            account.RemoteRecordView(
+              peer: bytes(2),
+              acceptedGeneration: bytes(1),
+              acceptedHash: bytes(list),
+              cached: false,
+            ),
+          ],
+        ),
+      );
 
   /// Drops every contact; the conversations stay, as after a delete.
   void deleteContacts() => accounts.applySnapshot(
