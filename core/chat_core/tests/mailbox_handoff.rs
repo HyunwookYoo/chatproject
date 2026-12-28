@@ -486,16 +486,17 @@ async fn refused_by_b1() -> (Fixture, Fixture, Fixture, Fixture, Arc<Backend>) {
     all
 }
 
-/// A1 hands text `n` to A2 without an attempt of its own, and goes off once A2 has it: the answer to
-/// `mailbox_background` does not wait for that.
+/// A1 hands text `n` to A2 without an attempt of its own, and goes off once A2 has tried it: the
+/// answer to `mailbox_background` does not wait for that. After a pull A1 may have handed it over
+/// by itself already.
 async fn hand_over(a1: Fixture, a2: &Fixture, b: PeerId, n: u8) -> (MessageKey, tempfile::TempDir) {
     a1.account.message_test_hold_scheduler(true).await.unwrap();
+    let before = sends(a2).await.len();
     let messages = a1.account.messages();
     let sent = messages.send_text(b, MessageId([n; 16]), format!("text {n}"));
     let key = sent.await.unwrap().key;
     until!(connected(&a1, a2).await);
-    let before = sends(a2).await.len();
-    assert_eq!(a1.account.mailbox_background().await.unwrap(), 1);
+    a1.account.mailbox_background().await.unwrap();
     until!(sends(a2).await.len() > before);
     (key, stop(a1))
 }
