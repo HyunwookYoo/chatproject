@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import '../../group/on_top.dart';
 import '../../src/rust/api/account.dart' as a;
 import '../account_model.dart';
 import '../qr_input.dart';
@@ -45,6 +46,9 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   /// list by itself from there, so this screen has nothing left to cancel.
   a.PairView? _transferred;
   bool _linked = false;
+
+  /// The open question whether to close this screen.
+  BuildContext? _question;
   AccountModel get model => widget.model;
   late final a.PairRole _entryRole;
   late final bool _enteredActive;
@@ -89,7 +93,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     if (!mounted) return;
     final pair = model.snapshot?.pair;
     if (pair != null && listEquals(pair.flow, _latest)) _seen = pair;
-    if (_transferred == null && _isTransferred()) {
+    if (!_leaving && _transferred == null && _isTransferred()) {
       _transferred = _seen;
       _letGo();
     }
@@ -129,14 +133,15 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
 
   /// Forgets the flow without canceling it.
   void _letGo() {
-    final navigator = Navigator.of(context), route = ModalRoute.of(context);
     ++_ticket;
     _flow = null;
     _cancelFlow = null;
     _display = null;
     _pending = null;
     model.clearSecrets();
-    navigator.popUntil((other) => other == route); // An open close dialog.
+    if (_question case final question? when question.mounted) {
+      closeScreen(question);
+    }
   }
 
   /// The public list has the new device.
@@ -158,7 +163,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   void _leave() {
     if (_leaving) return;
     _leaving = true;
-    Navigator.pop(context);
+    closeScreen(context);
   }
 
   @override
@@ -289,26 +294,29 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     _closing = true;
     final yes = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('연결 화면을 닫을까요?'),
-        content: SingleChildScrollView(
-          child: AnimatedBuilder(
-            animation: model,
-            builder: (_, _) =>
-                DeviceWarningScreen(disclosurePossible: _disclosed),
+      builder: (context) {
+        _question = context;
+        return AlertDialog(
+          title: const Text('연결 화면을 닫을까요?'),
+          content: SingleChildScrollView(
+            child: AnimatedBuilder(
+              animation: model,
+              builder: (_, _) =>
+                  DeviceWarningScreen(disclosurePossible: _disclosed),
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('계속'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('연결 취소'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('계속'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('연결 취소'),
+            ),
+          ],
+        );
+      },
     );
     if (yes != true || !mounted) {
       _closing = false;
@@ -316,10 +324,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     }
     final canceled = await _abandon();
     _closing = false;
-    if (mounted && canceled) {
-      setState(() => _leaving = true);
-      Navigator.pop(context);
-    }
+    if (mounted && canceled) _leave();
   }
 
   @override

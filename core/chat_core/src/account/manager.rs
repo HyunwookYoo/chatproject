@@ -5211,8 +5211,7 @@ impl Manager {
                         Ok(None)=>Ok(()),
                         Err(error)=>Err(error),
                     };
-                    // Once the transfer is over the session only shows how the link goes on.
-                    if result.is_err() && self.pair.current.as_ref().is_some_and(|s| !s.transferred()) {
+                    if result.is_err() {
                         self.pair.current = None;
                     }
                 }
