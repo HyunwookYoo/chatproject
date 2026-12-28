@@ -7,7 +7,7 @@
 //! |---|---|---|
 //! | is written, and waits to be sealed | `outcome` 0 | `hash` NULL |
 //! | is sealed, and nobody else has it | `outcome` 0 | `hash` and the state it was sealed in, `sealed` 1 |
-//! | somebody else has it, and this device knows of a reason why they may not open it | `outcome` 0 | `sealed` 2 |
+//! | somebody else has it, and this device knows of a reason why they may not open it, or somebody is `still_to_come` | `outcome` 0 | `sealed` 2 |
 //! | the same, and it knows of none: the text is sent | `outcome` 1 | `sealed` 1 |
 //! | is sent, and they can open it | `outcome` 1 | `sealed` 2 |
 //! | its branch lost (`states::lost_texts`), or they cannot open it (`settle`) | `outcome` 0 | `hash` NULL, `sealed` 1 |
@@ -30,6 +30,7 @@ use crate::account::{InstallationId, random_secret};
 use crate::event::NotifyItem;
 use crate::group::KEEP_BACK;
 use crate::group::mls::{self, Mark};
+use crate::group::work::work;
 use crate::mls::MAX_PAST_EPOCHS;
 use crate::mls::payload::{ChatMessage, Content};
 
@@ -244,7 +245,9 @@ fn others(g: &Group<'_>, leaves: &[Leaf]) -> bool {
 /// be handed on.
 ///
 /// Whoever came after a text was sealed cannot open it. That does not count for one that is sent by all
-/// that this device knew: the others may have read it long before.
+/// that this device knew: the others may have read it long before. While somebody is `still_to_come`, a
+/// text that the others can open is not among them: it is sealed again when that one has a leaf, and not
+/// before.
 fn unsure(g: &Group<'_>, state: &State, leaves: &[Leaf]) -> R<Vec<(MessageId, bool)>> {
     if !others(g, leaves) {
         return Ok(Vec::new());
@@ -267,11 +270,28 @@ fn unsure(g: &Group<'_>, state: &State, leaves: &[Leaf]) -> R<Vec<(MessageId, bo
     }
     let oldest = texts.iter().map(|text| text.3).min().unwrap_or(0);
     let (keys, all_in) = (keys_from(state), all_in_since(g, state, oldest)?);
+    let to_come = still_to_come(g, leaves)?;
     let open = texts.into_iter().filter_map(|(id, had, sent, epoch)| {
         let opens = epoch >= keys && (sent || epoch >= all_in);
-        (had || sent || !opens).then_some((id, opens))
+        (sent || !opens || had && !to_come).then_some((id, opens))
     });
     Ok(open.collect())
+}
+/// Whether somebody is in who has no leaf, and whom the next Commit gives one. Nothing that is sealed before
+/// that is for them. Another device of somebody who has a leaf does not count.
+fn still_to_come(g: &Group<'_>, leaves: &[Leaf]) -> R<bool> {
+    let has_leaf = |person: &PeerId| leaves.iter().any(|leaf| leaf.device.peer == *person);
+    if g.now.people.keys().all(has_leaf) {
+        return Ok(false);
+    }
+    let asking = entries::asking(g, leaves)?.into_iter();
+    let joins = asking.map(|(device, join)| (device, join.join_at));
+    let have: Vec<_> = leaves
+        .iter()
+        .map(|leaf| (leaf.device, leaf.join_at))
+        .collect();
+    let next = work(&g.now, g.me, &have, &joins.collect());
+    Ok(next.add.iter().any(|device| !has_leaf(&device.peer)))
 }
 /// `serve::all_in_since`, which only has to be known for a text from before this state.
 fn all_in_since(g: &Group<'_>, state: &State, epoch: u64) -> R<u64> {
@@ -350,6 +370,7 @@ pub(super) fn landed(g: &Group<'_>, id: MessageId, hash: EntryHash, met: Met) ->
     let opens = match states::current(g)? {
         Some(state) if epoch >= keys_from(&state) => {
             sent || epoch >= all_in_since(g, &state, epoch)?
+                && !still_to_come(g, &entries::leaves(g)?)?
         }
         _ => false,
     };

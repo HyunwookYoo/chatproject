@@ -941,6 +941,60 @@ async fn a_joiner_gets_what_its_queue_lacks_over_a_session() {
     }
 }
 
+/// 1 is off, and so is 2, who just came in and has no leaf yet. The queue of 1 takes the text, and that does
+/// not make it sent. Once 2 has a leaf the text goes into both queues, once each.
+#[tokio::test]
+async fn a_text_for_whoever_just_came_in_goes_into_each_queue_once_more() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let server = queue_server(&net.backend);
+    net.use_queues(&[0, 1, 2]).await;
+    net.meet(0, 1).await;
+    net.meet(0, 2).await;
+    let group = net.create(0, &[1]).await;
+    let key = net.invite_at(1, 0).await;
+    net.accept(1, key).await;
+    net.all_in(group, &[1]).await;
+    net.know_queues(group, &[0, 1]).await;
+    let member = net.queue(1, group).await.unwrap();
+    net.stop(1).await;
+    net.never_commit(0, true).await;
+    // The guest takes part in no group while it is on, so it hears nothing over a session.
+    let guest = &net.core(2).account;
+    guest.group_test_m8_peer(true).await.unwrap();
+    let groups = net.core(0).account.groups();
+    let invite = vec![net.id(2).peer];
+    groups.invite(group, invite).await.unwrap();
+    let key = net.invite_at(2, 0).await;
+    net.accept(2, key).await;
+    net.pass_until(async || {
+        net.asks(0, group, 2).await.is_some() && net.queue(2, group).await.is_some()
+    })
+    .await;
+    let newcomer = net.queue(2, group).await.unwrap();
+    net.stop(2).await;
+
+    let texts = |queue: &QueueOwnRow| {
+        let kinds = kinds(&server, queue).into_iter();
+        kinds.filter(|kind| *kind == APP).count()
+    };
+    let key = net.text(0, group, 1, "welcome").await;
+    net.pass_until(async || texts(&member) == 1).await;
+    net.go_on(60).await;
+    assert!(!net.is_sent(0, key).await);
+    assert_eq!((texts(&member), texts(&newcomer)), (1, 0));
+    net.never_commit(0, false).await;
+    net.pass_until(async || net.is_sent(0, key).await).await;
+    net.go_on(60).await;
+    assert_eq!((texts(&member), texts(&newcomer)), (2, 1));
+    net.stop(0).await;
+    for n in [1, 2] {
+        net.open_queues(n).await;
+        net.shows(n, group, &["welcome"]).await;
+        net.settle_after(500).await;
+        assert_eq!(net.alerts(n, group), 1, "{n}");
+    }
+}
+
 // Who sends nothing
 
 #[tokio::test]
