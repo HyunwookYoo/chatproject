@@ -1187,6 +1187,11 @@ impl Manager {
         self.start_renewal(now_ms, request).await;
     }
 
+    /// A handle or a withdrawal may have to be sealed for a conversation.
+    pub(super) fn push_seal_soon(&mut self) {
+        self.messages.push.seal_due = true;
+    }
+
     /// Something has a tag without a handle.
     pub(super) fn push_renew_soon(&mut self) {
         self.messages.push.check_at = 0;

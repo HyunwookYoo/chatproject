@@ -1156,6 +1156,17 @@ pub(super) fn announced_handle(
     .map_err(sql)
 }
 
+/// This device joined the conversation's group. With push off, the withdrawal of its handle is to be
+/// sealed again (`seal`): one that was still queued does not open there.
+pub(super) fn withdraw_again(tx: &Transaction<'_>, conversation: ConversationId) -> R<()> {
+    tx.execute(
+        "UPDATE push_tag SET announced=0 WHERE conversation=?1 AND handle IS NULL AND issued_at_ms IS NOT NULL AND (SELECT enabled FROM push_local WHERE id=1)=0",
+        params![conversation.0.as_slice()],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
 /// How the frame `wire` of `kind` sent to `recipient` ended: taken (its row goes), or tried
 /// again later with the M4 back-off. A frame replaced meanwhile (a newer one of the same kind, or
 /// the same message sealed again in another group) is another row, left as it is; a row of the

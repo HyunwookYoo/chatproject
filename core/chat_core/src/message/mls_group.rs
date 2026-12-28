@@ -1321,6 +1321,7 @@ fn join(
                 let mut others = group_members(&tx, conversation)?;
                 others.retain(|i| *i != identity.installation);
                 give(&tx, identity, local, conversation, arrival.peer, &others, arrival.now, giving)?;
+                push_store::withdraw_again(&tx, conversation)?;
                 finish(tx, fault)?;
                 true
             }

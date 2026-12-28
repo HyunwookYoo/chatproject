@@ -407,6 +407,36 @@ async fn mailbox_gives_up_a_handle_of_a_lost_group() {
     assert!(rounds > 250, "{rounds} rounds");
 }
 
+/// B1 has A1's handle from a group they had. A1 turns push off while each of them has a group of its
+/// own, and A1's is the one that is lost. B1 still learns that it must not push to A1 any more.
+#[tokio::test]
+async fn push_turned_off_in_a_lost_group_is_told_after_the_join() {
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    grouped(&a1, &b1, conv).await;
+    let _proxy = proxy(&net);
+    let a1_id = installation(&a1).await;
+    android(&a1, "token-a1").await;
+    settle!(
+        [&a1, &b1],
+        peer_handle(&b1, conv, a1_id).await.flatten().is_some()
+            && push_state(&a1).await.deliveries.is_empty()
+    );
+    groups_apart(&a1, &b1, &[&a1, &b1], conv, b1.peer).await;
+    a1.account.push_set_enabled(false).await.unwrap();
+    settle!([&a1, &b1], push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
+    assert!(peer_handle(&b1, conv, a1_id).await.flatten().is_some());
+
+    for f in [&a1, &b1] {
+        f.account.mls_test_hold_delivery(false).await.unwrap();
+    }
+    settle!([&a1, &b1], agreed(&a1, &b1, conv).await);
+    settle!(
+        [&a1, &b1],
+        peer_handle(&b1, conv, a1_id).await == Some(None)
+            && push_state(&a1).await.deliveries.is_empty()
+    );
+}
+
 /// Spec 5.2: an Android device's own-device handle rides its `Announce`, and my other device
 /// keeps it; an M6 `Announce` (three fields) still decodes.
 #[tokio::test]
