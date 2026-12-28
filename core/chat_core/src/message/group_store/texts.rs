@@ -216,14 +216,15 @@ pub(super) fn seal(
         _ => {
             queue::add(g, &[hash], &queue::with_queue(g)?, wall)?;
             entries::carries(g, hash, g.me, message.msg_id)?;
-            // The devices that a push told of the text need no other one when it is sealed again.
             let first = write(
                 g.tx,
                 "UPDATE group_text SET sealed=1 WHERE conversation=?1 AND msg_id=?2 AND sealed=0",
                 params![g.id.0.as_slice(), message.msg_id.0.as_slice()],
             )?;
-            if first > 0 && push {
+            if push && first > 0 {
                 super::push::wait_for(g, message.msg_id, wall)?;
+            } else if push {
+                super::push::wait_for_newcomers(g, message.msg_id, hash, &leaves, wall)?;
             }
             write(
                 g.tx,
