@@ -217,6 +217,8 @@ pub(crate) struct Runtime {
     /// Scheduler time at which the copies are looked at that nobody waits for any more (`None`:
     /// there are none). The devices that are on have linked by then.
     copies_at: Option<u64>,
+    /// Those of them that no row stands for (`Copying::pushed`).
+    copies_kept: Vec<Copying>,
     /// Each read clear decided: my other devices with a ready session, `read` items pushed.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) read_clear_log: Vec<(u32, u32)>,
@@ -262,6 +264,9 @@ pub(crate) struct Copying {
     pub to: CopyLeft,
     pub over: Option<usize>,
     pub again: bool,
+    /// The frame of a text that was pushed before. Only this run waits for the answer then, no row
+    /// does, and without one the text goes into the queue only.
+    pub pushed: Option<Arc<Vec<u8>>>,
 }
 
 /// Whose devices can have what a wake push is about, and what tells its fetch is done.
@@ -674,6 +679,7 @@ impl Manager {
             wall: self.services.clock.wall_ms(),
             batch: None,
             open: Vec::new(),
+            pushed: false,
         }))
     }
 
@@ -685,6 +691,7 @@ impl Manager {
         if push.copies_ticket != Some(request.ticket) {
             push.copies_ticket = Some(request.ticket);
             push.copying.clear();
+            push.copies_kept.clear();
             push.copies_at = Some(now.saturating_add(LINK_MS));
         }
         let Some(at) = push.copies_at else { return };
@@ -700,12 +707,16 @@ impl Manager {
             return;
         };
         self.messages.push.copies_at = None;
+        for copy in std::mem::take(&mut self.messages.push.copies_kept) {
+            self.copy_missed(copy, request).await;
+        }
         for to in left {
             if !self.messages.push.copying.contains(&(to.key, to.to)) {
                 let copy = Copying {
                     to,
                     over: None,
                     again: false,
+                    pushed: None,
                 };
                 self.copy_missed(copy, request).await;
             }
@@ -737,29 +748,43 @@ impl Manager {
     /// Without one it was not reached, so it is pushed to and the text goes into its queue.
     async fn copy_missed(&mut self, copy: Copying, request: Request) {
         let CopyLeft { key, peer, to } = copy.to;
+        let again = self.schedule_now().saturating_add(LINK_MS);
         // Nothing can be sent now, or nobody knows yet whether the contact still has the device: a
-        // changed record waits for the user. The row stays.
+        // changed record waits for the user. It is decided later.
         if !self.shared.network.online()
             || self
                 .remote_entry(peer)
                 .is_some_and(|record| record.conflict.is_some())
         {
-            let again = self.schedule_now().saturating_add(LINK_MS);
             self.messages.push.copies_at = Some(again);
+            if copy.pushed.is_some() {
+                self.messages.push.copies_kept.push(copy);
+            }
             return;
         }
+        let frame = match &copy.pushed {
+            Some(frame) => Some(frame.clone()),
+            None => match self.push_db(PushDbOp::OpenFrame(key), request).await {
+                Ok(PushDbReply::Frame(frame)) => frame.map(Arc::new),
+                _ => {
+                    self.messages.push.copies_at = Some(again);
+                    return;
+                }
+            },
+        };
         let session = (!copy.again)
             .then(|| self.mls_session_for(to))
             .flatten()
             .filter(|session| Some(session.conn.stable_id()) != copy.over);
         if let Some(session) = session
-            && let Ok(PushDbReply::Frame(Some(frame))) =
-                self.push_db(PushDbOp::OpenFrame(key), request).await
+            && let Some(frame) = &frame
         {
+            let frame = frame.clone();
             let copy = Copying {
                 to: CopyLeft { key, peer, to },
                 over: Some(session.conn.stable_id()),
                 again: true,
+                pushed: copy.pushed,
             };
             let answer = async move { super::mls::exchange(&session, &frame).await };
             return self.await_copy(copy, answer, request.ticket);
@@ -768,11 +793,17 @@ impl Manager {
         let own = self.local().map(|local| local.keys.peer_id());
         let mine = own.is_ok_and(|own| self.current_installations(own).contains(&to));
         let mut push = Vec::new();
-        if self.message_contact(peer).is_ok() && (theirs || mine) {
-            self.queue_put_late(key, vec![to], request).await;
+        if let Some(frame) = frame
+            && self.message_contact(peer).is_ok()
+            && (theirs || mine)
+            && !self.refuses_texts(to)
+        {
+            self.queue_put_late(key, to, frame.to_vec(), request).await;
             push.extend((theirs && self.push_on()).then_some(to));
         }
-        self.end_copy(key, to, push, request).await;
+        if copy.pushed.is_none() {
+            self.end_copy(key, to, push, request).await;
+        }
     }
 
     async fn end_copy(
@@ -787,8 +818,14 @@ impl Manager {
             devices: vec![to],
             push,
         };
-        if let Ok(PushDbReply::Batch(Some(batch))) = self.push_db(op, request).await {
-            self.push_send(batch, request.ticket);
+        match self.push_db(op, request).await {
+            Ok(PushDbReply::Batch(Some(batch))) => self.push_send(batch, request.ticket),
+            Ok(_) => {}
+            // The row stays, and is looked at again.
+            Err(_) => {
+                let again = self.schedule_now().saturating_add(LINK_MS);
+                self.messages.push.copies_at = Some(again);
+            }
         }
     }
 
@@ -812,26 +849,34 @@ impl Manager {
 
     /// Records a text attempt's outcome `op`, with its push decision in the same transaction
     /// when `first` is given, and sends the push decided on. Returns the devices whose answers to a
-    /// copy of the text are to be waited for.
+    /// copy of the text are to be waited for, and whether it was pushed before.
     pub(super) async fn outcome_db(
         &mut self,
         op: MessageDbOp,
         first: Option<Box<FirstAttempt>>,
         request: Request,
-    ) -> Result<Vec<InstallationId>, CoreError> {
+    ) -> Result<(Vec<InstallationId>, bool), CoreError> {
         let Some(first) = first else {
-            return self.message_db(op, request).await.map(|_| Vec::new());
+            return self
+                .message_db(op, request)
+                .await
+                .map(|_| (Vec::new(), false));
         };
         let reply = self
             .message_db(MessageDbOp::FirstAttempt(Box::new(op), first), request)
             .await?;
-        let MessageDbReply::Push(PushDbReply::First(batch, open)) = reply else {
-            return Ok(Vec::new());
+        let MessageDbReply::Push(PushDbReply::First {
+            batch,
+            open,
+            pushed,
+        }) = reply
+        else {
+            return Ok((Vec::new(), false));
         };
         if let Some(batch) = batch {
             self.push_send(batch, request.ticket);
         }
-        Ok(open)
+        Ok((open, pushed))
     }
 
     /// The own texts of `entries` go to a mailbox now: those whose push is not decided yet (no

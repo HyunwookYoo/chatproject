@@ -244,25 +244,25 @@ impl Manager {
                 .into_iter()
                 .filter(|i| !reach.reached.contains(i))
                 .collect(),
-            copied: reach.copied().map(|(_, device)| device).collect(),
+            frame: None,
         };
         self.queue_send(Some(reach.key), unreached, request).await;
     }
 
-    /// The same for `devices` that were sent a copy of text `key` and did not answer, while they are
-    /// still waited for (`push_store::open_frame`). A `SEND` for the devices the attempt did not
-    /// reach may be on its way still: it carries nothing to these.
+    /// The same for a device that was sent a copy of text `key`, `frame`, and did not answer. A `SEND`
+    /// for the devices the attempt did not reach may be on its way still: it carries nothing to it.
     pub(in crate::account::manager) async fn queue_put_late(
         &mut self,
         key: MessageKey,
-        devices: Vec<InstallationId>,
+        device: InstallationId,
+        frame: Vec<u8>,
         request: Request,
     ) {
         let unreached = Unreached::Message {
             key,
             receipt: false,
-            devices,
-            copied: Vec::new(),
+            devices: vec![device],
+            frame: Some(frame),
         };
         self.queue_send(Some(key), unreached, request).await;
     }

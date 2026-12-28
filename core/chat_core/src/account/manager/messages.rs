@@ -61,6 +61,7 @@ pub(crate) struct AttemptResult {
 /// A copy of a text, and the task that waits for the device's answer to it.
 pub(crate) struct SentCopy {
     session: Session,
+    frame: Arc<Vec<u8>>,
     answer: tokio::task::JoinHandle<Result<MlsReply, ErrorCode>>,
 }
 /// A text's or (`receipt`) a receipt's attempt that went out, or tried to: the devices of its
@@ -553,6 +554,7 @@ impl NetworkAttempt {
         };
         // The recipient has it: copies go out on their own and the outcome does not wait for them.
         if let (AttemptOutcome::Acked, Some(wire)) = (&outcome, copy) {
+            let wire = Arc::new(wire);
             for session in self.copies {
                 let lease = SessionLease {
                     session: session.clone(),
@@ -562,11 +564,15 @@ impl NetworkAttempt {
                     continue;
                 }
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
-                self.frames.lock().unwrap().push(wire.clone());
-                let wire = wire.clone();
+                self.frames.lock().unwrap().push(wire.to_vec());
+                let frame = wire.clone();
                 let answer =
-                    tokio::spawn(async move { super::mls::exchange(&lease.session, &wire).await });
-                copied.push(SentCopy { session, answer });
+                    tokio::spawn(async move { super::mls::exchange(&lease.session, &frame).await });
+                copied.push(SentCopy {
+                    session,
+                    frame: wire.clone(),
+                    answer,
+                });
             }
         }
         AttemptResult {
@@ -726,7 +732,7 @@ impl Manager {
         }
         left
     }
-    fn refuses_texts(&self, device: InstallationId) -> bool {
+    pub(super) fn refuses_texts(&self, device: InstallationId) -> bool {
         let refused = self.messages.refused.get(&device);
         refused.is_some_and(|(_, until)| self.schedule_now() < *until)
     }
@@ -2312,8 +2318,13 @@ impl Manager {
         } else {
             self.push_first(&reach)
         };
-        let open = self.outcome_db(op, first, request).await?;
-        for SentCopy { session, answer } in reach.copied {
+        let (open, pushed) = self.outcome_db(op, first, request).await?;
+        for copy in reach.copied {
+            let SentCopy {
+                session,
+                frame,
+                answer,
+            } = copy;
             let to = CopyLeft {
                 key: reach.key,
                 peer: reach.peer,
@@ -2324,6 +2335,7 @@ impl Manager {
                     to,
                     over: Some(session.conn.stable_id()),
                     again: false,
+                    pushed: pushed.then_some(frame),
                 };
                 let answer = async { answer.await.unwrap_or(Err(ErrorCode::TransportFailed)) };
                 self.await_copy(copy, answer, request.ticket);

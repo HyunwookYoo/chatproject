@@ -116,6 +116,9 @@ pub(crate) struct FirstAttempt {
     pub batch: Option<PushBatch>,
     /// Set by `decide`: the devices of `copied` that are decided on with their answer.
     pub open: Vec<InstallationId>,
+    /// Set by `decide`: the text was pushed before. No row stands for the devices of `open`, and only
+    /// their queues are left to decide on.
+    pub pushed: bool,
 }
 
 /// The conversation a received push's tag names (spec 5.3): one with an MLS group, whose current
@@ -161,7 +164,7 @@ impl FirstAttempt {
     /// with a handle that the attempt did not reach gets the text's ciphertext without its group
     /// id (`cipher`, or `wake` when that is over `PUSH_CIPHER_MAX`). A ciphertext that cannot be
     /// stripped is not pushed, then or later: a push is never tried again. The devices sent a copy
-    /// are decided on later, unless the text was pushed already.
+    /// are decided on later.
     pub(super) fn decide(&mut self, tx: &Transaction<'_>, key: MessageKey) -> R<()> {
         let id = params![
             key.conversation.0.as_slice(),
@@ -177,8 +180,14 @@ impl FirstAttempt {
             )
             .optional()
             .map_err(sql)?;
-        let Some((false, 2, wire)) = row else {
-            return Ok(());
+        let wire = match row {
+            Some((false, 2, wire)) => wire,
+            Some((true, 2, _)) => {
+                self.open = self.copied.iter().map(|(_, device)| *device).collect();
+                self.pushed = true;
+                return Ok(());
+            }
+            _ => return Ok(()),
         };
         self.open = open_copies(tx, key, &self.copied, self.wall)?;
         if !self.push || !load_local(tx)?.enabled {
@@ -257,27 +266,9 @@ fn open_copies(
     Ok(open)
 }
 
-/// Whether a push of this device's text `key` was decided on.
-pub(super) fn pushed(c: &Connection, key: MessageKey) -> R<bool> {
-    let pushed = c
-        .query_row(
-            "SELECT pushed FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
-            params![
-                key.conversation.0.as_slice(),
-                key.sender.0.as_slice(),
-                key.installation.0.as_slice(),
-                key.id.0.as_slice()
-            ],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql)?;
-    Ok(pushed == Some(true))
-}
-
 /// The frame of this device's text `key` while a copy of it waits for an answer, from the log: the
 /// outbox row goes with the first `Ack`.
-pub(super) fn open_frame(c: &Connection, key: MessageKey) -> R<Option<Vec<u8>>> {
+fn open_frame(c: &Connection, key: MessageKey) -> R<Option<Vec<u8>>> {
     let body: Option<Vec<u8>> = c
         .query_row(
             "SELECT s.body FROM mailbox_store s JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE s.conversation=?1 AND s.sender_peer=?2 AND s.sender_install=?3 AND s.msg_id=?4 AND s.kind=1 AND m.cancel_requested=0 AND EXISTS(SELECT 1 FROM group_unpushed WHERE conversation=?1 AND msg_id=?4) ORDER BY s.seq DESC LIMIT 1",
@@ -553,9 +544,12 @@ pub(crate) enum PushDbReply {
     Batches(Vec<PushBatch>),
     CopiesLeft(Vec<CopyLeft>),
     Frame(Option<Vec<u8>>),
-    /// The push to send with a text's first attempt, if any, and the devices whose answers to a
-    /// copy are waited for.
-    First(Option<PushBatch>, Vec<InstallationId>),
+    /// What `FirstAttempt::decide` set.
+    First {
+        batch: Option<PushBatch>,
+        open: Vec<InstallationId>,
+        pushed: bool,
+    },
     Tagged(Option<Tagged>),
     Seen(Option<bool>),
     Own(bool),
@@ -762,6 +756,7 @@ pub(super) fn push_op(
                     wall: 0,
                     batch: None,
                     open: Vec::new(),
+                    pushed: false,
                 };
                 first.decide(&tx, key)?;
                 batches.extend(first.batch);
@@ -1894,6 +1889,7 @@ pub(super) mod tests {
             wall,
             batch: None,
             open: Vec::new(),
+            pushed: false,
         };
         first.decide(&tx, KEY).unwrap();
         tx.execute("DELETE FROM outbox", []).unwrap();
@@ -1932,12 +1928,13 @@ pub(super) mod tests {
         assert!(end(&mut c, &[PHONE]).is_empty());
     }
 
-    /// iOS shows every push, so the phone gets no second one for the text.
+    /// iOS shows every push, so the phone gets no second one for the text, whatever it answers.
     #[test]
-    fn a_text_that_was_pushed_before_leaves_nothing_open() {
+    fn a_text_that_was_pushed_before_waits_without_a_row() {
         let (mut c, _) = sealed_text();
         c.execute("UPDATE outbox SET pushed=1", []).unwrap();
-        assert_eq!(answered_by_pc(&mut c, 5), (vec![], vec![]));
+        assert_eq!(answered_by_pc(&mut c, 5), (vec![], vec![PHONE]));
+        assert!(end(&mut c, &[PHONE]).is_empty());
     }
 
     #[test]

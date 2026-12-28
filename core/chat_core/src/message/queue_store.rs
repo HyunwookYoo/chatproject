@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 use super::mailbox_store::STOPPED;
 use super::mls_group::{PENDING_LIMIT, sql};
 use super::mls_store::{Fault, finish};
-use super::push_store::{FrameKind, Routing, open_frame, pushed, recipients};
+use super::push_store::{FrameKind, Routing, recipients};
 use super::store::{Identity, MessageDbReply, bytes, integer, uint};
 use super::types::{ConversationId, MessageKey};
 use crate::account::{InstallationId, PeerId, storage::schema::LocalAccount};
@@ -49,13 +49,12 @@ pub(crate) enum Unreached {
     /// The attempt of text or receipt `key` did not reach `devices`: the frames they still
     /// lack in its conversation, then its own. `key` names this device's text, a text another
     /// of my devices handed off to this mailbox, or (`receipt`) a received message whose
-    /// receipt this device owes. `copied`: the devices that a text's attempt sent a copy to. They
-    /// are decided on with their answers (`push_store::open_copies`), but not once it was pushed.
+    /// receipt this device owes. `frame`: the frame of a text whose outbox row is gone.
     Message {
         key: MessageKey,
         receipt: bool,
         devices: Vec<InstallationId>,
-        copied: Vec<InstallationId>,
+        frame: Option<Vec<u8>>,
     },
     /// Every device but `reached` (those with a session): the frames still queued for it, in
     /// every conversation.
@@ -454,15 +453,14 @@ pub(super) fn queue_op(
 }
 
 /// The frame of text `key` while it still waits for delivery, as a direct attempt writes it:
-/// this device's own sealed outbox row, or what a copy of it had that was not answered yet, or the
-/// ciphertext another of my devices handed off to this mailbox (not one stopped because the peer
-/// could not open it).
+/// this device's own sealed outbox row, or the ciphertext another of my devices handed off to
+/// this mailbox (not one stopped because the peer could not open it).
 fn text(c: &Connection, identity: Identity, key: MessageKey) -> R<Option<Vec<u8>>> {
     if key.sender != identity.peer {
         return Ok(None);
     }
     if key.installation == identity.installation {
-        let waiting = c
+        return c
             .query_row(
                 "SELECT o.wire FROM outbox o JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE o.conversation=?1 AND o.sender_peer=?2 AND o.sender_install=?3 AND o.msg_id=?4 AND o.codec=2 AND m.delivered_at_ms IS NULL AND m.cancel_requested=0 AND m.outcome<>3",
                 params![
@@ -474,11 +472,7 @@ fn text(c: &Connection, identity: Identity, key: MessageKey) -> R<Option<Vec<u8>
                 |r| r.get(0),
             )
             .optional()
-            .map_err(sql)?;
-        return match waiting {
-            None => open_frame(c, key),
-            waiting => Ok(waiting),
-        };
+            .map_err(sql);
     }
     let ciphertext: Option<Vec<u8>> = c
         .query_row(
@@ -544,18 +538,15 @@ fn to_send(
         Unreached::Message {
             key,
             receipt,
-            mut devices,
-            copied,
+            devices,
+            frame,
         } => {
-            if !copied.is_empty() && pushed(c, key)? {
-                devices.extend(copied);
-            }
             let conversation = key.conversation.0;
             (
                 (conversation, conversation),
                 Some(devices),
                 Vec::new(),
-                Some((key, receipt)),
+                Some((key, receipt, frame)),
             )
         }
         Unreached::Standing { reached } => (([0; 32], [0xff; 32]), None, reached, None),
@@ -584,12 +575,13 @@ fn to_send(
         return Ok(None);
     }
     let last = match message {
-        Some((key, true)) => match receipt(c, identity, key)? {
+        Some((key, true, _)) => match receipt(c, identity, key)? {
             // Sealed here.
             Some(frame) => Some((identity.installation, frame)),
             None => return Ok(None),
         },
-        Some((key, false)) => match text(c, identity, key)? {
+        Some((key, false, Some(frame))) => Some((key.installation, frame)),
+        Some((key, false, None)) => match text(c, identity, key)? {
             // Sealed by its origin: this device, or the one that handed it off to this mailbox.
             Some(frame) => Some((key.installation, frame)),
             None => return Ok(None),
@@ -1179,16 +1171,16 @@ mod tests {
         assert_eq!(given(&c), None);
     }
 
-    /// The outbox row went with the PC's `Ack`.
+    /// The outbox row goes with the first `Ack`. What waits for the answer to a copy brings the frame.
     #[test]
-    fn a_text_goes_into_the_queue_of_a_phone_while_its_copy_is_open() {
-        use super::super::push_store::tests::{KEY, ME, PHONE, answered_by_pc, end, sealed_text};
-        let send = |c: &Connection, devices: &[InstallationId], copied: &[InstallationId]| {
+    fn a_text_that_is_not_in_the_outbox_goes_with_the_frame_it_comes_with() {
+        use super::super::push_store::tests::{KEY, ME, PHONE, answered_by_pc, sealed_text};
+        let send = |c: &Connection, frame: Option<Vec<u8>>| {
             let unreached = Unreached::Message {
                 key: KEY,
                 receipt: false,
-                devices: devices.to_vec(),
-                copied: copied.to_vec(),
+                devices: vec![PHONE],
+                frame,
             };
             let send = to_send(c, ME, unreached, URL, 5).unwrap();
             let targets = send.into_iter().flat_map(|send| send.targets);
@@ -1200,21 +1192,11 @@ mod tests {
             params![KEY.conversation.0, PHONE.0, URL],
         )
         .unwrap();
-        let entry = [(PHONE, vec![(ME.installation, wire)])];
-        // The phone may still answer, unless the text was pushed to it before.
-        assert!(send(&c, &[], &[PHONE]).is_empty());
-        c.execute("UPDATE outbox SET pushed=1", []).unwrap();
-        assert_eq!(send(&c, &[], &[PHONE]), entry);
-        c.execute("UPDATE outbox SET pushed=0", []).unwrap();
+        let entry = [(PHONE, vec![(ME.installation, wire.clone())])];
+        assert_eq!(send(&c, None), entry);
         answered_by_pc(&mut c, 5);
-        assert_eq!(send(&c, &[PHONE], &[]), entry);
-        c.execute("UPDATE message SET cancel_requested=1", [])
-            .unwrap();
-        assert!(send(&c, &[PHONE], &[]).is_empty());
-        c.execute("UPDATE message SET cancel_requested=0", [])
-            .unwrap();
-        end(&mut c, &[]);
-        assert!(send(&c, &[PHONE], &[]).is_empty());
+        assert!(send(&c, None).is_empty());
+        assert_eq!(send(&c, Some(wire)), entry);
     }
 
     #[test]

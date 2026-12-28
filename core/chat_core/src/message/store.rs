@@ -728,7 +728,19 @@ pub(crate) fn execute(
                 MessageDbOp::Defer(key, false, now) => defer(c, key, false, now, decide, #[cfg(all(feature = "test-hooks", debug_assertions))] fault)?,
                 _ => return Err(invalid()),
             };
-            Ok(MessageDbReply::Push(super::push_store::PushDbReply::First(first.batch.take(), first.open)))
+            let super::push_store::FirstAttempt {
+                batch,
+                open,
+                pushed,
+                ..
+            } = *first;
+            Ok(MessageDbReply::Push(
+                super::push_store::PushDbReply::First {
+                    batch,
+                    open,
+                    pushed,
+                },
+            ))
         }
         MessageDbOp::ResealReceipt(key) => super::mls_store::reseal_receipt(c, key, mls_fault!(fault)),
         #[cfg(all(feature = "test-hooks", debug_assertions))]
