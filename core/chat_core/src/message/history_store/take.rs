@@ -1,14 +1,35 @@
-//! The taking side.
-#![expect(unused_variables, reason = "M9b Task 4 writes these")]
+//! The taking side. The wire format has checked how long things are. What is wrong beyond that is left
+//! out and counted, because a page that fails would be asked for again and again.
+use super::super::group_store::{Group, entries, invite, join, one, rows as rows_of, write};
+use super::super::mailbox_store::{mark_notify, stop_waiting};
+use super::super::mls_store::TEXT_LIMIT;
+use super::super::store::{
+    ANSWER_KIND, INVITE_KIND, TEXT_KIND, bump, bytes, conversation_id, ensure_conversation, find,
+    integer, invalid, uint,
+};
+use super::super::types::{ConversationId, MessageKey};
 use super::{Here, HistoryDbReply, R, TakeRow};
-use crate::account::InstallationId;
-use crate::history::{HistoryEnd, HistoryId, HistoryPage};
-use crate::{CoreError, ErrorCode};
+use crate::account::{InstallationId, PeerId};
+use crate::history::wire::{put_at, take_at};
+use crate::history::{
+    HeadOf, HistoryAt, HistoryEnd, HistoryHead, HistoryId, HistoryItem, HistoryPage, HistoryText,
+};
+use minicbor::{Decoder, Encoder};
+use rusqlite::params;
+use std::collections::BTreeMap;
+use std::collections::btree_map;
 
-fn not_yet() -> CoreError {
-    CoreError::new(ErrorCode::NotAvailable, "history_take")
-}
+/// `history_take.state`.
+const OFFERED: u8 = 0;
+const RUNNING: u8 = 1;
+const DONE: u8 = 2;
+const STOPPED: u8 = 3;
+const FULL: u8 = 4;
+/// `message.kind` of the line over what a device cannot see of a group. It is no text of anybody.
+const START_KIND: u8 = 8;
 
+/// The same offer again changes nothing about how far this device is. It goes on if it was full, and
+/// says once more how it ended if it is over.
 pub(super) fn offered(
     here: &Here<'_>,
     from: InstallationId,
@@ -16,7 +37,43 @@ pub(super) fn offered(
     texts: u64,
     now: u64,
 ) -> R<HistoryDbReply> {
-    Err(not_yet())
+    let (total, now) = (integer(texts)?, integer(now)?);
+    let known = rows(here)?
+        .into_iter()
+        .find(|row| row.from == from && row.id == id);
+    match known.map(|row| row.state) {
+        Some(DONE | STOPPED) => write(
+            here.tx,
+            "UPDATE history_take SET told=0 WHERE installation=?1",
+            params![from.0.as_slice()],
+        )?,
+        Some(state) => write(
+            here.tx,
+            "UPDATE history_take SET state=?2,total=?3,heard_at_ms=?4 WHERE installation=?1",
+            params![
+                from.0.as_slice(),
+                if state == FULL { RUNNING } else { state },
+                total,
+                now
+            ],
+        )?,
+        None => {
+            forget(here, from)?;
+            write(
+                here.tx,
+                "INSERT OR REPLACE INTO history_take VALUES(?1,?2,?3,?4,?4,?5,?6,0,0,0,NULL)",
+                params![
+                    from.0.as_slice(),
+                    id.0.as_slice(),
+                    OFFERED,
+                    now,
+                    encoded(&HistoryAt::Heads { after: None }),
+                    total
+                ],
+            )?
+        }
+    };
+    Ok(HistoryDbReply::Done)
 }
 
 pub(super) fn take(
@@ -26,23 +83,482 @@ pub(super) fn take(
     page: HistoryPage,
     now: u64,
 ) -> R<HistoryDbReply> {
-    Err(not_yet())
+    let goes_on =
+        |row: &TakeRow| row.from == from && row.id == id && matches!(row.state, OFFERED | RUNNING);
+    let Some(row) = rows(here)?.into_iter().find(goes_on) else {
+        return Ok(HistoryDbReply::Gone);
+    };
+    let mut taking = Taking {
+        here,
+        from,
+        now,
+        groups: BTreeMap::new(),
+        changed: Vec::new(),
+        alerts: false,
+    };
+    let (mut got, mut lost) = (0, page.failed);
+    for item in &page.items {
+        let kept = match item {
+            HistoryItem::Head(head) => taking.head(head)?,
+            HistoryItem::Text(text) => {
+                got += 1;
+                taking.text(text)?
+            }
+        };
+        lost = lost.saturating_add((!kept).into());
+    }
+    let Taking {
+        mut changed,
+        alerts,
+        ..
+    } = taking;
+    bump(here.tx)?;
+    let in_heads = |at: &Option<HistoryAt>| matches!(at, Some(HistoryAt::Heads { .. }));
+    let over = page.next.is_none();
+    if over || (in_heads(&row.at) && !in_heads(&page.next)) {
+        changed.extend(sort(here)?);
+    }
+    changed.sort();
+    changed.dedup();
+    write(
+        here.tx,
+        "UPDATE history_take SET state=?2,at=?3,got=got+?4,lost=min(lost+?5,?6),heard_at_ms=?7,told=0,ended_at_ms=?8 WHERE installation=?1",
+        params![
+            from.0.as_slice(),
+            if over { DONE } else { RUNNING },
+            page.next.as_ref().map(encoded),
+            got,
+            lost,
+            u32::MAX,
+            integer(now)?,
+            over.then_some(integer(now)?)
+        ],
+    )?;
+    if over {
+        // It is nowhere if one giver says so, and else above all that came: min() with a NULL is NULL.
+        write(
+            here.tx,
+            "INSERT INTO history_start SELECT conversation,line,zeroblob(32),lamport FROM history_start WHERE from_install=?1 ON CONFLICT DO UPDATE SET lamport=min(lamport,excluded.lamport)",
+            params![from.0.as_slice()],
+        )?;
+        forget(here, from)?;
+    }
+    Ok(HistoryDbReply::Took {
+        next: page.next,
+        changed,
+        alerts,
+    })
 }
 
+/// Only `take` knows that a hand-over is done.
 pub(super) fn end(
     here: &Here<'_>,
     from: InstallationId,
     end: HistoryEnd,
     now: u64,
 ) -> R<HistoryDbReply> {
-    Err(not_yet())
+    let (state, ended) = match end {
+        HistoryEnd::Done => return Err(invalid()),
+        HistoryEnd::Stopped => (STOPPED, Some(integer(now)?)),
+        HistoryEnd::Full => (FULL, None),
+    };
+    let was_open = write(
+        here.tx,
+        "UPDATE history_take SET state=?2,ended_at_ms=?3,told=0 WHERE installation=?1 AND state IN (0,1,4)",
+        params![from.0.as_slice(), state, ended],
+    )?;
+    if was_open == 0 {
+        return Ok(HistoryDbReply::Gone);
+    }
+    if state == STOPPED {
+        forget(here, from)?;
+    }
+    Ok(HistoryDbReply::Done)
 }
 
 pub(super) fn told(here: &Here<'_>, from: InstallationId, id: HistoryId) -> R<HistoryDbReply> {
-    Err(not_yet())
+    let ended = write(
+        here.tx,
+        "UPDATE history_take SET told=1 WHERE installation=?1 AND id=?2 AND state IN (2,3,4)",
+        params![from.0.as_slice(), id.0.as_slice()],
+    )?;
+    Ok(match ended {
+        0 => HistoryDbReply::Gone,
+        _ => HistoryDbReply::Done,
+    })
 }
 
-/// Empty while nothing here writes a row.
 pub(super) fn rows(here: &Here<'_>) -> R<Vec<TakeRow>> {
-    Ok(Vec::new())
+    rows_of(
+        here.tx,
+        "SELECT installation,id,state,started_at_ms,heard_at_ms,at,total,got,lost,told,ended_at_ms FROM history_take ORDER BY started_at_ms,installation",
+        [],
+        |r| {
+            let at = r.get::<_, Option<Vec<u8>>>(5)?;
+            let at = at.map(|at| take_at(&mut Decoder::new(&at))).transpose();
+            Ok(TakeRow {
+                from: InstallationId(bytes(r, 0)?),
+                id: HistoryId(bytes(r, 1)?),
+                state: r.get(2)?,
+                started_at_ms: uint(r, 3)?,
+                heard_at_ms: uint(r, 4)?,
+                at: at.map_err(|_| rusqlite::Error::InvalidQuery)?,
+                total: uint(r, 6)?,
+                got: uint(r, 7)?,
+                lost: r.get(8)?,
+                told: r.get(9)?,
+                ended_at_ms: r.get::<_, Option<i64>>(10)?.map(i64::unsigned_abs),
+            })
+        },
+    )
+}
+
+fn encoded(at: &HistoryAt) -> Vec<u8> {
+    let mut e = Encoder::new(Vec::new());
+    put_at(&mut e, at);
+    e.into_writer()
+}
+/// What `from` said that counts only until its hand-over ends.
+fn forget(here: &Here<'_>, from: InstallationId) -> R<()> {
+    for sql in [
+        "DELETE FROM history_head WHERE installation=?1",
+        "DELETE FROM history_start WHERE from_install=?1",
+    ] {
+        write(here.tx, sql, params![from.0.as_slice()])?;
+    }
+    Ok(())
+}
+/// Puts the conversation list in the order of the last texts, of which some may be still to come.
+/// Returns the conversations if the order was another one: each has a new place then.
+fn sort(here: &Here<'_>) -> R<Vec<ConversationId>> {
+    let places = rows_of(
+        here.tx,
+        "SELECT c.change_revision,c.id FROM conversation c ORDER BY max(
+             coalesce((SELECT m.sent_at_ms FROM message m WHERE m.conversation=c.id AND m.kind NOT IN (?1,?2) ORDER BY m.lamport DESC,m.sender_install DESC,m.msg_id DESC LIMIT 1),0),
+             coalesce((SELECT max(h.last_at_ms) FROM history_head h WHERE h.conversation=c.id),0)
+         ),c.change_revision,c.id",
+        params![START_KIND, ANSWER_KIND],
+        |r| Ok((uint(r, 0)?, ConversationId(bytes(r, 1)?))),
+    )?;
+    if places.is_sorted() {
+        return Ok(Vec::new());
+    }
+    for (_, id) in &places {
+        let revision = integer(bump(here.tx)?)?;
+        write(
+            here.tx,
+            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
+            params![id.0.as_slice(), revision],
+        )?;
+    }
+    Ok(places.into_iter().map(|(_, id)| id).collect())
+}
+
+/// Whose a conversation is.
+enum With {
+    Peer(PeerId),
+    Group,
+}
+
+/// The items of one page on their way into the database. `head` and `text` say whether the item is
+/// here now.
+struct Taking<'a> {
+    here: &'a Here<'a>,
+    from: InstallationId,
+    now: u64,
+    groups: BTreeMap<ConversationId, Group<'a>>,
+    changed: Vec<ConversationId>,
+    alerts: bool,
+}
+impl Taking<'_> {
+    fn is_direct(&self, id: ConversationId, peer: PeerId) -> bool {
+        // An `Err` is this account itself.
+        conversation_id(self.here.me.peer, peer).is_ok_and(|direct| direct == id)
+    }
+    fn with(&self, id: ConversationId) -> R<Option<With>> {
+        let peer = one(
+            self.here.tx,
+            "SELECT peer FROM conversation WHERE id=?1",
+            params![id.0.as_slice()],
+            |r| match r.get_ref(0)? {
+                rusqlite::types::ValueRef::Null => Ok(With::Group),
+                _ => bytes(r, 0).map(|peer| With::Peer(PeerId(peer))),
+            },
+        )?;
+        Ok(peer)
+    }
+
+    fn head(&mut self, head: &HistoryHead) -> R<bool> {
+        let (tx, id) = (self.here.tx, head.conversation);
+        let (Ok(lamport_max), Ok(last_at_ms)) =
+            (integer(head.lamport_max), integer(head.last_at_ms))
+        else {
+            return Ok(false);
+        };
+        let shows = match &head.of {
+            HeadOf::Direct { peer } => {
+                if !self.is_direct(id, *peer) {
+                    return Ok(false);
+                }
+                let known = matches!(self.with(id)?, Some(With::Peer(_)));
+                ensure_conversation(tx, id, *peer)?;
+                !known
+            }
+            HeadOf::Group {
+                title,
+                members,
+                names,
+                starts,
+                ..
+            } => {
+                let starts: Result<Vec<_>, _> = starts
+                    .iter()
+                    .map(|line| {
+                        line.lamport
+                            .map(integer)
+                            .transpose()
+                            .map(|at| (line.id, at))
+                    })
+                    .collect();
+                let Ok(starts) = starts else {
+                    return Ok(false);
+                };
+                if !join::can_be_group(tx, self.here.local, id)? {
+                    return Ok(false);
+                }
+                let mut shows = join::was_in(tx, id, title, *members, self.now)?;
+                for (person, name) in names {
+                    let new = write(
+                        tx,
+                        "INSERT OR IGNORE INTO group_name VALUES(?1,?2,?3)",
+                        params![id.0.as_slice(), person.0.as_slice(), name],
+                    )?;
+                    shows |= new > 0;
+                }
+                for (line, lamport) in starts {
+                    write(
+                        tx,
+                        "INSERT OR REPLACE INTO history_start VALUES(?1,?2,?3,?4)",
+                        params![
+                            id.0.as_slice(),
+                            line.0.as_slice(),
+                            self.from.0.as_slice(),
+                            lamport
+                        ],
+                    )?;
+                }
+                shows
+            }
+        };
+        // A text that is written here now goes below all that is still to come.
+        write(
+            tx,
+            "UPDATE conversation SET lamport_max=max(lamport_max,?2) WHERE id=?1",
+            params![id.0.as_slice(), lamport_max],
+        )?;
+        write(
+            tx,
+            "INSERT OR REPLACE INTO history_head VALUES(?1,?2,?3)",
+            params![self.from.0.as_slice(), id.0.as_slice(), last_at_ms],
+        )?;
+        if shows {
+            self.changed.push(id);
+        }
+        Ok(true)
+    }
+
+    /// Nothing is made of a text but its rows: no receipt, no log entry and no delivery. One that is
+    /// here stays as it is.
+    fn text(&mut self, text: &HistoryText) -> R<bool> {
+        let (here, key) = (self.here, text.key);
+        let (tx, me) = (here.tx, here.me.peer);
+        if find(tx, key)?.is_some() {
+            return Ok(true);
+        }
+        let with = match self.is_direct(key.conversation, key.sender) {
+            true => Some(With::Peer(key.sender)),
+            false => self.with(key.conversation)?,
+        };
+        let fits = match &with {
+            Some(With::Peer(peer)) => {
+                let kind = if text.invite.is_some() {
+                    INVITE_KIND
+                } else {
+                    TEXT_KIND
+                };
+                [*peer, me].contains(&key.sender) && text.kind == kind
+            }
+            // The lines are the group's.
+            Some(With::Group) => text.kind != INVITE_KIND,
+            None => false,
+        };
+        let times = [
+            Some(text.sent_at_ms),
+            Some(text.recv_at_ms),
+            text.delivered_at_ms,
+            text.read_at_ms,
+        ]
+        .map(|at| at.map(integer).transpose());
+        let ([Ok(sent), Ok(received), Ok(delivered), Ok(read)], Ok(lamport)) =
+            (times, integer(text.lamport))
+        else {
+            return Ok(false);
+        };
+        let Some(with) = with.filter(|_| fits && (1..=TEXT_LIMIT).contains(&text.body.len()))
+        else {
+            return Ok(false);
+        };
+        let mut card = None;
+        let lamport = match with {
+            With::Peer(peer) => {
+                if let Some(invite) = &text.invite {
+                    let to = if key.sender == me { peer } else { me };
+                    let signed = invite::read(tx, here.local, key, &invite.invite, to, self.now)?;
+                    let Some(signed) = signed else {
+                        return Ok(false);
+                    };
+                    card = Some((invite, signed));
+                }
+                if self.is_taken(key, lamport)? {
+                    return Ok(false);
+                }
+                ensure_conversation(tx, key.conversation, peer)?;
+                lamport
+            }
+            With::Group => {
+                let group = match self.groups.entry(key.conversation) {
+                    btree_map::Entry::Occupied(group) => group.into_mut(),
+                    btree_map::Entry::Vacant(group) => group.insert(Group::load(
+                        tx,
+                        key.conversation,
+                        here.local,
+                        here.me.into(),
+                    )?),
+                };
+                entries::place(group, key, text.lamport)?
+            }
+        };
+
+        let said = matches!(text.kind, TEXT_KIND | INVITE_KIND);
+        let own = said && key.sender == me;
+        // What another own device learned before the text came, as in `mls_store::store_text`.
+        let ahead = rows_of(
+            tx,
+            "SELECT kind,at_ms FROM mailbox_status_ahead WHERE conversation=?1 AND sender_peer=?2 AND msg_id=?3",
+            params![
+                key.conversation.0.as_slice(),
+                key.sender.0.as_slice(),
+                key.id.0.as_slice()
+            ],
+            |r| Ok((r.get::<_, u8>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        let first = |known: Option<i64>, kinds: &[u8]| {
+            let ahead = ahead.iter().filter(|(kind, _)| kinds.contains(kind));
+            ahead.map(|(_, at)| *at).chain(known).min()
+        };
+        let (delivered, read) = match own {
+            true => (first(delivered, &[2, 3]), first(read, &[3])),
+            false => (delivered, read),
+        };
+        let seen = own
+            || !said
+            || text.seen
+            || first(None, &[1]).is_some()
+            || self.read_elsewhere(key.conversation, lamport)?;
+        stop_waiting(tx, key)?;
+        write(
+            tx,
+            "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,NULL,NULL,X'',?16)",
+            params![
+                key.conversation.0.as_slice(),
+                key.sender.0.as_slice(),
+                key.installation.0.as_slice(),
+                key.id.0.as_slice(),
+                lamport,
+                text.prev_hash.as_slice(),
+                text.payload_hash.as_slice(),
+                sent,
+                received,
+                text.body,
+                own,
+                own || !said,
+                delivered,
+                read,
+                seen,
+                text.kind
+            ],
+        )?;
+        write(
+            tx,
+            // A withdrawal (kind 4) stays.
+            "DELETE FROM mailbox_status_ahead WHERE conversation=?1 AND sender_peer=?2 AND msg_id=?3 AND kind<>4",
+            params![
+                key.conversation.0.as_slice(),
+                key.sender.0.as_slice(),
+                key.id.0.as_slice()
+            ],
+        )?;
+        write(
+            tx,
+            "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?3 WHERE id=?1",
+            params![key.conversation.0.as_slice(), lamport, !seen],
+        )?;
+        if text.over_mls {
+            // Without it a read would go out as a plain receipt, which the sender refuses.
+            write(
+                tx,
+                "INSERT OR IGNORE INTO processed_ct VALUES(2,?1,?2,?3,?4)",
+                params![
+                    key.sender.0.as_slice(),
+                    key.installation.0.as_slice(),
+                    text.payload_hash.as_slice(),
+                    integer(self.now)?
+                ],
+            )?;
+        }
+        if let Some((card, signed)) = card {
+            invite::keep(tx, key, &signed, &card.title, &card.names, card.count)?;
+            write(
+                tx,
+                "UPDATE group_invite SET state=?2,accepted_by=?3 WHERE invite=?1",
+                params![
+                    signed.id().0.as_slice(),
+                    card.state,
+                    card.accepted_by.as_ref().map(|id| id.0.as_slice())
+                ],
+            )?;
+            invite::catch_up(tx, here.local, here.me.into(), &signed)?;
+        }
+        if text.late && !seen {
+            mark_notify(tx, key, self.from)?;
+            self.alerts = true;
+        }
+        self.changed.push(key.conversation);
+        Ok(true)
+    }
+    /// Another sender's message with the same device and message id has this place.
+    fn is_taken(&self, key: MessageKey, lamport: i64) -> R<bool> {
+        let taken = one(
+            self.here.tx,
+            "SELECT 1 FROM message WHERE conversation=?1 AND lamport=?2 AND sender_install=?3 AND msg_id=?4",
+            params![
+                key.conversation.0.as_slice(),
+                lamport,
+                key.installation.0.as_slice(),
+                key.id.0.as_slice()
+            ],
+            |_| Ok(()),
+        )?;
+        Ok(taken.is_some())
+    }
+    /// `group_store::texts::read_elsewhere`, and never for a 1:1 conversation.
+    fn read_elsewhere(&self, id: ConversationId, lamport: i64) -> R<bool> {
+        let read = one(
+            self.here.tx,
+            "SELECT 1 FROM group_chat WHERE conversation=?1 AND ?2>ahead_from AND ?2<=ahead_to",
+            params![id.0.as_slice(), lamport],
+            |_| Ok(()),
+        )?;
+        Ok(read.is_some())
+    }
 }
