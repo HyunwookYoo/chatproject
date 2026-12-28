@@ -1825,6 +1825,7 @@ impl Manager {
             peer,
             receipt: false,
             reached: reached.to_vec(),
+            copied: Vec::new(),
         };
         self.queue_put(&reach, request).await;
     }

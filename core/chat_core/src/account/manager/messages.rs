@@ -1,4 +1,5 @@
 //! M4 message authorization and one bounded network attempt; scheduling remains separate.
+use super::push::Copying;
 use super::*;
 use crate::account::{
     auth,
@@ -6,6 +7,7 @@ use crate::account::{
 };
 use crate::message::{
     mls_group::{Delivery, DueDelivery},
+    push_store::CopyLeft,
     store::{MessageDbOp, MessageDbReply, MessageRepo, PrepareToken, conversation_id},
     types::{BlockReason, ConversationId, MessageKey},
     wire::{self, Frame, ReceiptFrame, RejectReason},
@@ -53,17 +55,31 @@ pub(crate) struct AttemptResult {
     pub ahead: Vec<(DueDelivery, Delivery)>,
     /// The `(conversation, recipient)` this attempt reserved for those deliveries.
     pub reserved: Option<(ConversationId, InstallationId)>,
-    /// The devices sent a copy of the acknowledged `App` frame (spec 5.3).
-    pub copied: Vec<InstallationId>,
+    /// The copies of the acknowledged `App` frame (spec 5.3).
+    pub copied: Vec<SentCopy>,
+}
+/// A copy of a text, and the task that waits for the device's answer to it.
+pub(crate) struct SentCopy {
+    session: Session,
+    answer: tokio::task::JoinHandle<Result<MlsReply, ErrorCode>>,
 }
 /// A text's or (`receipt`) a receipt's attempt that went out, or tried to: the devices of its
 /// peer it reached. A text's push (M7 spec 6.1) and its queues (M8 spec 8.1) decide from this
-/// one list, each on its own; a receipt has queues only.
+/// one list, each on its own; a receipt has queues only. `reached` has the devices of `copied` too,
+/// which are decided on with their answers.
 pub(super) struct Reach {
     pub key: MessageKey,
     pub peer: PeerId,
     pub receipt: bool,
     pub reached: Vec<InstallationId>,
+    pub copied: Vec<SentCopy>,
+}
+impl Reach {
+    /// The devices that were sent a copy, with their accounts.
+    pub fn copied(&self) -> impl Iterator<Item = (PeerId, InstallationId)> {
+        let grants = self.copied.iter().map(|copy| &copy.session.grant);
+        grants.map(|grant| (grant.peer, grant.installation))
+    }
 }
 struct Pending {
     peer: PeerId,
@@ -535,28 +551,23 @@ impl NetworkAttempt {
             Ok(Err(code)) => AttemptOutcome::Transient(code),
             Err(_) => AttemptOutcome::Transient(ErrorCode::NetworkTimeout),
         };
-        // The recipient has it: copies go out on their own and nobody waits for them.
+        // The recipient has it: copies go out on their own and the outcome does not wait for them.
         if let (AttemptOutcome::Acked, Some(wire)) = (&outcome, copy) {
-            let sessions: Vec<Session> = self
-                .copies
-                .into_iter()
-                .filter(|session| {
-                    self.authority.permits(&SessionLease {
-                        session: session.clone(),
-                        ticket: lease.ticket,
-                    })
-                })
-                .collect();
-            #[cfg(all(feature = "test-hooks", debug_assertions))]
-            for _ in &sessions {
-                self.frames.lock().unwrap().push(wire.clone());
-            }
-            copied = sessions.iter().map(|s| s.grant.installation).collect();
-            tokio::spawn(async move {
-                for session in sessions {
-                    let _ = super::mls::exchange(&session, &wire).await;
+            for session in self.copies {
+                let lease = SessionLease {
+                    session: session.clone(),
+                    ticket: lease.ticket,
+                };
+                if !self.authority.permits(&lease) {
+                    continue;
                 }
-            });
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                self.frames.lock().unwrap().push(wire.clone());
+                let wire = wire.clone();
+                let answer =
+                    tokio::spawn(async move { super::mls::exchange(&lease.session, &wire).await });
+                copied.push(SentCopy { session, answer });
+            }
         }
         AttemptResult {
             key: job.key,
@@ -1166,7 +1177,8 @@ impl Manager {
             let recipient = session.grant.installation;
             // Spec 5.3: once the recipient has the text, the same ciphertext also goes, best
             // effort, to the other connected devices of the peer and of this account that hold
-            // a leaf in the group and have not refused kind 17. Their answers change nothing.
+            // a leaf in the group and have not refused kind 17. Their answers decide on their pushes
+            // and queue entries only (`Manager::await_copy`).
             let own = self.local()?.keys.peer_id();
             let copies: Vec<Session> = self
                 .mls_sessions()
@@ -1388,10 +1400,11 @@ impl Manager {
             let recipient = result.lease.session.grant.installation;
             // A text's attempt that went out (or tried to) decides its push with the outcome it
             // records, once (M7 spec 6.1): the devices it reached get none.
+            let copied = std::mem::take(&mut result.copied);
             let reached = match result.outcome {
                 AttemptOutcome::Acked => Some(
                     std::iter::once(recipient)
-                        .chain(std::mem::take(&mut result.copied))
+                        .chain(copied.iter().map(|copy| copy.session.grant.installation))
                         .collect(),
                 ),
                 AttemptOutcome::Written
@@ -1405,6 +1418,7 @@ impl Manager {
                 peer: pending.peer,
                 receipt: pending.receipt.is_some(),
                 reached,
+                copied,
             });
             // A text's queues ride its outcome (`attempt_db`); a receipt's are below.
             let (mut reach, receipt_reach) = match reach {
@@ -2274,27 +2288,48 @@ impl Manager {
     /// Records a text or receipt attempt's outcome `op`. With `reach` (an attempt that went out
     /// or tried to), the devices it did not reach get it in their queues (read before the
     /// outcome is stored: an acknowledged text's row goes with it) and a text's push is decided,
-    /// each on its own from the same list (M8 spec 8.1).
+    /// each on its own from the same list (M8 spec 8.1). The answers to its copies are waited for.
     pub(super) async fn attempt_db(
         &mut self,
         op: MessageDbOp,
         reach: Option<Reach>,
         request: Request,
-    ) -> Result<MessageDbReply, CoreError> {
+    ) -> Result<(), CoreError> {
         let Some(mut reach) = reach else {
-            return self.message_db(op, request).await;
+            return self.message_db(op, request).await.map(drop);
         };
         // They would drop the text: nothing for them goes to a server.
         if !reach.receipt {
-            reach.reached.extend(self.messages.refused.keys());
+            let refused = &self.messages.refused;
+            reach.reached.extend(refused.keys());
+            reach
+                .copied
+                .retain(|copy| !refused.contains_key(&copy.session.grant.installation));
         }
         self.queue_put(&reach, request).await;
         let first = if reach.receipt {
             None
         } else {
-            self.push_first(reach.peer, reach.reached)
+            self.push_first(&reach)
         };
-        self.outcome_db(op, first, request).await
+        let open = self.outcome_db(op, first, request).await?;
+        for SentCopy { session, answer } in reach.copied {
+            let to = CopyLeft {
+                key: reach.key,
+                peer: session.grant.peer,
+                to: session.grant.installation,
+            };
+            if open.contains(&to.to) {
+                let copy = Copying {
+                    to,
+                    over: Some(session.conn.stable_id()),
+                    again: false,
+                };
+                let answer = async { answer.await.unwrap_or(Err(ErrorCode::TransportFailed)) };
+                self.await_copy(copy, answer, request.ticket);
+            }
+        }
+        Ok(())
     }
 
     /// The `Reach` of a text or receipt no device of `peer` was reached for, sealed first so its
@@ -2327,6 +2362,7 @@ impl Manager {
             peer,
             receipt,
             reached: Vec::new(),
+            copied: Vec::new(),
         })
     }
     /// The job could not start: no device of `peer` was reached, or it may not go to it.

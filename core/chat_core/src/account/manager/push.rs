@@ -660,20 +660,16 @@ impl Manager {
         self.push_deliver(now, request).await;
     }
 
-    /// What the push decision of a text's first attempt needs (spec 6.1), `reached` being the
-    /// devices the attempt reached; `None` without a proxy (no request of any kind then).
-    pub(super) fn push_first(
-        &self,
-        peer: PeerId,
-        reached: Vec<InstallationId>,
-    ) -> Option<Box<FirstAttempt>> {
-        if !self.push_on() {
+    /// What the push decision of a text's first attempt needs (spec 6.1). `None` without a proxy (no
+    /// request of any kind then), unless there are copies whose devices may need a queue entry.
+    pub(super) fn push_first(&self, reach: &super::messages::Reach) -> Option<Box<FirstAttempt>> {
+        if !self.push_on() && (!self.queue_on() || reach.copied.is_empty()) {
             return None;
         }
         Some(Box::new(FirstAttempt {
-            devices: self.current_installations(peer),
-            reached,
-            copied: Vec::new(),
+            devices: self.current_installations(reach.peer),
+            reached: reach.reached.clone(),
+            copied: reach.copied().collect(),
             push: self.push_on(),
             wall: self.services.clock.wall_ms(),
             batch: None,
@@ -818,23 +814,27 @@ impl Manager {
     }
 
     /// Records a text attempt's outcome `op`, with its push decision in the same transaction
-    /// when `first` is given, and sends the push decided on.
+    /// when `first` is given, and sends the push decided on. Returns the devices whose answers to a
+    /// copy of the text are to be waited for.
     pub(super) async fn outcome_db(
         &mut self,
         op: MessageDbOp,
         first: Option<Box<FirstAttempt>>,
         request: Request,
-    ) -> Result<MessageDbReply, CoreError> {
+    ) -> Result<Vec<InstallationId>, CoreError> {
         let Some(first) = first else {
-            return self.message_db(op, request).await;
+            return self.message_db(op, request).await.map(|_| Vec::new());
         };
         let reply = self
             .message_db(MessageDbOp::FirstAttempt(Box::new(op), first), request)
             .await?;
-        if let MessageDbReply::Push(PushDbReply::First(Some(batch), _)) = reply {
+        let MessageDbReply::Push(PushDbReply::First(batch, open)) = reply else {
+            return Ok(Vec::new());
+        };
+        if let Some(batch) = batch {
             self.push_send(batch, request.ticket);
         }
-        Ok(MessageDbReply::Done)
+        Ok(open)
     }
 
     /// The own texts of `entries` go to a mailbox now: those whose push is not decided yet (no

@@ -244,7 +244,7 @@ impl Manager {
                 .into_iter()
                 .filter(|i| !reach.reached.contains(i))
                 .collect(),
-            copied: Vec::new(),
+            copied: reach.copied().map(|(_, device)| device).collect(),
         };
         self.queue_send(Some(reach.key), unreached, request).await;
     }
