@@ -225,6 +225,9 @@ pub(crate) enum Delivery {
     Settled,
     /// Try again after the back-off.
     Retry,
+    /// As `Retry`, of a routing frame that the recipient has no group for (yet). Only these tries
+    /// bring the frame to its limits (`push_store::delivered`).
+    Refused,
 }
 
 /// What became of a received Commit or Welcome.
@@ -1976,7 +1979,7 @@ fn delivered(
                 }
             }
         }
-        Delivery::Retry => {
+        Delivery::Retry | Delivery::Refused => {
             let attempts: Option<u64> = tx
                 .query_row(
                     "SELECT attempts FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?3 AND epoch=?4",

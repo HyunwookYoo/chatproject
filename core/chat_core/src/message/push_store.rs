@@ -34,9 +34,9 @@ type R<T> = Result<T, CoreError>;
 const DUE_MAX: i64 = 16;
 /// Most unreachable recipients one `UnreachableDue` returns.
 const UNREACHABLE_MAX: i64 = 64;
-/// A frame tried this often (about 9 min of connection) is worth no dial of its own: it goes when
+/// A frame refused this often (about 9 min of connection) is worth no dial of its own: it goes when
 /// there is a session anyway, or when the recipient joins the group (`joined`).
-const DIAL_TRIES: i64 = 10;
+const DIAL_TRIES: u64 = 10;
 
 /// This device's `push_local` row.
 #[derive(Clone)]
@@ -1192,7 +1192,7 @@ fn delivered(
                 key,
             )
             .map_err(sql)?,
-        Delivery::Retry => {
+        Delivery::Retry | Delivery::Refused => {
             let attempts: Option<u64> = tx
                 .query_row(
                     "SELECT attempts FROM push_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?4 AND wire=?3",
@@ -1204,7 +1204,10 @@ fn delivered(
             match attempts {
                 Some(attempts) => {
                     // The M4 receipt back-off: 1 s doubling to 5 min.
-                    let attempts = attempts.saturating_add(1).min(u64::from(u32::MAX));
+                    // No answer, or `Busy`, does not say that the group is missing, so it grows the
+                    // wait (up to 4 min) and reaches no limit.
+                    let counts = outcome == Delivery::Refused || attempts < DIAL_TRIES - 1;
+                    let attempts = attempts.saturating_add(counts.into()).min(u64::from(u32::MAX));
                     let next = now.saturating_add(super::scheduler::retry_delay(attempts));
                     tx.execute(
                         "UPDATE push_delivery SET attempts=?4,next_retry_at_ms=?5 WHERE conversation=?1 AND recipient_install=?2 AND kind=?6 AND wire=?3",
@@ -1256,7 +1259,7 @@ fn unreachable(c: &Connection, now: u64) -> R<Vec<(ConversationId, InstallationI
     let mut q = c
         .prepare("SELECT DISTINCT d.conversation,d.recipient_install,v.peer FROM push_delivery d JOIN conversation v ON v.id=d.conversation WHERE d.kind IN (1,2) AND d.next_retry_at_ms<=?1 AND d.attempts<?3 ORDER BY d.recipient_install,d.conversation LIMIT ?2")
         .map_err(sql)?;
-    q.query_map(params![integer(now)?, UNREACHABLE_MAX, DIAL_TRIES], |r| {
+    q.query_map(params![integer(now)?, UNREACHABLE_MAX, integer(DIAL_TRIES)?], |r| {
         Ok((
             ConversationId(bytes(r, 0)?),
             InstallationId(bytes(r, 1)?),
@@ -2110,11 +2113,33 @@ pub(super) mod tests {
         let frame = (conv, theirs, FrameKind::QueueRef, [1].as_slice());
         for _ in 0..DIAL_TRIES {
             assert_eq!(unreachable(&c, u64::MAX >> 1).unwrap().len(), 2);
-            delivered(&mut c, frame, Delivery::Retry, 5, super::super::mls_store::NO_FAULT).unwrap();
+            delivered(&mut c, frame, Delivery::Refused, 5, super::super::mls_store::NO_FAULT).unwrap();
         }
         assert_eq!(unreachable(&c, u64::MAX >> 1).unwrap(), [(conv, mine, peer)]);
         joined(&mut c, conv, theirs, 6, super::super::mls_store::NO_FAULT).unwrap();
         assert_eq!(unreachable(&c, 6).unwrap().len(), 2);
+    }
+
+    /// A device that gives no answer, or is busy, has refused nothing. However often that is, the frame
+    /// comes to neither limit, and it does not take away what refusals have counted.
+    #[test]
+    fn only_refusals_bring_a_frame_to_its_limits() {
+        let (mut c, conv, _, _, [theirs, _]) = queued_for_both();
+        let frame = (conv, theirs, FrameKind::QueueRef, [1].as_slice());
+        let mut tries = |outcome, times: u64| -> (u64, u64) {
+            for _ in 0..times {
+                delivered(&mut c, frame, outcome, 5, super::super::mls_store::NO_FAULT).unwrap();
+            }
+            c.query_row(
+                "SELECT attempts,next_retry_at_ms-5 FROM push_delivery WHERE recipient_install=?1",
+                params![theirs.0.as_slice()],
+                |r| Ok((uint(r, 0)?, uint(r, 1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(tries(Delivery::Retry, 400), (DIAL_TRIES - 1, 256_000));
+        assert_eq!(tries(Delivery::Refused, 20), (DIAL_TRIES + 19, 300_000));
+        assert_eq!(tries(Delivery::Retry, 400), (DIAL_TRIES + 19, 300_000));
     }
 
     fn recipients_left(c: &Connection) -> Vec<[u8; 32]> {

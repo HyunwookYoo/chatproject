@@ -2052,7 +2052,7 @@ fn routing_outcome(result: &Result<MlsReply, ErrorCode>, attempts: u64) -> Deliv
         Ok(MlsReply::DecryptFailed {
             class: CLASS_NO_GROUP,
             ..
-        }) if attempts.saturating_add(1) < REFUSED_TRIES => Delivery::Retry,
+        }) if attempts.saturating_add(1) < REFUSED_TRIES => Delivery::Refused,
         result => super::mls::delivery_outcome(result),
     }
 }
@@ -2110,8 +2110,8 @@ mod tests {
         for epoch in [0, 1] {
             let class = CLASS_NO_GROUP;
             let refused = Ok(MlsReply::DecryptFailed { class, epoch });
-            assert_eq!(routing_outcome(&refused, 0), Delivery::Retry);
-            assert_eq!(routing_outcome(&refused, REFUSED_TRIES - 2), Delivery::Retry);
+            assert_eq!(routing_outcome(&refused, 0), Delivery::Refused);
+            assert_eq!(routing_outcome(&refused, REFUSED_TRIES - 2), Delivery::Refused);
             assert_eq!(routing_outcome(&refused, REFUSED_TRIES - 1), Delivery::Settled);
         }
         let silent = Err(ErrorCode::NetworkTimeout);
