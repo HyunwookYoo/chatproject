@@ -1145,8 +1145,8 @@ async fn a_text_passes_over_a_device_that_waits_for_confirmation() {
     }
 }
 
-/// The text waits for the next one of its tries, which are minutes apart by now. That one goes to the
-/// PC, which came back first, and the phone gets it right after that.
+/// The tries of the text are minutes apart by now. It goes to the PC as soon as that is back, which is
+/// first, and the phone gets it right after that.
 #[tokio::test]
 async fn a_refusal_costs_an_old_text_no_further_wait() {
     let mut net = confirmed_on_the_phone(&[0], true).await;
@@ -1159,16 +1159,13 @@ async fn a_refusal_costs_an_old_text_no_further_wait() {
     let messages = net.core(0).account.messages();
     let text = messages.send_text(person, MessageId([1; 16]), "hi".into());
     let key = text.await.unwrap().key;
-    let retry = async |net: &GroupNet| {
-        let due = net.core(0).account.message_test_outbox(key).await.unwrap();
-        let row = net.store(0).message_facts(key).await.unwrap().retry;
-        (due.now_ms, row.unwrap())
-    };
     net.until(async || {
         net.advance(5_000);
-        retry(&net).await.1.1 >= 256_000
+        let row = net.store(0).message_facts(key).await.unwrap().retry;
+        row.unwrap().1 >= 256_000
     })
     .await;
+    let before = net.passed.get();
     for n in [2, 1] {
         net.start(n).await;
     }
@@ -1177,16 +1174,10 @@ async fn a_refusal_costs_an_old_text_no_further_wait() {
     account.group_test_dials(true).await.unwrap();
     net.until(async || net.with(2).await.contains(&0)).await;
     net.link(0, 1).await;
-    let (now, (attempts, _, due)) = retry(&net).await;
-    assert!(due > now + 60_000, "it is due soon anyway");
-    let before = net.passed.get();
     net.pass_until(async || arrived(delivery(net.core(0), key).await))
         .await;
     let took = net.passed.get() - before;
-    assert!(
-        took <= due - now + 5_000,
-        "{took} ms after {attempts} tries"
-    );
+    assert!(took <= 20_000, "{took} ms");
 }
 
 /// A receipt is for the device that wrote the text, which is the PC. The phone takes it for that one.

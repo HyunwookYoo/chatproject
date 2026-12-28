@@ -37,6 +37,7 @@ mod refusal;
 mod send;
 pub(super) mod sync;
 use commit::Plan;
+pub(super) use connect::Try;
 use connect::{Dialing, QUIET_MS};
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub use connect::{GroupWant, targets as group_targets};

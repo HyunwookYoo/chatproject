@@ -593,7 +593,8 @@ impl AccountHandle {
         self.send(|reply| Command::Refresh(peer, reply)).await
     }
     /// The app came back: tries my record now unless an attempt ended less than
-    /// `NUDGE_MIN_GAP` ago, then no sooner than that. Does nothing once my record is observed.
+    /// `NUDGE_MIN_GAP` ago, then no sooner than that. Does nothing for it once it is observed.
+    /// Contacts that were not looked up for as long need no more rest.
     pub async fn nudge_record(&self) -> Result<(), CoreError> {
         self.send(Command::Nudge).await
     }
@@ -1875,8 +1876,10 @@ impl Manager {
         }) && !self.receipt_waits()
     }
     /// A resume: tries now, or once `NUDGE_MIN_GAP` after the last attempt ended, whichever is
-    /// later; nothing on an observed account. A desktop's focus churn adds no attempt.
+    /// later; on an observed account only the lookup rests of contacts end. A desktop's focus churn
+    /// adds no attempt.
     fn nudge(&mut self, reply: oneshot::Sender<Result<(), CoreError>>) {
+        self.end_lookup_rests(publish_retry::NUDGE_MIN_GAP);
         if self.observed() {
             let _ = reply.send(Ok(()));
             return;
@@ -3333,6 +3336,29 @@ impl Manager {
     fn local_authorized(&self) -> bool {
         self.ready().is_ok() && self.local().is_ok_and(|local| Self::local_authorized_at(local,self.services.clock.unix_seconds()))
     }
+    /// Whether this device only waits for a good record of its own: the last one is over, or too new
+    /// for this clock, or none is published yet. A conflict and a removed device are no wait.
+    fn own_record_over(&self) -> bool {
+        let now = self.services.clock.unix_seconds();
+        self.local().is_ok_and(|local| {
+            let records = &local.records;
+            records.conflict.is_none()
+                && records.state != PublicationState::Conflict
+                && !records.removed(local)
+                && records.accepted.as_ref().is_none_or(|r| !r.current(now) || r.record.is_expired(now))
+        })
+    }
+    /// The same for a record that a text to `peer` needs: the own one, or `peer`'s.
+    fn record_over(&self, peer: PeerId) -> bool {
+        let now = self.services.clock.unix_seconds();
+        self.own_record_over()
+            || self.local_authorized()
+                && self.remote_entry(peer).is_some_and(|r| {
+                    r.conflict.is_none()
+                        && r.accepted.seq >= r.floor
+                        && (!r.accepted.current(now) || r.accepted.record.is_expired(now))
+                })
+    }
     fn local_authorized_at(local: &LocalAccount, now:u64) -> bool {
         let Some(record)=&local.records.accepted else {return false;};
         local.records.conflict.is_none()
@@ -4022,7 +4048,8 @@ impl Manager {
         }
         // Release only current authorized Blocked work before announcing a ready session.
         let device = Some(grant.installation);
-        if let Err(error) = self.release_message_peer(grant.peer, device).await {
+        let for_text = proof_owner.is_some();
+        if let Err(error) = self.release_message_peer(grant.peer, device, for_text).await {
             conn.close(0u32.into(), b"message release failed");
             return Err(error);
         }
@@ -4773,7 +4800,7 @@ impl Manager {
     async fn release_contact(&mut self, peer: PeerId) {
         // The dial for a text goes to another device; the text goes to the one that is here.
         self.stop_acquiring(peer);
-        let _ = self.release_message_peer(peer, None).await;
+        let _ = self.release_message_peer(peer, None, false).await;
         self.mailbox_wake(peer);
         self.retry_group_with(peer);
     }

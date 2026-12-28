@@ -1120,6 +1120,7 @@ void main() {
       reason: 'other failures still show',
     );
   });
+  // The core looks nothing up for a record that is good. It looks for contacts it waits for.
   testWidgets('resume_when_active_does_not_refresh', (t) async {
     final c = ScreenClient()..phase = a.AccountPhase.active;
     await mountAccount(t, c);
@@ -1128,7 +1129,7 @@ void main() {
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pumpAndSettle();
     expect(c.refreshed, isEmpty);
-    expect(c.nudged, 0);
+    expect(c.nudged, 1);
   });
   testWidgets('active does not offer overwrite recovery', (t) async {
     final c = ScreenClient()..phase = a.AccountPhase.active;
