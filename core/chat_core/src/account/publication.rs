@@ -899,10 +899,12 @@ impl RecordState {
                 // A completed lookup has reconciled the same base (or absence).
                 // Renew only the already-approved exact membership, at a new seq.
                 let old = self.clone();
-                let unconfirmed = self.confirmed_base().is_err();
+                // Another device in the list may have changed it since.
+                let drop_add = self.confirmed_base().is_err()
+                    && self.accepted.as_ref().is_some_and(|a| a.record.devices.len() > 1);
                 let pending = std::mem::take(&mut self.pending);
                 for intent in pending {
-                    if intent.operation == PacketOperation::Add && unconfirmed {
+                    if intent.operation == PacketOperation::Add && drop_add {
                         // A new signature is a new add. The accepted list goes on below, and the
                         // person links the device again.
                         continue;

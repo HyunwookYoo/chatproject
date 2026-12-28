@@ -338,7 +338,8 @@ async fn a_higher_seq_without_its_record_does_not_lock_the_account() {
 }
 
 /// An add that expired before it was observed is signed again only on a list that the lookup
-/// found. Without one it is dropped and the accepted list goes on. A revoke still goes out.
+/// found. Without one, and with another device in the list, it is dropped and the accepted list
+/// goes on. A revoke still goes out.
 #[tokio::test]
 async fn an_expired_add_is_not_signed_again_without_a_confirmed_list() {
     for found in ["accepted", "same", "before_the_link", "nothing"] {
