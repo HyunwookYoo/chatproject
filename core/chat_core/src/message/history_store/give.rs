@@ -8,8 +8,8 @@ use super::super::store::{bytes, integer, sql_error, uint};
 use super::super::types::{ConversationId, GroupPhase, MessageId, MessageKey};
 use super::{GiveRow, Here, HistoryDbReply, R};
 use crate::account::{InstallationId, PeerId};
+use crate::group::DeviceId;
 use crate::group::mls::Mark;
-use crate::group::{DeviceId, EntryHash};
 use crate::history::service::HistorySummary;
 use crate::history::wire::page as fill;
 use crate::history::{
@@ -18,7 +18,8 @@ use crate::history::{
 };
 use crate::{CoreError, ErrorCode};
 use minicbor::Decoder;
-use rusqlite::{Row, named_params, params};
+use rusqlite::types::Value;
+use rusqlite::{Row, named_params, params, params_from_iter};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,6 +64,14 @@ fn passed_sql() -> String {
 fn since_sql() -> String {
     format!(
         "SELECT {COLUMNS},m.kind<>2 AND (m.conversation,m.sender_peer,m.sender_install,m.msg_id) IN (SELECT conversation,sender_peer,sender_install,msg_id FROM mailbox_store WHERE seq>=(SELECT next_seq FROM mailbox_cursor WHERE installation=:to) AND kind=1 AND msg_id IS NOT NULL) FROM message m WHERE m.rowid>:after AND {GIVEN} ORDER BY m.rowid"
+    )
+}
+/// Puts off the texts of so many groups, each with its epochs. It reads the logs once, in the order in which
+/// they came. By group their entries are found by hash, which reads a page of the database for each.
+fn shown_sql(groups: usize) -> String {
+    let groups = vec!["(?,?,?)"; groups].join(",");
+    format!(
+        "WITH shown(conversation,first,last) AS (VALUES {groups}) INSERT OR IGNORE INTO history_skip SELECT ?,m.rowid,1 FROM group_entry e NOT INDEXED CROSS JOIN shown s ON s.conversation=e.conversation CROSS JOIN message m ON m.conversation=e.conversation AND m.sender_peer=e.maker_peer AND m.sender_install=e.maker_install AND m.msg_id=e.msg_id WHERE e.kind=2 AND e.state<>3 AND e.epoch BETWEEN s.first AND s.last"
     )
 }
 /// Whether the log of a group has a text, by the mark of its entry.
@@ -124,16 +133,7 @@ pub(super) fn give(
         "INSERT OR IGNORE INTO history_skip SELECT c.installation,m.rowid,1 FROM mailbox_cursor c JOIN mailbox_store s ON s.seq>=c.next_seq JOIN message m ON m.conversation=s.conversation AND m.sender_peer=s.sender_peer AND m.sender_install=s.sender_install AND m.msg_id=s.msg_id WHERE c.installation=?1 AND s.kind=1",
         params![to.0.as_slice()],
     )?;
-    let groups = list(
-        tx,
-        "SELECT DISTINCT conversation FROM group_entry WHERE kind=2 AND msg_id IS NOT NULL",
-        [],
-        |r| bytes(r, 0).map(ConversationId),
-    )?;
-    for group in groups {
-        // The usual sync brings nothing of a group that does not load.
-        readable(skip_group(here, group, to))?;
-    }
+    skip_groups(here, to)?;
     // What may not go now may go before the end. An own text that no member has yet can lose its branch
     // and wait again.
     write(
@@ -146,35 +146,41 @@ pub(super) fn give(
     Ok(HistoryDbReply::Given(id))
 }
 
-/// Puts off the texts of the group's entries that `to` can get from the group.
-fn skip_group(here: &Here<'_>, group: ConversationId, to: InstallationId) -> R<()> {
-    let entries = list(
-        here.tx,
-        "SELECT e.hash,m.rowid FROM group_entry e JOIN message m ON m.conversation=e.conversation AND m.sender_peer=e.maker_peer AND m.sender_install=e.maker_install AND m.msg_id=e.msg_id WHERE e.conversation=?1 AND e.kind=2",
-        params![group.0.as_slice()],
-        |r| Ok((EntryHash(bytes(r, 0)?), r.get::<_, i64>(1)?)),
-    )?;
-    let hashes: Vec<_> = entries.iter().map(|entry| entry.0).collect();
+/// Puts off the texts of the groups' entries that `to` can get from the groups.
+fn skip_groups(here: &Here<'_>, to: InstallationId) -> R<()> {
     let device = DeviceId {
         installation: to,
         peer: here.me.peer,
     };
-    let g = Group::load(here.tx, group, here.local, here.me.into())?;
-    let shown = serve::shown(&g, &hashes, &[device])?;
-    let shown: BTreeSet<_> = shown.into_iter().flatten().collect();
-    for (hash, row) in entries {
-        if shown.contains(&hash) {
-            write(
-                here.tx,
-                "INSERT OR IGNORE INTO history_skip VALUES(?1,?2,1)",
-                params![to.0.as_slice(), row],
-            )?;
+    let groups = list(
+        here.tx,
+        "SELECT id FROM conversation WHERE kind=2",
+        [],
+        |r| bytes(r, 0).map(ConversationId),
+    )?;
+    let mut shown = Vec::new();
+    for group in groups {
+        let epochs = Group::load(here.tx, group, here.local, here.me.into())
+            .and_then(|g| serve::text_epochs(&g, device));
+        // The usual sync brings nothing of a group that does not load.
+        if let Some(epochs) = readable(epochs)?.flatten() {
+            shown.push((group, epochs));
         }
+    }
+    // A statement has room for 10,000 of them.
+    for shown in shown.chunks(1_000) {
+        let mut values = Vec::new();
+        for (group, epochs) in shown {
+            let end = i64::try_from(*epochs.end()).unwrap_or(i64::MAX);
+            values.push(Value::from(group.0.to_vec()));
+            values.extend([integer(*epochs.start())?, end].map(Value::from));
+        }
+        values.push(Value::from(to.0.to_vec()));
+        write(here.tx, &shown_sql(shown.len()), params_from_iter(values))?;
     }
     Ok(())
 }
 
-/// Reads a page if the permission holds at this moment.
 pub(super) fn page(
     here: &Here<'_>,
     to: InstallationId,
@@ -678,6 +684,19 @@ mod tests {
             group[0].contains("USING INDEX group_entry_tag"),
             "{group:?}"
         );
+    }
+
+    #[test]
+    fn the_logs_of_the_groups_are_read_once() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../../storage/schema.sql"))
+            .unwrap();
+        let values = params_from_iter((0..7).map(|_| 1));
+        let plan = plan(&c, &shown_sql(2), values);
+        let of = |table: &str| plan.iter().filter(|step| step.contains(table)).count();
+        assert!(plan.iter().any(|step| step == "SCAN e"), "{plan:?}");
+        assert_eq!(of("SCAN e"), 1, "{plan:?}");
+        assert_eq!(of("SEARCH m USING COVERING INDEX"), 1, "{plan:?}");
     }
 
     #[test]

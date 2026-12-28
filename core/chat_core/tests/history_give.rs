@@ -4,16 +4,17 @@
 #[allow(dead_code)]
 mod support;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chat_core::ErrorCode;
 use chat_core::account::{InstallationId, PeerId};
-use chat_core::group_fixture::{DeviceId, StayId};
+use chat_core::group_fixture::{DeviceId, EntryHash, StayId};
 use chat_core::storage_fixture::{
     ConversationId, Fixture, GiveRow, HeadOf, HistoryAt, HistoryDbOp, HistoryDbReply, HistoryEnd,
     HistoryHead, HistoryId, HistoryItem, HistoryPage, HistoryReply, HistorySummary, HistoryText,
     MailboxReply, MessageId, MessageKey, StartLine, TestPerson, carry,
 };
+use rusqlite::types::Value;
 
 const NOW: u64 = 5_000;
 const WEEK: u64 = 604_800_000;
@@ -775,6 +776,96 @@ async fn what_the_group_will_bring_goes_last() {
     let texts = store.texts().await;
     let seen: Vec<_> = texts.iter().map(|text| (&*text.body, text.late)).collect();
     assert_eq!(seen, [("before", false), ("after", true)]);
+}
+
+/// What `Give` puts off for the end is what the group itself would give that device, asked entry by entry.
+#[tokio::test]
+async fn give_puts_off_just_what_the_groups_would_give() {
+    let (store, tablet) = (store().await, device(102, 101).await);
+    let mut expected = BTreeSet::new();
+    // The other device came into two groups at epochs of their own, has no part in the third, and may
+    // stay in the last one no longer.
+    for (n, before) in [(0, Some(0)), (1, Some(1)), (2, None), (3, Some(0))] {
+        let group = store.group_create("hike", "me", 1_000).await.unwrap();
+        if let Some(before) = before {
+            for _ in 0..before {
+                store.group_renew(group, 2_000).await.unwrap().unwrap();
+            }
+            let ask = tablet.group_ask(group, 2_000).await.unwrap();
+            let took = store.group_take(group, store.to, &ask, 2_000).await;
+            took.unwrap();
+            let made = store.group_commit(group, false, 2_000).await.unwrap();
+            made.unwrap();
+        }
+        store.group_seal(group, "text").await.unwrap();
+        if n == 3 {
+            let revoke = TestPerson::new(1).revoke(102, 3).entry;
+            let took = store.group_take(group, store.to, &revoke, 2_000).await;
+            took.unwrap();
+        }
+        // A text of each of three devices for each epoch and state of an entry. One in five is
+        // not here, but another device of its sender used its id. One entry in seven does not say which
+        // text it is.
+        let id = hex(&group.0);
+        let [me, friend, other] = [store.me, friend(5), friend(6)]
+            .map(|device| format!("{},{}", hex(&device.peer.0), hex(&device.installation.0)));
+        let makers = format!("(VALUES(0,{me}),(1,{friend}),(2,{other}))");
+        let all = format!(
+            "WITH RECURSIVE e(epoch) AS (SELECT 0 UNION ALL SELECT epoch+1 FROM e WHERE epoch<4),
+             t AS (SELECT row_number() OVER ()+1000*{n} i,epoch,state.value state,m.column2 peer,m.column3 install
+                   FROM e,json_each('[0,1,2,3,4,5]') state,{makers} m)"
+        );
+        let blob = |size: usize| format!("CAST(printf('%0{size}d',i) AS BLOB)");
+        let (hash, msg) = (blob(32), blob(16));
+        store
+            .run(&format!(
+                "{all} INSERT INTO group_entry(conversation,hash,kind,epoch,body,maker_peer,maker_install,msg_id,state,recorded_at_ms)
+                 SELECT {id},{hash},2,epoch,X'01',peer,install,iif(i%7=0,NULL,{msg}),state,1 FROM t"
+            ))
+            .await;
+        store
+            .run(&format!(
+                "{all} INSERT INTO message SELECT {id},peer,iif(i%5=0,{},install),{msg},i+100,zeroblob(32),{hash},i,i,'text',0,1,NULL,NULL,1,0,NULL,NULL,X'',1 FROM t",
+                hex(&[9; 32])
+            ))
+            .await;
+        let rows = store
+            .sql(&format!(
+                "SELECT e.hash,m.rowid FROM group_entry e LEFT JOIN message m ON m.conversation=e.conversation AND m.sender_peer=e.maker_peer AND m.sender_install=e.maker_install AND m.msg_id=e.msg_id WHERE e.conversation={id} AND e.kind=2"
+            ))
+            .await
+            .unwrap();
+        let mut message = BTreeMap::new();
+        for row in rows {
+            let [Value::Blob(hash), row] = <[Value; 2]>::try_from(row).unwrap() else {
+                panic!("no hash")
+            };
+            message.insert(EntryHash(hash.try_into().unwrap()), row);
+        }
+        let hashes: Vec<_> = message.keys().copied().collect();
+        let shown = store
+            .group_shown(group, &hashes, &[store.to])
+            .await
+            .unwrap();
+        let shown = shown
+            .iter()
+            .flatten()
+            .filter_map(|hash| match message[hash] {
+                Value::Integer(row) => Some(row),
+                _ => None,
+            });
+        let before = expected.len();
+        expected.extend(shown);
+        let texts = message.values().filter(|row| **row != Value::Null).count();
+        let shown = expected.len() - before;
+        assert!(shown < texts, "group {n}");
+        assert_eq!(shown > 0, n != 2, "group {n}");
+    }
+    store.give().await;
+    let late = "SELECT row FROM history_skip WHERE late=1 ORDER BY row";
+    let late = store.sql(late).await.unwrap().into_iter().flatten();
+    let expected = expected.into_iter().map(Value::Integer);
+    assert_eq!(late.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
 }
 
 #[tokio::test]

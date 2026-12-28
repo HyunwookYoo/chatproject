@@ -10,6 +10,7 @@ use crate::group::MAX_PAGE;
 use crate::group::wire::{Entry, one_frame};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 
 /// How a device stands to the group, as far as this device knows.
 enum Standing {
@@ -301,21 +302,31 @@ fn facts_for(g: &Group<'_>, standing: &Standing, to: DeviceId) -> R<Vec<(EntryHa
     }
     Ok(facts)
 }
-/// Whether a device gets an entry of the log. It never gets one that was dropped.
-fn visible(g: &Group<'_>, standing: &Standing, kind: u8, epoch: Option<u64>, state: u8) -> bool {
+/// The epochs whose entries of this kind a device gets.
+fn epochs(g: &Group<'_>, standing: &Standing, kind: u8) -> Option<RangeInclusive<u64>> {
     // The last epoch whose Commit it gets, and the last one whose other entries it gets.
     let (from, commits, others) = match *standing {
-        _ if g.phase == GroupPhase::Left => return false,
-        Standing::Stranger | Standing::Waiting => return false,
+        _ if g.phase == GroupPhase::Left => return None,
+        Standing::Stranger | Standing::Waiting => return None,
         Standing::Leaf { from } => (from, u64::MAX, u64::MAX),
         Standing::Leaving { from, until } => (from, until, until),
         Standing::Gone { from, until, .. } => (from, until, until.saturating_sub(1)),
     };
-    let Some(epoch) = epoch else {
-        return false;
-    };
     let until = if kind == COMMIT { commits } else { others };
-    (APP..=REFLECTED).contains(&kind) && state != DROPPED && (from..=until).contains(&epoch)
+    (APP..=REFLECTED).contains(&kind).then_some(from..=until)
+}
+/// The epochs whose texts a device gets. As `visible`, for a query over the whole log.
+pub(in crate::message) fn text_epochs(
+    g: &Group<'_>,
+    device: DeviceId,
+) -> R<Option<RangeInclusive<u64>>> {
+    Ok(epochs(g, &standing(g, device)?, APP))
+}
+/// Whether a device gets an entry of the log. It never gets one that was dropped.
+fn visible(g: &Group<'_>, standing: &Standing, kind: u8, epoch: Option<u64>, state: u8) -> bool {
+    let epochs = epochs(g, standing, kind);
+    let its = epoch.is_some_and(|epoch| epochs.is_some_and(|epochs| epochs.contains(&epoch)));
+    its && state != DROPPED
 }
 /// A `Reflected` has the epoch of its Commit.
 const EPOCH: &str = "coalesce(e.epoch,(SELECT c.epoch FROM group_entry c WHERE c.conversation=e.conversation AND c.commit_hash=e.commit_hash AND c.kind=3 LIMIT 1))";
