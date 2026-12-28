@@ -192,6 +192,10 @@ pub enum ChatEvent {
         conversation: Vec<u8>,
         alias: String,
     },
+    /// All hand-overs of past conversations (M9b) as they are now, those that ended too.
+    HistoryChanged {
+        views: Vec<super::history::HistoryView>,
+    },
 }
 impl fmt::Debug for ChatEvent {
     /// Never prints a conversation id or a contact's name.
@@ -252,6 +256,10 @@ impl fmt::Debug for ChatEvent {
             Self::Notify { items } => f
                 .debug_struct("Notify")
                 .field("items", items)
+                .finish(),
+            Self::HistoryChanged { views } => f
+                .debug_struct("HistoryChanged")
+                .field("views", views)
                 .finish(),
         }
     }

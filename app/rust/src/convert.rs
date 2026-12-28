@@ -146,8 +146,8 @@ impl From<chat_core::CoreEvent> for ChatEvent {
                 conversation: conversation.0.to_vec(),
                 alias,
             },
-            chat_core::CoreEvent::HistoryChanged { .. } => {
-                unreachable!("FrbSink keeps it back until ChatEvent has it")
+            chat_core::CoreEvent::HistoryChanged { views } => {
+                Self::HistoryChanged { views: views.into_iter().map(Into::into).collect() }
             }
         }
     }
@@ -172,9 +172,6 @@ pub(crate) struct FrbSink(pub(crate) StreamSink<ChatEvent>);
 
 impl chat_core::EventSink for FrbSink {
     fn send(&self, event: chat_core::CoreEvent) -> bool {
-        if matches!(event, chat_core::CoreEvent::HistoryChanged { .. }) {
-            return true;
-        }
         self.0.add(event.into()).is_ok()
     }
 }
@@ -593,6 +590,18 @@ mod tests {
             }),
             event(chat_core::CoreEvent::Notify { items: vec![item] }),
             event(chat_core::CoreEvent::ContactIntroduced { peer, conversation, alias: "hiking".into() }),
+            event(chat_core::CoreEvent::HistoryChanged {
+                views: vec![chat_core::HistoryView {
+                    installation: chat_core::account::InstallationId([0xEE; 32]),
+                    role: chat_core::HistoryRole::Give,
+                    state: chat_core::HistoryState::Running,
+                    count: 1,
+                    total: 2,
+                    lost: 0,
+                    ended_at_ms: None,
+                    unsent: 0,
+                }],
+            }),
         ] {
             let hidden = ["hiking", "9 am", "238"];
             assert!(!hidden.iter().any(|text| printed.contains(text)), "{printed}");
@@ -636,6 +645,56 @@ mod tests {
                     },
                 ],
             }
+        );
+    }
+
+    /// `history_changed.hex` holds the bytes of the event as Dart gets them. The test
+    /// `history events keep every field` of `message_bridge_test.dart` reads the same file.
+    #[test]
+    fn history_events_keep_every_field() {
+        use crate::api::history as f;
+        use crate::frb_generated::SseEncode;
+        use chat_core::{HistoryRole as R, HistoryState as S};
+        let states = [
+            (S::Waiting, f::HistoryState::Waiting),
+            (S::Running, f::HistoryState::Running),
+            (S::Partial, f::HistoryState::Partial),
+            (S::Done, f::HistoryState::Done),
+            (S::Full, f::HistoryState::Full),
+            (S::Outdated, f::HistoryState::Outdated),
+        ];
+        let (mut core, mut expected) = (Vec::new(), Vec::new());
+        for (n, (state, shown)) in (0u8..).zip(states) {
+            let take = n % 2 == 1;
+            let (count, total) = ((1 << 40) + u64::from(n), (1 << 41) + u64::from(n));
+            let (lost, unsent) = (10 + u32::from(n), 20 + u32::from(n));
+            let ended_at_ms = take.then_some((1 << 42) + u64::from(n));
+            core.push(chat_core::HistoryView {
+                installation: chat_core::account::InstallationId([n + 1; 32]),
+                role: if take { R::Take } else { R::Give },
+                state, count, total, lost, ended_at_ms, unsent,
+            });
+            expected.push(f::HistoryView {
+                installation: vec![n + 1; 32],
+                role: if take { f::HistoryRole::Take } else { f::HistoryRole::Give },
+                state: shown, count, total, lost, ended_at_ms, unsent,
+            });
+        }
+        let event = ChatEvent::from(chat_core::CoreEvent::HistoryChanged { views: core });
+        assert_eq!(event, ChatEvent::HistoryChanged { views: expected });
+        let mut serializer = flutter_rust_bridge::for_generated::SseSerializer::new();
+        event.sse_encode(&mut serializer);
+        let bytes: String = serializer.cursor.into_inner().iter().map(|b| format!("{b:02x}")).collect();
+        let fixture: String = include_str!("../../test/support/history_changed.hex").split_whitespace().collect();
+        assert_eq!(bytes, fixture);
+    }
+
+    #[test]
+    fn history_summary_keeps_every_field() {
+        use crate::api::history::HistorySummary;
+        assert_eq!(
+            HistorySummary::from(chat_core::HistorySummary { direct: 1, groups: 2, texts: 1 << 40 }),
+            HistorySummary { direct: 1, groups: 2, texts: 1 << 40 }
         );
     }
 
@@ -898,6 +957,38 @@ mod message_event_tests {
 impl From<chat_core::account::MailboxStateView> for crate::api::mailbox::MailboxStateView {
     fn from(v: chat_core::account::MailboxStateView) -> Self {
         Self { enabled: v.enabled, first_link_shown: v.first_link_shown, uptime_7d_permille: v.uptime_7d_permille }
+    }
+}
+
+impl From<chat_core::HistorySummary> for crate::api::history::HistorySummary {
+    fn from(v: chat_core::HistorySummary) -> Self {
+        Self { direct: v.direct, groups: v.groups, texts: v.texts }
+    }
+}
+impl From<chat_core::HistoryView> for crate::api::history::HistoryView {
+    fn from(v: chat_core::HistoryView) -> Self {
+        use crate::api::history::{HistoryRole, HistoryState};
+        use chat_core::{HistoryRole as R, HistoryState as S};
+        Self {
+            installation: v.installation.0.to_vec(),
+            role: match v.role {
+                R::Give => HistoryRole::Give,
+                R::Take => HistoryRole::Take,
+            },
+            state: match v.state {
+                S::Waiting => HistoryState::Waiting,
+                S::Running => HistoryState::Running,
+                S::Partial => HistoryState::Partial,
+                S::Done => HistoryState::Done,
+                S::Full => HistoryState::Full,
+                S::Outdated => HistoryState::Outdated,
+            },
+            count: v.count,
+            total: v.total,
+            lost: v.lost,
+            ended_at_ms: v.ended_at_ms,
+            unsent: v.unsent,
+        }
     }
 }
 
