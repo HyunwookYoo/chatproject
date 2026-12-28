@@ -147,6 +147,15 @@ impl Payload {
         )?;
         Ok(payload)
     }
+    /// The base list of an encoded payload, without decoding the rest.
+    pub(crate) fn base_of(input: &[u8]) -> Option<[u8; 32]> {
+        let mut d = Decoder::new(input);
+        d.array().ok()?;
+        for _ in 0..5 {
+            d.skip().ok()?;
+        }
+        wire::bytes(&mut d).ok()
+    }
     pub(crate) fn matches_device(&self, device: &DeviceKeys) -> bool {
         self.cert.installation_id == device.installation_id()
             && self.cert.transport_public_key == device.transport_public_key()

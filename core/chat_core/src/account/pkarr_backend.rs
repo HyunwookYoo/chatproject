@@ -21,7 +21,7 @@ pub const RENEW_MIN_INTERVAL_MS: u64 = 30_000;
 
 pub type RecordFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, CoreError>> + Send + 'a>>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Lookup {
     Found(SignedPacket),
     /// Best-effort completed lookup, never proof of global absence.

@@ -6,6 +6,7 @@
 import 'api/account.dart';
 import 'api/chat.dart';
 import 'api/group.dart';
+import 'api/history.dart';
 import 'api/mailbox.dart';
 import 'api/message.dart';
 import 'api/push.dart';
@@ -145,6 +146,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GroupView dco_decode_group_view(dynamic raw);
 
   @protected
+  HistoryRole dco_decode_history_role(dynamic raw);
+
+  @protected
+  HistoryState dco_decode_history_state(dynamic raw);
+
+  @protected
+  HistorySummary dco_decode_history_summary(dynamic raw);
+
+  @protected
+  HistoryView dco_decode_history_view(dynamic raw);
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
@@ -173,6 +186,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<GroupMember> dco_decode_list_group_member(dynamic raw);
+
+  @protected
+  List<HistoryView> dco_decode_list_history_view(dynamic raw);
 
   @protected
   List<Uint8List> dco_decode_list_list_prim_u_8_strict(dynamic raw);
@@ -497,6 +513,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GroupView sse_decode_group_view(SseDeserializer deserializer);
 
   @protected
+  HistoryRole sse_decode_history_role(SseDeserializer deserializer);
+
+  @protected
+  HistoryState sse_decode_history_state(SseDeserializer deserializer);
+
+  @protected
+  HistorySummary sse_decode_history_summary(SseDeserializer deserializer);
+
+  @protected
+  HistoryView sse_decode_history_view(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_i_32(SseDeserializer deserializer);
 
   @protected
@@ -529,6 +557,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<GroupMember> sse_decode_list_group_member(SseDeserializer deserializer);
+
+  @protected
+  List<HistoryView> sse_decode_list_history_view(SseDeserializer deserializer);
 
   @protected
   List<Uint8List> sse_decode_list_list_prim_u_8_strict(
@@ -924,6 +955,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_group_view(GroupView self, SseSerializer serializer);
 
   @protected
+  void sse_encode_history_role(HistoryRole self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_history_state(HistoryState self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_history_summary(
+    HistorySummary self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_history_view(HistoryView self, SseSerializer serializer);
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
@@ -965,6 +1011,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_group_member(
     List<GroupMember> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_history_view(
+    List<HistoryView> self,
     SseSerializer serializer,
   );
 

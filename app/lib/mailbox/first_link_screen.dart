@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../group/on_top.dart';
 import 'mailbox_model.dart';
 
 /// Shows [FirstLinkScreen] once over [child] when the Windows PC has not
@@ -64,7 +65,7 @@ class _FirstLinkScreenState extends State<FirstLinkScreen> {
       mailbox: _mailbox,
       autostart: _autostart,
     );
-    if (done && mounted) Navigator.of(context).pop();
+    if (done && mounted) closeScreen(context);
   }
 
   @override

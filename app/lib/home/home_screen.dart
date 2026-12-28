@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import '../core_client.dart';
 import '../account/account_model.dart';
 import '../group/group_client.dart';
+import '../history/history_banner.dart';
+import '../history/history_model.dart';
 import '../message/message_client.dart';
 import '../message/message_model.dart';
 import '../message/screens/conversation_list_screen.dart';
@@ -28,6 +30,7 @@ class HomeScreen extends StatefulWidget {
     this.account,
     this.messages,
     this.groups,
+    this.history,
     this.onOpenConversation,
     this.onOpenGroup,
     this.onNewGroup,
@@ -38,6 +41,7 @@ class HomeScreen extends StatefulWidget {
   final AccountModel? account;
   final MessageClient? messages;
   final GroupClient? groups;
+  final HistoryModel? history;
   final ValueChanged<List<int>>? onOpenConversation;
   final ValueChanged<List<int>>? onOpenGroup;
   final VoidCallback? onNewGroup;
@@ -185,6 +189,10 @@ class _HomeScreenState extends State<HomeScreen> {
                         model: _messages!,
                         onOpen: widget.onOpenConversation!,
                         onOpenGroup: widget.onOpenGroup,
+                        top: switch (widget.history) {
+                          final history? => HistoryBanner(model: history),
+                          null => null,
+                        },
                       )
                     : const Center(
                         child: Column(

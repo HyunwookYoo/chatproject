@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import '../../group/on_top.dart';
 import '../../src/rust/api/account.dart' as a;
 import '../account_model.dart';
 import '../qr_input.dart';
@@ -8,10 +9,28 @@ import '../public_id.dart';
 import '../sensitive_screen.dart';
 import 'device_warning_screen.dart';
 
+/// The keys are stored on this new device. Before that a pending import has no
+/// account list yet.
+bool pendingImportStored(a.AccountView view) =>
+    view.phase == a.AccountPhase.pendingImport &&
+    view.publication.accepted != null;
+
 class PairScreen extends StatefulWidget {
-  const PairScreen({super.key, required this.model, this.resume});
+  const PairScreen({
+    super.key,
+    required this.model,
+    this.resume,
+    this.onLinkedAsNew,
+    this.onLinkedTo,
+  });
   final AccountModel model;
   final a.PairResumeView? resume;
+
+  // The public list has the new device. One of these is called, once, while this screen is there.
+  final VoidCallback? onLinkedAsNew;
+
+  /// Gets the new device, on the one that linked it.
+  final ValueChanged<List<int>>? onLinkedTo;
   @override
   State<PairScreen> createState() => _PairScreenState();
 }
@@ -29,8 +48,22 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   int _protectionTicket = 0;
   String? _error;
   Timer? _expiry;
+
+  /// The latest flow of this screen and its last view. Both stay when the flow
+  /// is let go: a cancel can arrive after the transfer, and then the link goes on.
+  List<int>? _latest;
+  a.PairView? _seen;
+
+  /// The transfer that is over, null until then. The core follows the public
+  /// list by itself from there, so this screen has nothing left to cancel.
+  a.PairView? _transferred;
+  bool _linked = false;
+
+  /// The open question whether to close this screen.
+  BuildContext? _question;
   AccountModel get model => widget.model;
   late final a.PairRole _entryRole;
+  late final bool _enteredActive;
   a.PairRole get _role => _pair?.localRole ?? _entryRole;
   a.PairView? get _pair {
     final pair = model.snapshot?.pair;
@@ -45,6 +78,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _enteredActive = model.snapshot?.phase == a.AccountPhase.active;
     _entryRole =
         widget.resume?.role ??
         ([
@@ -68,7 +102,91 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   }
 
   void _changed() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final pair = model.snapshot?.pair;
+    if (pair != null && listEquals(pair.flow, _latest)) _seen = pair;
+    if (!_leaving && _transferred == null && _isTransferred()) {
+      _transferred = _seen;
+      _letGo();
+    }
+    if (_entryRole == a.PairRole.new_ &&
+        !_enteredActive &&
+        model.snapshot?.phase == a.AccountPhase.active) {
+      // Also with no flow: an earlier link of this device has just finished.
+      if (!_leaving) _letGo();
+      _finish(a.PairRole.new_);
+      _leave();
+    } else if (_isLinked()) {
+      _finish(_transferred!.localRole);
+      if (_transferred!.localRole == a.PairRole.new_) _leave();
+    }
+    setState(() {});
+  }
+
+  void _finish(a.PairRole role) {
+    if (_linked) return;
+    _linked = true;
+    if (role == a.PairRole.new_) {
+      widget.onLinkedAsNew?.call();
+    } else if (_transferred?.remoteInstallation case final device?) {
+      widget.onLinkedTo?.call(device);
+    }
+  }
+
+  /// The new device has the keys and nothing is left for the flow to do.
+  bool _isTransferred() {
+    final seen = _seen, view = model.snapshot;
+    if (seen == null || view == null) return false;
+    if (const [
+      a.PairPhase.receiptReady,
+      a.PairPhase.receiptVerified,
+      a.PairPhase.publishPending,
+      a.PairPhase.active,
+      a.PairPhase.observed,
+    ].contains(seen.phase)) {
+      return true;
+    }
+    // The session can be gone before its last phases were seen.
+    return seen.localRole == a.PairRole.new_
+        ? widget.resume == null && pendingImportStored(view)
+        : seen.phase == a.PairPhase.disclosurePossible &&
+              seen.transaction != null &&
+              _isPublished(view, seen);
+  }
+
+  /// Forgets the flow without canceling it.
+  void _letGo() {
+    ++_ticket;
+    _flow = null;
+    _cancelFlow = null;
+    _display = null;
+    _pending = null;
+    model.clearSecrets();
+    if (_question case final question? when question.mounted) {
+      closeScreen(question);
+    }
+  }
+
+  /// The public list has the new device.
+  bool _isLinked() {
+    final transferred = _transferred, view = model.snapshot;
+    if (transferred == null || view == null) return false;
+    if (transferred.localRole == a.PairRole.new_) {
+      return view.phase == a.AccountPhase.active;
+    }
+    return _isPublished(view, transferred);
+  }
+
+  bool _isPublished(a.AccountView view, a.PairView pair) =>
+      view.phase != a.AccountPhase.locked &&
+      !view.pendingPairTransactions.any(
+        (pending) => listEquals(pending, pair.transaction),
+      );
+
+  void _leave() {
+    if (_leaving) return;
+    _leaving = true;
+    closeScreen(context);
   }
 
   @override
@@ -133,8 +251,15 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
       _pending = null;
       _display = reply;
       _flow = reply == null ? null : List.of(reply.flow);
+      _watch();
       _confirmed = false;
     });
+  }
+
+  void _watch() {
+    if (_flow == null) return;
+    _latest = _flow;
+    _seen = _pair;
   }
 
   Future<void> _receive(String payload) async {
@@ -153,6 +278,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
       _pending = null;
       _scan = false;
       _flow = flow;
+      _watch();
       if (flow == null && widget.resume != null) {
         _error = '선택한 연결을 확인하지 못했어요. 상대 기기의 새 QR로 다시 시도해 주세요.';
       }
@@ -187,29 +313,33 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
 
   Future<void> _close() async {
     if (_leaving || _closing) return;
+    if (_transferred != null) return _leave();
     _closing = true;
     final yes = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('연결 화면을 닫을까요?'),
-        content: SingleChildScrollView(
-          child: AnimatedBuilder(
-            animation: model,
-            builder: (_, _) =>
-                DeviceWarningScreen(disclosurePossible: _disclosed),
+      builder: (context) {
+        _question = context;
+        return AlertDialog(
+          title: const Text('연결 화면을 닫을까요?'),
+          content: SingleChildScrollView(
+            child: AnimatedBuilder(
+              animation: model,
+              builder: (_, _) =>
+                  DeviceWarningScreen(disclosurePossible: _disclosed),
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('계속'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('연결 취소'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('계속'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('연결 취소'),
+            ),
+          ],
+        );
+      },
     );
     if (yes != true || !mounted) {
       _closing = false;
@@ -217,10 +347,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     }
     final canceled = await _abandon();
     _closing = false;
-    if (mounted && canceled) {
-      setState(() => _leaving = true);
-      Navigator.pop(context);
-    }
+    if (mounted && canceled) _leave();
   }
 
   @override
@@ -230,6 +357,24 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     model.removeListener(_changed);
     unawaited(_abandon(notify: false));
     super.dispose();
+  }
+
+  String _standing(a.PairView transferred) {
+    if (_linked) return '기기를 연결했어요.';
+    final publication = model.snapshot?.publication;
+    if (publication?.state == a.PublicationState.conflict) {
+      return '다른 기기에서 목록이 바뀌었어요. 현재 목록을 확인해 주세요.';
+    }
+    if (transferred.localRole == a.PairRole.existing) {
+      return '키를 전달했어요. 새 기기가 들어간 목록을 게시하고 있어요. 화면을 닫아도 계속 게시해요.';
+    }
+    final revoked = publication?.accepted?.devices.every(
+      (d) => !listEquals(d.installationId, transferred.remoteInstallation),
+    );
+    return revoked == true
+        ? '연결해 준 기기가 목록에서 해제됐어요. 이 연결은 끝낼 수 없어요. 내 기기에서 중단된 연결을 버리고 다시 연결해 주세요.'
+        : '이 기기에 키를 저장했어요. 공개 목록에 이 기기가 올라오면 연결이 끝나요. 화면을 닫아도 계속 확인해요. '
+              '오래 걸리면 기존 기기가 보관 확인을 받지 못한 것일 수 있어요. 그때는 내 기기에서 중단된 기기 연결 재개를 눌러 주세요.';
   }
 
   @override
@@ -350,12 +495,30 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
           title: const Text('기기 연결'),
           leading: IconButton(
             onPressed: _close,
-            tooltip: '취소',
+            tooltip: _transferred == null ? '취소' : '닫기',
             icon: const Icon(Icons.arrow_back),
           ),
         ),
         body: SafeArea(
-          child: _hidden
+          child: _transferred != null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(_standing(_transferred!)),
+                        if (!_linked ||
+                            _transferred!.localRole == a.PairRole.existing)
+                          FilledButton(
+                            onPressed: _leave,
+                            child: Text(_linked ? '완료' : '닫기'),
+                          ),
+                      ],
+                    ),
+                  ),
+                )
+              : _hidden
               ? Center(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,

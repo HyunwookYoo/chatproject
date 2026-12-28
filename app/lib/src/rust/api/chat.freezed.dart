@@ -61,6 +61,7 @@ extension ChatEventPatterns on ChatEvent {
     TResult Function(ChatEvent_ProbeTextReceived value)? probeTextReceived,
     TResult Function(ChatEvent_Notify value)? notify,
     TResult Function(ChatEvent_ContactIntroduced value)? contactIntroduced,
+    TResult Function(ChatEvent_HistoryChanged value)? historyChanged,
     required TResult orElse(),
   }) {
     final _that = this;
@@ -89,6 +90,8 @@ extension ChatEventPatterns on ChatEvent {
         return notify(_that);
       case ChatEvent_ContactIntroduced() when contactIntroduced != null:
         return contactIntroduced(_that);
+      case ChatEvent_HistoryChanged() when historyChanged != null:
+        return historyChanged(_that);
       case _:
         return orElse();
     }
@@ -126,6 +129,7 @@ extension ChatEventPatterns on ChatEvent {
     required TResult Function(ChatEvent_Notify value) notify,
     required TResult Function(ChatEvent_ContactIntroduced value)
     contactIntroduced,
+    required TResult Function(ChatEvent_HistoryChanged value) historyChanged,
   }) {
     final _that = this;
     switch (_that) {
@@ -153,6 +157,8 @@ extension ChatEventPatterns on ChatEvent {
         return notify(_that);
       case ChatEvent_ContactIntroduced():
         return contactIntroduced(_that);
+      case ChatEvent_HistoryChanged():
+        return historyChanged(_that);
     }
   }
 
@@ -182,6 +188,7 @@ extension ChatEventPatterns on ChatEvent {
     TResult? Function(ChatEvent_ProbeTextReceived value)? probeTextReceived,
     TResult? Function(ChatEvent_Notify value)? notify,
     TResult? Function(ChatEvent_ContactIntroduced value)? contactIntroduced,
+    TResult? Function(ChatEvent_HistoryChanged value)? historyChanged,
   }) {
     final _that = this;
     switch (_that) {
@@ -209,6 +216,8 @@ extension ChatEventPatterns on ChatEvent {
         return notify(_that);
       case ChatEvent_ContactIntroduced() when contactIntroduced != null:
         return contactIntroduced(_that);
+      case ChatEvent_HistoryChanged() when historyChanged != null:
+        return historyChanged(_that);
       case _:
         return null;
     }
@@ -254,6 +263,7 @@ extension ChatEventPatterns on ChatEvent {
     TResult Function(List<NotifyItem> items)? notify,
     TResult Function(Uint8List peer, Uint8List conversation, String alias)?
     contactIntroduced,
+    TResult Function(List<HistoryView> views)? historyChanged,
     required TResult orElse(),
   }) {
     final _that = this;
@@ -296,6 +306,8 @@ extension ChatEventPatterns on ChatEvent {
         return notify(_that.items);
       case ChatEvent_ContactIntroduced() when contactIntroduced != null:
         return contactIntroduced(_that.peer, _that.conversation, _that.alias);
+      case ChatEvent_HistoryChanged() when historyChanged != null:
+        return historyChanged(_that.views);
       case _:
         return orElse();
     }
@@ -347,6 +359,7 @@ extension ChatEventPatterns on ChatEvent {
       String alias,
     )
     contactIntroduced,
+    required TResult Function(List<HistoryView> views) historyChanged,
   }) {
     final _that = this;
     switch (_that) {
@@ -388,6 +401,8 @@ extension ChatEventPatterns on ChatEvent {
         return notify(_that.items);
       case ChatEvent_ContactIntroduced():
         return contactIntroduced(_that.peer, _that.conversation, _that.alias);
+      case ChatEvent_HistoryChanged():
+        return historyChanged(_that.views);
     }
   }
 
@@ -431,6 +446,7 @@ extension ChatEventPatterns on ChatEvent {
     TResult? Function(List<NotifyItem> items)? notify,
     TResult? Function(Uint8List peer, Uint8List conversation, String alias)?
     contactIntroduced,
+    TResult? Function(List<HistoryView> views)? historyChanged,
   }) {
     final _that = this;
     switch (_that) {
@@ -472,6 +488,8 @@ extension ChatEventPatterns on ChatEvent {
         return notify(_that.items);
       case ChatEvent_ContactIntroduced() when contactIntroduced != null:
         return contactIntroduced(_that.peer, _that.conversation, _that.alias);
+      case ChatEvent_HistoryChanged() when historyChanged != null:
+        return historyChanged(_that.views);
       case _:
         return null;
     }
@@ -1469,6 +1487,82 @@ class _$ChatEvent_ContactIntroducedCopyWithImpl<$Res>
             ? _self.alias
             : alias // ignore: cast_nullable_to_non_nullable
                   as String,
+      ),
+    );
+  }
+}
+
+/// @nodoc
+
+class ChatEvent_HistoryChanged extends ChatEvent {
+  const ChatEvent_HistoryChanged({required final List<HistoryView> views})
+    : _views = views,
+      super._();
+
+  final List<HistoryView> _views;
+  List<HistoryView> get views {
+    if (_views is EqualUnmodifiableListView) return _views;
+    // ignore: implicit_dynamic_type
+    return EqualUnmodifiableListView(_views);
+  }
+
+  /// Create a copy of ChatEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  @pragma('vm:prefer-inline')
+  $ChatEvent_HistoryChangedCopyWith<ChatEvent_HistoryChanged> get copyWith =>
+      _$ChatEvent_HistoryChangedCopyWithImpl<ChatEvent_HistoryChanged>(
+        this,
+        _$identity,
+      );
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other.runtimeType == runtimeType &&
+            other is ChatEvent_HistoryChanged &&
+            const DeepCollectionEquality().equals(other._views, _views));
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(runtimeType, const DeepCollectionEquality().hash(_views));
+
+  @override
+  String toString() {
+    return 'ChatEvent.historyChanged(views: $views)';
+  }
+}
+
+/// @nodoc
+abstract mixin class $ChatEvent_HistoryChangedCopyWith<$Res>
+    implements $ChatEventCopyWith<$Res> {
+  factory $ChatEvent_HistoryChangedCopyWith(
+    ChatEvent_HistoryChanged value,
+    $Res Function(ChatEvent_HistoryChanged) _then,
+  ) = _$ChatEvent_HistoryChangedCopyWithImpl;
+  @useResult
+  $Res call({List<HistoryView> views});
+}
+
+/// @nodoc
+class _$ChatEvent_HistoryChangedCopyWithImpl<$Res>
+    implements $ChatEvent_HistoryChangedCopyWith<$Res> {
+  _$ChatEvent_HistoryChangedCopyWithImpl(this._self, this._then);
+
+  final ChatEvent_HistoryChanged _self;
+  final $Res Function(ChatEvent_HistoryChanged) _then;
+
+  /// Create a copy of ChatEvent
+  /// with the given fields replaced by the non-null parameter values.
+  @pragma('vm:prefer-inline')
+  $Res call({Object? views = null}) {
+    return _then(
+      ChatEvent_HistoryChanged(
+        views: null == views
+            ? _self._views
+            : views // ignore: cast_nullable_to_non_nullable
+                  as List<HistoryView>,
       ),
     );
   }

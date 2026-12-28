@@ -5,6 +5,7 @@
 
 import '../frb_generated.dart';
 import 'account.dart';
+import 'history.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'chat.freezed.dart';
@@ -109,6 +110,10 @@ sealed class ChatEvent with _$ChatEvent {
     required Uint8List conversation,
     required String alias,
   }) = ChatEvent_ContactIntroduced;
+
+  /// All hand-overs of past conversations (M9b) as they are now, those that ended too.
+  const factory ChatEvent.historyChanged({required List<HistoryView> views}) =
+      ChatEvent_HistoryChanged;
 }
 
 class CoreError implements FrbException {
