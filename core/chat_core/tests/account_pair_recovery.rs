@@ -37,6 +37,12 @@ struct Backend {
     lookups: std::sync::atomic::AtomicUsize,
     /// The number of the one lookup that gets no answer; 0 for none.
     unanswered: std::sync::atomic::AtomicUsize,
+    /// The number of the one lookup that hangs; 0 for none.
+    stalled: std::sync::atomic::AtomicUsize,
+    /// The number of the one lookup that finds this older list.
+    older: Mutex<Option<(usize, pkarr::SignedPacket)>>,
+    /// Every put is refused: the network holds a more recent record.
+    refuse_publish: std::sync::atomic::AtomicBool,
     publication_packets: Mutex<Vec<Vec<u8>>>,
 }
 impl RecordBackend for Backend {
@@ -45,6 +51,14 @@ impl RecordBackend for Backend {
             let number = 1 + self
                 .lookups
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if number == self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if let Some((at, packet)) = &*self.older.lock().unwrap()
+                && *at == number
+            {
+                return Ok(Lookup::Found(packet.clone()));
+            }
             if self.offline.load(std::sync::atomic::Ordering::SeqCst)
                 || number == self.unanswered.load(std::sync::atomic::Ordering::SeqCst)
             {
@@ -65,6 +79,12 @@ impl RecordBackend for Backend {
     }
     fn publish<'a>(&'a self, p: &'a pkarr::SignedPacket) -> RecordFuture<'a, ()> {
         Box::pin(async move {
+            if self.refuse_publish.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(CoreError::new(
+                    chat_core::ErrorCode::RecordConflict,
+                    "a more recent record",
+                ));
+            }
             if self.hold_publish.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(CoreError::new(
                     chat_core::ErrorCode::RecordUnavailable,
@@ -1464,10 +1484,8 @@ async fn a_late_first_publish_finishes_both_devices() {
 /// device is made and published once a later one does.
 #[tokio::test]
 async fn a_receipt_without_a_list_is_published_by_the_next_attempt() {
-    use std::sync::atomic::Ordering::SeqCst;
     let (e, n, b, f) = linking().await;
-    // The approval looks up once, and the receipt once more.
-    b.unanswered.store(b.lookups.load(SeqCst) + 2, SeqCst);
+    no_answer_after_receipt(&b);
     e.a.pair_approve(f).await.unwrap();
     phase(&e.a, PairPhase::ReceiptVerified).await;
     finished(&e, &n).await;
@@ -1490,15 +1508,182 @@ async fn a_finished_session_does_not_block_the_next_link() {
     );
     confirm_wait(&e, &third, next).await;
     e.a.pair_approve(next).await.unwrap();
-    for device in [&n, &third] {
+    all_active(&[&n, &third]).await;
+}
+
+/// Every one of these devices becomes active with no call that asks for it.
+async fn all_active(devices: &[&Fixture]) {
+    for device in devices {
         tokio::time::timeout(Duration::from_secs(20), async {
             while device.a.snapshot().await.unwrap().phase != AccountPhase::Active {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("both new devices finish");
+        .expect("every new device finishes");
     }
+}
+/// The lookup right after the receipt of the link that is approved next gets no answer.
+fn no_answer_after_receipt(b: &Backend) {
+    use std::sync::atomic::Ordering::SeqCst;
+    // The approval looks up once, and the receipt once more.
+    b.unanswered.store(b.lookups.load(SeqCst) + 2, SeqCst);
+}
+
+#[tokio::test]
+async fn a_stored_receipt_is_shown_before_the_network_answers() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (e, _n, b, f) = linking().await;
+    b.stalled.store(b.lookups.load(SeqCst) + 2, SeqCst);
+    e.a.pair_approve(f).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), phase(&e.a, PairPhase::ReceiptVerified))
+        .await
+        .expect("the view does not wait for the lookup");
+}
+
+/// The lookup after the receipt finds the list from before a renewal. The receipt waits for a
+/// lookup that confirms the list: nothing is made from the older one.
+#[tokio::test]
+async fn a_receipt_survives_an_older_list() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let b = Arc::new(Backend::default());
+    let e = Fixture::new(true, b.clone()).await;
+    let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    let older = b.packets.lock().unwrap()[&peer].clone();
+    let n = Fixture::new(false, b.clone()).await;
+    for device in [&e, &n] {
+        device.clock.set_unix_seconds(NOW + 86_400);
+    }
+    e.a.refresh_record(peer).await.unwrap();
+    e.a.refresh_record(peer).await.unwrap();
+    assert_ne!(b.packets.lock().unwrap()[&peer].as_bytes(), older.as_bytes());
+    let f = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, f).await;
+    let at = b.lookups.load(SeqCst) + 2;
+    *b.older.lock().unwrap() = Some((at, older));
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::ReceiptVerified).await;
+    while b.lookups.load(SeqCst) < at {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.a.snapshot().await.unwrap().publication.pending_count, 0);
+    assert_eq!(e.a.pair_view().await.unwrap().unwrap().phase, PairPhase::ReceiptVerified);
+    finished(&e, &n).await;
+}
+
+/// A third device is linked before the receipt of the second one was looked at again.
+#[tokio::test]
+async fn a_receipt_survives_the_next_link() {
+    let (e, n, b, f) = linking().await;
+    no_answer_after_receipt(&b);
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::ReceiptVerified).await;
+    let third = Fixture::new(false, b.clone()).await;
+    let next = fresh(&e, &third, None).await;
+    confirm_wait(&e, &third, next).await;
+    e.a.pair_approve(next).await.unwrap();
+    all_active(&[&n, &third]).await;
+    assert_eq!(e.a.snapshot().await.unwrap().devices.len(), 3);
+}
+
+/// The list changed after the first receipt, so that link can never finish. The next one does.
+#[tokio::test]
+async fn a_link_that_cannot_finish_does_not_block_the_next() {
+    let (e, first, b, f) = linking().await;
+    e.a.pair_approve(f).await.unwrap();
+    finished(&e, &first).await;
+    let second = Fixture::new(false, b.clone()).await;
+    let f = fresh(&e, &second, None).await;
+    confirm_wait(&e, &second, f).await;
+    e.a.pair_test_stop(PairTestStop::EAfterReceipt).await.unwrap();
+    e.a.pair_approve(f).await.unwrap();
+    reached(&e.a, PairTestStop::EAfterReceipt).await;
+    let stuck = e.a.snapshot().await.unwrap().pending_pair_transactions;
+    let target = first.a.snapshot().await.unwrap().installation.unwrap();
+    let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    e.a.revoke_device(target).await.unwrap();
+    e.a.refresh_record(peer).await.unwrap();
+    assert_eq!(e.a.snapshot().await.unwrap().devices.len(), 1);
+    let third = Fixture::new(false, b.clone()).await;
+    let f = fresh(&e, &third, None).await;
+    confirm_wait(&e, &third, f).await;
+    no_answer_after_receipt(&b);
+    e.a.pair_approve(f).await.unwrap();
+    all_active(&[&third]).await;
+    // A list with other devices than the approved one is not extended.
+    assert_eq!(second.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+    assert_eq!(e.a.snapshot().await.unwrap().pending_pair_transactions, stuck);
+}
+
+/// The existing device renews its list a day after the approval, before the new device is in it.
+/// The devices are the same, so the approval holds: with the stored receipt, and for a resume.
+#[tokio::test]
+async fn a_renewed_list_still_takes_the_new_device() {
+    for received in [true, false] {
+        let (e, n, _, f) = linking().await;
+        let stop = if received { PairTestStop::EAfterReceipt } else { PairTestStop::EBeforeReceipt };
+        e.a.pair_test_stop(stop).await.unwrap();
+        e.a.pair_approve(f).await.unwrap();
+        reached(&e.a, stop).await;
+        let before = e.a.snapshot().await.unwrap();
+        let tx = before.pending_pair_transactions[0];
+        for device in [&e, &n] {
+            device.clock.set_unix_seconds(NOW + 86_400);
+        }
+        let e = e.restart().await;
+        if !received {
+            let peer = before.public_peer_id.unwrap();
+            e.a.refresh_record(peer).await.unwrap();
+            e.a.refresh_record(peer).await.unwrap();
+            let renewed = e.a.snapshot().await.unwrap().publication;
+            assert_ne!(renewed.accepted_hash, before.publication.accepted_hash);
+            // Also after the renewal was stored and loaded.
+            let e = e.restart().await;
+            let f = fresh(&e, &n, Some(tx)).await;
+            confirm_wait(&e, &n, f).await;
+            e.a.pair_approve(f).await.unwrap();
+            finished(&e, &n).await;
+        } else {
+            finished(&e, &n).await;
+        }
+    }
+}
+
+/// The network refuses the list with the new device. The transfer is over all the same: the
+/// session stays, so the screen is told what happened.
+#[tokio::test]
+async fn a_refused_list_keeps_the_finished_session() {
+    let (e, _n, b, f) = linking().await;
+    b.refuse_publish.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.a.pair_approve(f).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while e.a.snapshot().await.unwrap().publication.state
+            != chat_core::account::PublicationState::Conflict
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let view = e.a.snapshot().await.unwrap();
+    assert_eq!(view.phase, AccountPhase::Conflict);
+    let pair = view.pair.expect("the finished session is kept");
+    assert_eq!((pair.flow, pair.phase), (f, PairPhase::PublishPending));
+}
+
+#[tokio::test]
+async fn a_bad_frame_after_the_transfer_keeps_the_session() {
+    let (e, n, b, f) = linking().await;
+    b.hold_publish.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::PublishPending).await;
+    // Together more than the fixture channel takes: the second one is an error.
+    for _ in 0..2 {
+        e.a.pair_fixture_send(f, vec![7; 16_000]).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(n.a.pair_view().await.unwrap().is_some());
 }
 
 /// A pending import whose list waits: `older` is a list from before the one it was linked with,
