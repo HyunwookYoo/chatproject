@@ -1536,7 +1536,7 @@ impl Manager {
 
     /// Whether `device` gave this one everything and nothing more goes on between the two, or it has not
     /// answered for minutes.
-    pub(in crate::account::manager) fn is_done_with(&self, device: &DeviceId, now: u64) -> bool {
+    pub(super) fn is_done_with(&self, device: &DeviceId, now: u64) -> bool {
         let runtime = &self.messages.group;
         let Some(link) = runtime.links.get(device) else {
             return false;
@@ -1546,15 +1546,39 @@ impl Manager {
         }
         let quiet = link.out.is_none() && link.pushes.is_empty() && link.say.is_empty();
         let quiet = quiet && !link.lists && now >= link.spoke_at.saturating_add(QUIET_MS);
-        let mut groups = runtime.groups.iter().flat_map(BTreeMap::values);
-        quiet
-            && !self.asks_for_missed(*device)
+        quiet && self.gave_all(device)
+    }
+    /// Whether `device` gave this one everything it has of each group that both know.
+    fn gave_all(&self, device: &DeviceId) -> bool {
+        let mut groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
+        !self.asks_for_missed(*device)
             && groups.all(|known| {
                 let gave = known.stands.get(device).is_some_and(|stand| stand.gave);
                 let gives = known.pull.as_ref().is_some_and(|pull| pull.from == *device);
                 let gives = gives || known.due.iter().any(|due| due.0 == *device);
                 !known.allowed.contains(device) || gave && !gives
             })
+    }
+    /// Whether `device` of this account took the list of all groups that this one knows, if there are any.
+    pub(in crate::account::manager) fn told_groups(&self, device: &DeviceId) -> bool {
+        let runtime = &self.messages.group;
+        let Some(groups) = &runtime.groups else {
+            return false;
+        };
+        let mine = |push: &Push| matches!(push, Push::Mine(_));
+        let told = |link: &Link| {
+            let on_its_way = matches!(&link.out, Some(Out::Push(push)) if mine(push));
+            !link.lists && !on_its_way && !link.pushes.iter().any(mine)
+        };
+        groups.is_empty() && runtime.over.is_empty() || runtime.links.get(device).is_some_and(told)
+    }
+    /// Whether nothing of a group is still to come from `device` of this account, which told its groups.
+    pub(in crate::account::manager) fn has_groups_of(&self, device: &DeviceId) -> bool {
+        let runtime = &self.messages.group;
+        let Some(groups) = &runtime.groups else {
+            return false;
+        };
+        groups.is_empty() || runtime.links.contains_key(device) && self.gave_all(device)
     }
 
     #[cfg(all(feature = "test-hooks", debug_assertions))]

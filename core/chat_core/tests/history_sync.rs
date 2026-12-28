@@ -523,6 +523,97 @@ async fn both_ways_at_once_end_with_everything_on_both() {
     same_history(&a1, &a2).await;
 }
 
+/// Waits for this while the devices' clocks stand still, so nothing that is put off comes. Returns how
+/// many milliseconds went by.
+async fn at_once(mut done: impl AsyncFnMut() -> bool) -> u128 {
+    let started = std::time::Instant::now();
+    while !done().await {
+        assert!(started.elapsed() < Duration::from_secs(60), "it is put off");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    started.elapsed().as_millis()
+}
+/// How many conversations `f` shows, and whether the person is out of one.
+async fn listed(f: &Fixture) -> (i64, bool) {
+    let all = number(f, "SELECT count(*) FROM conversation").await;
+    let out = number(f, "SELECT count(*) FROM group_chat WHERE phase>1").await;
+    (all, out > 0)
+}
+
+#[tokio::test]
+async fn it_starts_at_once_without_groups() {
+    let (a, _net) = apart(&[A1, A2]).await;
+    let (a1, a2) = (&a[0], &a[1]);
+    past(a1, 21..121, 1).await;
+    a2.account.mailbox_sync_now().await.unwrap();
+    at_once(async || own_session(a1, a2).await).await;
+    give(a1, a2).await;
+    let took = at_once(async || listed(a2).await.0 == 100).await;
+    println!("100 heads without a group: {took} ms");
+    at_once(async || both(a1, a2, HistoryState::Done).await).await;
+    same_history(a1, a2).await;
+}
+
+/// A1 with 99 friends and a group, A2 before it looks for A1, and B1. A2 was there when the group began
+/// (`shared`), or it does not know of it yet.
+async fn with_group(shared: bool) -> (Fixture, Fixture, Fixture) {
+    let (mut a, b1, net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let mut a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    past(&a1, 21..120, 1).await;
+    let make = async || {
+        let groups = a1.account.groups();
+        let (title, name) = ("group".into(), "a".into());
+        let made = groups.create(title, name, vec![b1.peer]).await.unwrap();
+        // Without a text it has no head.
+        groups.send_text(made, MessageId([7; 16]), "in the group".into()).await.unwrap();
+        made
+    };
+    if shared {
+        let group = make().await;
+        settle!([&a1, &a2, &b1], a2.account.groups().view(group).await.is_ok());
+        quiet(&[&a1, &a2, &b1]).await;
+        cut(&a2, &a1).await;
+        at_once(async || !own_session(&a1, &a2).await && !own_session(&a2, &a1).await).await;
+    } else {
+        let off = stop(a2);
+        make().await;
+        quiet(&[&a1, &b1]).await;
+        a2 = start(off, net.clone()).await;
+    }
+    link(&a2, &a1).await;
+    assert_eq!(listed(&a2).await, (1 + i64::from(shared), false));
+    (a1, a2, b1)
+}
+
+#[tokio::test]
+async fn it_starts_at_once_with_a_group() {
+    for shared in [true, false] {
+        let (a1, a2, b1) = with_group(shared).await;
+        a2.account.mailbox_sync_now().await.unwrap();
+        at_once(async || own_session(&a1, &a2).await && own_session(&a2, &a1).await).await;
+        give(&a1, &a2).await;
+        let took = at_once(async || listed(&a2).await.0 == 1 + 1 + 99).await;
+        println!("100 heads, shared group {shared}: {took} ms");
+        settle!([&a1, &a2, &b1], both(&a1, &a2, HistoryState::Done).await);
+        assert!(!listed(&a2).await.1);
+        let sent = "SELECT count(*) FROM message WHERE body='in the group'";
+        assert_eq!(number(&a2, sent).await, 1);
+    }
+}
+
+/// A head that comes first would make the person out of the group.
+#[tokio::test]
+async fn heads_wait_for_the_list_of_groups() {
+    let (a1, a2, _b1) = with_group(false).await;
+    let slow = Duration::from_secs(1);
+    a1.account.group_test_slow(slow).await.unwrap();
+    give(&a1, &a2).await;
+    a2.account.mailbox_sync_now().await.unwrap();
+    at_once(async || listed(&a2).await.0 == 1 + 1 + 99).await;
+    assert!(!listed(&a2).await.1);
+}
+
 /// The usual sync fails, so a text that came since the start reaches the other device with the last page.
 #[tokio::test]
 async fn a_new_text_that_comes_so_is_notified_once() {

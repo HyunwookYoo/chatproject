@@ -18,7 +18,7 @@ async fn past(f: &Fixture, friends: std::ops::Range<u8>, each: u32) {
             format!(
                 "WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<{each})
                  INSERT INTO message SELECT X'{talk}',iif({own},X'{me}',X'{friend}'),iif({own},X'{device}',X'{friend}'),
-                 CAST(printf('%02d%014d',{n},i) AS BLOB),i,zeroblob(32),CAST(printf('%016d%016d',{n},i) AS BLOB),
+                 CAST(printf('%03d%013d',{n},i) AS BLOB),i,zeroblob(32),CAST(printf('%016d%016d',{n},i) AS BLOB),
                  {start}+i*1000+{n},{start}+i*1000+{n},'text '||i,{own},iif(i%7=5,3,{own}),
                  iif(i%7 IN (3,4),{start},NULL),iif(i%7=4,{start},NULL),i%7<>0,0,NULL,NULL,X'',1 FROM t"
             ),

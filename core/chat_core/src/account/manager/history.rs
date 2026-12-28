@@ -55,6 +55,8 @@ impl Ask {
 struct Link {
     conn: usize,
     since: u64,
+    /// When it last knew of all groups of this device. At first as `since`.
+    told_at: u64,
     /// The usual pull over this session got to its end.
     pulled: bool,
     /// Its groups are here too, so a page can be asked for.
@@ -73,6 +75,7 @@ impl Link {
         Self {
             conn,
             since,
+            told_at: since,
             pulled: false,
             synced: false,
             give: Ask::default(),
@@ -441,11 +444,16 @@ impl Manager {
             history.rows = None;
         }
         history.meet(&sessions, now);
+        for session in &sessions {
+            self.tells_groups(session.grant.installation, now);
+        }
         let Ok(rows) = self.quiet_ended(request).await else {
             return;
         };
         for give in &rows.gives {
-            self.offer_history(give, &sessions, now, request).await;
+            if self.tells_groups(give.to, now) {
+                self.offer_history(give, &sessions, now, request).await;
+            }
         }
         // One take after the other, the one that began first before the others. One that cannot go on
         // now does not hold them up.
@@ -529,12 +537,27 @@ impl Manager {
         }
     }
 
-    /// A page is asked for only after the usual sync, or that would bring the groups and the new texts
-    /// too late.
-    fn sync_for(&mut self, take: &TakeRow, now: u64) {
-        let Ok(peer) = self.local().map(|local| local.keys.peer_id()) else {
-            return;
+    fn own_device(&self, installation: InstallationId) -> Option<DeviceId> {
+        let peer = self.local().ok()?.keys.peer_id();
+        Some(DeviceId { installation, peer })
+    }
+    /// Whether `to` can have a page. A group that it hears of from a page first counts as one that the
+    /// person is out of, so it is told the groups before.
+    fn tells_groups(&mut self, to: InstallationId, now: u64) -> bool {
+        let device = self.own_device(to);
+        let told = device.is_some_and(|device| self.told_groups(&device));
+        let Some(link) = self.messages.history.links.get_mut(&to) else {
+            return told;
         };
+        if told {
+            link.told_at = now;
+        }
+        told || now >= link.told_at.saturating_add(SYNC_WAIT_MS)
+    }
+
+    /// A page is asked for only after the usual sync, or that would bring the groups and the new texts
+    /// too late. The offer came after the list of the groups.
+    fn sync_for(&mut self, take: &TakeRow, now: u64) {
         let history = &self.messages.history;
         let Some(link) = history.links.get(&take.from) else {
             return;
@@ -542,12 +565,9 @@ impl Manager {
         if !history.takes(take) || !link.pulled || link.synced {
             return;
         }
-        let device = DeviceId {
-            installation: take.from,
-            peer,
-        };
         let is_old = now >= link.since.saturating_add(SYNC_WAIT_MS);
-        let synced = is_old || self.is_done_with(&device, now);
+        let device = self.own_device(take.from);
+        let synced = is_old || device.is_some_and(|device| self.has_groups_of(&device));
         if let Some(link) = self.messages.history.links.get_mut(&take.from) {
             link.synced = synced;
         }
@@ -715,6 +735,7 @@ impl Manager {
                     return gone;
                 };
                 let at_ms = self.schedule_now();
+                let tells = self.tells_groups(to, at_ms);
                 let history = &mut self.messages.history;
                 // As the store has it now, so that not each page reads the rows again.
                 history.rows = rows;
@@ -728,7 +749,10 @@ impl Manager {
                 if let Some(link) = history.link(to, conn.stable_id(), at_ms) {
                     link.asks = true;
                 }
-                return Ok(MailboxReply::History(HistoryReply::Page(page)));
+                return Ok(MailboxReply::History(match tells {
+                    true => HistoryReply::Page(page),
+                    false => HistoryReply::Later,
+                }));
             }
             HistoryFrame::Done {
                 id,
