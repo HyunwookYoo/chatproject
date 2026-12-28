@@ -865,6 +865,50 @@ async fn a_text_from_a_branch_that_lost_reaches_everybody_who_is_in() {
     }
 }
 
+/// The app was updated after the branch of a text had lost and before the text was sealed again. The old
+/// version left it marked as sent.
+#[tokio::test]
+async fn a_text_that_was_lost_before_an_update_goes_out_after_it() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0, 1]).await;
+    let key = net.text(1, group, 1, "to all").await;
+    net.pass(12_000, 1_000).await;
+    net.store(1).group_lost_before(group).await.unwrap();
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+    net.reread(group, &[1]).await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.0, 2);
+    // Nobody has the new one yet.
+    assert_eq!(net.state_of(1, key).await, DeliveryState::Queued);
+    net.link(0, 1).await;
+    net.settle().await;
+    net.all_show(group, &[0], &["to all"]).await;
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+}
+
+/// The same with a text that 0 wrote alone, before 1 came in: it goes to nobody, and the next one goes out.
+#[tokio::test]
+async fn a_text_written_alone_and_lost_before_an_update_is_for_nobody() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0]).await;
+    let alone = net.text(0, group, 1, "before the guest").await;
+    net.pass(12_000, 1_000).await;
+    net.admit(group, 0, &[1]).await;
+    net.store(0).group_lost_before(group).await.unwrap();
+    net.reread(group, &[0, 1]).await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.state_of(0, alone).await, DeliveryState::Queued);
+    net.link(0, 1).await;
+    net.settle().await;
+    let both = net.text(0, group, 2, "welcome").await;
+    net.settle().await;
+    net.pass(12_000, 1_000).await;
+    net.all_show(group, &[1], &["welcome"]).await;
+    assert_eq!(net.sealed(0, group).await.0, 2);
+    assert_eq!(net.state_of(0, alone).await, DeliveryState::Queued);
+    assert_eq!(net.state_of(0, both).await, DeliveryState::SentDirect);
+}
+
 /// An own device has the text, and nobody else does until 2 comes.
 #[tokio::test]
 async fn a_text_that_only_own_devices_have_is_not_sent() {
