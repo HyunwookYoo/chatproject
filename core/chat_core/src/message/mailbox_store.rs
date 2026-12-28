@@ -1530,13 +1530,14 @@ fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
 }
 
 /// Spec 5.2: an entry goes once every (not revoked) other device's cursor passed it, or when it
-/// is older than the retention; with no other device nothing holds it. Notes waiting for their
+/// is older than the retention; with no other device nothing holds it. A text that a device was
+/// sent a copy of stays until that one is decided (`push_store::open_frame`). Notes waiting for their
 /// message and handed-off ciphertexts go after the same 30 days.
 fn prune(tx: &Transaction, now: u64) -> R<u64> {
     let before = integer(now.saturating_sub(MAILBOX_RETENTION_MS))?;
     let pruned = tx
         .execute(
-            "DELETE FROM mailbox_store WHERE seq<coalesce((SELECT min(next_seq) FROM mailbox_cursor),9223372036854775807) OR recorded_at_ms<?1",
+            "DELETE FROM mailbox_store WHERE (seq<coalesce((SELECT min(next_seq) FROM mailbox_cursor),9223372036854775807) OR recorded_at_ms<?1) AND NOT EXISTS(SELECT 1 FROM group_unpushed u WHERE u.conversation=mailbox_store.conversation AND u.msg_id=mailbox_store.msg_id)",
             params![before],
         )
         .map_err(sql)?;

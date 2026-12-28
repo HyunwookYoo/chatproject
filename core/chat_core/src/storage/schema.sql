@@ -531,8 +531,9 @@ CREATE TABLE group_text (
     PRIMARY KEY(conversation,msg_id)
 ) STRICT;
 CREATE INDEX group_text_hash ON group_text(conversation,hash);
--- The devices of other people that do not have an own text yet as far as this device knows, and were not
--- pushed to for it. made_at_ms is when it was sealed first (wall time).
+-- The devices that do not have an own text yet as far as this device knows, and were not pushed to for it:
+-- of a group those of other people, of a 1:1 text those that were sent a copy and have not answered.
+-- made_at_ms is when it was sealed first, or the copy sent (wall time).
 CREATE TABLE group_unpushed (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),

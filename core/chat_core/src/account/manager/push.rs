@@ -28,7 +28,10 @@
 //! * Sending (spec 6): a text's first attempt that has a result decides, in the transaction
 //!   recording that result, on one `/push` with an item for each current device of the peer
 //!   that announced a handle and was neither reached nor sent a copy (`push_store::FirstAttempt`);
-//!   retries, mailbox handoffs, receipts, Commits and PushHandles never push. A `/push` runs in a
+//!   retries, mailbox handoffs, receipts, Commits and PushHandles never push. A device that was
+//!   sent a copy is decided on with its answer (`copy_missed`): one that gives none within 5 s gets
+//!   the push and the queue entry then. Who has not answered yet is in the database, so an app that
+//!   was stopped in between goes on where it was. A `/push` runs in a
 //!   spawned task, bounded by `PUSH_TIMEOUT`; only its `gone` results come back, withdrawing
 //!   those handles. Read clearing (spec 7): reads here push one `read`, `READ_CLEAR_MS` after the
 //!   first of them, to my devices with an own-device handle and no session. A device it skipped
@@ -53,12 +56,13 @@
 use super::*;
 use super::mls::{Received, Via};
 use crate::account::connection::{Input, Session};
+use crate::group::LINK_MS;
 use crate::message::{
     group_store::entries::REFUSED,
     mls_group::Delivery,
     push_store::{
-        FirstAttempt, FrameKind, Issued, PushBatch, PushDbOp, PushDbReply, PushDue, PushTo,
-        RenewPlan, Tagged, TaggedOf,
+        CopyLeft, FirstAttempt, FrameKind, Issued, PushBatch, PushDbOp, PushDbReply, PushDue,
+        PushTo, RenewPlan, Tagged, TaggedOf,
     },
     store::{MessageDbOp, MessageDbReply},
     types::{ConversationId, MessageId, MessageKey},
@@ -206,6 +210,13 @@ pub(crate) struct Runtime {
     /// `push_messages_deleted`: once the network is up, my devices are synced with and every
     /// contact's devices dialed.
     full_sync: bool,
+    /// The answers to copies that are on their way.
+    copying: BTreeSet<(MessageKey, InstallationId)>,
+    /// The lifecycle those are of.
+    copies_ticket: Option<u64>,
+    /// Scheduler time at which the copies are looked at that nobody waits for any more (`None`:
+    /// there are none). The devices that are on have linked by then.
+    copies_at: Option<u64>,
     /// Each read clear decided: my other devices with a ready session, `read` items pushed.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) read_clear_log: Vec<(u32, u32)>,
@@ -237,6 +248,20 @@ pub(crate) enum PushEvent {
     },
     /// Whether the network is up, looked at for `push_messages_deleted`.
     Network { ticket: u64, online: bool },
+    /// The device a text was copied to answered, or did not.
+    Copied {
+        ticket: u64,
+        copy: Copying,
+        answer: Result<MlsReply, ErrorCode>,
+    },
+}
+
+/// A copy on its way over connection `over` (`None`: it went over one of an earlier run). `again`: it
+/// is the second one, over a session that came up while the first had no answer.
+pub(crate) struct Copying {
+    pub to: CopyLeft,
+    pub over: Option<usize>,
+    pub again: bool,
 }
 
 /// Whose devices can have what a wake push is about, and what tells its fetch is done.
@@ -614,6 +639,7 @@ impl Manager {
         if self.push_prune(request).await.is_err() {
             return;
         }
+        self.poll_copies(request).await;
         let now = self.schedule_now();
         let push = &self.messages.push;
         if !push.renewing && now >= push.check_at && push.proxy.is_some() {
@@ -647,8 +673,130 @@ impl Manager {
         Some(Box::new(FirstAttempt {
             devices: self.current_installations(peer),
             reached,
+            copied: Vec::new(),
+            push: self.push_on(),
+            wall: self.services.clock.wall_ms(),
             batch: None,
+            open: Vec::new(),
         }))
+    }
+
+    /// The copies that an earlier run, or one the network was off for, left without an answer.
+    async fn poll_copies(&mut self, request: Request) {
+        let (now, wall) = (self.schedule_now(), self.services.clock.wall_ms());
+        let online = self.shared.network.online();
+        let push = &mut self.messages.push;
+        if push.copies_ticket != Some(request.ticket) {
+            push.copies_ticket = Some(request.ticket);
+            push.copying.clear();
+            push.copies_at = Some(now.saturating_add(LINK_MS));
+        }
+        let Some(at) = push.copies_at else { return };
+        if !online {
+            push.copies_at = Some(now.saturating_add(LINK_MS));
+            return;
+        }
+        if now < at {
+            return;
+        }
+        let op = PushDbOp::CopiesLeft { wall };
+        let Ok(PushDbReply::CopiesLeft(left)) = self.push_db(op, request).await else {
+            return;
+        };
+        self.messages.push.copies_at = None;
+        for to in left {
+            if !self.messages.push.copying.contains(&(to.key, to.to)) {
+                let copy = Copying {
+                    to,
+                    over: None,
+                    again: false,
+                };
+                self.copy_missed(copy, request).await;
+            }
+        }
+    }
+
+    /// Waits for the answer to a copy, in a task.
+    pub(super) fn await_copy(
+        &mut self,
+        copy: Copying,
+        answer: impl Future<Output = Result<MlsReply, ErrorCode>> + Send + 'static,
+        ticket: u64,
+    ) {
+        self.messages.push.copying.insert((copy.to.key, copy.to.to));
+        let mailbox = self.auth.send.clone();
+        tokio::spawn(async move {
+            let answer = answer.await;
+            let _ = mailbox
+                .send(Input::Push(PushEvent::Copied {
+                    ticket,
+                    copy,
+                    answer,
+                }))
+                .await;
+        });
+    }
+
+    /// A device did not answer to a copy. It gets another one over a session that came up since.
+    /// Without one it was not reached, so it is pushed to and the text goes into its queue.
+    async fn copy_missed(&mut self, copy: Copying, request: Request) {
+        if !self.shared.network.online() {
+            // Nothing can be sent now. The row stays.
+            self.messages.push.copies_at = Some(self.schedule_now());
+            return;
+        }
+        let CopyLeft { key, peer, to } = copy.to;
+        let session = (!copy.again)
+            .then(|| self.mls_session_for(to))
+            .flatten()
+            .filter(|session| Some(session.conn.stable_id()) != copy.over);
+        if let Some(session) = session
+            && let Ok(PushDbReply::Frame(Some(frame))) =
+                self.push_db(PushDbOp::OpenFrame(key), request).await
+        {
+            let copy = Copying {
+                to: CopyLeft { key, peer, to },
+                over: Some(session.conn.stable_id()),
+                again: true,
+            };
+            let answer = async move { super::mls::exchange(&session, &frame).await };
+            return self.await_copy(copy, answer, request.ticket);
+        }
+        let push = if self.has_device(peer, to) {
+            self.queue_put_late(key, vec![to], request).await;
+            Vec::from_iter(self.push_on().then_some(to))
+        } else {
+            Vec::new()
+        };
+        self.end_copy(key, to, push, request).await;
+    }
+
+    async fn end_copy(
+        &mut self,
+        key: MessageKey,
+        to: InstallationId,
+        push: Vec<InstallationId>,
+        request: Request,
+    ) {
+        let op = PushDbOp::EndCopies {
+            key,
+            devices: vec![to],
+            push,
+        };
+        if let Ok(PushDbReply::Batch(Some(batch))) = self.push_db(op, request).await {
+            self.push_send(batch, request.ticket);
+        }
+    }
+
+    /// Whether `installation` is a current device of contact `peer` or of this account. Nothing goes
+    /// to anybody for an account that is no contact any more.
+    fn has_device(&self, peer: PeerId, installation: InstallationId) -> bool {
+        self.local().is_ok_and(|local| {
+            local.contacts.iter().any(|c| c.peer == peer)
+                && [peer, local.keys.peer_id()]
+                    .iter()
+                    .any(|p| self.current_installations(*p).contains(&installation))
+        })
     }
 
     pub(super) fn cancel_read_clear(&mut self) {
@@ -683,7 +831,7 @@ impl Manager {
         let reply = self
             .message_db(MessageDbOp::FirstAttempt(Box::new(op), first), request)
             .await?;
-        if let MessageDbReply::Push(PushDbReply::Batch(Some(batch))) = reply {
+        if let MessageDbReply::Push(PushDbReply::First(Some(batch), _)) = reply {
             self.push_send(batch, request.ticket);
         }
         Ok(MessageDbReply::Done)
@@ -1137,6 +1285,23 @@ impl Manager {
                     now: self.schedule_now(),
                 };
                 let _ = self.push_db(op, request).await;
+            }
+            PushEvent::Copied {
+                ticket,
+                copy,
+                answer,
+            } => {
+                // A lifecycle that is over left its rows for `poll_copies`.
+                let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
+                    return;
+                };
+                let CopyLeft { key, to, .. } = copy.to;
+                self.messages.push.copying.remove(&(key, to));
+                if has_answered(&answer) {
+                    self.end_copy(key, to, Vec::new(), request).await;
+                } else {
+                    self.copy_missed(copy, request).await;
+                }
             }
             PushEvent::Gone { ticket, to, gone } => {
                 let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
@@ -1827,6 +1992,16 @@ fn routing_outcome(result: &Result<MlsReply, ErrorCode>) -> Delivery {
             ..
         }) => Delivery::Retry,
         result => super::mls::delivery_outcome(result),
+    }
+}
+
+/// Whether the answer to a copy of a text settles it for that device. Its refusal does too. A device
+/// that is busy, or takes nothing 1:1 on this session, does not have the text.
+fn has_answered(answer: &Result<MlsReply, ErrorCode>) -> bool {
+    match answer {
+        Ok(MlsReply::Busy | MlsReply::GroupsOnly) => false,
+        Ok(_) | Err(ErrorCode::InvalidMessage | ErrorCode::UnsupportedMessageVersion) => true,
+        Err(_) => false,
     }
 }
 

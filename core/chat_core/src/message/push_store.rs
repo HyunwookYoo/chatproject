@@ -106,8 +106,16 @@ pub(crate) struct FirstAttempt {
     /// The devices the attempt reached: the one that acknowledged the text, and those sent a
     /// copy of it.
     pub reached: Vec<InstallationId>,
+    /// Those of them that were sent a copy, with their accounts. Nobody knows yet whether they
+    /// took it.
+    pub copied: Vec<(PeerId, InstallationId)>,
+    /// Pushes may go out. Without them only `open` is decided.
+    pub push: bool,
+    pub wall: u64,
     /// Set by `decide`: the push to send, if any.
     pub batch: Option<PushBatch>,
+    /// Set by `decide`: the devices of `copied` that are decided on with their answer.
+    pub open: Vec<InstallationId>,
 }
 
 /// The conversation a received push's tag names (spec 5.3): one with an MLS group, whose current
@@ -132,6 +140,13 @@ pub(crate) enum PushTo {
     Group(ConversationId),
 }
 
+/// A device that has not answered to the copy of a text of this device to contact `peer`.
+pub(crate) struct CopyLeft {
+    pub key: MessageKey,
+    pub peer: PeerId,
+    pub to: InstallationId,
+}
+
 /// One `/push` request, and for each of its items (same order) whose handle it carries, so a
 /// `gone` result withdraws exactly that handle.
 pub(crate) struct PushBatch {
@@ -145,7 +160,8 @@ impl FirstAttempt {
     /// before the text is sealed; otherwise `pushed = 1`, and each current device of the peer
     /// with a handle that the attempt did not reach gets the text's ciphertext without its group
     /// id (`cipher`, or `wake` when that is over `PUSH_CIPHER_MAX`). A ciphertext that cannot be
-    /// stripped is not pushed, then or later: a push is never tried again.
+    /// stripped is not pushed, then or later: a push is never tried again. The devices sent a copy
+    /// are decided on later, unless the text was pushed already.
     pub(super) fn decide(&mut self, tx: &Transaction<'_>, key: MessageKey) -> R<()> {
         let id = params![
             key.conversation.0.as_slice(),
@@ -164,7 +180,8 @@ impl FirstAttempt {
         let Some((false, 2, wire)) = row else {
             return Ok(());
         };
-        if !load_local(tx)?.enabled {
+        self.open = open_copies(tx, key, &self.copied, self.wall)?;
+        if !self.push || !load_local(tx)?.enabled {
             return Ok(());
         }
         tx.execute(
@@ -175,27 +192,184 @@ impl FirstAttempt {
         let Some(stripped) = stripped_ciphertext(&wire) else {
             return Ok(());
         };
-        let targets: Vec<(InstallationId, Vec<u8>)> = {
-            let mut q = tx
-                .prepare("SELECT installation,handle FROM push_peer WHERE conversation=?1 AND handle IS NOT NULL ORDER BY installation")
-                .map_err(sql)?;
-            q.query_map(params![key.conversation.0.as_slice()], |r| {
-                Ok((InstallationId(bytes(r, 0)?), r.get(1)?))
-            })
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?
-        };
-        let targets: Vec<_> = targets
-            .into_iter()
-            .filter(|(i, _)| self.devices.contains(i) && !self.reached.contains(i))
-            .collect();
-        if targets.is_empty() {
-            return Ok(());
-        }
-        self.batch = Some(batch(PushTo::Peer(key.conversation), targets, item_kind(&stripped)));
+        self.batch = text_batch(tx, key.conversation, &stripped, |i| {
+            self.devices.contains(i) && !self.reached.contains(i)
+        })?;
         Ok(())
     }
+}
+
+/// The push of a text to the `wanted` devices of the peer that announced a handle.
+fn text_batch(
+    tx: &Transaction<'_>,
+    conversation: ConversationId,
+    stripped: &[u8],
+    wanted: impl Fn(&InstallationId) -> bool,
+) -> R<Option<PushBatch>> {
+    let targets: Vec<(InstallationId, Vec<u8>)> = {
+        let mut q = tx
+            .prepare("SELECT installation,handle FROM push_peer WHERE conversation=?1 AND handle IS NOT NULL ORDER BY installation")
+            .map_err(sql)?;
+        q.query_map(params![conversation.0.as_slice()], |r| {
+            Ok((InstallationId(bytes(r, 0)?), r.get(1)?))
+        })
+        .map_err(sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql)?
+    };
+    let targets: Vec<_> = targets.into_iter().filter(|(i, _)| wanted(i)).collect();
+    Ok((!targets.is_empty())
+        .then(|| batch(PushTo::Peer(conversation), targets, item_kind(stripped))))
+}
+
+// Copies: the devices that were sent a copy of a text of this device and have not answered. A row in
+// `group_unpushed` stands for each, as for the devices that lack a text of a group.
+
+/// How long after it was sent a text is still decided on, as in a group.
+const COPY_MS: u64 = 86_400_000;
+
+/// Waits for the answers of these devices to a copy of text `key`. One that announced neither a
+/// handle nor a queue is left out, as nothing could be done for it.
+fn open_copies(
+    tx: &Transaction<'_>,
+    key: MessageKey,
+    copied: &[(PeerId, InstallationId)],
+    wall: u64,
+) -> R<Vec<InstallationId>> {
+    let mut open = Vec::new();
+    for (peer, installation) in copied {
+        let added = tx
+            .execute(
+                "INSERT OR REPLACE INTO group_unpushed SELECT ?1,?2,?3,?4,?5 WHERE EXISTS(SELECT 1 FROM push_peer WHERE conversation=?1 AND installation=?4 AND handle IS NOT NULL) OR EXISTS(SELECT 1 FROM queue_peer WHERE conversation=?1 AND installation=?4 AND queue_id IS NOT NULL AND dead=0)",
+                params![
+                    key.conversation.0.as_slice(),
+                    key.id.0.as_slice(),
+                    peer.0.as_slice(),
+                    installation.0.as_slice(),
+                    integer(wall)?
+                ],
+            )
+            .map_err(sql)?;
+        if added > 0 {
+            open.push(*installation);
+        }
+    }
+    Ok(open)
+}
+
+/// Whether a push of this device's text `key` was decided on.
+pub(super) fn pushed(c: &Connection, key: MessageKey) -> R<bool> {
+    let pushed = c
+        .query_row(
+            "SELECT pushed FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
+            params![
+                key.conversation.0.as_slice(),
+                key.sender.0.as_slice(),
+                key.installation.0.as_slice(),
+                key.id.0.as_slice()
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    Ok(pushed == Some(true))
+}
+
+/// The frame of this device's text `key` while a copy of it waits for an answer, from the log: the
+/// outbox row goes with the first `Ack`.
+pub(super) fn open_frame(c: &Connection, key: MessageKey) -> R<Option<Vec<u8>>> {
+    let body: Option<Vec<u8>> = c
+        .query_row(
+            "SELECT s.body FROM mailbox_store s JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE s.conversation=?1 AND s.sender_peer=?2 AND s.sender_install=?3 AND s.msg_id=?4 AND s.kind=1 AND m.cancel_requested=0 AND EXISTS(SELECT 1 FROM group_unpushed WHERE conversation=?1 AND msg_id=?4) ORDER BY s.seq DESC LIMIT 1",
+            params![
+                key.conversation.0.as_slice(),
+                key.sender.0.as_slice(),
+                key.installation.0.as_slice(),
+                key.id.0.as_slice()
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    Ok(body.map(|body| crate::account::auth::envelope(17, &body)))
+}
+
+/// Text `key` waits for no answer of `devices` any more. Those of `push` that it waited for are
+/// pushed to, once, unless the contact has read the text on another device.
+fn end_copies(
+    tx: &Transaction<'_>,
+    key: MessageKey,
+    devices: &[InstallationId],
+    push: &[InstallationId],
+) -> R<Option<PushBatch>> {
+    let frame = if push.is_empty() {
+        None
+    } else {
+        open_frame(tx, key)?
+    };
+    let mut ended = Vec::new();
+    for device in devices {
+        let rows = tx
+            .execute(
+                "DELETE FROM group_unpushed WHERE conversation=?1 AND msg_id=?2 AND installation=?3",
+                params![
+                    key.conversation.0.as_slice(),
+                    key.id.0.as_slice(),
+                    device.0.as_slice()
+                ],
+            )
+            .map_err(sql)?;
+        if rows > 0 {
+            ended.push(*device);
+        }
+    }
+    let Some(stripped) = frame.as_deref().and_then(stripped_ciphertext) else {
+        return Ok(None);
+    };
+    let read: bool = tx
+        .query_row(
+            "SELECT read_at_ms IS NOT NULL FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
+            params![
+                key.conversation.0.as_slice(),
+                key.sender.0.as_slice(),
+                key.installation.0.as_slice(),
+                key.id.0.as_slice()
+            ],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if read || !load_local(tx)?.enabled {
+        return Ok(None);
+    }
+    text_batch(tx, key.conversation, &stripped, |i| {
+        ended.contains(i) && push.contains(i)
+    })
+}
+
+/// The texts to contacts that still wait for answers, after dropping those that are too old.
+fn copies_left(tx: &Transaction<'_>, identity: Identity, wall: u64) -> R<Vec<CopyLeft>> {
+    tx.execute(
+        "DELETE FROM group_unpushed WHERE made_at_ms<?1 AND conversation IN (SELECT id FROM conversation WHERE kind=1)",
+        params![integer(wall.saturating_sub(COPY_MS))?],
+    )
+    .map_err(sql)?;
+    tx.prepare("SELECT u.conversation,u.msg_id,v.peer,u.installation FROM group_unpushed u JOIN conversation v ON v.id=u.conversation WHERE v.kind=1 ORDER BY u.made_at_ms")
+        .map_err(sql)?
+        .query_map([], |r| {
+            Ok(CopyLeft {
+                key: MessageKey {
+                    conversation: ConversationId(bytes(r, 0)?),
+                    sender: identity.peer,
+                    installation: identity.installation,
+                    id: MessageId(bytes(r, 1)?),
+                },
+                peer: PeerId(bytes(r, 2)?),
+                to: InstallationId(bytes(r, 3)?),
+            })
+        })
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)
 }
 /// The ciphertext without its group id, or only the word that there is one if it is too long.
 pub(super) fn item_kind(stripped: &[u8]) -> PushItemKind {
@@ -307,6 +481,18 @@ pub(crate) enum PushDbOp {
     HandedOff {
         texts: Vec<(MessageKey, Vec<InstallationId>)>,
     },
+    /// `end_copies`. Replies `Batch`.
+    EndCopies {
+        key: MessageKey,
+        devices: Vec<InstallationId>,
+        push: Vec<InstallationId>,
+    },
+    /// `copies_left` at `wall`. Replies `CopiesLeft`.
+    CopiesLeft {
+        wall: u64,
+    },
+    /// `open_frame`. Replies `Frame`.
+    OpenFrame(MessageKey),
     /// The conversation of a received push's tag, if this device has a current handle with it
     /// (a withdrawn one, or one of a conversation gone, names none). `now` is wall time. Replies `Tagged`.
     Tagged { tag: Tag, now: u64 },
@@ -329,6 +515,7 @@ impl PushDbOp {
                 | Self::UnreachableDue { .. }
                 | Self::Status
                 | Self::ReadClear { .. }
+                | Self::OpenFrame(_)
                 | Self::Tagged { .. }
                 | Self::Seen(_)
                 | Self::OwnTag(_)
@@ -364,6 +551,11 @@ pub(crate) enum PushDbReply {
     Batch(Option<PushBatch>),
     /// The pushes to send, one per message.
     Batches(Vec<PushBatch>),
+    CopiesLeft(Vec<CopyLeft>),
+    Frame(Option<Vec<u8>>),
+    /// The push to send with a text's first attempt, if any, and the devices whose answers to a
+    /// copy are waited for.
+    First(Option<PushBatch>, Vec<InstallationId>),
     Tagged(Option<Tagged>),
     Seen(Option<bool>),
     Own(bool),
@@ -565,7 +757,11 @@ pub(super) fn push_op(
                 let mut first = FirstAttempt {
                     devices,
                     reached: Vec::new(),
+                    copied: Vec::new(),
+                    push: true,
+                    wall: 0,
                     batch: None,
+                    open: Vec::new(),
                 };
                 first.decide(&tx, key)?;
                 batches.extend(first.batch);
@@ -573,6 +769,19 @@ pub(super) fn push_op(
             finish(tx, fault)?;
             PushDbReply::Batches(batches)
         }
+        PushDbOp::EndCopies { key, devices, push } => {
+            let tx = c.transaction().map_err(sql)?;
+            let batch = end_copies(&tx, key, &devices, &push)?;
+            finish(tx, fault)?;
+            PushDbReply::Batch(batch)
+        }
+        PushDbOp::CopiesLeft { wall } => {
+            let tx = c.transaction().map_err(sql)?;
+            let left = copies_left(&tx, identity, wall)?;
+            finish(tx, fault)?;
+            PushDbReply::CopiesLeft(left)
+        }
+        PushDbOp::OpenFrame(key) => PushDbReply::Frame(open_frame(c, key)?),
         PushDbOp::Tagged { tag, now } => {
             let contact = c
                 .query_row(
@@ -1603,8 +1812,161 @@ pub(super) fn fixture_state(c: &rusqlite::Connection) -> R<PushState> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    const PC: InstallationId = InstallationId([10; 32]);
+    pub(in crate::message) const PHONE: InstallationId = InstallationId([11; 32]);
+    const PEER: PeerId = PeerId([2; 32]);
+    pub(in crate::message) const ME: Identity = Identity {
+        peer: PeerId([1; 32]),
+        installation: InstallationId([9; 32]),
+    };
+    pub(in crate::message) const KEY: MessageKey = MessageKey {
+        conversation: ConversationId([7; 32]),
+        sender: ME.peer,
+        installation: ME.installation,
+        id: MessageId([5; 16]),
+    };
+
+    /// A sealed text to a contact with a PC and a phone, before its first attempt has a result. Both
+    /// announced a handle, the handle being the device's number.
+    pub(in crate::message) fn sealed_text() -> (Connection, Vec<u8>) {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../storage/schema.sql"))
+            .unwrap();
+        let app = MlsFrame::App {
+            conversation: KEY.conversation,
+            ciphertext: vec![0, 1, 0, 2, 1, 7, 42],
+        };
+        let wire = app.encode().to_vec();
+        let id = params![
+            KEY.conversation.0,
+            KEY.sender.0,
+            KEY.installation.0,
+            KEY.id.0
+        ];
+        c.execute(
+            "INSERT INTO conversation VALUES(?1,?2,0,zeroblob(32),0,0,1)",
+            params![KEY.conversation.0, PEER.0],
+        )
+        .unwrap();
+        c.execute("INSERT INTO message VALUES(?1,?2,?3,?4,1,zeroblob(32),zeroblob(32),5,5,'hi',1,0,NULL,NULL,1,0,NULL,NULL,x'',1)", id).unwrap();
+        c.execute(
+            "INSERT INTO outbox VALUES(?1,?2,?3,?4,2,x'01',0,0,0,0,0,0,0,NULL)",
+            id,
+        )
+        .unwrap();
+        c.execute("UPDATE outbox SET wire=?1", params![wire])
+            .unwrap();
+        c.execute("INSERT INTO mailbox_store(conversation,sender_peer,sender_install,kind,msg_id,hash,body,recorded_at_ms) VALUES(?1,?2,?3,1,?4,zeroblob(32),x'01',5)", id).unwrap();
+        c.execute(
+            "UPDATE mailbox_store SET body=?1",
+            params![app.inner().as_slice()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO push_local VALUES(1,1,NULL,NULL,zeroblob(16),NULL,NULL)",
+            [],
+        )
+        .unwrap();
+        for device in [PC, PHONE] {
+            c.execute(
+                "INSERT INTO push_peer VALUES(?1,?2,?3,5,5)",
+                params![KEY.conversation.0, device.0, &device.0[..1]],
+            )
+            .unwrap();
+        }
+        (c, wire)
+    }
+    /// The PC answers and the phone is sent a copy at `wall`: what the attempt decides, and which
+    /// devices it leaves open.
+    pub(in crate::message) fn answered_by_pc(
+        c: &mut Connection,
+        wall: u64,
+    ) -> (Vec<Vec<u8>>, Vec<InstallationId>) {
+        let tx = c.transaction().unwrap();
+        let mut first = FirstAttempt {
+            devices: vec![PC, PHONE],
+            reached: vec![PC, PHONE],
+            copied: vec![(PEER, PHONE)],
+            push: true,
+            wall,
+            batch: None,
+            open: Vec::new(),
+        };
+        first.decide(&tx, KEY).unwrap();
+        tx.execute("DELETE FROM outbox", []).unwrap();
+        tx.commit().unwrap();
+        (handles(first.batch), first.open)
+    }
+    fn handles(batch: Option<PushBatch>) -> Vec<Vec<u8>> {
+        let targets = batch.into_iter().flat_map(|batch| batch.targets);
+        targets.map(|(_, handle)| handle).collect()
+    }
+    pub(in crate::message) fn end(c: &mut Connection, push: &[InstallationId]) -> Vec<Vec<u8>> {
+        let tx = c.transaction().unwrap();
+        let batch = end_copies(&tx, KEY, &[PHONE], push).unwrap();
+        tx.commit().unwrap();
+        handles(batch)
+    }
+
+    #[test]
+    fn a_copy_without_an_answer_is_pushed_once() {
+        let (mut c, _) = sealed_text();
+        assert_eq!(answered_by_pc(&mut c, 5), (vec![], vec![PHONE]));
+        assert_eq!(end(&mut c, &[PHONE]), [[11]]);
+        assert!(end(&mut c, &[PHONE]).is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_is_answered_or_read_elsewhere_is_not_pushed() {
+        let (mut c, _) = sealed_text();
+        answered_by_pc(&mut c, 5);
+        assert!(end(&mut c, &[]).is_empty());
+        assert!(end(&mut c, &[PHONE]).is_empty());
+
+        let (mut c, _) = sealed_text();
+        answered_by_pc(&mut c, 5);
+        c.execute("UPDATE message SET read_at_ms=6", []).unwrap();
+        assert!(end(&mut c, &[PHONE]).is_empty());
+    }
+
+    /// iOS shows every push, so the phone gets no second one for the text.
+    #[test]
+    fn a_text_that_was_pushed_before_leaves_nothing_open() {
+        let (mut c, _) = sealed_text();
+        c.execute("UPDATE outbox SET pushed=1", []).unwrap();
+        assert_eq!(answered_by_pc(&mut c, 5), (vec![], vec![]));
+    }
+
+    #[test]
+    fn copies_of_the_last_day_are_left_after_a_stop() {
+        let day = 86_400_000;
+        for (later, left) in [(day, vec![PHONE]), (day + 1, vec![])] {
+            let (mut c, _) = sealed_text();
+            answered_by_pc(&mut c, 5);
+            // The rows of a group are the group's.
+            c.execute(
+                "INSERT INTO conversation VALUES(zeroblob(32),NULL,0,zeroblob(32),0,0,2)",
+                [],
+            )
+            .unwrap();
+            c.execute("INSERT INTO group_unpushed VALUES(zeroblob(32),zeroblob(16),zeroblob(32),zeroblob(32),5)", []).unwrap();
+            let tx = c.transaction().unwrap();
+            let copies = copies_left(&tx, ME, 5 + later).unwrap();
+            assert!(
+                copies
+                    .iter()
+                    .all(|copy| copy.key == KEY && copy.peer == PEER)
+            );
+            assert_eq!(copies.iter().map(|copy| copy.to).collect::<Vec<_>>(), left);
+            let rows: i64 = tx
+                .query_row("SELECT count(*) FROM group_unpushed", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, left.len() as i64 + 1);
+        }
+    }
 
     /// One that is still to be sealed for everybody, and a withdrawal, are not given to a device that
     /// is added.
