@@ -60,6 +60,8 @@ pub(crate) enum HistoryRequest {
     Stop(InstallationId),
     Retry(InstallationId),
     Views,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    Test(crate::account::HistoryTest),
 }
 pub(crate) enum HistoryResponse {
     Summary(HistorySummary),

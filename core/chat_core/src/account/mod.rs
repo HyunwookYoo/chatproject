@@ -62,4 +62,6 @@ pub use pair::PairTestStop;
 pub use connection::RemoteRecordView;
 
 #[cfg(all(feature="test-hooks",debug_assertions))]
-pub use manager::{GroupTrace,GroupWant,group_dials_from_start,group_targets,MailboxCounters,MessageMutation,MessagePause,MessagePoint};
+pub use manager::{GroupTrace,GroupWant,group_dials_from_start,group_targets,HistoryPoint,MailboxCounters,MessageMutation,MessagePause,MessagePoint};
+#[cfg(all(feature="test-hooks",debug_assertions))]
+pub(crate) use manager::HistoryTest;

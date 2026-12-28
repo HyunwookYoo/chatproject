@@ -65,6 +65,7 @@ use crate::account::{
     auth,
     connection::{Input, Session},
 };
+use crate::history::wire::HistoryFrame;
 use crate::mailbox::verdict::{
     self, MailboxFact, QueueMode, VERDICT_EVERY_MS, Verdict, changes_verdict, qualifies,
 };
@@ -141,7 +142,7 @@ pub(crate) struct Runtime {
     /// Per own device: the head it took from a `Notify`, and the next `Notify` to it.
     notified: BTreeMap<InstallationId, Notified>,
     /// The other own devices last given to the store (`Devices`).
-    devices: Option<Vec<InstallationId>>,
+    pub(super) devices: Option<Vec<InstallationId>>,
     /// Scheduler time of the next prune.
     prune_at: u64,
     /// Scheduler time the texts marked for notification by an earlier run are notified, those
@@ -246,7 +247,7 @@ impl Runtime {
         self.tell_at
             .insert(installation, (now.saturating_add(delay), delay, told));
     }
-    fn halted(&self) -> bool {
+    pub(super) fn halted(&self) -> bool {
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             self.halted
@@ -256,7 +257,7 @@ impl Runtime {
             false
         }
     }
-    fn held(&self) -> bool {
+    pub(super) fn held(&self) -> bool {
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             self.held
@@ -326,6 +327,11 @@ enum Step {
         head: u64,
         answer: Result<MailboxReply, ErrorCode>,
     },
+    /// The answer of my other device to `asked` (`manager/history.rs`).
+    History {
+        asked: HistoryFrame,
+        answer: Result<MailboxReply, ErrorCode>,
+    },
     /// The peer's answer to one attempt of a handed-off ciphertext (`grant`: the session it
     /// went over; the event's `holder` is that session's device).
     Handoff {
@@ -334,6 +340,22 @@ enum Step {
         session: Box<Session>,
         answer: Result<MlsReply, ErrorCode>,
     },
+}
+
+impl MailboxEvent {
+    pub(super) fn history(
+        ticket: u64,
+        session: &Session,
+        asked: HistoryFrame,
+        answer: Result<MailboxReply, ErrorCode>,
+    ) -> Self {
+        Self {
+            ticket,
+            holder: session.grant.installation,
+            conn: session.conn.stable_id(),
+            step: Step::History { asked, answer },
+        }
+    }
 }
 
 /// A processed page waiting for the plaintext records of the entries it could not open.
@@ -388,7 +410,7 @@ enum Entry {
 }
 
 /// One kind 18 request/response exchange on an authenticated session.
-async fn exchange(session: &Session, body: &[u8]) -> Result<MailboxReply, ErrorCode> {
+pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MailboxReply, ErrorCode> {
     let work = async {
         if session.conn.close_reason().is_some() {
             return Err(ErrorCode::TransportFailed);
@@ -435,7 +457,7 @@ fn page_in_order(entries: &[LogEntry], since: u64, next_seq: u64, more: bool) ->
 }
 
 /// A storage failure that ends the request rather than being answered `Busy`.
-fn fatal(error: &CoreError) -> bool {
+pub(super) fn fatal(error: &CoreError) -> bool {
     matches!(
         error.code,
         ErrorCode::AccountRestricted | ErrorCode::StorageLocked
@@ -443,7 +465,7 @@ fn fatal(error: &CoreError) -> bool {
 }
 
 /// This account's devices other than this one that are not revoked, sorted.
-fn other_devices(local: &LocalAccount) -> Option<Vec<InstallationId>> {
+pub(super) fn other_devices(local: &LocalAccount) -> Option<Vec<InstallationId>> {
     let record = local.records.accepted.as_ref()?;
     let me = local.device.installation_id();
     let mut others: Vec<InstallationId> = record
@@ -841,7 +863,7 @@ impl Manager {
     }
 
     /// Ready, authorized sessions with this account's other (not revoked) devices, one each.
-    fn own_sessions(&self) -> Vec<Session> {
+    pub(super) fn own_sessions(&self) -> Vec<Session> {
         let Ok(own) = self.local().map(|local| local.keys.peer_id()) else {
             return Vec::new();
         };
@@ -1177,6 +1199,7 @@ impl Manager {
     /// The app goes to the background or exits (spec 7): hands what this device has not
     /// delivered to its mailbox devices now. Returns the rows handed over.
     pub(super) async fn mailbox_background(&mut self) -> Result<u32, CoreError> {
+        self.messages.history.back = true;
         self.restrict_grants();
         let request = self.ready()?;
         if !self.local_authorized() {
@@ -1265,6 +1288,7 @@ impl Manager {
     /// The dials run in spawned tasks (`start_dial`, Ruling 17): an own device that is off must
     /// not hold this actor for a dial timeout.
     pub(super) async fn mailbox_sync_now(&mut self) -> Result<(), CoreError> {
+        self.messages.history.back = false;
         self.restrict_grants();
         let request = self.ready()?;
         if !self.local_authorized() {
@@ -1461,8 +1485,13 @@ impl Manager {
                     Err(_) => MailboxReply::Busy,
                 }
             }
-            // As a device that does not know these answers, until this one can take a history.
-            Ok(MailboxFrame::History(_)) => MailboxReply::Busy,
+            // As a device that does not know these answers.
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            Ok(MailboxFrame::History(_)) if self.is_m8_peer() => MailboxReply::Busy,
+            Ok(MailboxFrame::History(frame)) => {
+                self.history_frame(conn, installation, frame, request)
+                    .await?
+            }
             // Anything undecodable: the asker tries later.
             Err(_) => MailboxReply::Busy,
         };
@@ -1475,7 +1504,7 @@ impl Manager {
 
     /// The installation of `conn` if it is a ready session with a current device of this account
     /// other than this one (global constraint: the only devices a log goes to).
-    fn mailbox_peer(&self, conn: &iroh::endpoint::Connection) -> Option<InstallationId> {
+    pub(super) fn mailbox_peer(&self, conn: &iroh::endpoint::Connection) -> Option<InstallationId> {
         let local = self.local().ok()?;
         let session = self
             .auth
@@ -2110,6 +2139,11 @@ impl Manager {
                 self.notify_answered(ticket, holder, head, answer);
                 return;
             }
+            Step::History { asked, answer } => {
+                self.history_answered(ticket, (holder, conn), asked, answer)
+                    .await;
+                return;
+            }
             Step::Handoff {
                 key,
                 ct_hash,
@@ -2200,7 +2234,10 @@ impl Manager {
                 self.take_texts(holder, conn, asked, answers, request).await;
                 return;
             }
-            Step::Handoff { .. } | Step::Announced { .. } | Step::Notified { .. } => {
+            Step::Handoff { .. }
+            | Step::Announced { .. }
+            | Step::Notified { .. }
+            | Step::History { .. } => {
                 unreachable!("taken above")
             }
         };
@@ -2728,6 +2765,7 @@ impl Manager {
         if done {
             // A read clear push (M7 spec 7) waits for a sync to end.
             self.push_pull_done();
+            self.history_pulled(holder, pull.conn);
         }
     }
 

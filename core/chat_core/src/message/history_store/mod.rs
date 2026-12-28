@@ -4,6 +4,8 @@
 mod give;
 mod take;
 
+pub(crate) use take::{DONE, FULL, OFFERED, RUNNING, STOPPED};
+
 use super::mls_store::{Fault, finish};
 use super::store::{Identity, MessageDbReply, sql_error};
 use super::types::ConversationId;

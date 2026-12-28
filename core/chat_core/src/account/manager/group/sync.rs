@@ -1536,7 +1536,7 @@ impl Manager {
 
     /// Whether `device` gave this one everything and nothing more goes on between the two, or it has not
     /// answered for minutes.
-    pub(super) fn is_done_with(&self, device: &DeviceId, now: u64) -> bool {
+    pub(in crate::account::manager) fn is_done_with(&self, device: &DeviceId, now: u64) -> bool {
         let runtime = &self.messages.group;
         let Some(link) = runtime.links.get(device) else {
             return false;

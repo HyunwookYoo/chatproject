@@ -491,9 +491,13 @@ pub(crate) fn execute(
             // when it moved (M6 `Notify`).
             let head = super::mailbox_store::high_water(c)?;
             let mut events = Vec::new();
-            if after > before && let MessageDbReply::GroupDb(reply) = &reply {
-                let others = reply.others().into_iter();
-                events.extend(others.map(|conversation| crate::CoreEvent::MessagesChanged { revision: after, conversation }));
+            if after > before {
+                let others = match &reply {
+                    MessageDbReply::GroupDb(reply) => reply.others(),
+                    MessageDbReply::History(super::history_store::HistoryDbReply::Took { changed, .. }) => changed.clone(),
+                    _ => Vec::new(),
+                };
+                events.extend(others.into_iter().map(|conversation| crate::CoreEvent::MessagesChanged { revision: after, conversation }));
             }
             if after > before && let Some(conversation) = cid {
                 events.push(crate::CoreEvent::MessagesChanged { revision: after, conversation });

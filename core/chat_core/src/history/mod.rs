@@ -1,10 +1,6 @@
 //! Handing the past conversations of this device to another device of the account (M9b).
 //!
 //! The device that gives answers with pages, and the one that takes asks for each of them.
-//!
-//! Items here are consumed by the later M9b tasks, hence the blanket `dead_code` allowance
-//! until they land.
-#![allow(dead_code)]
 
 pub(crate) mod service;
 pub(crate) mod wire;
@@ -25,6 +21,8 @@ pub(crate) const RETRY_MAX_MS: u64 = 30_000;
 /// and the wait grows up to `OLD_MAX_MS`.
 pub(crate) const OLD_AFTER: u32 = 3;
 pub(crate) const OLD_MAX_MS: u64 = 300_000;
+/// The groups come within this time of a session, if this device cannot tell.
+pub(crate) const SYNC_WAIT_MS: u64 = 30_000;
 /// Least time between two reports of the progress to the app.
 pub(crate) const PROGRESS_GAP_MS: u64 = 250;
 

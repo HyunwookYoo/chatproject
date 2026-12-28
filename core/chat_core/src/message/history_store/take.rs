@@ -18,11 +18,11 @@ use minicbor::{Decoder, Encoder};
 use rusqlite::params;
 
 /// `history_take.state`.
-const OFFERED: u8 = 0;
-const RUNNING: u8 = 1;
-const DONE: u8 = 2;
-const STOPPED: u8 = 3;
-const FULL: u8 = 4;
+pub(crate) const OFFERED: u8 = 0;
+pub(crate) const RUNNING: u8 = 1;
+pub(crate) const DONE: u8 = 2;
+pub(crate) const STOPPED: u8 = 3;
+pub(crate) const FULL: u8 = 4;
 /// `message.kind` of the line over what a device cannot see of a group. It is no text of anybody.
 const START_KIND: u8 = 8;
 

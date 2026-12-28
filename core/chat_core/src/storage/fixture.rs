@@ -11,7 +11,7 @@ pub use crate::message::group_store::{
 };
 pub use crate::history::{
     HeadOf, HistoryAt, HistoryEnd, HistoryHead, HistoryId, HistoryInvite, HistoryItem, HistoryPage,
-    HistoryText, StartLine, service::HistorySummary, wire::HistoryReply,
+    HistoryText, StartLine, service::HistorySummary, wire::{HistoryFrame, HistoryReply},
 };
 pub use crate::message::history_store::{GiveRow, HistoryDbOp, HistoryDbReply, TakeRow};
 pub use crate::message::mailbox_store::{HandoffRow, MailboxPage, MailboxRow, MailboxState};
