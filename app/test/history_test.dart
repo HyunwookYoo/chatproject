@@ -467,7 +467,11 @@ void main() {
         ],
       );
       expect(find.text(line), findsOneWidget);
-      expect(find.text('대화 기록 넘기기'), findsNothing);
+      // Whoever took it all, or some, can still give.
+      expect(
+        find.text('대화 기록 넘기기'),
+        role == take && ended ? findsOneWidget : findsNothing,
+      );
       const buttons = ['그만두기', '다시 넘기기', '다시 시도'];
       for (final other in buttons) {
         expect(
@@ -507,6 +511,21 @@ void main() {
     expect(client.calls, isEmpty);
     await hit(t, '모두 넘기기');
     expect(client.calls, ['give:7']);
+  });
+
+  testWidgets('a device that took can give in the other direction', (t) async {
+    final taken = handOver(take, HistoryState.done, ended: _noon);
+    final (client, _) = await _devices(t, views: [taken]);
+    await hit(t, '대화 기록 넘기기');
+    expect(find.text(_question), findsOneWidget);
+    expect(client.calls, isEmpty);
+    await hit(t, '모두 넘기기');
+    expect(client.calls, ['give:7']);
+    client.changed([handOver(give, HistoryState.running), taken]);
+    await t.pumpAndSettle();
+    await hit(t, '닫기');
+    expect(find.text('넘기는 중 · 5,120 / 8,214'), findsOneWidget);
+    expect(find.text('대화 기록 넘기기'), findsNothing);
   });
 
   testWidgets('of two hand-overs with one device the going or last one shows', (

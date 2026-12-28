@@ -8,7 +8,7 @@ import 'history_model.dart';
 import 'history_text.dart';
 
 /// How the hand-over with one other device stands, and what the person can do about it (M9b spec
-/// 5.3). Before one there is only the button for [onStart].
+/// 5.3). The button for [onStart] is there before one, and once this device is done taking.
 class HistoryTile extends StatelessWidget {
   const HistoryTile({
     super.key,
@@ -30,12 +30,14 @@ class HistoryTile extends StatelessWidget {
       if (onStart == null || model.hint) return const SizedBox.shrink();
       return Align(
         alignment: AlignmentDirectional.centerStart,
-        child: TextButton(
-          onPressed: model.busy ? null : onStart,
-          child: const Text('대화 기록 넘기기'),
-        ),
+        child: _start(),
       );
     },
+  );
+
+  Widget _start() => TextButton(
+    onPressed: model.busy ? null : onStart,
+    child: const Text('대화 기록 넘기기'),
   );
 
   Widget _standing(BuildContext context, HistoryView view) {
@@ -68,7 +70,9 @@ class HistoryTile extends StatelessWidget {
                       orSayFailed(context, call(view.installation)),
                     ),
               child: Text(label, semanticsLabel: spoken),
-            ),
+            )
+          else if (!gives && onStart != null)
+            _start(),
         ],
       ),
     );
