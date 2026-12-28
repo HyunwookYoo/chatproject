@@ -19,8 +19,8 @@ use std::{fs, path::Path};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 type R<T> = Result<T, CoreError>;
-/// Versions 1 through 8 upgrade in order before the store is opened.
-const SCHEMA_VERSION: i64 = 9;
+/// Versions 1 through 9 upgrade in order before the store is opened.
+const SCHEMA_VERSION: i64 = 10;
 const DB: &str = "db.sqlite3";
 const PREP: &str = "migration.prep";
 pub(crate) struct OpenedStore {
@@ -535,6 +535,9 @@ fn upgrade_if_old(conn: &mut Connection) -> R<()> {
     if (1..=8).contains(&version) {
         upgrade_v8_to_v9(conn)?;
     }
+    if (1..=9).contains(&version) {
+        upgrade_v9_to_v10(conn)?;
+    }
     Ok(())
 }
 /// The one `push_local` row every v4 and later database starts with (fresh or upgraded): push on, no
@@ -811,6 +814,13 @@ fn rebuild_as_v9(c: &mut Connection) -> R<()> {
     })
 }
 
+/// The history tables and the index on `message.sent_at_ms`, `storage_meta` rebuilt as v10. No other
+/// table is rebuilt, so every `message.rowid` stays. Any failure rolls back to an intact v9 database.
+/// A v9 app opening the result rejects it as corrupt (version != 9).
+pub(crate) fn upgrade_v9_to_v10(c: &mut Connection) -> R<()> {
+    upgrade_service_settings(c, 9, include_str!("upgrade_v9_to_v10.sql"))
+}
+
 // ---- debug fixtures: raw access that deliberately bypasses the upgrade -------------------
 
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -936,6 +946,25 @@ pub(crate) fn ready_v5(conn: &Connection) -> R<()> {
         )
         .map_err(|_| corrupt())?;
     if version != 5 || schema != 5 {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+/// Test-only copy of the M9 (v9) reader's version check, to prove v9 rejects the current database.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub(crate) fn ready_v9(conn: &Connection) -> R<()> {
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|_| corrupt())?;
+    let schema: i64 = conn
+        .query_row(
+            "SELECT schema_version FROM storage_meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| corrupt())?;
+    if version != 9 || schema != 9 {
         return Err(corrupt());
     }
     Ok(())
@@ -1123,7 +1152,7 @@ mod tests {
                  CREATE TABLE queue_local(id,mode);
                  CREATE TABLE queue_own(queue_id);
                  CREATE TABLE conversation(id,peer,lamport_max,local_prev_hash,change_revision,unread);
-                 CREATE TABLE message(id);
+                 CREATE TABLE message(id,sent_at_ms);
                  CREATE TABLE outbox(msg_id);
                  PRAGMA user_version=6;",
             )
@@ -1260,5 +1289,41 @@ mod tests {
         }
         assert!(!ok(&c, "INSERT INTO device_relay VALUES(zeroblob(31),'https://relay.example/')"));
         assert!(!ok(&c, "UPDATE device_relay SET relay='ftp://relay.example/'"));
+    }
+
+    /// Only states 2 and 3 are an end, and each of them says when.
+    #[test]
+    fn a_hand_over_has_an_end_time_only_when_it_ended() {
+        let c = fresh();
+        let rows = |state: u8, ended: &str| {
+            [
+                format!("INSERT INTO history_give VALUES(zeroblob(32),zeroblob(16),{state},1,1,9,9,0,0,{ended})"),
+                format!("INSERT INTO history_take VALUES(zeroblob(32),zeroblob(16),{state},1,1,NULL,9,0,0,0,{ended})"),
+            ]
+        };
+        for (state, ends) in [(0, false), (1, false), (2, true), (3, true), (4, false)] {
+            for row in rows(state, if ends { "NULL" } else { "5" }) {
+                assert!(!ok(&c, &row), "{row}");
+            }
+            for row in rows(state, if ends { "5" } else { "NULL" }) {
+                assert!(ok(&c, &row), "{row}");
+            }
+            assert!(ok(&c, "DELETE FROM history_give; DELETE FROM history_take"));
+        }
+        for row in rows(5, "NULL").into_iter().chain(rows(5, "5")).chain(rows(2, "-1")) {
+            assert!(!ok(&c, &row), "{row}");
+        }
+    }
+
+    #[test]
+    fn a_start_line_has_one_place_for_each_giver() {
+        let c = fresh();
+        let row = |giver: u8, lamport: &str| {
+            format!("INSERT INTO history_start VALUES(zeroblob(32),zeroblob(16),{},{lamport})", blob(giver))
+        };
+        assert!(ok(&c, &row(0, "NULL")));
+        assert!(ok(&c, &row(1, "7")));
+        assert!(!ok(&c, &row(1, "8")));
+        assert!(!ok(&c, &row(2, "-1")));
     }
 }

@@ -2264,7 +2264,7 @@ mod tests {
 
         // A content that a later app sends is `Custom` here, as an invite is for an M8 app
         // (`payload`): nothing is shown, and the conversation goes on.
-        let meta = "INSERT INTO storage_meta VALUES(1,9,zeroblob(16),X'',NULL,1,0)";
+        let meta = "INSERT INTO storage_meta VALUES(1,10,zeroblob(16),X'',NULL,1,0)";
         b_connection.execute_batch(meta).unwrap();
         let mut message = |id: u8, content: Content| {
             let message = ChatMessage {
