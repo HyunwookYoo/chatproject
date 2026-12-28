@@ -486,14 +486,17 @@ async fn refused_by_b1() -> (Fixture, Fixture, Fixture, Fixture, Arc<Backend>) {
     all
 }
 
-/// A1 hands text `n` to A2 without an attempt of its own, and goes off.
+/// A1 hands text `n` to A2 without an attempt of its own, and goes off once A2 has it: the answer to
+/// `mailbox_background` does not wait for that.
 async fn hand_over(a1: Fixture, a2: &Fixture, b: PeerId, n: u8) -> (MessageKey, tempfile::TempDir) {
     a1.account.message_test_hold_scheduler(true).await.unwrap();
     let messages = a1.account.messages();
     let sent = messages.send_text(b, MessageId([n; 16]), format!("text {n}"));
     let key = sent.await.unwrap().key;
     until!(connected(&a1, a2).await);
+    let before = sends(a2).await.len();
     assert_eq!(a1.account.mailbox_background().await.unwrap(), 1);
+    until!(sends(a2).await.len() > before);
     (key, stop(a1))
 }
 
@@ -569,7 +572,7 @@ async fn an_old_text_from_the_log_does_not_end_a_refusal() {
 
     link(&a1, &a2).await;
     a1.account.mailbox_sync_now().await.unwrap();
-    until!(message(&a1, old).await.is_some() && caught_up(&a1, &a2).await);
+    until!(message(&a1, old).await.is_some());
     let before = app_ciphertexts(&a1).await.len();
     let two = send(&a1, &b1, 2, "2").await.key;
     until!(delivery(&a1, two).await == DeliveryState::Delivered);
