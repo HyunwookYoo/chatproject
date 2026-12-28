@@ -267,6 +267,40 @@ async fn handoff_before_first_outcome_pushes_once() {
     assert_eq!(text_pushes(&proxy).len(), 1);
 }
 
+/// Invite consent spec 13.6: B1 deleted A and refused a text of A1. The next text is handed to A2
+/// before its first attempt has a result, and that pushes nothing to B1 either.
+#[tokio::test]
+async fn handoff_does_not_push_to_a_device_that_refused() {
+    let (mut a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let proxy = proxy(&net);
+    let b1_id = installation(&b1).await;
+    android(&b1, "token-b1").await;
+    settle!(
+        [&a1, &a2, &b1],
+        peer_handle(&a1, conv, b1_id).await.flatten().is_some()
+    );
+    a1.account.push_configure(config(None)).unwrap();
+    a2.account.set_mailbox(true).await.unwrap();
+    let marks = a1.account.storage_test_fixture();
+    let a2_id = installation(&a2).await;
+    marks.mailbox_mark(a2_id, true, NOW * 1000).await.unwrap();
+
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    let refused = send_to(&a1, b1.peer, 1, "refused").await;
+    settle!(
+        [&a1, &a2, &b1],
+        delivery(&a1, refused).await == DeliveryState::Blocked
+    );
+    a1.account.message_test_hold_scheduler(true).await.unwrap();
+    let next = send_to(&a1, b1.peer, 2, "handed over").await;
+    assert!(a1.account.mailbox_background().await.unwrap() >= 1);
+    assert!(outbox(&a1, next).await.pushed);
+    assert!(peer_handle(&a1, conv, b1_id).await.flatten().is_some());
+    quiet(&[&a1, &a2, &b1]).await;
+    assert!(text_pushes(&proxy).is_empty());
+}
+
 /// A text whose stripped ciphertext is over `PUSH_CIPHER_MAX` (the 16 KiB bucket) only wakes.
 #[tokio::test]
 async fn large_text_sends_wake() {
