@@ -285,6 +285,71 @@ async fn renewal_reaches_offline_contact_through_my_mailbox() {
     assert!(!proxy.handle_requests().is_empty());
 }
 
+/// `a1` and `b1` each make a group of the conversation, and no device of `all` delivers a `Welcome`
+/// until the test lets it. Theirs is the only group there is. The one of `stays` would stay.
+async fn groups_apart(
+    a1: &Fixture,
+    b1: &Fixture,
+    all: &[&Fixture],
+    conv: ConversationId,
+    stays: PeerId,
+) {
+    let store = async |f: &Fixture| f.account.storage_test_fixture().messages().await.unwrap();
+    for f in all {
+        f.account.mls_test_hold_delivery(true).await.unwrap();
+        store(f).await.mls_drop_group(conv).await.unwrap();
+    }
+    let (ma, mb) = (store(a1).await, store(b1).await);
+    loop {
+        let (ka, kb) = (
+            ma.mls_key_package().await.unwrap(),
+            mb.mls_key_package().await.unwrap(),
+        );
+        let of_a = ma.mls_create_group(conv, b1.peer, vec![kb], NOW * 1000).await.unwrap();
+        let of_b = mb.mls_create_group(conv, a1.peer, vec![ka], NOW * 1000).await.unwrap();
+        // The smaller first-Commit hash stays.
+        if (of_a.first_commit_hash < of_b.first_commit_hash) == (stays == a1.peer) {
+            return;
+        }
+        ma.mls_drop_group(conv).await.unwrap();
+        mb.mls_drop_group(conv).await.unwrap();
+    }
+}
+
+/// Moves the clocks of `all` by `ms`, and lets each device look at them.
+async fn step(all: &[&Fixture], ms: u64) {
+    for f in all {
+        f.clock.advance_monotonic_ms(ms);
+    }
+    for f in all {
+        let _ = f.account.snapshot().await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+/// A1 and B1 stay in different groups for good. A1's handle is sent again and again at first, as B1
+/// could still join, but that ends after about a day.
+#[tokio::test]
+async fn handle_that_nobody_can_open_is_given_up() {
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    let _proxy = proxy(&net);
+    groups_apart(&a1, &b1, &[&a1, &b1], conv, a1.peer).await;
+    android(&a1, "token-a1").await;
+    settle!([&a1, &b1], push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
+    let (mut rounds, mut tries) = (0, 0);
+    while let Some(row) = push_state(&a1).await.deliveries.first() {
+        (rounds, tries) = (rounds + 1, row.attempts);
+        assert!(rounds < 900, "still sent after {tries} tries");
+        step(&[&a1, &b1], 300_000).await;
+    }
+    assert!((200..300).contains(&tries), "{tries} tries");
+    // Nothing is queued again by the hourly check.
+    for _ in 0..20 {
+        step(&[&a1, &b1], 300_000).await;
+        assert!(push_state(&a1).await.deliveries.is_empty());
+    }
+}
+
 /// Spec 5.2: an Android device's own-device handle rides its `Announce`, and my other device
 /// keeps it; an M6 `Announce` (three fields) still decodes.
 #[tokio::test]

@@ -88,6 +88,9 @@ const RENEW_CHECK_MS: u64 = 3_600_000;
 const HANDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A recipient of a queued frame without a session is dialed at most this often.
 const DIAL_RETRY_MS: u64 = 30_000;
+/// A routing frame that its recipient has refused for want of the group is given up at this try
+/// over a session: about a day of connection (`message::scheduler::retry_delay`).
+pub(super) const REFUSED_TRIES: u64 = 300;
 /// The queue is looked through for recipients to dial at most this often.
 const DIAL_CHECK_MS: u64 = 1_000;
 /// Outer bound of one `/push` request, whatever the proxy implementation bounds itself to.
@@ -2035,13 +2038,16 @@ impl Drop for NetworkUse {
 /// with another one, is tried again. Unlike a text, the frame goes with no `Welcome` ahead of it,
 /// and the group's own delivery may not have brought one yet (E2E m8: a slow phone); dropped, it
 /// would be lost until the next frame, a queue's 7 days on. If this device is the one that changes
-/// groups, it seals the frame again there (`mls_group::join`).
-fn routing_outcome(result: &Result<MlsReply, ErrorCode>) -> Delivery {
+/// groups, it seals the frame again there (`mls_group::join`). Two devices may also stay in
+/// different groups for good, so that ends after `REFUSED_TRIES`. `attempts`: the tries before this
+/// one, counted from the start again when the recipient takes its `Welcome` (`push_joined`) or a
+/// newer frame takes the row.
+fn routing_outcome(result: &Result<MlsReply, ErrorCode>, attempts: u64) -> Delivery {
     match result {
         Ok(MlsReply::DecryptFailed {
             class: CLASS_NO_GROUP,
             ..
-        }) => Delivery::Retry,
+        }) if attempts.saturating_add(1) < REFUSED_TRIES => Delivery::Retry,
         result => super::mls::delivery_outcome(result),
     }
 }
@@ -2064,7 +2070,7 @@ fn push_launch(
     ticket: u64,
 ) {
     tokio::spawn(async move {
-        let outcome = routing_outcome(&super::mls::exchange(&session, &row.wire).await);
+        let outcome = routing_outcome(&super::mls::exchange(&session, &row.wire).await, row.attempts);
         let _ = mailbox
             .send(Input::Push(PushEvent::Delivered {
                 ticket,
@@ -2093,16 +2099,17 @@ mod tests {
     }
 
     /// A device without a group, or with another one, is worth another try: it may still join this
-    /// one.
+    /// one. Not for ever: it may also stay as it is. No answer is not a refusal.
     #[test]
     fn routing_frame_waits_for_a_device_to_join_the_group() {
-        let refused = |epoch| {
-            routing_outcome(&Ok(MlsReply::DecryptFailed {
-                class: CLASS_NO_GROUP,
-                epoch,
-            }))
-        };
-        assert_eq!(refused(0), Delivery::Retry);
-        assert_eq!(refused(1), Delivery::Retry);
+        for epoch in [0, 1] {
+            let class = CLASS_NO_GROUP;
+            let refused = Ok(MlsReply::DecryptFailed { class, epoch });
+            assert_eq!(routing_outcome(&refused, 0), Delivery::Retry);
+            assert_eq!(routing_outcome(&refused, REFUSED_TRIES - 2), Delivery::Retry);
+            assert_eq!(routing_outcome(&refused, REFUSED_TRIES - 1), Delivery::Settled);
+        }
+        let silent = Err(ErrorCode::NetworkTimeout);
+        assert_eq!(routing_outcome(&silent, REFUSED_TRIES), Delivery::Retry);
     }
 }

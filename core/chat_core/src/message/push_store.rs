@@ -34,6 +34,9 @@ type R<T> = Result<T, CoreError>;
 const DUE_MAX: i64 = 16;
 /// Most unreachable recipients one `UnreachableDue` returns.
 const UNREACHABLE_MAX: i64 = 64;
+/// A frame tried this often (about 9 min of connection) is worth no dial of its own: it goes when
+/// there is a session anyway, or when the recipient joins the group (`joined`).
+const DIAL_TRIES: i64 = 10;
 
 /// This device's `push_local` row.
 #[derive(Clone)]
@@ -95,6 +98,8 @@ pub(crate) struct PushDue {
     pub recipient: InstallationId,
     pub kind: FrameKind,
     pub wire: Vec<u8>,
+    /// Tries over a session before this one.
+    pub attempts: u64,
 }
 
 /// The push decision of a text's first attempt (spec 6.1), made inside the transaction that
@@ -638,23 +643,7 @@ pub(super) fn push_op(
             }
         }
         PushDbOp::DueDeliveries { now, recipients } => due(c, now, &recipients)?,
-        PushDbOp::UnreachableDue { now } => {
-            let mut q = c
-                .prepare("SELECT DISTINCT d.conversation,d.recipient_install,v.peer FROM push_delivery d JOIN conversation v ON v.id=d.conversation WHERE d.kind IN (1,2) AND d.next_retry_at_ms<=?1 ORDER BY d.recipient_install,d.conversation LIMIT ?2")
-                .map_err(sql)?;
-            let rows = q
-                .query_map(params![integer(now)?, UNREACHABLE_MAX], |r| {
-                    Ok((
-                        ConversationId(bytes(r, 0)?),
-                        InstallationId(bytes(r, 1)?),
-                        PeerId(bytes(r, 2)?),
-                    ))
-                })
-                .map_err(sql)?
-                .collect::<Result<_, _>>()
-                .map_err(sql)?;
-            PushDbReply::Unreachable(rows)
-        }
+        PushDbOp::UnreachableDue { now } => PushDbReply::Unreachable(unreachable(c, now)?),
         PushDbOp::Delivered {
             conversation,
             recipient,
@@ -1251,6 +1240,23 @@ fn joined(
     Ok(changed as u64)
 }
 
+/// The recipients of due frames that are worth a dial.
+fn unreachable(c: &Connection, now: u64) -> R<Vec<(ConversationId, InstallationId, PeerId)>> {
+    let mut q = c
+        .prepare("SELECT DISTINCT d.conversation,d.recipient_install,v.peer FROM push_delivery d JOIN conversation v ON v.id=d.conversation WHERE d.kind IN (1,2) AND d.next_retry_at_ms<=?1 AND d.attempts<?3 ORDER BY d.recipient_install,d.conversation LIMIT ?2")
+        .map_err(sql)?;
+    q.query_map(params![integer(now)?, UNREACHABLE_MAX, DIAL_TRIES], |r| {
+        Ok((
+            ConversationId(bytes(r, 0)?),
+            InstallationId(bytes(r, 1)?),
+            PeerId(bytes(r, 2)?),
+        ))
+    })
+    .map_err(sql)?
+    .collect::<Result<_, _>>()
+    .map_err(sql)
+}
+
 fn due(c: &Connection, now: u64, recipients: &[InstallationId]) -> R<PushDbReply> {
     let now_value = integer(now)?;
     let rows = if recipients.is_empty() {
@@ -1258,7 +1264,7 @@ fn due(c: &Connection, now: u64, recipients: &[InstallationId]) -> R<PushDbReply
     } else {
         let reachable = vec!["?"; recipients.len()].join(",");
         let mut q = c
-            .prepare(&format!("SELECT conversation,recipient_install,kind,wire FROM push_delivery WHERE kind IN (1,2) AND next_retry_at_ms<=? AND recipient_install IN ({reachable}) ORDER BY next_retry_at_ms,conversation,recipient_install,kind LIMIT {DUE_MAX}"))
+            .prepare(&format!("SELECT conversation,recipient_install,kind,wire,attempts FROM push_delivery WHERE kind IN (1,2) AND next_retry_at_ms<=? AND recipient_install IN ({reachable}) ORDER BY next_retry_at_ms,conversation,recipient_install,kind LIMIT {DUE_MAX}"))
             .map_err(sql)?;
         let mut values: Vec<rusqlite::types::Value> = vec![now_value.into()];
         values.extend(recipients.iter().map(|r| r.0.to_vec().into()));
@@ -1268,6 +1274,7 @@ fn due(c: &Connection, now: u64, recipients: &[InstallationId]) -> R<PushDbReply
                 recipient: InstallationId(bytes(r, 1)?),
                 kind: frame_kind(r, 2)?,
                 wire: r.get(3)?,
+                attempts: uint(r, 4)?,
             })
         })
         .map_err(sql)?
@@ -2082,6 +2089,22 @@ pub(super) mod tests {
             .unwrap();
         }
         (c, conv, id, peer, [theirs, mine])
+    }
+
+    /// A device that is off is dialed for a new frame, not for one that it has refused many times. Once
+    /// it has joined the group, it is dialed for that one too.
+    #[test]
+    fn many_tries_end_the_dials_until_the_device_joins() {
+        let (mut c, conv, _, peer, [theirs, mine]) = queued_for_both();
+        assert_eq!(unreachable(&c, 5).unwrap(), [(conv, theirs, peer), (conv, mine, peer)]);
+        let frame = (conv, theirs, FrameKind::QueueRef, [1].as_slice());
+        for _ in 0..DIAL_TRIES {
+            assert_eq!(unreachable(&c, u64::MAX >> 1).unwrap().len(), 2);
+            delivered(&mut c, frame, Delivery::Retry, 5, super::super::mls_store::NO_FAULT).unwrap();
+        }
+        assert_eq!(unreachable(&c, u64::MAX >> 1).unwrap(), [(conv, mine, peer)]);
+        joined(&mut c, conv, theirs, 6, super::super::mls_store::NO_FAULT).unwrap();
+        assert_eq!(unreachable(&c, 6).unwrap().len(), 2);
     }
 
     fn recipients_left(c: &Connection) -> Vec<[u8; 32]> {
