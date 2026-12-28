@@ -707,7 +707,17 @@ impl Manager {
         entries
     }
     fn pair_view(&self) -> Option<super::PairView> {
-        self.pair.current.as_ref().map(|s| s.view())
+        use super::pair::transaction::Stage;
+        let mut view = self.pair.current.as_ref()?.view();
+        // A later attempt publishes the list, not the session.
+        if matches!(view.phase, super::PairPhase::ReceiptVerified | super::PairPhase::PublishPending)
+            && self.local().is_ok_and(|l| {
+                l.pairs.existing.iter().any(|t| Some(t.tx) == view.transaction && t.stage == Stage::Observed)
+            })
+        {
+            view.phase = super::PairPhase::Observed;
+        }
+        Some(view)
     }
     fn validate_pair_role(
         &self,
@@ -972,7 +982,12 @@ impl Manager {
             .as_ref()
             .ok_or_else(super::wire::invalid)?;
         if s.role == Role::Existing {
-            return self.accept_receipt(flow, plain).await;
+            return match self.accept_receipt(flow, plain).await {
+                // The receipt is stored: the next attempt goes on with the list.
+                Err(e) if matches!(e.code, ErrorCode::RecordUnavailable | ErrorCode::NetworkTimeout)
+                    && self.pair.current.as_ref().is_some_and(|s| s.transferred()) => Ok(()),
+                result => result,
+            };
         }
         let pin = super::pair::resume::existing(
             &s.channel.as_ref().ok_or_else(super::wire::invalid)?.remote,
@@ -1135,12 +1150,13 @@ impl Manager {
         }
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.pair_checkpoint(super::PairTestStop::NAfterAck)?;
+        self.publish_soon();
         result.map(|_| ())
     }
     async fn accept_receipt(&mut self, flow: FlowId, plain: &[u8]) -> Result<(), CoreError> {
         use super::pair::{
             transaction::Stage,
-            transfer::{Payload, Receipt},
+            transfer::Receipt,
         };
         let request = self.ready()?;
         let r = Receipt::decode(plain)?;
@@ -1186,13 +1202,71 @@ impl Manager {
         if let Some(s) = &mut self.pair.current {
             s.phase = Some(super::PairPhase::ReceiptVerified);
         }
+        self.publish_soon();
         // Fresh lookup after receipt commit rechecks E's membership/base/capacity.
         self.publication(Action::Refresh).await?;
+        let (packet, included) = self.stage_received(index, request).await?;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        self.pair_checkpoint(super::PairTestStop::EBeforePublish)?;
+        if !included {
+            self.publication(Action::Refresh).await?;
+            self.publication(Action::Refresh).await?;
+        }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        self.pair_checkpoint(super::PairTestStop::EAfterPublish)?;
+        let observed = self
+            .local()?
+            .records
+            .accepted
+            .as_ref()
+            .is_some_and(|a| a.hash == packet);
+        if observed {
+            let mut state = self.copy_state().ok_or_else(super::wire::invalid)?;
+            let AccountState::Active(l) = &mut state else {
+                unreachable!()
+            };
+            l.pairs.existing[index].stage = Stage::Observed;
+            l.revision = self.revision + 1;
+            self.commit_pair_state(state, request).await?;
+        }
+        Ok(())
+    }
+    /// The next attempt at the list this link waits for comes after the first fast delay.
+    fn publish_soon(&mut self) {
+        self.publish_retry.reset();
+        self.schedule_publish(Duration::from_secs(publish_retry::FAST_DELAYS_S[0]));
+    }
+    /// After a fresh lookup of my record: stages the list with a device whose receipt was stored
+    /// when that lookup got no answer. Its approval is the one its receipt is signed over.
+    async fn stage_waiting(&mut self, request: Request) {
+        use super::pair::transaction::Stage;
+        let waiting = self.local().ok().and_then(|l| {
+            l.pairs.existing.iter().position(|t| {
+                t.stage == Stage::ReceiptVerified
+                    && t.receipt.as_ref().is_some_and(|r| {
+                        r.flow == t.approved_flow && r.handshake == t.approved_hash
+                    })
+            })
+        });
+        if let Some(index) = waiting {
+            // A list that changed meanwhile keeps the link pending, to be approved again.
+            let _ = self.stage_received(index, request).await;
+        }
+    }
+    /// Stages the list with the device of `pairs.existing[index]`: its hash, and whether the
+    /// accepted list has the device already.
+    async fn stage_received(
+        &mut self,
+        index: usize,
+        request: Request,
+    ) -> Result<([u8; 32], bool), CoreError> {
+        use super::pair::{transaction::Stage, transfer::Payload};
         if !self.local_authorized() {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
         let local = self.local()?;
         let t = &local.pairs.existing[index];
+        let tx = t.tx;
         let p = Payload::decode(&t.payload)?;
         let mut records = local.records.clone();
         let included = records.accepted.as_ref().is_some_and(|a| {
@@ -1236,63 +1310,36 @@ impl Manager {
         };
         l.revision = self.revision + 1;
         self.commit_pair_state(state, request).await?;
-        #[cfg(all(feature = "test-hooks", debug_assertions))]
-        self.pair_checkpoint(super::PairTestStop::EBeforePublish)?;
-        if !included {
-            self.publication(Action::Refresh).await?;
-            self.publication(Action::Refresh).await?;
+        if let Some(s) = self.pair.current.as_mut().filter(|s| s.transferred() && s.transaction == Some(tx)) {
+            s.phase = Some(super::PairPhase::PublishPending);
         }
-        #[cfg(all(feature = "test-hooks", debug_assertions))]
-        self.pair_checkpoint(super::PairTestStop::EAfterPublish)?;
-        let observed = self
-            .local()?
-            .records
-            .accepted
-            .as_ref()
-            .is_some_and(|a| a.hash == packet);
-        if observed {
-            let mut state = self.copy_state().ok_or_else(super::wire::invalid)?;
-            let AccountState::Active(l) = &mut state else {
-                unreachable!()
-            };
-            l.pairs.existing[index].stage = Stage::Observed;
-            l.revision = self.revision + 1;
-            self.commit_pair_state(state, request).await?;
-        }
-        if let Some(s) = &mut self.pair.current {
-            s.phase = Some(if observed {
-                super::PairPhase::Observed
-            } else {
-                super::PairPhase::PublishPending
-            });
-        }
-        Ok(())
+        Ok((packet, included))
     }
-    async fn refresh_import(&mut self) -> Result<(), CoreError> {
+    /// The lookup of the list a pending import waits for came back: active once the list has
+    /// this device. An error otherwise; `AccountRestricted` is a list that does not have it yet.
+    async fn refresh_import(
+        &mut self,
+        request: Request,
+        lookup: Result<super::Lookup, CoreError>,
+    ) -> Result<(), CoreError> {
         use super::pair::{transaction::PairState, transfer::Payload};
-        let request = self.ready()?;
+        self.ensure_ready(request)?;
         let Some(AccountState::PendingImport(p)) = &self.state else {
             return Err(unavailable(ErrorCode::AccountRestricted));
         };
+        p.awaited()?;
         let pin = p.pin;
-        let backend = self.services.backend()?;
-        let super::Lookup::Found(packet) = self.service(request, backend.lookup(pin.peer)).await?
-        else {
+        let super::Lookup::Found(packet) = lookup? else {
             return Err(unavailable(ErrorCode::RecordUnavailable));
         };
         let found = super::publication::SignedRecord::new(packet, pin.peer)?;
         let now = self.services.clock.unix_seconds();
-        let Some(AccountState::PendingImport(p)) = &self.state else {
-            unreachable!()
-        };
         let payload = Payload::decode(&p.payload)?;
-        let conflicting = found.seq < p.records.observed_seq
-            || p.records
-                .accepted
-                .as_ref()
-                .is_some_and(|a| a.seq == found.seq && a.hash != found.hash)
-            || found.record.generation != payload.generation
-            || p.records.conflict.is_some();
+        let newest = p.newest().cloned();
+        let conflicting = p.contradicts(&found, newest.as_ref());
+        // A list from before the newest one seen is history: this device may be in the list already.
+        let older = found.seq < p.records.observed_seq;
+        let same = newest.as_ref().is_some_and(|n| n.hash == found.hash);
         let current = found.current(now) && !found.record.is_expired(now);
         let included = found.record.devices.iter().any(|d| {
             d.installation_id == payload.cert.installation_id
@@ -1302,10 +1349,13 @@ impl Manager {
         let existing = found.record.devices.iter().any(|d| {
             d.installation_id == pin.installation && d.transport_public_key == pin.transport
         });
+        let complete = !older && current && included && existing;
+        let unchanged = (older || same) && p.records.conflict.is_none();
         let Some(AccountState::PendingImport(mut p)) = self.copy_state() else {
             unreachable!()
         };
         p.records.observed_seq = p.records.observed_seq.max(found.seq);
+        p.records.accepted = newest;
         p.revision = self.revision + 1;
         if conflicting {
             p.records.conflict = Some(found);
@@ -1313,11 +1363,16 @@ impl Manager {
             self.commit_pair_state(AccountState::PendingImport(p), request).await?;
             return Err(unavailable(ErrorCode::RecordConflict));
         }
-        p.records.accepted = Some(found);
+        if !older {
+            p.records.accepted = Some(found);
+        }
+        p.records.conflict = None;
         p.records.state = PublicationState::LocalBlocked;
-        if !current || !included || !existing {
-            self.commit_pair_state(AccountState::PendingImport(p), request).await?;
-            if let Some(s) = &mut self.pair.current {
+        if !complete {
+            if !unchanged {
+                self.commit_pair_state(AccountState::PendingImport(p), request).await?;
+            }
+            if let Some(s) = self.pair.current.as_mut().filter(|s| s.transferred()) {
                 s.phase = Some(super::PairPhase::PublishPending);
             }
             return Err(unavailable(ErrorCode::AccountRestricted));
@@ -1379,7 +1434,6 @@ impl Manager {
         self.publish_attempt(None);
         self.publish_view();
         let mut expiry = tokio::time::interval(Duration::from_millis(100));
-        let mut import_poll = tokio::time::interval(Duration::from_secs(1));
         let message_wake = self.services.clock.wake().unwrap_or_default();
         let network = self.shared.network.clone();
         loop {
@@ -1412,7 +1466,6 @@ impl Manager {
                 // Coalesce overdue maintenance: a slow SQL turn must leave commands a ready window.
                 _ = expiry.tick(), if ticking => { self.restrict_grants(); self.expire_pair(); self.poll_messages().await; expiry.reset(); }
                 _ = message_wake.notified() => { self.restrict_grants(); self.expire_pair(); self.poll_messages().await; }
-                _ = import_poll.tick(), if self.pair.current.is_some() && matches!(self.state,Some(AccountState::PendingImport(_))) => {let _=self.refresh_import().await;}
                 Some(input)=self.pair.input.recv()=>{self.pair_input(input).await;}
                 Some(input) = self.auth.input.recv() => { self.auth_input(input).await; }
                 _ = until(self.next_publish), if self.publishing.is_none() => { self.publish_attempt(None); }
@@ -1777,11 +1830,15 @@ impl Manager {
             _ => Err(unavailable(ErrorCode::AccountRestricted)),
         }
     }
-    /// Starts one publish-or-lookup of my record (`start_publication`); how it ends sets when the
-    /// next attempt runs (`PublishRetry`) and goes to `reply`. Without an open account the next
-    /// look is a steady delay away.
+    /// Starts one publish-or-lookup of my record (`start_publication`), or a lookup of the list a
+    /// pending import waits for; how it ends sets when the next attempt runs (`PublishRetry`) and
+    /// goes to `reply`. Without either the next look is a steady delay away.
     fn publish_attempt(&mut self, reply: Option<oneshot::Sender<Result<(), CoreError>>>) {
-        if let Err(error) = self.ready().and_then(|_| self.local().map(|_| ())) {
+        let open = self.ready().and_then(|_| match &self.state {
+            Some(AccountState::PendingImport(p)) => p.awaited().map(|_| ()),
+            _ => self.local().map(|_| ()),
+        });
+        if let Err(error) = open {
             self.schedule_publish(Duration::from_secs(publish_retry::STEADY_DELAY_S));
             return self.publication_ended(false, reply, Err(error));
         }
@@ -1792,7 +1849,13 @@ impl Manager {
         let (state, pending) = self.local().map_or((PublicationState::LocalBlocked, 0), |l| {
             (l.records.state, l.records.pending.len())
         });
-        let attempt = publish_retry::attempt_of(result, state, pending);
+        let attempt = match (&self.state, result) {
+            // The list was found without this device: look again soon, as after a put.
+            (Some(AccountState::PendingImport(_)), Err(e)) if e.code == ErrorCode::AccountRestricted => {
+                publish_retry::Attempt::Published
+            }
+            _ => publish_retry::attempt_of(result, state, pending),
+        };
         match self.publish_retry.finish(
             attempt,
             self.services.clock.unix_seconds(),
@@ -2088,7 +2151,10 @@ impl Manager {
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     ) {
         let checked = self.ready().and_then(|request| {
-            let peer = self.publishable(action)?.keys.peer_id();
+            let peer = match &self.state {
+                Some(AccountState::PendingImport(p)) if matches!(action, Action::Refresh) => p.awaited()?,
+                _ => self.publishable(action)?.keys.peer_id(),
+            };
             Ok((request, peer, self.services.backend()?))
         });
         let (request, peer, backend) = match checked {
@@ -2115,7 +2181,14 @@ impl Manager {
         let Some(p) = self.publishing.take_if(|p| p.request.ticket == ticket) else {
             return;
         };
-        let result = self.reconcile_publication(p.action, p.request, lookup).await;
+        let result = if matches!(self.state, Some(AccountState::PendingImport(_))) {
+            self.refresh_import(p.request, lookup).await
+        } else {
+            self.reconcile_publication(p.action, p.request, lookup).await
+        };
+        if result.is_ok() {
+            self.stage_waiting(p.request).await;
+        }
         self.publication_ended(p.attempt, p.reply, result);
     }
     fn publication_ended(
@@ -2142,9 +2215,9 @@ impl Manager {
             }
             match queued.command {
                 Command::Refresh(peer, reply) => {
-                    if matches!(&self.state,Some(AccountState::PendingImport(p)) if p.pin.peer==peer) {
-                        let _ = reply.send(self.refresh_import().await);
-                    } else if self.local().is_ok_and(|local| local.keys.peer_id() == peer) {
+                    if matches!(&self.state,Some(AccountState::PendingImport(p)) if p.pin.peer==peer)
+                        || self.local().is_ok_and(|local| local.keys.peer_id() == peer)
+                    {
                         self.publish_retry.reset();
                         self.publish_attempt(Some(reply));
                     } else {
@@ -4865,7 +4938,7 @@ impl Manager {
             wire::{Qr, Role},
         };
         self.expire_pair();
-        if self.pair.current.is_some() {
+        if self.pair.current.as_ref().is_some_and(|s| !s.transferred()) {
             return Err(unavailable(ErrorCode::Busy));
         }
         let role = if direction == super::PairDirection::NewDisplays {
@@ -4915,7 +4988,7 @@ impl Manager {
         };
         self.ready()?;
         self.expire_pair();
-        if self.pair.current.is_some() {
+        if self.pair.current.as_ref().is_some_and(|s| !s.transferred()) {
             return Err(unavailable(ErrorCode::Busy));
         }
         let qr = Qr::parse(text, self.services.clock.unix_seconds())?;
@@ -5161,7 +5234,9 @@ impl Manager {
     fn pair_cancel(&mut self, flow: FlowId) -> Result<(), CoreError> {
         self.ready()?;
         self.expire_pair();
-        if self.pair.current.as_ref().is_some_and(|s| s.qr.flow == flow) {
+        // After the transfer a cancel can undo nothing. It would only cut the connection of the
+        // other device, which may be an older version that needs it to finish.
+        if self.pair.current.as_ref().is_some_and(|s| s.qr.flow == flow && !s.transferred()) {
             self.pair.current = None;
             self.revision += 1;
         }

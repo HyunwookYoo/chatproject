@@ -4,7 +4,7 @@ use crate::{
     CoreError,
     account::{
         DeviceKeys, FlowId, Generation, InstallationCert, InstallationId, PeerId, TxId,
-        publication::RecordState,
+        publication::{RecordState, SignedRecord},
         wire::{self, invalid},
     },
 };
@@ -342,6 +342,41 @@ pub(crate) struct PendingImport {
     pub records: RecordState,
 }
 impl PendingImport {
+    /// The newest list of this generation that is kept. Earlier versions kept every list after an
+    /// older one as the conflict, so it can be there.
+    pub(crate) fn newest(&self) -> Option<&SignedRecord> {
+        let held = self.records.conflict.iter();
+        held.filter(|c| c.record.generation == self.records.generation)
+            .chain(&self.records.accepted)
+            .max_by_key(|r| r.seq)
+    }
+    /// `found` cannot follow the lists seen: another generation, or another list at the seq of
+    /// `kept`.
+    pub(crate) fn contradicts(&self, found: &SignedRecord, kept: Option<&SignedRecord>) -> bool {
+        found.record.generation != self.records.generation
+            || kept.is_some_and(|k| k.seq == found.seq && k.hash != found.hash)
+    }
+    /// The account whose list makes this device active. An error once no later list can: a real
+    /// conflict (another generation, or another list at the same seq), or the existing device is
+    /// no longer in the list.
+    pub(crate) fn awaited(&self) -> Result<PeerId, CoreError> {
+        let accepted = self.records.accepted.as_ref();
+        if self.records.conflict.as_ref().is_some_and(|c| self.contradicts(c, accepted)) {
+            return Err(CoreError::new(crate::ErrorCode::RecordConflict, "The account list changed"));
+        }
+        if self.newest().is_some_and(|a| {
+            !a.record.devices.iter().any(|d| {
+                d.installation_id == self.pin.installation
+                    && d.transport_public_key == self.pin.transport
+            })
+        }) {
+            return Err(CoreError::new(
+                crate::ErrorCode::AccountRestricted,
+                "The existing device is no longer in the list",
+            ));
+        }
+        Ok(self.pin.peer)
+    }
     pub(crate) fn origin(&self) -> Result<Origin, CoreError> {
         let p = Payload::decode(&self.payload)?;
         Ok(Origin {
@@ -408,5 +443,90 @@ mod capacity_tests {
         assert_eq!(state.admit_new(0).unwrap_err().code, crate::ErrorCode::StorageFull);
         assert!(PairState::decode(&state.encode(), keys.peer_id(), &device, 0).is_ok());
         assert!(PairState::decode(&state.encode(), keys.peer_id(), &device, 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod awaited_tests {
+    use super::*;
+    use crate::account::{
+        DeviceKind, IdentityRecord, PublicationState, RecordDevice, Secret32, derive_account,
+        derive_device, record_packet,
+    };
+
+    /// Which saved conflicts end the wait for the list, by generation, seq and devices.
+    #[test]
+    fn only_a_contradicting_list_ends_the_wait() {
+        let keys = derive_account(&Secret32::from([7; 32])).unwrap();
+        let (existing, new) = ([1u8; 32], [2u8; 32]);
+        let device = |id: [u8; 32]| RecordDevice {
+            installation_id: InstallationId(id),
+            transport_public_key: id,
+            kind: DeviceKind::Desktop,
+        };
+        let list = |generation: u8, seq: u64, devices: &[[u8; 32]]| {
+            let record = IdentityRecord {
+                generation: Generation([generation; 16]),
+                issued_at: 1000,
+                expires_at: 2000,
+                devices: devices.iter().copied().map(device).collect(),
+            };
+            SignedRecord::new(record_packet(&keys, &record, seq).unwrap(), keys.peer_id()).unwrap()
+        };
+        let candidate = Secret32::from([8; 32]);
+        for (name, conflict, ends) in [
+            ("none", None, None),
+            ("older", Some(list(3, 10, &[existing])), None),
+            ("newer with the new device", Some(list(3, 30, &[existing, new])), None),
+            (
+                "newer without the existing device",
+                Some(list(3, 30, &[new])),
+                Some(crate::ErrorCode::AccountRestricted),
+            ),
+            (
+                "same seq, another list",
+                Some(list(3, 20, &[existing, new])),
+                Some(crate::ErrorCode::RecordConflict),
+            ),
+            (
+                "older, another generation",
+                Some(list(4, 10, &[existing])),
+                Some(crate::ErrorCode::RecordConflict),
+            ),
+            (
+                "newer, another generation",
+                Some(list(4, 30, &[existing, new])),
+                Some(crate::ErrorCode::RecordConflict),
+            ),
+        ] {
+            let import = PendingImport {
+                device: derive_device(Secret32::from(*candidate.as_bytes())).unwrap(),
+                revision: 1,
+                pin: ExistingPin {
+                    peer: keys.peer_id(),
+                    installation: InstallationId(existing),
+                    transport: existing,
+                },
+                payload: Zeroizing::new(vec![]),
+                receipt: Receipt::sign(
+                    TxId([4; 16]),
+                    [5; 32],
+                    &derive_device(Secret32::from(*candidate.as_bytes())).unwrap(),
+                    FlowId([6; 16]),
+                    [9; 32],
+                ),
+                records: RecordState {
+                    generation: Generation([3; 16]),
+                    observed_seq: 30,
+                    accepted: Some(list(3, 20, &[existing])),
+                    conflict,
+                    allocated_seq: 0,
+                    tombstones: vec![],
+                    pending: vec![],
+                    state: PublicationState::Conflict,
+                },
+            };
+            assert_eq!(import.awaited().err().map(|e| e.code), ends, "{name}");
+        }
     }
 }

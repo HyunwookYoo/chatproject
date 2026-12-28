@@ -105,7 +105,8 @@ class _AccountRoutesState extends State<AccountRoutes>
     final phase = model.snapshot?.phase;
     if (state == AppLifecycleState.resumed &&
         (phase == a.AccountPhase.localReady ||
-            phase == a.AccountPhase.publishPending) &&
+            phase == a.AccountPhase.publishPending ||
+            phase == a.AccountPhase.pendingImport) &&
         defaultTargetPlatform != TargetPlatform.iOS) {
       unawaited(model.nudgeMyRecord());
     }

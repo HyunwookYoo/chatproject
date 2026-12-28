@@ -198,6 +198,8 @@ Ruling: B6 keeps unpinned Candidate37B; adds canonical CandidatePinned tag2 arra
 
 Ruling: No new publication-status wire. PendingImport uses bounded fresh-backend refresh while live pair and explicit refresh_record after restart; only latest durable current accepted membership activates N — exact B wire table has no status object and a notification would not establish authority — cost if wrong: pending display can wait for another bounded lookup/explicit refresh; unavailable/conflict/time rollback must remain pending/restricted rather than spin or imply success. All final acceptance time checks sample Clock after awaits.
 
+**Superseded 2026-12-28:** a PendingImport looks for its list on the publication retry's delays, without a live pair and after a restart (M3 design 7.3). What activates N is unchanged.
+
 ### B-34
 
 Ruling: B6 public AccountView adds durable disclosure_possible, pending_pair_transactions:Vec<TxId>, pending_import_requires_remote_revoke; PairView adds optional tx and real transaction phases. Direct struct-literal consumers may adapt for compile, final FRB projection remains C1. E disclosure derives durable history even without ephemeral flow; pending list excludes Observed while retaining history, N CandidatePinned/PendingImport conservatively warn publication may require remote revoke — cancelled/restarted UI must not invent restored flow/QR/approval merely to display durable security state, and absence of receipt is not proof of global absence — cost if wrong: C1/C2 must distinguish history warning from active pending operation and never describe local discard as public removal. PendingImport live-flow polling interval1s, bounded by actual session lifetime, explicit refresh on restart.
