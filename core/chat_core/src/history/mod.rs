@@ -26,6 +26,9 @@ pub(crate) const OLD_MAX_MS: u64 = 300_000;
 pub(crate) const SYNC_WAIT_MS: u64 = 30_000;
 /// How long a page may be on its way. It has up to 61 KB, and a link can be slow.
 pub(crate) const PAGE_LIMIT: Duration = Duration::from_secs(30);
+/// A device that takes asks for the next page before this, unless it goes on with another giver: the
+/// longest wait for a page and then the longest one before it asks again.
+pub(crate) const ASKS_MS: u64 = PAGE_LIMIT.as_millis() as u64 + RETRY_MAX_MS;
 /// Least time between two counts of the texts that only the device that gives still sends.
 pub(crate) const UNSENT_GAP_MS: u64 = 1_000;
 /// Least time between two reports of the progress to the app.

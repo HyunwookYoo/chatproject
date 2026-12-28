@@ -15,8 +15,8 @@ use crate::history::service::{
 };
 use crate::history::wire::{HistoryFrame, HistoryReply};
 use crate::history::{
-    GIVE_DAYS_MS, HistoryAt, HistoryEnd, HistoryId, HistoryPage, OLD_AFTER, OLD_MAX_MS, PAGE_LIMIT,
-    PROGRESS_GAP_MS, RETRY_MAX_MS, RETRY_MIN_MS, SYNC_WAIT_MS, UNSENT_GAP_MS,
+    ASKS_MS, GIVE_DAYS_MS, HistoryAt, HistoryEnd, HistoryId, HistoryPage, OLD_AFTER, OLD_MAX_MS,
+    PAGE_LIMIT, PROGRESS_GAP_MS, RETRY_MAX_MS, RETRY_MIN_MS, SYNC_WAIT_MS, UNSENT_GAP_MS,
 };
 use crate::mailbox::wire::{MailboxFrame, MailboxReply};
 use crate::message::ConversationId;
@@ -63,8 +63,8 @@ struct Link {
     /// What this device gives, and what it takes.
     give: Ask,
     take: Ask,
-    /// It got a page of what this device gives.
-    asks: bool,
+    /// When it last got a page of what this device gives, unless that is `ASKS_MS` ago.
+    asked_at: Option<u64>,
     /// Its last answer was a page of what this device takes.
     answers: bool,
     unreadable: u32,
@@ -78,7 +78,7 @@ impl Link {
             pulled: false,
             give: Ask::default(),
             take: Ask::default(),
-            asks: false,
+            asked_at: None,
             answers: false,
             unreadable: 0,
         }
@@ -183,7 +183,10 @@ impl Runtime {
         self.links
             .retain(|device, link| sessions.iter().any(|s| of(s) == (*device, link.conn)));
         for (device, conn) in sessions.iter().map(of) {
-            self.link(device, conn, now);
+            if let Some(link) = self.link(device, conn, now) {
+                let asks = |at: &u64| now < at.saturating_add(ASKS_MS);
+                link.asked_at = link.asked_at.filter(asks);
+            }
         }
     }
     fn offers(&self, give: &GiveRow) -> bool {
@@ -202,7 +205,9 @@ impl Runtime {
                 DONE => HistoryState::Done,
                 STOPPED => HistoryState::Partial,
                 _ if self.no_room.contains(&give.to) => HistoryState::Full,
-                RUNNING if self.links.get(&give.to).is_some_and(|link| link.asks) => {
+                RUNNING
+                    if self.links.get(&give.to).is_some_and(|link| link.asked_at.is_some()) =>
+                {
                     HistoryState::Running
                 }
                 RUNNING => HistoryState::Waiting,
@@ -312,7 +317,7 @@ impl Manager {
         history.no_room.remove(&to);
         if let Some(link) = history.links.get_mut(&to) {
             link.give.hurry();
-            link.asks = false;
+            link.asked_at = None;
         }
         Ok(())
     }
@@ -854,7 +859,7 @@ impl Manager {
                 let Some(link) = link.filter(|link| !holds_up(link.untold_since, at_ms)) else {
                     return Ok(MailboxReply::History(HistoryReply::Later));
                 };
-                link.asks = true;
+                link.asked_at = Some(at_ms);
                 return Ok(MailboxReply::History(HistoryReply::Page(page)));
             }
             HistoryFrame::Done {

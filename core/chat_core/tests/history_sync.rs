@@ -719,6 +719,32 @@ async fn the_take_that_runs_goes_on() {
     }
 }
 
+/// A page of A1 fails, so A3 goes on with A2 first.
+#[tokio::test]
+async fn a_giver_that_is_put_aside_waits() {
+    let (a, _net) = own(&[A1, A2, A3]).await;
+    let (a1, a2, a3) = (&a[0], &a[1], &a[2]);
+    past(a1, 21..23, 400).await;
+    past(a2, 23..25, 400).await;
+    let at = give_pages(a1, a3, 2).await;
+    give(a2, a3).await;
+    settle!(&a, is(a3, HistoryRole::Take, a2, HistoryState::Waiting).await);
+    let busy = ErrorCode::Busy;
+    a3.account.history_test_fail_store(busy).await.unwrap();
+    let held = pause(a3, HistoryPoint::AfterStore).await;
+    drop(at);
+    let at = reached(held, &[a1, a2, a3]).await;
+    assert!(is(a3, HistoryRole::Take, a1, HistoryState::Waiting).await);
+    settle!(&a, is(a1, HistoryRole::Give, a3, HistoryState::Waiting).await);
+    drop(at);
+    settle!(
+        &a,
+        both(a1, a3, HistoryState::Done).await && both(a2, a3, HistoryState::Done).await
+    );
+    has_all(a1, a3).await;
+    has_all(a2, a3).await;
+}
+
 /// The warning not to clear the old phone yet follows what is so, also when the hand-over is over.
 #[tokio::test]
 async fn unsent_texts_are_counted_after_the_end() {
