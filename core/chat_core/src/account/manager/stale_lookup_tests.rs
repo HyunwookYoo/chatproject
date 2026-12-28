@@ -1078,6 +1078,9 @@ async fn a_contacts_older_packet_does_not_end_or_replace_another_conflict() {
     }
 }
 
+#[path = "contact_list_tests.rs"]
+mod contact_list_tests;
+
 #[path = "retained_republish_tests.rs"]
 mod retained_republish_tests;
 
