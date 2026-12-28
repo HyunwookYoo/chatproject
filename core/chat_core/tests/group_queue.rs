@@ -1766,6 +1766,7 @@ async fn the_server_file_holds_no_group_or_account_bytes() {
 
 impl GroupNet {
     /// A group of these devices whose id comes before `other`, so that its queue would have its turn first.
+    /// `other` is no random id: before a small one, this would make groups without end.
     async fn found_before(&self, cores: &[usize], other: ConversationId) -> GroupId {
         loop {
             let group = self.found(cores).await;
@@ -1956,9 +1957,11 @@ async fn one_to_one_texts_of_one_fetch_alert_once() {
 async fn a_flooded_group_holds_up_no_other_group() {
     let mut net = GroupNet::new(&[&[0], &[1]]).await;
     let server = queue_server_with(&net.backend, no_limits());
-    let other = net.with_server(&[0, 1]).await;
-    let flooded = net.found_before(&[0, 1], other).await;
-    net.know_queues(flooded, &[0, 1]).await;
+    let mut groups = [net.with_server(&[0, 1]).await, net.found(&[0, 1]).await];
+    net.know_queues(groups[1], &[0, 1]).await;
+    // The queue of the smaller id would have its turn first.
+    groups.sort_by_key(|group| group.0);
+    let [flooded, other] = groups;
     let queue = net.queue(1, flooded).await.unwrap();
     net.stop(1).await;
     let mut texts = Vec::new();
