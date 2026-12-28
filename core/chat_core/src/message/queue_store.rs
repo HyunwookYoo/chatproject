@@ -49,11 +49,12 @@ pub(crate) enum Unreached {
     /// The attempt of text or receipt `key` did not reach `devices`: the frames they still
     /// lack in its conversation, then its own. `key` names this device's text, a text another
     /// of my devices handed off to this mailbox, or (`receipt`) a received message whose
-    /// receipt this device owes.
+    /// receipt this device owes. `frame`: the frame of a text whose outbox row is gone.
     Message {
         key: MessageKey,
         receipt: bool,
         devices: Vec<InstallationId>,
+        frame: Option<Vec<u8>>,
     },
     /// Every device but `reached` (those with a session): the frames still queued for it, in
     /// every conversation.
@@ -538,13 +539,14 @@ fn to_send(
             key,
             receipt,
             devices,
+            frame,
         } => {
             let conversation = key.conversation.0;
             (
                 (conversation, conversation),
                 Some(devices),
                 Vec::new(),
-                Some((key, receipt)),
+                Some((key, receipt, frame)),
             )
         }
         Unreached::Standing { reached } => (([0; 32], [0xff; 32]), None, reached, None),
@@ -573,12 +575,13 @@ fn to_send(
         return Ok(None);
     }
     let last = match message {
-        Some((key, true)) => match receipt(c, identity, key)? {
+        Some((key, true, _)) => match receipt(c, identity, key)? {
             // Sealed here.
             Some(frame) => Some((identity.installation, frame)),
             None => return Ok(None),
         },
-        Some((key, false)) => match text(c, identity, key)? {
+        Some((key, false, Some(frame))) => Some((key.installation, frame)),
+        Some((key, false, None)) => match text(c, identity, key)? {
             // Sealed by its origin: this device, or the one that handed it off to this mailbox.
             Some(frame) => Some((key.installation, frame)),
             None => return Ok(None),
@@ -1166,6 +1169,34 @@ mod tests {
         assert_eq!(given(&c), Some((URL.into(), [1; 32], 5)));
         c.execute("UPDATE queue_own SET state=1,delete_at_ms=9", []).unwrap();
         assert_eq!(given(&c), None);
+    }
+
+    /// The outbox row goes with the first `Ack`. What waits for the answer to a copy brings the frame.
+    #[test]
+    fn a_text_that_is_not_in_the_outbox_goes_with_the_frame_it_comes_with() {
+        use super::super::push_store::tests::{KEY, ME, PHONE, answered_by_pc, sealed_text};
+        let send = |c: &Connection, frame: Option<Vec<u8>>| {
+            let unreached = Unreached::Message {
+                key: KEY,
+                receipt: false,
+                devices: vec![PHONE],
+                frame,
+            };
+            let send = to_send(c, ME, unreached, URL, 5).unwrap();
+            let targets = send.into_iter().flat_map(|send| send.targets);
+            Vec::from_iter(targets.map(|to| (to.installation, to.frames)))
+        };
+        let (mut c, wire) = sealed_text();
+        c.execute(
+            "INSERT INTO queue_peer VALUES(?1,?2,?3,zeroblob(32),zeroblob(32),5,5,0)",
+            params![KEY.conversation.0, PHONE.0, URL],
+        )
+        .unwrap();
+        let entry = [(PHONE, vec![(ME.installation, wire.clone())])];
+        assert_eq!(send(&c, None), entry);
+        answered_by_pc(&mut c, 5);
+        assert!(send(&c, None).is_empty());
+        assert_eq!(send(&c, Some(wire)), entry);
     }
 
     #[test]

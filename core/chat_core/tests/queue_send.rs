@@ -474,6 +474,50 @@ async fn handed_off_entry_is_queued_by_mailbox() {
     assert_eq!(texts_from(&b1, conv, key.sender).await.len(), 1);
 }
 
+/// Invite consent spec 13.6: B1 refuses the text A1 handed to A2, and B2 takes it a moment later.
+/// Nothing goes to the server for it.
+#[tokio::test]
+async fn handed_off_text_the_next_device_takes_is_not_queued() {
+    let (ra, rb) = (week_record(A, &[A1, A2]), week_record(B, &[B1, B2]));
+    let (mut a, b1, net, conv) = accounts_with(&[A1, A2], ra, rb.clone()).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let b2 = device(B, B2, &rb, &net).await;
+    b2.account.intro_test_hold(true).await.unwrap();
+    link(&a2, &b2).await;
+    befriend(&b2, &a2).await;
+    let ib2 = installation(&b2).await;
+    a2.account.mls_test_dial(b2.peer, ib2).await.unwrap();
+    let server = queue_server(&net);
+    for f in [&a2, &b1, &b2] {
+        configure(f, QUEUE_URL);
+    }
+    settle!(
+        [&a1, &a2, &b1, &b2],
+        ready_with(&a2, ib2)
+            && agreed(&a1, &b2, conv).await
+            && peer_queue(&a2, conv, &b1).await.flatten().is_some()
+            && peer_queue(&a2, conv, &b2).await.flatten().is_some()
+            && announced_by(&a2).await
+    );
+    a2.account.set_mailbox(true).await.unwrap();
+    let marks = a1.account.storage_test_fixture();
+    let ia2 = installation(&a2).await;
+    marks.mailbox_mark(ia2, true, NOW * 1000).await.unwrap();
+    b1.account.delete_contact(a2.peer).await.unwrap();
+    a1.account.message_test_hold_scheduler(true).await.unwrap();
+    let before = server.sends(&a2).len();
+    let key = send(&a1, &b1, 1, "handed over").await.key;
+    assert_eq!(a1.account.mailbox_background().await.unwrap(), 1);
+    settle!(
+        [&a1, &a2],
+        message(&b2, key).await.is_some() && mailbox(&a2).await.handoff_rows.is_empty()
+    );
+    let tries = a2.account.mailbox_test_handoff_sends().await.unwrap();
+    assert_eq!(tries.len(), 2, "B1, then B2");
+    quiet(&[&a1, &a2, &b1, &b2]).await;
+    assert_eq!(server.sends(&a2).len(), before);
+}
+
 /// Global Constraints: a sender in the mode "never" puts nothing into any queue, though it
 /// keeps A1's.
 #[tokio::test]
@@ -555,6 +599,116 @@ async fn push_and_queue_both_for_same_unreached_device() {
     quiet(&[&a1, &b1]).await;
     assert_eq!(texts_from(&a1, conv, b1.peer).await.len(), 1);
     assert_eq!(alerts(&a1, conv).len(), 1);
+}
+
+/// Invite consent spec 13.6: A1 removed B and refuses its text, and A2, which has B, is off. The
+/// push and the queue entry go to A2 only.
+#[tokio::test]
+async fn device_that_removed_me_gets_no_push_and_no_queue_entry() {
+    let (mut a, b1, net, conv) = queue_accounts(&[A1, A2]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let server = queue_server(&net);
+    let proxy = proxy(&net);
+    for f in [&a1, &a2, &b1] {
+        configure(f, QUEUE_URL);
+    }
+    android(&a1, "token-a1").await;
+    android(&a2, "token-a2").await;
+    let (ia1, ia2) = (installation(&a1).await, installation(&a2).await);
+    settle!(
+        [&a1, &a2, &b1],
+        peer_queue(&b1, conv, &a1).await.flatten().is_some()
+            && peer_queue(&b1, conv, &a2).await.flatten().is_some()
+            && peer_handle(&b1, conv, ia1).await.flatten().is_some()
+            && peer_handle(&b1, conv, ia2).await.flatten().is_some()
+            && announced_by(&b1).await
+    );
+    b1.account.push_configure(config(None)).unwrap();
+    let handle = peer_handle(&b1, conv, ia2).await.flatten().unwrap();
+    let (q1, q2) = (active(&a1).await.remove(0), active(&a2).await.remove(0));
+    a1.account.delete_contact(b1.peer).await.unwrap();
+    off(&a2, &[&a1, &b1]).await;
+
+    let key = send(&b1, &a1, 1, "for A2").await.key;
+    settle!(
+        [&a1, &b1],
+        server.held(q2.queue_id) == 1 && !proxy.push_requests().is_empty()
+    );
+    settle!([&a1, &b1], outbox(&b1, key).await.attempts >= 4);
+    quiet(&[&a1, &b1]).await;
+    assert_eq!(server.held(q1.queue_id), 0);
+    let pushes = proxy.push_requests();
+    let items: Vec<_> = pushes.iter().flat_map(|r| &r.items).collect();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].handle, data_encoding::BASE64URL_NOPAD.encode(&handle));
+    assert_eq!(delivery(&b1, key).await, DeliveryState::Queued);
+}
+
+/// Invite consent spec 11, 13.6: A1 does not have B yet and refuses B1's first text; A2 takes it.
+/// A2's Welcome then brings B to A1, which announces its handle and its queue. Now A1 is off: B1's
+/// next text gives it a push and a queue entry, less than five minutes after it refused.
+#[tokio::test]
+async fn device_that_got_me_by_a_welcome_gets_push_and_queue_entry() {
+    let (ra, rb) = (week_record(A, &[A1, A2]), week_record(B, &[B1]));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let a2 = device(A, A2, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    let (server, proxy) = (queue_server(&net), proxy(&net));
+    for f in [&a1, &a2, &b1] {
+        f.account.intro_test_hold(true).await.unwrap();
+        configure(f, QUEUE_URL);
+    }
+    b1.account.push_configure(config(None)).unwrap();
+    link(&a1, &b1).await;
+    link(&a2, &b1).await;
+    befriend(&a2, &b1).await;
+    befriend(&b1, &a2).await;
+    let conv = conversation(&b1, &a2).await;
+    let ia1 = installation(&a1).await;
+    a1.account.connect_account(b1.peer).await.unwrap();
+
+    // Half a second of real time is one of the clock, so all this stays within the five minutes.
+    let start = b1.clock.monotonic_ms();
+    macro_rules! slowly {
+        ($cond:expr) => {
+            while !$cond {
+                for d in [&a1, &a2, &b1] {
+                    d.clock.advance_monotonic_ms(1_000);
+                }
+                let passed = b1.clock.monotonic_ms() - start;
+                assert!(passed < 290_000, "never: {}", stringify!($cond));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+    }
+    let first = send(&b1, &a2, 1, "first").await.key;
+    slowly!(delivery(&b1, first).await == DeliveryState::Delivered);
+    assert!(message(&a2, first).await.is_some());
+    assert!(a1.account.contacts().await.unwrap().is_empty());
+
+    link(&a1, &a2).await;
+    a2.account.mailbox_sync_now().await.unwrap();
+    slowly!(state(&a1, conv).await.group_epoch.is_some());
+    android(&a1, "token-a1").await;
+    slowly!(
+        peer_queue(&b1, conv, &a1).await.flatten().is_some()
+            && peer_handle(&b1, conv, ia1).await.flatten().is_some()
+            && queue_ref_deliveries_to(&b1, &a1).await == 0
+    );
+    let handle = peer_handle(&b1, conv, ia1).await.flatten().unwrap();
+    let handle = data_encoding::BASE64URL_NOPAD.encode(&handle);
+    let queue = active(&a1).await.remove(0);
+    network(&a1, NetworkOp::Stop).await;
+    slowly!(!ready_with(&b1, ia1));
+    send(&b1, &a2, 2, "second").await;
+    slowly!(
+        server.held(queue.queue_id) == 1
+            && proxy
+                .push_requests()
+                .iter()
+                .any(|r| r.items.iter().any(|i| i.handle == handle))
+    );
 }
 
 /// B1's own Commit adding its device B2 (in B's record, never running): the new epoch.
@@ -1036,4 +1190,352 @@ async fn text_taken_directly_gets_no_receipt_for_its_queue_copy() {
     assert_eq!(receipt_jobs(&a1).await, 0);
     assert_eq!(items_into(&server, &a1, qb), 0);
     assert_eq!(texts_from(&a1, conv, b1.peer).await.len(), 1);
+}
+
+/// The phone's queue and handle, and the servers they are on.
+struct Phone {
+    server: Arc<FakeQueueServer>,
+    proxy: Arc<FakePushProxy>,
+    queue: QueueOwnRow,
+    handle: Vec<u8>,
+}
+
+impl Phone {
+    /// The handles that texts were pushed to, in order.
+    fn pushes(&self) -> Vec<String> {
+        let requests = self.proxy.push_requests().into_iter();
+        requests
+            .flat_map(|request| request.items)
+            .filter(|item| matches!(item.kind, push_wire::PushItemKind::Cipher { .. }))
+            .map(|item| item.handle)
+            .collect()
+    }
+
+    /// The phone was told of one text: one push, and one entry in its queue.
+    async fn is_told_once(&self, pc: &Fixture, b1: &Fixture) {
+        let queue = self.queue.queue_id;
+        settle!(
+            [pc, b1],
+            self.server.held(queue) == 1 && !self.pushes().is_empty()
+        );
+        quiet(&[pc, b1]).await;
+        assert_eq!(self.pushes(), [BASE64URL_NOPAD.encode(&self.handle)]);
+        assert_eq!(items_into(&self.server, b1, queue), 1);
+        assert_eq!(self.server.held(queue), 1);
+    }
+
+    /// The PC, whose account the phone is of, puts one entry into the phone's queue. `offline`: its
+    /// network is off when the phone's answer is due.
+    async fn gets_an_entry(&self, pc: &Fixture, b1: &Fixture, offline: bool) {
+        let queue = self.queue.queue_id;
+        if offline {
+            network(pc, NetworkOp::Stop).await;
+            quiet(&[pc, b1]).await;
+            assert_eq!(self.server.held(queue), 0);
+            online(pc).await;
+        }
+        settle!([pc, b1], self.server.held(queue) == 1);
+        quiet(&[pc, b1]).await;
+        assert_eq!(items_into(&self.server, pc, queue), 1);
+        assert!(self.pushes().is_empty());
+    }
+
+    /// Nothing goes to a server for the phone, also when B1 has given up on an answer (after 5 s, in
+    /// real time).
+    async fn is_told_nothing(&self, pc: &Fixture, b1: &Fixture) {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        quiet(&[pc, b1]).await;
+        assert!(self.pushes().is_empty());
+        assert_eq!(items_into(&self.server, b1, self.queue.queue_id), 0);
+    }
+}
+
+/// A's devices and B1, which keeps a handle and a queue of each. B1's texts go to the first of A's
+/// devices, the PC, and as copies to the others. The second is the phone.
+async fn pc_and_phone<const N: usize>(
+    seeds: [u8; N],
+) -> ([Fixture; N], Fixture, Arc<Backend>, ConversationId, Phone) {
+    let (mut a, b1, net, conv) = queue_accounts(&seeds).await;
+    let server = queue_server(&net);
+    let proxy = proxy(&net);
+    // First: a device ignores a queue that is announced to it before it has the server's address.
+    configure(&b1, QUEUE_URL);
+    settle!([&b1], !active(&b1).await.is_empty());
+    let mut ids = Vec::new();
+    for (n, f) in a.iter().enumerate() {
+        configure(f, QUEUE_URL);
+        android(f, &format!("token-{n}")).await;
+        ids.push(installation(f).await);
+    }
+    settle!(a.iter().chain([&b1]), {
+        let mut announced = announced_by(&b1).await;
+        for (f, id) in a.iter().zip(&ids) {
+            announced = announced
+                && announced_by(f).await
+                && peer_queue(&b1, conv, f).await.flatten().is_some()
+                && peer_handle(&b1, conv, *id).await.flatten().is_some();
+        }
+        announced
+    });
+    b1.account.push_configure(config(None)).unwrap();
+    let (_, sessions) = b1.account.mls_test_sessions().await.unwrap();
+    let mut order = sessions
+        .iter()
+        .filter_map(|s| ids.iter().position(|id| *id == s.0));
+    a.swap(0, order.next().unwrap());
+    let phone = Phone {
+        server,
+        proxy,
+        queue: active(&a[1]).await.remove(0),
+        handle: own_tag_handle(&a[1], conv).await.unwrap(),
+    };
+    let a = a.try_into().unwrap_or_else(|_| unreachable!());
+    (a, b1, net, conv, phone)
+}
+
+/// B1 sends a text, and the PC takes it.
+async fn taken_by_pc(b1: &Fixture, pc: &Fixture) -> MessageKey {
+    let key = send(b1, pc, 1, "are you there").await.key;
+    settle!(
+        [pc, b1],
+        delivery(b1, key).await == DeliveryState::Delivered && message(pc, key).await.is_some()
+    );
+    key
+}
+
+/// The phone left the network a moment ago, so its session still looks ready and it is sent a copy.
+/// It does not answer, and is told by a push and by its queue.
+#[tokio::test]
+async fn phone_that_just_left_gets_one_push_and_one_queue_entry() {
+    let ([pc, off], b1, _net, _conv, phone) = pc_and_phone([A1, A2]).await;
+    let _off = stop(off);
+    taken_by_pc(&b1, &pc).await;
+    phone.is_told_once(&pc, &b1).await;
+}
+
+#[tokio::test]
+async fn copy_answered_in_time_asks_no_server() {
+    let ([pc, on], b1, _net, _conv, phone) = pc_and_phone([A1, A2]).await;
+    let key = taken_by_pc(&b1, &pc).await;
+    phone.is_told_nothing(&pc, &b1).await;
+    assert!(message(&on, key).await.is_some());
+}
+
+/// The phone has the text, but its answer is late or its session ends first. The push that B1 sends
+/// then shows nothing new there.
+#[tokio::test]
+async fn late_answer_shows_one_notification() {
+    for closed in [false, true] {
+        let ([pc, on], b1, _net, conv, phone) = pc_and_phone([A1, A2]).await;
+        let point = chat_core::account::MessagePoint::Response;
+        let mut answer = on.account.message_test_pause(point).await.unwrap();
+        let key = taken_by_pc(&b1, &pc).await;
+        answer.wait_entered().await;
+        if closed {
+            off(&on, &[&b1]).await;
+        }
+        phone.is_told_once(&pc, &b1).await;
+        answer.release();
+        assert!(message(&on, key).await.is_some());
+        assert_eq!(alerts(&on, conv).len(), 1);
+        let kind = phone.proxy.push_requests().remove(0).items.remove(0).kind;
+        let push_wire::PushItemKind::Cipher { e } = kind else {
+            panic!("not a cipher item");
+        };
+        let push = ReceivedPush::Cipher {
+            tag: own_tag(&on, conv).await,
+            ciphertext: BASE64URL_NOPAD.decode(e.as_bytes()).unwrap(),
+        };
+        let outcome = on
+            .account
+            .push_received(push, Duration::from_secs(20))
+            .await;
+        assert_eq!(outcome.unwrap(), PushOutcome::Updated);
+        assert_eq!(alerts(&on, conv).len(), 1);
+    }
+}
+
+/// B1 is stopped while it waits for the phone. It has no other device of its own, so nothing but the
+/// open copy keeps the ciphertext in its log when it starts.
+#[tokio::test]
+async fn open_copy_is_decided_after_a_restart() {
+    let ([pc, off], b1, net, _conv, phone) = pc_and_phone([A1, A2]).await;
+    let _off = stop(off);
+    taken_by_pc(&b1, &pc).await;
+    let b1 = start_as(B, stop(b1), net).await;
+    configure(&b1, QUEUE_URL);
+    b1.account.push_configure(config(None)).unwrap();
+    phone.is_told_once(&pc, &b1).await;
+}
+
+/// The same, but the phone is back when B1 starts. The PC is off, so the phone can have the text from
+/// B1's copy only.
+#[tokio::test]
+async fn phone_back_on_a_new_session_gets_the_copy_and_no_push() {
+    let ([pc, off], b1, net, _conv, phone) = pc_and_phone([A1, A2]).await;
+    let off = stop(off);
+    let key = taken_by_pc(&b1, &pc).await;
+    let b1 = stop(b1);
+    let _pc = stop(pc);
+    let on = start(off, net.clone()).await;
+    let b1 = start_as(B, b1, net).await;
+    link(&b1, &on).await;
+    configure(&b1, QUEUE_URL);
+    b1.account.push_configure(config(None)).unwrap();
+    let id = installation(&on).await;
+    b1.account.mls_test_dial(on.peer, id).await.unwrap();
+    // B1's clock stands still until then, so that it does not decide before.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !ready_with(&b1, id) {
+        assert!(tokio::time::Instant::now() < deadline, "no session");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    settle!([&on, &b1], message(&on, key).await.is_some());
+    phone.is_told_nothing(&on, &b1).await;
+}
+
+/// The `SEND` for the device that was off all along is still out when the phone's is due.
+#[tokio::test]
+async fn slow_first_send_does_not_swallow_the_late_one() {
+    let ([pc, leaving, away], b1, _net, _conv, phone) = pc_and_phone([A1, A2, A3]).await;
+    let queue = active(&away).await.remove(0).queue_id;
+    off(&away, &[&b1]).await;
+    phone.server.hold_sends(true);
+    let _leaving = stop(leaving);
+    taken_by_pc(&b1, &pc).await;
+    let handle = BASE64URL_NOPAD.encode(&phone.handle);
+    settle!([&pc, &b1], phone.pushes().contains(&handle));
+    assert_eq!(phone.server.held(queue), 0);
+    phone.server.hold_sends(false);
+    settle!(
+        [&pc, &b1],
+        phone.server.held(queue) == 1 && phone.server.held(phone.queue.queue_id) == 1
+    );
+}
+
+#[tokio::test]
+async fn push_off_still_fills_the_queue() {
+    let ([pc, off], b1, _net, _conv, phone) = pc_and_phone([A1, A2]).await;
+    let mut settings = b1.account.queue_state().await.unwrap().services;
+    settings.push_send = false;
+    b1.account.set_service_settings(settings).await.unwrap();
+    let _off = stop(off);
+    taken_by_pc(&b1, &pc).await;
+    settle!([&pc, &b1], phone.server.held(phone.queue.queue_id) == 1);
+    quiet(&[&pc, &b1]).await;
+    assert!(phone.pushes().is_empty());
+}
+
+/// B1 learns that the phone was unlinked, or deletes the contact, while it waits for the phone.
+#[tokio::test]
+async fn revoked_device_and_deleted_contact_get_nothing_late() {
+    for deleted in [false, true] {
+        let ([pc, off], b1, net, _conv, phone) = pc_and_phone([A1, A2]).await;
+        let id = installation(&off).await;
+        let _off = stop(off);
+        taken_by_pc(&b1, &pc).await;
+        if deleted {
+            b1.account.delete_contact(pc.peer).await.unwrap();
+        } else {
+            let is_off = |seed: u8| {
+                let device = derive_device(Secret32::from([seed; 32])).unwrap();
+                device.installation_id() == id
+            };
+            let left = if is_off(A1) { A2 } else { A1 };
+            let (at, until) = (NOW + 301, NOW + 604_800);
+            let newer = packet(A, &[left], A, at, until, at * 1_000_000);
+            publish(&net, A, &newer);
+            b1.clock.set_unix_seconds(NOW + 1);
+            // The changed record ends the sessions, and B's user looks at it first.
+            assert!(b1.account.refresh_record(pc.peer).await.is_err());
+            quiet(&[&pc, &b1]).await;
+            assert!(phone.pushes().is_empty());
+            let hash = chat_core::account::record_hash(&newer);
+            let confirmed = b1.account.confirm_remote_record(pc.peer, hash).await;
+            confirmed.unwrap();
+        }
+        phone.is_told_nothing(&pc, &b1).await;
+    }
+}
+
+/// The phone deleted B, and answers so.
+#[tokio::test]
+async fn copy_that_is_refused_gets_no_push() {
+    let ([pc, on], b1, _net, conv, phone) = pc_and_phone([A1, A2]).await;
+    on.account.delete_contact(b1.peer).await.unwrap();
+    let key = taken_by_pc(&b1, &pc).await;
+    let id = installation(&on).await;
+    assert!(peer_handle(&b1, conv, id).await.flatten().is_some());
+    phone.is_told_nothing(&pc, &b1).await;
+    assert!(message(&on, key).await.is_none());
+}
+
+/// B1 is off, so A's text is pushed and goes into B1's queue first. B1 comes back and takes it from the
+/// PC, and the phone, another device of A, gets its copy then. Returns B1 and the text.
+async fn taken_after_a_push(
+    pc: &Fixture,
+    b1: Fixture,
+    net: &Arc<Backend>,
+    before_b1_is_back: impl FnOnce(),
+) -> (Fixture, MessageKey) {
+    off(&b1, &[pc]).await;
+    let b1 = stop(b1);
+    let key = send_to_b(pc, "from the PC").await;
+    settle!(
+        [pc],
+        outbox(pc, key).await.pushed && outbox(pc, key).await.attempts > 0
+    );
+    before_b1_is_back();
+    let b1 = start_as(B, b1, net.clone()).await;
+    link(pc, &b1).await;
+    settle!(
+        [pc, &b1],
+        delivery(pc, key).await == DeliveryState::Delivered
+    );
+    (b1, key)
+}
+
+async fn send_to_b(pc: &Fixture, body: &str) -> MessageKey {
+    let messages = pc.account.messages();
+    let sent = messages.send_text(peer_of(B), MessageId([1; 16]), body.into());
+    sent.await.unwrap().key
+}
+
+/// The phone answers. Its queue has nothing to tell it.
+#[tokio::test]
+async fn copy_of_a_text_pushed_before_asks_no_server_for_my_phone() {
+    let ([pc, on], b1, net, _conv, phone) = pc_and_phone([A1, A2]).await;
+    pc.account.push_configure(config(None)).unwrap();
+    let (b1, key) = taken_after_a_push(&pc, b1, &net, || ()).await;
+    phone.is_told_nothing(&b1, &pc).await;
+    assert!(message(&on, key).await.is_some());
+}
+
+/// The phone just left. Its queue gets the text, without a push, also when the PC is offline while it
+/// would decide.
+#[tokio::test]
+async fn my_phone_that_just_left_gets_a_text_pushed_before() {
+    for offline in [false, true] {
+        let ([pc, on], b1, net, _conv, phone) = pc_and_phone([A1, A2]).await;
+        pc.account.push_configure(config(None)).unwrap();
+        let leave = || drop(stop(on));
+        let (b1, _) = taken_after_a_push(&pc, b1, &net, leave).await;
+        phone.gets_an_entry(&pc, &b1, offline).await;
+    }
+}
+
+/// The phone of the sender itself. The text comes to it from its queue, without a push.
+#[tokio::test]
+async fn own_phone_that_just_left_gets_a_queue_entry() {
+    for offline in [false, true] {
+        let ([pc, off], b1, _net, _conv, phone) = pc_and_phone([A1, A2]).await;
+        pc.account.push_configure(config(None)).unwrap();
+        let _off = stop(off);
+        let key = send_to_b(&pc, "from the PC").await;
+        settle!(
+            [&pc, &b1],
+            delivery(&pc, key).await == DeliveryState::Delivered
+        );
+        phone.gets_an_entry(&pc, &b1, offline).await;
+    }
 }

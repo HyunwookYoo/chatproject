@@ -31,7 +31,8 @@
 //!   waits (a re-encrypted text is a new frame). `gone`: that queue is dead until the device
 //!   announces another. `full`, `limited`, `bad` or no answer: nothing is noted, so the next
 //!   trigger tries again (the outbox back-off, or the standing pass).
-//! * One `SEND` per text or receipt at a time, and one standing pass. A frame a `SEND` on its
+//! * One `SEND` per attempt of a text or receipt at a time, and one standing pass. The devices that
+//!   did not answer to a copy of a text get one of their own later (`queue_put_late`). A frame a `SEND` on its
 //!   way carries goes in no other request for that device until it answers (two texts in a
 //!   burst both lacking a `Commit` carry it once), and then goes again only if it was not taken.
 //! * Rows that expired go in the transaction that notes the next `SEND`, so with no address
@@ -211,7 +212,7 @@ impl Manager {
     /// lack ahead of it. Call it before the attempt's outcome is stored. Nothing without an
     /// address, or while a `SEND` of it is on its way.
     pub(in crate::account::manager) async fn queue_put(&mut self, reach: &Reach, request: Request) {
-        if !self.queue_on() {
+        if !self.queue_on() || self.messages.queue.put.sending.contains(&Some(reach.key)) {
             return;
         }
         let Ok(local) = self.local() else {
@@ -243,8 +244,27 @@ impl Manager {
                 .into_iter()
                 .filter(|i| !reach.reached.contains(i))
                 .collect(),
+            frame: None,
         };
         self.queue_send(Some(reach.key), unreached, request).await;
+    }
+
+    /// The same for a device that was sent a copy of text `key`, `frame`, and did not answer. A `SEND`
+    /// for the devices the attempt did not reach may be on its way still: it carries nothing to it.
+    pub(in crate::account::manager) async fn queue_put_late(
+        &mut self,
+        key: MessageKey,
+        device: InstallationId,
+        frame: Vec<u8>,
+        request: Request,
+    ) {
+        let unreached = Unreached::Message {
+            key,
+            receipt: false,
+            devices: vec![device],
+            frame: Some(frame),
+        };
+        self.queue_send(Some(key), unreached, request).await;
     }
 
     /// Routing frames were sealed: the standing pass runs at the next poll.
@@ -294,9 +314,6 @@ impl Manager {
         let Ok(me) = self.local().map(|local| local.keys.peer_id()) else {
             return true;
         };
-        if self.messages.queue.put.sending.contains(&what) {
-            return true;
-        }
         let wall = self.services.clock.wall_ms();
         let op = QueueDbOp::ToSend {
             unreached,

@@ -78,6 +78,79 @@ pub(super) fn mark_notify(tx: &Transaction, key: MessageKey, holder: Installatio
     Ok(())
 }
 
+/// Whether the message of row `n` of `mailbox_notify` is here. Without it the row does not wait to be
+/// notified, but for a contact (`wait_for_contact`).
+const HERE: &str = "EXISTS(SELECT 1 FROM message m WHERE m.conversation=n.conversation AND m.sender_peer=n.sender_peer AND m.sender_install=n.sender_install AND m.msg_id=n.msg_id)";
+
+/// Text `key`, which `holder`'s log has and this device not, waits for its conversation's other
+/// account to become a contact here: a `mailbox_notify` row without its message. The last holder
+/// that had it is the one to ask.
+fn wait_for_contact(tx: &Transaction, key: MessageKey, holder: InstallationId) -> R<()> {
+    if held_text(tx, key)?.is_some() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO mailbox_notify VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO UPDATE SET holder=excluded.holder",
+        params![
+            key.conversation.0.as_slice(),
+            key.sender.0.as_slice(),
+            key.installation.0.as_slice(),
+            key.id.0.as_slice(),
+            holder.0.as_slice()
+        ],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// Text `key` does not wait for its contact any more (`wait_for_contact`).
+pub(super) fn stop_waiting(tx: &Transaction, key: MessageKey) -> R<()> {
+    tx.execute(
+        &format!("DELETE FROM mailbox_notify AS n WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND NOT {HERE}"),
+        params![
+            key.conversation.0.as_slice(),
+            key.sender.0.as_slice(),
+            key.installation.0.as_slice(),
+            key.id.0.as_slice()
+        ],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// The first `PAGE_MAX_ENTRIES` texts of `holder`'s log that waited for a contact who is here now.
+fn met(
+    c: &Connection,
+    identity: Identity,
+    contacts: &[Contact],
+    holder: InstallationId,
+) -> R<Vec<MessageKey>> {
+    let mut q = c
+        .prepare(&format!("SELECT conversation,sender_peer,sender_install,msg_id FROM mailbox_notify n WHERE holder=?1 AND NOT {HERE} ORDER BY rowid"))
+        .map_err(sql)?;
+    let mut waiting: Vec<MessageKey> = q
+        .query_map(params![holder.0.as_slice()], |r| {
+            Ok(MessageKey {
+                conversation: ConversationId(bytes(r, 0)?),
+                sender: PeerId(bytes(r, 1)?),
+                installation: InstallationId(bytes(r, 2)?),
+                id: MessageId(bytes(r, 3)?),
+            })
+        })
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    if !waiting.is_empty() {
+        let met: std::collections::BTreeSet<ConversationId> = contacts
+            .iter()
+            .filter_map(|contact| conversation_id(identity.peer, contact.peer).ok())
+            .collect();
+        waiting.retain(|key| met.contains(&key.conversation));
+        waiting.truncate(PAGE_MAX_ENTRIES);
+    }
+    Ok(waiting)
+}
+
 /// The marked texts of `holder`'s pulls (`None`: of every holder but `running`'s), unmarked;
 /// returns the notification for them (those still unread, per conversation) and for `read`.
 fn take_notify(
@@ -88,7 +161,7 @@ fn take_notify(
     read: &[ConversationId],
 ) -> R<Vec<crate::event::NotifyItem>> {
     let mut q = tx
-        .prepare("SELECT conversation,sender_peer,sender_install,msg_id,holder FROM mailbox_notify")
+        .prepare(&format!("SELECT conversation,sender_peer,sender_install,msg_id,holder FROM mailbox_notify n WHERE {HERE}"))
         .map_err(sql)?;
     let marked: Vec<(MessageKey, InstallationId)> = q
         .query_map([], |r| {
@@ -247,15 +320,27 @@ pub(crate) enum MailboxDbOp {
     /// could not open it (spec 6.3; the caller checked the device): only an App Text entry
     /// whose message is still here has one.
     Plain { seq: u64 },
+    /// `wait_for_contact`.
+    Wait {
+        key: MessageKey,
+        holder: InstallationId,
+    },
+    /// `stop_waiting`.
+    StopWaiting(MessageKey),
+    /// `met`, of this holder.
+    Met(InstallationId),
+    /// This text, for another own device that asks for it by its key.
+    Text(MessageKey),
     /// A plaintext record another own device handed over for an entry of its log this device
     /// could not open, whose ciphertext hashes to `ct_hash`; `peer` is the conversation's other
     /// account. Stored like an opened text (with its `processed_ct` row), without log entry or
     /// receipt; a text of the other account is marked for the notification of the pull from
-    /// `holder` (Ruling 35).
+    /// `holder` (Ruling 35). `seen`: it was read there.
     StorePlain {
         record: Box<PlainRecord>,
         peer: PeerId,
         ct_hash: [u8; 32],
+        seen: bool,
         holder: InstallationId,
         now: u64,
     },
@@ -361,6 +446,8 @@ impl MailboxDbOp {
             self,
             Self::PullFrom(_)
                 | Self::Plain { .. }
+                | Self::Met(_)
+                | Self::Text(_)
                 | Self::Mailboxes
                 | Self::Unsealed
                 | Self::HandoffRows
@@ -398,12 +485,22 @@ pub struct MailboxPage {
     pub more: bool,
 }
 
+/// A text this device has, as another own device needs it to store it.
+pub(crate) struct HeldText {
+    pub record: PlainRecord,
+    pub payload_hash: [u8; 32],
+    /// It is read here, and this device shares what is read.
+    pub seen: bool,
+}
+
 pub(crate) enum MailboxDbReply {
     Page(MailboxPage),
     Since(u64),
     /// Log entries pruned.
     Count(u64),
     Plain(Option<PlainRecord>),
+    Met(Vec<MessageKey>),
+    Text(Option<HeldText>),
     /// The handed-over text was stored just now (false: already here, or not taken).
     Stored(bool),
     Installations(Vec<InstallationId>),
@@ -532,6 +629,7 @@ pub(super) fn mailbox_op(
                     "DELETE FROM mailbox_pull WHERE installation=?1",
                     "DELETE FROM mailbox_device WHERE installation=?1",
                     "DELETE FROM mailbox_handoff WHERE origin_install=?1",
+                    &format!("DELETE FROM mailbox_notify AS n WHERE holder=?1 AND NOT {HERE}"),
                 ] {
                     tx.execute(statement, params![revoked.as_slice()])
                         .map_err(sql)?;
@@ -554,14 +652,42 @@ pub(super) fn mailbox_op(
             MailboxDbReply::Count(pruned)
         }
         MailboxDbOp::Plain { seq } => MailboxDbReply::Plain(plain_record(c, seq)?),
+        MailboxDbOp::Wait { key, holder } => {
+            let tx = c.transaction().map_err(sql)?;
+            wait_for_contact(&tx, key, holder)?;
+            finish(tx, fault)?;
+            MailboxDbReply::Count(0)
+        }
+        MailboxDbOp::StopWaiting(key) => {
+            let tx = c.transaction().map_err(sql)?;
+            stop_waiting(&tx, key)?;
+            finish(tx, fault)?;
+            MailboxDbReply::Count(0)
+        }
+        MailboxDbOp::Met(holder) => MailboxDbReply::Met(met(c, identity, contacts, holder)?),
+        MailboxDbOp::Text(key) => MailboxDbReply::Text(held_text(c, key)?),
         MailboxDbOp::StorePlain {
             record,
             peer,
             ct_hash,
+            seen,
             holder,
             now,
         } => {
             let tx = c.transaction().map_err(sql)?;
+            if seen && record.sender_peer != identity.peer {
+                // What the `Read` receipt of the other device would leave here.
+                tx.execute(
+                    "INSERT OR IGNORE INTO mailbox_status_ahead VALUES(?1,?2,?3,1,?4)",
+                    params![
+                        record.conversation.0.as_slice(),
+                        record.sender_peer.0.as_slice(),
+                        record.msg_id.0.as_slice(),
+                        integer(now)?
+                    ],
+                )
+                .map_err(sql)?;
+            }
             let stored = store_plain(&tx, identity, &record, peer, &ct_hash, now)?;
             if stored && record.sender_peer != identity.peer {
                 let key = MessageKey {
@@ -1485,17 +1611,17 @@ fn drop_handoff(
 /// longer kept, or a message no longer here (its conversation was deleted). An invite and its
 /// answer are not handed over like this: a device before M9 would show their row as a text.
 fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
-    let Some((conversation, sender_peer, sender_install, msg_id)) = c
+    let Some(key) = c
         .query_row(
             "SELECT conversation,sender_peer,sender_install,msg_id FROM mailbox_store WHERE seq=?1 AND kind=1 AND msg_id IS NOT NULL",
             params![integer(seq)?],
             |r| {
-                Ok((
-                    bytes::<32>(r, 0)?,
-                    bytes::<32>(r, 1)?,
-                    bytes::<32>(r, 2)?,
-                    bytes::<16>(r, 3)?,
-                ))
+                Ok(MessageKey {
+                    conversation: ConversationId(bytes(r, 0)?),
+                    sender: PeerId(bytes(r, 1)?),
+                    installation: InstallationId(bytes(r, 2)?),
+                    id: MessageId(bytes(r, 3)?),
+                })
             },
         )
         .optional()
@@ -1503,25 +1629,33 @@ fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
     else {
         return Ok(None);
     };
+    Ok(held_text(c, key)?.map(|text| text.record))
+}
+
+fn held_text(c: &Connection, key: MessageKey) -> R<Option<HeldText>> {
     c.query_row(
-        "SELECT lamport,prev_hash,sent_at_ms,body FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND kind=1",
+        "SELECT lamport,prev_hash,sent_at_ms,body,payload_hash,seen_local AND (SELECT share_read FROM service_local WHERE id=1) FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND kind=1",
         params![
-            conversation.as_slice(),
-            sender_peer.as_slice(),
-            sender_install.as_slice(),
-            msg_id.as_slice()
+            key.conversation.0.as_slice(),
+            key.sender.0.as_slice(),
+            key.installation.0.as_slice(),
+            key.id.0.as_slice()
         ],
         |r| {
-            Ok(PlainRecord {
-                conversation: ConversationId(conversation),
-                sender_peer: PeerId(sender_peer),
-                sender_install: InstallationId(sender_install),
-                msg_id: MessageId(msg_id),
-                lamport: uint(r, 0)?,
-                prev_hash: bytes(r, 1)?,
-                sent_at_ms: uint(r, 2)?,
-                kind: 1,
-                body: r.get(3)?,
+            Ok(HeldText {
+                record: PlainRecord {
+                    conversation: key.conversation,
+                    sender_peer: key.sender,
+                    sender_install: key.installation,
+                    msg_id: key.id,
+                    lamport: uint(r, 0)?,
+                    prev_hash: bytes(r, 1)?,
+                    sent_at_ms: uint(r, 2)?,
+                    kind: 1,
+                    body: r.get(3)?,
+                },
+                payload_hash: bytes(r, 4)?,
+                seen: r.get(5)?,
             })
         },
     )
@@ -1530,13 +1664,14 @@ fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
 }
 
 /// Spec 5.2: an entry goes once every (not revoked) other device's cursor passed it, or when it
-/// is older than the retention; with no other device nothing holds it. Notes waiting for their
+/// is older than the retention; with no other device nothing holds it. A text that a device was
+/// sent a copy of stays until that one is decided (`push_store::open_frame`). Notes waiting for their
 /// message and handed-off ciphertexts go after the same 30 days.
 fn prune(tx: &Transaction, now: u64) -> R<u64> {
     let before = integer(now.saturating_sub(MAILBOX_RETENTION_MS))?;
     let pruned = tx
         .execute(
-            "DELETE FROM mailbox_store WHERE seq<coalesce((SELECT min(next_seq) FROM mailbox_cursor),9223372036854775807) OR recorded_at_ms<?1",
+            "DELETE FROM mailbox_store WHERE (seq<coalesce((SELECT min(next_seq) FROM mailbox_cursor),9223372036854775807) OR recorded_at_ms<?1) AND NOT EXISTS(SELECT 1 FROM group_unpushed u WHERE u.conversation=mailbox_store.conversation AND u.msg_id=mailbox_store.msg_id)",
             params![before],
         )
         .map_err(sql)?;
@@ -1817,6 +1952,41 @@ mod tests {
             .unwrap();
         c
     }
+    /// With no other device of mine nothing holds an entry back. The text that a device was sent a
+    /// copy of is pushed from its entry when no answer comes, also after a restart, which prunes.
+    #[test]
+    fn prune_keeps_the_ciphertext_of_an_open_copy() {
+        let mut c = fresh();
+        for id in [1u8, 2] {
+            c.execute(
+                "INSERT INTO mailbox_store(conversation,sender_peer,sender_install,kind,msg_id,hash,body,recorded_at_ms) VALUES(zeroblob(32),zeroblob(32),zeroblob(32),1,?1,?2,x'01',5)",
+                params![[id; 16], [id; 32]],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO group_unpushed VALUES(zeroblob(32),?1,zeroblob(32),zeroblob(32),5)",
+            params![[1u8; 16]],
+        )
+        .unwrap();
+        let mut left = || {
+            let tx = c.transaction().unwrap();
+            prune(&tx, 5).unwrap();
+            let ids: Vec<Vec<u8>> = tx
+                .prepare("SELECT msg_id FROM mailbox_store")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            tx.execute("DELETE FROM group_unpushed", []).unwrap();
+            tx.commit().unwrap();
+            ids
+        };
+        assert_eq!(left(), [[1; 16]]);
+        assert!(left().is_empty());
+    }
+
     #[test]
     fn service_permissions_round_trip_independently_of_queue_mode() {
         let mut c = fresh();
@@ -1851,6 +2021,49 @@ mod tests {
             run(MailboxDbOp::SetQueueMode(QueueMode::Never));
             assert_eq!(read(run(MailboxDbOp::ServiceSettings)), settings);
         }
+    }
+
+    #[test]
+    fn what_waits_for_a_contact_goes_with_its_holder() {
+        let mut c = fresh();
+        let me = Identity {
+            peer: PeerId([0; 32]),
+            installation: InstallationId([0; 32]),
+        };
+        let devices = [1, 2].map(|n| InstallationId([n; 32]));
+        let mut run =
+            |op| mailbox_op(&mut c, me, &[], op, super::super::mls_store::NO_FAULT).unwrap();
+        let now = 0;
+        run(MailboxDbOp::Devices {
+            others: devices.to_vec(),
+            now,
+        });
+        for (n, holder) in [
+            (1, devices[0]),
+            (2, devices[1]),
+            (3, devices[0]),
+            (3, devices[1]),
+        ] {
+            let key = MessageKey {
+                conversation: ConversationId([9; 32]),
+                sender: PeerId([9; 32]),
+                installation: InstallationId([9; 32]),
+                id: MessageId([n; 16]),
+            };
+            run(MailboxDbOp::Wait { key, holder });
+        }
+        run(MailboxDbOp::Devices {
+            others: devices[1..].to_vec(),
+            now,
+        });
+        let left = c
+            .prepare("SELECT msg_id FROM mailbox_notify ORDER BY msg_id")
+            .unwrap()
+            .query_map([], |r| bytes::<16>(r, 0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(left, [[2; 16], [3; 16]]);
     }
 
     fn local(c: &Connection) -> (bool, Option<i64>) {

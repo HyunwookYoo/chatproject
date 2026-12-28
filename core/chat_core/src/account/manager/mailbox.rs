@@ -13,6 +13,11 @@
 //! is stored under the message's logical key, with no receipt; `NoPlain` (the holder no longer
 //! has it) skips the entry. The page is done only when every such entry is resolved.
 //!
+//! An `App` entry of a conversation with somebody who is not a contact here yet (spec 6.5) is
+//! asked for in the same way, but only the key of its text is kept. A pull that got to the end of
+//! the log asks its holder (`TextReq`) for the texts whose contact is here by then, and a contact
+//! that is added makes such a pull. What this device deleted as a contact is not asked for.
+//!
 //! The requests run in spawned tasks and come back as `Input::Mailbox`, like kind 17 requests:
 //! both devices pull from each other at once, so an actor turn waiting on the other would wait
 //! for a turn waiting on it. One pull per device at a time. A device that answered `Refused`, or
@@ -68,7 +73,7 @@ use crate::mailbox::wire::{
 };
 use crate::message::{
     mailbox_store::{HandoffOutcome, MailboxDbOp, MailboxDbReply, QueueFacts},
-    store::{MessageDbOp, MessageDbReply},
+    store::{MessageDbOp, MessageDbReply, conversation_id},
     types::{ConversationId, MessageId, MessageKey},
 };
 use crate::mls::wire::{MlsFrame, MlsReply};
@@ -303,6 +308,12 @@ enum Step {
     /// the first one that did not resolve its entry.
     Plain {
         page: Resolving,
+        answers: Vec<Result<MailboxReply, ErrorCode>>,
+    },
+    /// The answers to the `TextReq`s for `asked`, in order, up to the first one that did not
+    /// resolve its text.
+    Texts {
+        asked: Vec<MessageKey>,
         answers: Vec<Result<MailboxReply, ErrorCode>>,
     },
     /// The answer of my other device (the event's `holder`) to an `Announce` saying `told`.
@@ -655,7 +666,8 @@ impl AccountHandle {
             .await
             .map(|_| ())
     }
-    /// Hold the next page answer before the actor sees it, until the returned sender is dropped.
+    /// Hold the next page answer, or the plaintext answers for a page, before the actor sees it,
+    /// until the returned sender is dropped.
     pub async fn mailbox_test_pause_page(
         &self,
     ) -> Result<oneshot::Receiver<oneshot::Sender<()>>, CoreError> {
@@ -1369,6 +1381,25 @@ impl Manager {
                     Err(_) => MailboxReply::Busy,
                 }
             }
+            // As a `PlainReq`, for a text the asker found in this log before it had the contact.
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            Ok(MailboxFrame::TextReq(_)) if self.is_m8_peer() => MailboxReply::Busy,
+            Ok(MailboxFrame::TextReq(key)) => {
+                if self.mailbox_peer(conn) != Some(installation) {
+                    return Ok(MailboxReply::Refused.encode().to_vec());
+                }
+                match self.mailbox_db(MailboxDbOp::Text(key), request).await {
+                    Ok(MailboxDbReply::Text(Some(text))) => MailboxReply::Text {
+                        record: text.record,
+                        payload_hash: text.payload_hash,
+                        seen: text.seen,
+                    },
+                    Ok(MailboxDbReply::Text(None)) => MailboxReply::NoPlain,
+                    Ok(_) => MailboxReply::Busy,
+                    Err(error) if fatal(&error) => return Err(error),
+                    Err(_) => MailboxReply::Busy,
+                }
+            }
             // Spec 7: ciphertexts this device retries, as they are, for the device that sent
             // them.
             Ok(MailboxFrame::Handoff { entries }) => {
@@ -1705,7 +1736,8 @@ impl Manager {
     /// Spec 7, as a mailbox: each due handed-off ciphertext is sent as it is (kind 17 `App`) to
     /// its peer over a ready session, one attempt per ciphertext at a time, in a spawned task
     /// (Ruling 17). With no session the attempt counts as failed and the peer's devices are
-    /// dialed (`start_dial`). The table is read only when something may be due.
+    /// dialed (`start_dial`). A device that refuses texts is passed over while there is another
+    /// one to ask (invite consent spec 13.6). The table is read only when something may be due.
     async fn poll_handoffs(&mut self, request: Request) {
         let now = self.schedule_now();
         let woken = std::mem::take(&mut self.messages.mailbox.woken);
@@ -1733,10 +1765,12 @@ impl Manager {
                 continue;
             }
             let ct_hash: [u8; 32] = Sha256::digest(&entry.ciphertext).into();
+            let others = self.refused_by(entry.peer, &[]);
             let session = self
                 .mls_sessions()
                 .into_iter()
                 .filter(|s| s.grant.peer == entry.peer)
+                .filter(|s| !others || !self.refuses_texts(s.grant.installation))
                 .min_by_key(|s| self.outdated_now(s.grant.installation));
             let Some(session) = session else {
                 self.dial_peer(entry.peer, now, request);
@@ -1784,8 +1818,13 @@ impl Manager {
         }
         let mailbox = self.auth.send.clone();
         let ticket = request.ticket;
+        let introducing = self.intro_pending(session.grant.peer);
         tokio::spawn(async move {
-            let answer = super::mls::exchange(&session, &body).await;
+            let answer = match super::mls::exchange(&session, &body).await {
+                // Not added yet while the introduction is on its way: no refusal.
+                Ok(MlsReply::ContactRequired) if introducing => Ok(MlsReply::Busy),
+                answer => answer,
+            };
             let _ = mailbox
                 .send(Input::Mailbox(MailboxEvent {
                     ticket,
@@ -1803,7 +1842,8 @@ impl Manager {
     }
 
     /// A text handed off to this mailbox goes into the queues of the devices of `peer` its
-    /// attempt did not reach, as its origin's own attempts put it (M8 spec 8.2).
+    /// attempt did not reach, as its origin's own attempts put it (M8 spec 8.2), but not into that
+    /// of a device that would drop it.
     async fn queue_handed_off(
         &mut self,
         (origin, conversation, msg_id): HandoffKey,
@@ -1820,18 +1860,23 @@ impl Manager {
             installation: origin,
             id: msg_id,
         };
+        let mut reached = reached.to_vec();
+        let devices = self.current_installations(peer);
+        reached.extend(devices.into_iter().filter(|i| self.drops_texts(*i)));
         let reach = super::messages::Reach {
             key,
             peer,
             receipt: false,
-            reached: reached.to_vec(),
+            reached,
+            copied: Vec::new(),
         };
         self.queue_put(&reach, request).await;
     }
 
     /// Dials the devices of `peer` (as its record here lists them) that have no session, unless
     /// that was done within `HANDOFF_DIAL_GAP_MS`; a session that comes up makes what was
-    /// handed over for the peer due.
+    /// handed over for the peer due. As in `poll_handoffs`, not one that refuses texts while there
+    /// is another.
     fn dial_peer(&mut self, peer: PeerId, now: u64, request: Request) {
         let dialed = &mut self.messages.mailbox.dialed;
         if dialed
@@ -1841,6 +1886,7 @@ impl Manager {
             return;
         }
         dialed.insert(peer, now);
+        let others = self.refused_by(peer, &[]);
         let Some(record) = self.local().ok().and_then(|local| {
             local
                 .remote
@@ -1856,7 +1902,9 @@ impl Manager {
             .iter()
             .map(|d| d.installation_id)
             .filter(|i| {
-                self.dial_target(peer, &record, *i).is_some() && !self.ready_session(peer, *i)
+                self.dial_target(peer, &record, *i).is_some()
+                    && !self.ready_session(peer, *i)
+                    && !(others && self.refuses_texts(*i))
             })
             .collect();
         for installation in targets {
@@ -1881,10 +1929,12 @@ impl Manager {
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
             return;
         };
+        let mut next = false;
         let outcome = match answer {
             Ok(MlsReply::Ack { ct_hash: acked })
                 if acked == ct_hash && self.grant_authorized(grant) =>
             {
+                self.has_me(grant.installation);
                 HandoffOutcome::Acked {
                     receiver: grant.installation,
                 }
@@ -1892,12 +1942,20 @@ impl Manager {
             Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(grant) => {
                 HandoffOutcome::Stop { class, epoch }
             }
+            Ok(MlsReply::ContactRequired)
+                if self.grant_authorized(grant) && !self.intro_pending(grant.peer) =>
+            {
+                next = self.refused_by(grant.peer, &[grant.installation]);
+                HandoffOutcome::Retry
+            }
             _ => HandoffOutcome::Retry,
         };
         // M8 spec 8.2: the peer's other devices get it in their queues, read before the result
         // is stored (an acknowledged text's row goes with it).
         let reached = match outcome {
             HandoffOutcome::Acked { receiver } => Some(vec![receiver]),
+            // The next device is asked first.
+            HandoffOutcome::Retry if next => None,
             HandoffOutcome::Retry => Some(Vec::new()),
             HandoffOutcome::Stop { .. } => None,
         };
@@ -1916,6 +1974,10 @@ impl Manager {
             wall: self.services.clock.wall_ms(),
         };
         let _ = self.mailbox_db(op, request).await;
+        if next {
+            // Now and not after the back-off, with the peer's next device.
+            self.mailbox_wake(session.grant.peer);
+        }
         self.passes_over(&session);
     }
 
@@ -2132,6 +2194,10 @@ impl Manager {
                 }
                 (page.next_seq, page.more)
             }
+            Step::Texts { asked, answers } => {
+                self.take_texts(holder, conn, asked, answers, request).await;
+                return;
+            }
             Step::Handoff { .. } | Step::Announced { .. } | Step::Notified { .. } => {
                 unreachable!("taken above")
             }
@@ -2151,16 +2217,133 @@ impl Manager {
                 return;
             }
         }
+        if !more {
+            self.ask_for_texts(holder, conn, request).await;
+            return;
+        }
         let session = self
             .own_sessions()
             .into_iter()
             .find(|s| s.conn.stable_id() == conn);
         match session {
-            Some(session) if more => self.request_page(&session, next_seq, request),
+            Some(session) => self.request_page(&session, next_seq, request),
             // The rest of the log over another session, if one comes.
-            None if more => self.pull_failed(holder, "session_gone", request).await,
-            _ => self.end_pull(holder, Ended::Done, request).await,
+            None => self.pull_failed(holder, "session_gone", request).await,
         }
+    }
+
+    /// The end of `holder`'s log: the pull is over once `holder` was asked for the texts of its log
+    /// that waited for a contact who is here now.
+    async fn ask_for_texts(&mut self, holder: InstallationId, conn: usize, request: Request) {
+        let asked = match self.mailbox_db(MailboxDbOp::Met(holder), request).await {
+            Ok(MailboxDbReply::Met(keys)) => keys,
+            _ => {
+                self.pull_failed(holder, "storage", request).await;
+                return;
+            }
+        };
+        let session = self
+            .own_sessions()
+            .into_iter()
+            .find(|s| s.conn.stable_id() == conn);
+        let (false, Some(session)) = (asked.is_empty(), session) else {
+            self.end_pull(holder, Ended::Done, request).await;
+            return;
+        };
+        let mailbox = self.auth.send.clone();
+        let ticket = request.ticket;
+        tokio::spawn(async move {
+            let mut answers = Vec::new();
+            for key in &asked {
+                let body = MailboxFrame::TextReq(*key).encode();
+                let answer = exchange(&session, &body).await;
+                let resolved =
+                    matches!(answer, Ok(MailboxReply::Text { .. } | MailboxReply::NoPlain));
+                answers.push(answer);
+                if !resolved {
+                    break;
+                }
+            }
+            let step = Step::Texts { asked, answers };
+            let _ = mailbox
+                .send(Input::Mailbox(MailboxEvent {
+                    ticket,
+                    holder,
+                    conn,
+                    step,
+                }))
+                .await;
+        });
+    }
+
+    /// Stores what `holder` answered for `asked`. A text it does not have is not waited for any
+    /// more.
+    async fn take_texts(
+        &mut self,
+        holder: InstallationId,
+        conn: usize,
+        asked: Vec<MessageKey>,
+        answers: Vec<Result<MailboxReply, ErrorCode>>,
+        request: Request,
+    ) {
+        for (key, answer) in asked.into_iter().zip(answers) {
+            let taken = match answer {
+                Ok(MailboxReply::Text {
+                    record,
+                    payload_hash,
+                    seen,
+                }) if record.key() == key => {
+                    self.store_plain(holder, record, payload_hash, seen, request)
+                        .await
+                }
+                Ok(MailboxReply::Text { .. } | MailboxReply::NoPlain) => Ok(()),
+                // An older device answers `Busy` each time: its texts wait for the next pull.
+                Ok(_) => {
+                    self.end_pull(holder, Ended::Done, request).await;
+                    return;
+                }
+                Err(_) => {
+                    self.pull_failed(holder, "request", request).await;
+                    return;
+                }
+            };
+            if self.messages.mailbox.halted() {
+                self.messages.mailbox.pulls.remove(&holder);
+                return;
+            }
+            // Taken or not, it is not asked for again.
+            let stop = MailboxDbOp::StopWaiting(key);
+            if taken.is_err() || self.mailbox_db(stop, request).await.is_err() {
+                self.pull_failed(holder, "entries", request).await;
+                return;
+            }
+        }
+        self.ask_for_texts(holder, conn, request).await;
+    }
+
+    /// A contact was added: a pull brings what waited for it, from each device in reach that has
+    /// some.
+    pub(super) async fn mailbox_contact_added(&mut self, request: Request) {
+        for session in self.own_sessions() {
+            let holder = session.grant.installation;
+            if let Ok(MailboxDbReply::Met(keys)) =
+                self.mailbox_db(MailboxDbOp::Met(holder), request).await
+                && !keys.is_empty()
+            {
+                self.messages.mailbox.schedule(holder);
+            }
+        }
+    }
+
+    /// Whether `conversation`, with a message of `sender`, is with somebody this device deleted as a
+    /// contact.
+    fn deleted_contact(&self, conversation: ConversationId, sender: PeerId) -> bool {
+        self.local().is_ok_and(|local| {
+            let own = local.keys.peer_id();
+            local.removed.peers().any(|peer| {
+                peer == sender || conversation_id(own, peer).ok() == Some(conversation)
+            })
+        })
     }
 
     /// Processes one page's entries in `seq` order. `Err` when an entry could not be processed
@@ -2243,7 +2426,7 @@ impl Manager {
             peer: sender_peer,
             installation: sender_install,
         };
-        let via = Via::Mailbox { holder, seq };
+        let via = Via::Mailbox { holder };
         let result = match MlsFrame::decode(&inner) {
             Ok(MlsFrame::App {
                 conversation: id,
@@ -2256,13 +2439,20 @@ impl Manager {
                 self.receive_app(from, id, ciphertext, &via, request)
                     .await
                     .map(|reply| match reply {
-                        Some(MlsReply::DecryptFailed { .. }) => Entry::Unopened(Unopened {
-                            seq,
-                            conversation,
-                            sender_peer,
-                            sender_install,
-                            ct_hash,
-                        }),
+                        Some(MlsReply::ContactRequired)
+                            if self.deleted_contact(conversation, sender_peer) =>
+                        {
+                            Entry::Taken
+                        }
+                        Some(MlsReply::DecryptFailed { .. } | MlsReply::ContactRequired) => {
+                            Entry::Unopened(Unopened {
+                                seq,
+                                conversation,
+                                sender_peer,
+                                sender_install,
+                                ct_hash,
+                            })
+                        }
                         _ => Entry::Taken,
                     })
             }
@@ -2310,6 +2500,8 @@ impl Manager {
         };
         let mailbox = self.auth.send.clone();
         let ticket = request.ticket;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let pause = self.messages.mailbox.pause_page.take();
         tokio::spawn(async move {
             let mut answers = Vec::new();
             for entry in &page.unopened {
@@ -2320,6 +2512,12 @@ impl Manager {
                 if !resolved {
                     break;
                 }
+            }
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            if let Some(entered) = pause {
+                let (release, wait) = oneshot::channel();
+                let _ = entered.send(release);
+                let _ = wait.await;
             }
             let _ = mailbox
                 .send(Input::Mailbox(MailboxEvent {
@@ -2349,7 +2547,9 @@ impl Manager {
         for (entry, answer) in unopened.iter().zip(answers) {
             match answer {
                 Ok(MailboxReply::Plain(record)) if entry.matches(&record) => {
-                    let stored = self.store_plain(holder, entry, record, request).await;
+                    let stored = self
+                        .store_plain(holder, record, entry.ct_hash, false, request)
+                        .await;
                     if self.messages.mailbox.halted() {
                         self.messages.mailbox.pulls.remove(&holder);
                         return false;
@@ -2392,43 +2592,43 @@ impl Manager {
         complete
     }
 
-    /// Stores one handed-over plaintext record of `entry` in the conversation it belongs to
-    /// here, under the rules its ciphertext would have been taken by (`receive_app`). A text
-    /// from the other account stored just now is notified with the rest of the pull.
+    /// Stores one handed-over plaintext record, of the text whose ciphertext hashes to `ct_hash`,
+    /// in the conversation it belongs to here, under the rules its ciphertext would have been
+    /// taken by (`receive_app`). A text from the other account stored just now is notified with
+    /// the rest of the pull. Without the contact only its key is kept, and nothing of a contact
+    /// deleted here.
     async fn store_plain(
         &mut self,
         holder: InstallationId,
-        entry: &Unopened,
         record: PlainRecord,
+        ct_hash: [u8; 32],
+        seen: bool,
         request: Request,
     ) -> Result<(), CoreError> {
+        let key = record.key();
         let own = record.sender_peer == self.local()?.keys.peer_id();
         let Some(peer) = self
             .conversation_peer(record.conversation, record.sender_peer)
             .filter(|peer| own || *peer == record.sender_peer)
         else {
-            // No longer a conversation this device takes texts in.
-            return Ok(());
-        };
-        let key = MessageKey {
-            conversation: record.conversation,
-            sender: record.sender_peer,
-            installation: record.sender_install,
-            id: record.msg_id,
+            // Deleted while the answer was on its way.
+            if self.deleted_contact(key.conversation, key.sender) {
+                return Ok(());
+            }
+            let op = MailboxDbOp::Wait { key, holder };
+            return self.mailbox_db(op, request).await.map(|_| ());
         };
         let op = MailboxDbOp::StorePlain {
             record: Box::new(record),
             peer,
-            ct_hash: entry.ct_hash,
+            ct_hash,
+            seen,
             holder,
             now: self.services.clock.wall_ms(),
         };
         match self.mailbox_db(op, request).await {
             Ok(MailboxDbReply::Stored(true)) if !own => {
-                let via = Via::Mailbox {
-                    holder,
-                    seq: entry.seq,
-                };
+                let via = Via::Mailbox { holder };
                 self.text_stored(key, &via, request).await;
                 Ok(())
             }

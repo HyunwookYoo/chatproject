@@ -109,7 +109,7 @@ pub(crate) enum MessageDbOp {
     Queue(super::queue_store::QueueDbOp),
     /// The outcome of a text's first attempt (`MlsAcked`, `AttemptOutcome`, or `Defer` of a
     /// text no device was reached for) with its push decision in the same transaction (M7 spec
-    /// 6.1). Replies `Push(Batch)`.
+    /// 6.1). Replies `Push(First)`.
     FirstAttempt(Box<MessageDbOp>, Box<super::push_store::FirstAttempt>),
     /// Notification items (M6) for texts just stored: per conversation, those of the keys that
     /// came from the other account and are still not seen here; and an item (maybe with no new
@@ -728,7 +728,19 @@ pub(crate) fn execute(
                 MessageDbOp::Defer(key, false, now) => defer(c, key, false, now, decide, #[cfg(all(feature = "test-hooks", debug_assertions))] fault)?,
                 _ => return Err(invalid()),
             };
-            Ok(MessageDbReply::Push(super::push_store::PushDbReply::Batch(first.batch.take())))
+            let super::push_store::FirstAttempt {
+                batch,
+                open,
+                pushed,
+                ..
+            } = *first;
+            Ok(MessageDbReply::Push(
+                super::push_store::PushDbReply::First {
+                    batch,
+                    open,
+                    pushed,
+                },
+            ))
         }
         MessageDbOp::ResealReceipt(key) => super::mls_store::reseal_receipt(c, key, mls_fault!(fault)),
         #[cfg(all(feature = "test-hooks", debug_assertions))]

@@ -1,4 +1,5 @@
 //! M4 message authorization and one bounded network attempt; scheduling remains separate.
+use super::push::Copying;
 use super::*;
 use crate::account::{
     auth,
@@ -6,6 +7,7 @@ use crate::account::{
 };
 use crate::message::{
     mls_group::{Delivery, DueDelivery},
+    push_store::CopyLeft,
     store::{MessageDbOp, MessageDbReply, MessageRepo, PrepareToken, conversation_id},
     types::{BlockReason, ConversationId, MessageKey},
     wire::{self, Frame, ReceiptFrame, RejectReason},
@@ -18,6 +20,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 use crate::message::scheduler::Dispatch;
+/// A device that answered a text with `ContactRequired` is asked to take one again after this
+/// long: nothing tells this device when another device of this account was added back there.
+const REFUSED_MS: u64 = 300_000;
 #[derive(Clone)]
 pub(crate) struct SessionLease {
     pub session: Session,
@@ -50,17 +55,32 @@ pub(crate) struct AttemptResult {
     pub ahead: Vec<(DueDelivery, Delivery)>,
     /// The `(conversation, recipient)` this attempt reserved for those deliveries.
     pub reserved: Option<(ConversationId, InstallationId)>,
-    /// The devices sent a copy of the acknowledged `App` frame (spec 5.3).
-    pub copied: Vec<InstallationId>,
+    /// The copies of the acknowledged `App` frame (spec 5.3).
+    pub copied: Vec<SentCopy>,
+}
+/// A copy of a text, and the task that waits for the device's answer to it.
+pub(crate) struct SentCopy {
+    session: Session,
+    frame: Arc<Vec<u8>>,
+    answer: tokio::task::JoinHandle<Result<MlsReply, ErrorCode>>,
 }
 /// A text's or (`receipt`) a receipt's attempt that went out, or tried to: the devices of its
 /// peer it reached. A text's push (M7 spec 6.1) and its queues (M8 spec 8.1) decide from this
-/// one list, each on its own; a receipt has queues only.
+/// one list, each on its own; a receipt has queues only. `reached` has the devices of `copied` too,
+/// which are decided on with their answers.
 pub(super) struct Reach {
     pub key: MessageKey,
     pub peer: PeerId,
     pub receipt: bool,
     pub reached: Vec<InstallationId>,
+    pub copied: Vec<SentCopy>,
+}
+impl Reach {
+    /// The devices that were sent a copy, with their accounts.
+    pub fn copied(&self) -> impl Iterator<Item = (PeerId, InstallationId)> {
+        let grants = self.copied.iter().map(|copy| &copy.session.grant);
+        grants.map(|grant| (grant.peer, grant.installation))
+    }
 }
 struct Pending {
     peer: PeerId,
@@ -129,6 +149,12 @@ pub(super) struct Runtime {
     /// Receipts whose last attempt to the message's sender went unanswered, and the connection
     /// it went out on: while that session lasts their attempts do not prefer it (Ruling 23).
     unanswered: BTreeMap<MessageKey, usize>,
+    /// The devices whose last word is that they do not have this account (`ContactRequired`), and
+    /// their account. The word stands until the device shows that it has it (`has_me`), or may
+    /// have it (a new session, an introduction): with all devices of an account in here, its texts
+    /// are held. Until the given scheduler time the device is left alone (`refuses_texts`): no
+    /// text, no dial, no push, no queue entry (`drops_texts`).
+    refused: BTreeMap<InstallationId, (PeerId, u64)>,
     /// The text the `Ack` about to be written stores (keys the response checkpoint).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) ack_key: Option<MessageKey>,
@@ -528,28 +554,28 @@ impl NetworkAttempt {
             Ok(Err(code)) => AttemptOutcome::Transient(code),
             Err(_) => AttemptOutcome::Transient(ErrorCode::NetworkTimeout),
         };
-        // The recipient has it: copies go out on their own and nobody waits for them.
+        // The recipient has it: copies go out on their own and the outcome does not wait for them.
         if let (AttemptOutcome::Acked, Some(wire)) = (&outcome, copy) {
-            let sessions: Vec<Session> = self
-                .copies
-                .into_iter()
-                .filter(|session| {
-                    self.authority.permits(&SessionLease {
-                        session: session.clone(),
-                        ticket: lease.ticket,
-                    })
-                })
-                .collect();
-            #[cfg(all(feature = "test-hooks", debug_assertions))]
-            for _ in &sessions {
-                self.frames.lock().unwrap().push(wire.clone());
-            }
-            copied = sessions.iter().map(|s| s.grant.installation).collect();
-            tokio::spawn(async move {
-                for session in sessions {
-                    let _ = super::mls::exchange(&session, &wire).await;
+            let wire = Arc::new(wire);
+            for session in self.copies {
+                let lease = SessionLease {
+                    session: session.clone(),
+                    ticket: lease.ticket,
+                };
+                if !self.authority.permits(&lease) {
+                    continue;
                 }
-            });
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                self.frames.lock().unwrap().push(wire.to_vec());
+                let frame = wire.clone();
+                let answer =
+                    tokio::spawn(async move { super::mls::exchange(&lease.session, &frame).await });
+                copied.push(SentCopy {
+                    session,
+                    frame: wire.clone(),
+                    answer,
+                });
+            }
         }
         AttemptResult {
             key: job.key,
@@ -692,18 +718,98 @@ impl Manager {
         }
         Ok(())
     }
-    pub(super) async fn release_message_peer(&mut self, peer: PeerId) -> Result<(), CoreError> {
+    /// `devices` of `peer` do not have this account as a contact. Whether there is another one to
+    /// ask; if not, the texts are held.
+    pub(super) fn refused_by(&mut self, peer: PeerId, devices: &[InstallationId]) -> bool {
+        let until = self.schedule_now().saturating_add(REFUSED_MS);
+        let refused = devices.iter().map(|device| (*device, (peer, until)));
+        self.messages.refused.extend(refused);
+        let devices = self.current_installations(peer);
+        devices.iter().any(|device| !self.refuses_texts(*device))
+    }
+    /// The device shows that it has this account as a contact.
+    pub(super) fn has_me(&mut self, device: InstallationId) {
+        self.messages.refused.remove(&device);
+    }
+    /// Whether every device of `peer` refused, by its last word.
+    fn all_refused(&self, peer: PeerId) -> bool {
+        let devices = self.current_installations(peer);
+        !devices.is_empty() && devices.iter().all(|i| self.messages.refused.contains_key(i))
+    }
+    /// The devices of `peer` that are here refuse, and the others, which refused too, could not
+    /// be reached: those are not dialed again for a while, and the text is held.
+    fn still_refused(&mut self, peer: PeerId) -> bool {
+        let here = self.mls_sessions().iter().any(|s| s.grant.peer == peer);
+        if !here
+            || self.takes_texts(peer)
+            || !self.all_refused(peer)
+            || self.intro_pending(peer)
+        {
+            return false;
+        }
+        let mut again = self.current_installations(peer);
+        again.retain(|device| !self.refuses_texts(*device));
+        self.refused_by(peer, &again);
+        true
+    }
+    /// The user sends a text to `peer`: if all its devices refused, those that are here are asked
+    /// now. Or (`retry`) the user tries one again: every device is asked, or dialed.
+    fn ask_again(&mut self, peer: PeerId, retry: bool) {
+        if !retry && !self.all_refused(peer) {
+            return;
+        }
+        for device in self.current_installations(peer) {
+            if (retry || self.mls_session_for(device).is_some())
+                && let Some((_, until)) = self.messages.refused.get_mut(&device)
+            {
+                *until = 0;
+            }
+        }
+    }
+    pub(super) fn refuses_texts(&self, device: InstallationId) -> bool {
+        let refused = self.messages.refused.get(&device);
+        refused.is_some_and(|(_, until)| self.schedule_now() < *until)
+    }
+    /// Whether `device` would drop a text it finds on a server, so that none goes there for it: it
+    /// refuses texts, or it did and is here, where the next try asks it.
+    pub(super) fn drops_texts(&self, device: InstallationId) -> bool {
+        self.refuses_texts(device)
+            || (self.messages.refused.contains_key(&device)
+                && self.mls_session_for(device).is_some())
+    }
+    /// Whether a text can go to a connected device of `peer` now.
+    fn takes_texts(&self, peer: PeerId) -> bool {
+        self.mls_sessions()
+            .iter()
+            .any(|s| s.grant.peer == peer && !self.refuses_texts(s.grant.installation))
+    }
+    /// `peer` may have added this account, on `device` or (`None`) on any of its devices: the
+    /// texts it refused may go again.
+    pub(super) async fn release_message_peer(
+        &mut self,
+        peer: PeerId,
+        device: Option<InstallationId>,
+    ) -> Result<(), CoreError> {
         // Normal M3 supports sessions without contacts and self-device proofs.
         // Those have no releasable M4 text jobs and retain their M3 behavior.
         if peer == self.local()?.keys.peer_id() || self.message_contact(peer).is_err() {
             return Ok(());
         }
         let request = self.ready()?;
+        let waits = self.messages.refused.values().any(|(of, _)| *of == peer);
+        self.messages
+            .refused
+            .retain(|i, (of, _)| *of != peer || device.is_some_and(|device| device != *i));
         self.message_db(
             MessageDbOp::ReleasePeer(peer, self.services.clock.wall_ms()),
             request,
         )
         .await?;
+        // What one device refused and waits for another is not held, it backs off.
+        if waits {
+            let now = self.schedule_now();
+            self.message_db(MessageDbOp::Wake(peer, now), request).await?;
+        }
         Ok(())
     }
     pub(super) async fn message_request(
@@ -712,6 +818,15 @@ impl Manager {
     ) -> Result<crate::message::service::MessageReply, CoreError> {
         use crate::message::service::{MessageReply as A, MessageRequest as Q};
         let request = self.ready()?;
+        match &operation {
+            Q::Send(peer, ..) => self.ask_again(*peer, false),
+            Q::Retry(key) => {
+                if let Some(peer) = self.conversation_peer(key.conversation, key.sender) {
+                    self.ask_again(peer, true);
+                }
+            }
+            _ => {}
+        }
         let local = self.local()?;
         let retried = match &operation {
             Q::Retry(key) => Some(key.conversation),
@@ -792,7 +907,7 @@ impl Manager {
         }
         Ok(session)
     }
-    fn message_contact(&self, peer: PeerId) -> Result<(), CoreError> {
+    pub(super) fn message_contact(&self, peer: PeerId) -> Result<(), CoreError> {
         if !self.local()?.contacts.iter().any(|c| c.peer == peer) {
             return Err(unavailable(ErrorCode::ContactRequired));
         }
@@ -1071,6 +1186,7 @@ impl Manager {
                 .filter(|s| {
                     s.grant.peer == peer
                         && (!receipt || mls_receipt || s.grant.installation == key.installation)
+                        && (receipt || !self.refuses_texts(s.grant.installation))
                         && s.ready
                         && self.grant_authorized(&s.grant)
                         && s.conn.close_reason().is_none()
@@ -1117,7 +1233,8 @@ impl Manager {
             let recipient = session.grant.installation;
             // Spec 5.3: once the recipient has the text, the same ciphertext also goes, best
             // effort, to the other connected devices of the peer and of this account that hold
-            // a leaf in the group and have not refused kind 17. Their answers change nothing.
+            // a leaf in the group and have not refused kind 17. Their answers decide on their pushes
+            // and queue entries only (`Manager::await_copy`).
             let own = self.local()?.keys.peer_id();
             let copies: Vec<Session> = self
                 .mls_sessions()
@@ -1297,6 +1414,8 @@ impl Manager {
                 .attempts
                 .insert(result.key, attempt_name(&result.outcome));
         }
+        // The account whose next device gets the text, as this one does not take it.
+        let mut next = None;
         // Ruling 23: a receipt the message's sender did not answer is not preferred to it on
         // that session again; an answer from it, or the job done elsewhere, ends that.
         if pending.receipt.is_some() {
@@ -1337,10 +1456,11 @@ impl Manager {
             let recipient = result.lease.session.grant.installation;
             // A text's attempt that went out (or tried to) decides its push with the outcome it
             // records, once (M7 spec 6.1): the devices it reached get none.
+            let copied = std::mem::take(&mut result.copied);
             let reached = match result.outcome {
                 AttemptOutcome::Acked => Some(
                     std::iter::once(recipient)
-                        .chain(std::mem::take(&mut result.copied))
+                        .chain(copied.iter().map(|copy| copy.session.grant.installation))
                         .collect(),
                 ),
                 AttemptOutcome::Written
@@ -1354,6 +1474,7 @@ impl Manager {
                 peer: pending.peer,
                 receipt: pending.receipt.is_some(),
                 reached,
+                copied,
             });
             // A text's queues ride its outcome (`attempt_db`); a receipt's are below.
             let (mut reach, receipt_reach) = match reach {
@@ -1361,9 +1482,11 @@ impl Manager {
                 reach => (reach, None),
             };
             match result.outcome {
-                AttemptOutcome::Acked | AttemptOutcome::DecryptFailed(..) => {
+                AttemptOutcome::Acked => {
                     self.speaks_mls(recipient);
+                    self.has_me(recipient);
                 }
+                AttemptOutcome::DecryptFailed(..) => self.speaks_mls(recipient),
                 AttemptOutcome::PeerUpdateRequired => self.mark_outdated(pending.peer, recipient),
                 // Not added yet while this account's introduction is on its way, or was when the
                 // attempt went out (invite consent spec 9.3): tried again later instead of held.
@@ -1371,6 +1494,13 @@ impl Manager {
                     if pending.introducing || self.intro_pending(pending.peer) =>
                 {
                     result.outcome = AttemptOutcome::Transient(ErrorCode::ContactRequired);
+                }
+                AttemptOutcome::Blocked(BlockReason::ContactRequired)
+                    if pending.receipt.is_none() =>
+                {
+                    next = self
+                        .refused_by(pending.peer, &[recipient])
+                        .then_some(pending.peer);
                 }
                 AttemptOutcome::NoReply => {
                     if self
@@ -1489,7 +1619,7 @@ impl Manager {
                     return Err(unavailable(ErrorCode::UnsupportedMessageVersion));
                 }
                 AttemptOutcome::Blocked(reason) => {
-                    if pending.receipt.is_none() {
+                    if pending.receipt.is_none() && next.is_none() {
                         self.message_db(
                             MessageDbOp::AttemptOutcome(result.key, Some(reason), None, false),
                             request,
@@ -1579,6 +1709,26 @@ impl Manager {
             let _ = self
                 .reencrypt(result.key, pending.peer, counted, request)
                 .await;
+        }
+        // At once, so that a later text of the conversation does not go first.
+        if settled
+            && let Some(peer) = next
+            && let Ok(request) = self.ready()
+        {
+            if self.takes_texts(peer) {
+                let (reply, _) = oneshot::channel();
+                self.start_message_attempt(
+                    result.key,
+                    false,
+                    reply,
+                    #[cfg(all(feature = "test-hooks", debug_assertions))]
+                    MessageMutation::None,
+                )
+                .await;
+            } else {
+                self.start_message_lookup(result.key, peer, false, request)
+                    .await;
+            }
         }
     }
 
@@ -2142,6 +2292,7 @@ impl Manager {
                 self.auth.registry.0.lock().unwrap().iter().any(|s| {
                     s.grant.peer == job.peer
                         && (!receipt || !original || s.grant.installation == job.key.installation)
+                        && (receipt || !self.refuses_texts(s.grant.installation))
                         && s.ready
                         && self.grant_authorized(&s.grant)
                         && s.conn.close_reason().is_none()
@@ -2195,23 +2346,52 @@ impl Manager {
     /// Records a text or receipt attempt's outcome `op`. With `reach` (an attempt that went out
     /// or tried to), the devices it did not reach get it in their queues (read before the
     /// outcome is stored: an acknowledged text's row goes with it) and a text's push is decided,
-    /// each on its own from the same list (M8 spec 8.1).
+    /// each on its own from the same list (M8 spec 8.1). The answers to its copies are waited for.
     pub(super) async fn attempt_db(
         &mut self,
         op: MessageDbOp,
         reach: Option<Reach>,
         request: Request,
-    ) -> Result<MessageDbReply, CoreError> {
-        let Some(reach) = reach else {
-            return self.message_db(op, request).await;
+    ) -> Result<(), CoreError> {
+        let Some(mut reach) = reach else {
+            return self.message_db(op, request).await.map(drop);
         };
+        if !reach.receipt {
+            let refused = self.messages.refused.keys().copied();
+            reach
+                .reached
+                .extend(refused.filter(|device| self.drops_texts(*device)));
+        }
         self.queue_put(&reach, request).await;
         let first = if reach.receipt {
             None
         } else {
-            self.push_first(reach.peer, reach.reached)
+            self.push_first(&reach)
         };
-        self.outcome_db(op, first, request).await
+        let (open, pushed) = self.outcome_db(op, first, request).await?;
+        for copy in reach.copied {
+            let SentCopy {
+                session,
+                frame,
+                answer,
+            } = copy;
+            let to = CopyLeft {
+                key: reach.key,
+                peer: reach.peer,
+                to: session.grant.installation,
+            };
+            if open.contains(&to.to) {
+                let copy = Copying {
+                    to,
+                    over: Some(session.conn.stable_id()),
+                    again: false,
+                    pushed: pushed.then_some(frame),
+                };
+                let answer = async { answer.await.unwrap_or(Err(ErrorCode::TransportFailed)) };
+                self.await_copy(copy, answer, request.ticket);
+            }
+        }
+        Ok(())
     }
 
     /// The `Reach` of a text or receipt no device of `peer` was reached for, sealed first so its
@@ -2244,6 +2424,7 @@ impl Manager {
             peer,
             receipt,
             reached: Vec::new(),
+            copied: Vec::new(),
         })
     }
     /// The job could not start: no device of `peer` was reached, or it may not go to it.
@@ -2262,6 +2443,7 @@ impl Manager {
                 Some(BlockReason::Account)
             }
             ErrorCode::StorageLocked | ErrorCode::StorageUncertain => Some(BlockReason::Storage),
+            _ if !receipt && self.still_refused(peer) => Some(BlockReason::ContactRequired),
             _ => None,
         };
         #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -2406,7 +2588,10 @@ impl Manager {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
         let mut remaining = std::mem::take(&mut self.messages.acquiring.get_mut(&key).unwrap().remaining);
-        remaining.retain(|installation| !self.is_refused_by(*installation));
+        let receipt = self.messages.acquiring[&key].receipt;
+        remaining.retain(|installation| {
+            !self.is_refused_by(*installation) && (receipt || !self.refuses_texts(*installation))
+        });
         let a = self.messages.acquiring.get_mut(&key).unwrap();
         a.remaining = remaining;
         if a.cancel.is_cancelled() {

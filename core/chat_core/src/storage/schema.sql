@@ -243,7 +243,8 @@ CREATE TABLE mailbox_uptime (
 ) STRICT;
 
 -- 다른 내 기기 기록에서 가져와 저장한, 아직 알리지 않은 상대 텍스트 (Ruling 35). 그 가져오기가
--- 끝나면(또는 다시 켜진 뒤) 알리고 지운다.
+-- 끝나면(또는 다시 켜진 뒤) 알리고 지운다. message에 그 메시지가 없는 행은 뜻이 다르다: 아직 연락처가
+-- 아닌 상대의 텍스트 키이고, 연락처가 생기면 holder에게 그 텍스트를 묻는다 (M6 6.5절).
 CREATE TABLE mailbox_notify (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     sender_peer BLOB NOT NULL CHECK(length(sender_peer)=32),
@@ -531,8 +532,9 @@ CREATE TABLE group_text (
     PRIMARY KEY(conversation,msg_id)
 ) STRICT;
 CREATE INDEX group_text_hash ON group_text(conversation,hash);
--- The devices of other people that do not have an own text yet as far as this device knows, and were not
--- pushed to for it. made_at_ms is when it was sealed first (wall time).
+-- The devices that do not have an own text yet as far as this device knows, and were not pushed to for it:
+-- of a group those of other people, of a 1:1 text those that were sent a copy and have not answered.
+-- made_at_ms is when it was sealed first, or the copy sent (wall time).
 CREATE TABLE group_unpushed (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
