@@ -1113,6 +1113,22 @@ impl Phone {
         assert_eq!(self.server.held(queue), 1);
     }
 
+    /// The PC, whose account the phone is of, puts one entry into the phone's queue. `offline`: its
+    /// network is off when the phone's answer is due.
+    async fn gets_an_entry(&self, pc: &Fixture, b1: &Fixture, offline: bool) {
+        let queue = self.queue.queue_id;
+        if offline {
+            network(pc, NetworkOp::Stop).await;
+            quiet(&[pc, b1]).await;
+            assert_eq!(self.server.held(queue), 0);
+            online(pc).await;
+        }
+        settle!([pc, b1], self.server.held(queue) == 1);
+        quiet(&[pc, b1]).await;
+        assert_eq!(items_into(&self.server, pc, queue), 1);
+        assert!(self.pushes().is_empty());
+    }
+
     /// Nothing goes to a server for the phone, also when B1 has given up on an answer (after 5 s, in
     /// real time).
     async fn is_told_nothing(&self, pc: &Fixture, b1: &Fixture) {
@@ -1341,20 +1357,72 @@ async fn copy_that_is_refused_gets_no_push() {
     assert!(message(&on, key).await.is_none());
 }
 
+/// B1 is off, so A's text is pushed and goes into B1's queue first. B1 comes back and takes it from the
+/// PC, and the phone, another device of A, gets its copy then. Returns B1 and the text.
+async fn taken_after_a_push(
+    pc: &Fixture,
+    b1: Fixture,
+    net: &Arc<Backend>,
+    before_b1_is_back: impl FnOnce(),
+) -> (Fixture, MessageKey) {
+    off(&b1, &[pc]).await;
+    let b1 = stop(b1);
+    let key = send_to_b(pc, "from the PC").await;
+    settle!(
+        [pc],
+        outbox(pc, key).await.pushed && outbox(pc, key).await.attempts > 0
+    );
+    before_b1_is_back();
+    let b1 = start_as(B, b1, net.clone()).await;
+    link(pc, &b1).await;
+    settle!(
+        [pc, &b1],
+        delivery(pc, key).await == DeliveryState::Delivered
+    );
+    (b1, key)
+}
+
+async fn send_to_b(pc: &Fixture, body: &str) -> MessageKey {
+    let messages = pc.account.messages();
+    let sent = messages.send_text(peer_of(B), MessageId([1; 16]), body.into());
+    sent.await.unwrap().key
+}
+
+/// The phone answers. Its queue has nothing to tell it.
+#[tokio::test]
+async fn copy_of_a_text_pushed_before_asks_no_server_for_my_phone() {
+    let ([pc, on], b1, net, _conv, phone) = pc_and_phone([A1, A2]).await;
+    pc.account.push_configure(config(None)).unwrap();
+    let (b1, key) = taken_after_a_push(&pc, b1, &net, || ()).await;
+    phone.is_told_nothing(&b1, &pc).await;
+    assert!(message(&on, key).await.is_some());
+}
+
+/// The phone just left. Its queue gets the text, without a push, also when the PC is offline while it
+/// would decide.
+#[tokio::test]
+async fn my_phone_that_just_left_gets_a_text_pushed_before() {
+    for offline in [false, true] {
+        let ([pc, on], b1, net, _conv, phone) = pc_and_phone([A1, A2]).await;
+        pc.account.push_configure(config(None)).unwrap();
+        let leave = || drop(stop(on));
+        let (b1, _) = taken_after_a_push(&pc, b1, &net, leave).await;
+        phone.gets_an_entry(&pc, &b1, offline).await;
+    }
+}
+
 /// The phone of the sender itself. The text comes to it from its queue, without a push.
 #[tokio::test]
 async fn own_phone_that_just_left_gets_a_queue_entry() {
-    let ([pc, off], b1, _net, _conv, phone) = pc_and_phone([A1, A2]).await;
-    pc.account.push_configure(config(None)).unwrap();
-    let queue = phone.queue.queue_id;
-    let _off = stop(off);
-    let key = send(&pc, &b1, 1, "from the PC").await.key;
-    settle!(
-        [&pc, &b1],
-        delivery(&pc, key).await == DeliveryState::Delivered
-    );
-    settle!([&pc, &b1], phone.server.held(queue) == 1);
-    quiet(&[&pc, &b1]).await;
-    assert_eq!(items_into(&phone.server, &pc, queue), 1);
-    assert!(phone.pushes().is_empty());
+    for offline in [false, true] {
+        let ([pc, off], b1, _net, _conv, phone) = pc_and_phone([A1, A2]).await;
+        pc.account.push_configure(config(None)).unwrap();
+        let _off = stop(off);
+        let key = send_to_b(&pc, "from the PC").await;
+        settle!(
+            [&pc, &b1],
+            delivery(&pc, key).await == DeliveryState::Delivered
+        );
+        phone.gets_an_entry(&pc, &b1, offline).await;
+    }
 }
