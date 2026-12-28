@@ -623,10 +623,11 @@ impl Manager {
     }
 
     /// Keeps the account records of members in the account state, so that this device can reach
-    /// people it does not have as contacts. Anybody can make up people, so only those have a place who
-    /// have a leaf or ask for one (`placed`). Whoever does not any more loses it, or others would take all
-    /// places in turns; at a start `prune_remote` sees to that. When that is full, a new one has none: the
-    /// group goes on, and that member is heard through the others.
+    /// people it does not have as contacts, and takes a contact's newer list. Anybody can make up
+    /// people, so only those have a place who have a leaf or ask for one (`placed`). Whoever does not
+    /// any more loses it, or others would take all places in turns; at a start `prune_remote` sees to
+    /// that. When that is full, a new one has none: the group goes on, and that member is heard through
+    /// the others.
     pub(super) async fn keep_member_records(
         &mut self,
         records: Vec<SignedRecord>,
@@ -642,13 +643,28 @@ impl Manager {
             left.retain(|r| !talks.contains(&r.peer));
             remote.retain(|r| left.iter().all(|gone| gone.peer != r.peer));
         }
+        let now = self.services.clock.unix_seconds();
         let (mut met, mut changed) = (Vec::new(), !left.is_empty());
         for record in records {
             let peer = signer(&record);
-            if peer == self.local()?.keys.peer_id() || !self.follows_group_record(peer) {
+            if peer == self.local()?.keys.peer_id() || !self.group_shared(peer) {
                 continue;
             }
-            match remote.binary_search_by_key(&peer, |r| r.peer) {
+            let held = remote.binary_search_by_key(&peer, |r| r.peer);
+            if self.is_contact(peer) {
+                // By the rule for contacts. What the user has to look at comes from a lookup or from
+                // that person's devices.
+                let revoked = self.revoked_of(peer);
+                if let Ok(at) = held
+                    && !record.record.is_expired(now)
+                    && remote[at].takes(&record, now, &revoked)
+                {
+                    let _ = remote[at].observe(record, now, &revoked);
+                    changed = true;
+                }
+                continue;
+            }
+            match held {
                 Ok(at) => changed |= remote[at].follow(record, &self.revoked_of(peer)),
                 Err(_) if self.placed(peer).is_none() => {}
                 Err(_) => {
