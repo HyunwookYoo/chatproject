@@ -168,6 +168,7 @@ class _MailboxSettingsScreenState extends State<MailboxSettingsScreen> {
                         title: const Text('읽음 표시 보내기'),
                         subtitle: const Text(
                           '앞으로 이 기기에서 읽는 메시지의 읽음 표시를 상대에게 보내요. '
+                          '그룹에서는 모든 멤버에게 전해져요. '
                           '끄면 내 다른 기기에 읽음 상태가 반영되지 않을 수 있어요. '
                           '이미 보낸 표시는 취소되지 않으며 다른 기기는 별도로 설정해야 해요.',
                         ),

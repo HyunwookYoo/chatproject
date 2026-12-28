@@ -19,7 +19,7 @@
 | 메일박스 기기 | "동반기기". 데스크톱이면 상시 기기로 간주 | Windows PC(사용자 동의) 또는 상시 연결 모드 Android. 실제 가동률로 판정. iPhone은 불가 | B1, M7, M8 |
 | Android 푸시 | UnifiedPush (FCM은 구성 R에서) | FCM 기본(푸시 프록시 경유), UnifiedPush 선택 | M1, D2 |
 | 릴레이 | 구성 P: n0 공개(뭄바이로 오기), 구성 R: 서울 | 베타: n0 공개(싱가포르). 공개 출시 전 서울 자체 릴레이로 교체 | M2, C2, D3 |
-| MLS 멤버 변경 | proposal 브로드캐스트 + 지정 커미터 | 변경 요청은 애플리케이션 메시지, 커미터가 by-value로 커밋. 커미터는 메일박스 기기 우선, 없으면 큐 서버 시퀀서 | B2 |
+| MLS 멤버 변경 | proposal 브로드캐스트 + 지정 커미터 | 변경은 서명해서 멤버끼리 전하고, 온라인 기기 가운데 id가 가장 작은 기기가 by-value로 커밋. 서버는 순서를 정하지 않는다(6.1절, 2026-12-23 M9에서 정정) | B2 |
 | 지연·중복 수신 | 다루지 않음 | 암호문 해시로 중복 제거, 과거 epoch·순서 허용 범위 확대, 그룹 상태는 앱 프로세스만 수정 | B3 |
 | 키 계층 | 기기별 시드에서 IdentityKey 파생(모순) | 복구 문구 → IdentityKey(사용자), 기기별 시드 → 전송·installation 키. 기기 연결·해제·복구 절차 추가 | B4, D4 |
 | 정렬·동기화 | (epoch, generation) | 대화별 Lamport 시계, 메일박스 로컬 일련번호 | B5 |
@@ -67,7 +67,7 @@ rev.2는 서버 의존도를 앱 전체의 설정(구성 P/R)으로 두었다. r
 |---|---|---|---|
 | 푸시 프록시 | APNs·FCM 발송 대행 (인증키 보관) | 없음 | 푸시를 받는 모든 모바일 기기 |
 | 릴레이 | 첫 연결 중개, 직접 연결이 안 될 때 중계 | 없음 | 모든 기기. 베타 동안은 n0 공개 릴레이를 쓴다 |
-| 큐 서버 | 오프라인 메시지 보관, 그룹 커밋 순서 부여 | 암호문 24–48시간 | 메일박스 기기가 없는 사용자 |
+| 큐 서버 | 오프라인 메시지 보관 | 암호문 24–48시간 | 메일박스 기기가 없는 사용자 |
 | 레코드 릴레이 (`server/record_relay`, 큐 서버와 같은 VPS) | 기기의 IdentityRecord 게시·조회가 DHT에서 실패한 때만 그 호출을 대신 DHT에 한다 | 없음 | "계정 정보 중계"를 켠 모든 기기(기본 켜짐). 큐 설정과 따로 고른다 |
 
 푸시 프록시와 큐 서버는 베타부터 같은 서울 VPS 1대에 둔다. 공개 출시 전 릴레이를 교체할 때 같은 VPS에 올릴 수 있다.
@@ -79,7 +79,7 @@ rev.2는 서버 의존도를 앱 전체의 설정(구성 P/R)으로 두었다. r
 - **메일박스 없음**: 클라이언트가 큐 서버에 수신 큐를 자동으로 만들고, QueueRef를 MLS 채널로 연락처에 알린다(9절).
 - **메일박스 회복**: 가동률이 다시 기준을 넘으면 큐를 해제하고 QueueRef 철회를 알린다.
 - **수동 설정**: 사용자는 자동 판정을 "항상 큐 사용" 또는 "큐 사용 안 함(지연 감수)"으로 덮어쓸 수 있다.
-- 각 사용자는 자기 메일박스 installation을 `System { MailboxAnnounce }` 이벤트로 대화 상대에게 알린다. 커미터 선택(6.1)에 쓰인다.
+- 각 사용자는 자기 메일박스 installation을 `System { MailboxAnnounce }` 이벤트로 대화 상대에게 알린다. 그룹의 멤버 변경에는 쓰지 않는다(6.1절).
 
 ### 2.3 사용자 소유 릴레이·큐 (BYO)
 
@@ -251,7 +251,7 @@ Invite {
 1. 새 기기가 DeviceSeed를 만들고 QR에 `{transport_pub, installation_pub, 1회용 비밀}`을 띄운다.
 2. 기존 기기가 QR을 찍고 iroh로 연결해 1회용 비밀로 상호 확인한다.
 3. 기존 기기가 IdentityKey 개인키, InstallationCert(서명), 연락처·대화 목록을 넘긴다. 사용자가 원하면 대화 기록도 넘긴다(3.6절).
-4. 기존 기기가 IdentityRecord를 갱신하고, 각 대화의 커미터에게 새 installation 추가를 요청한다(6.1절).
+4. 기존 기기가 IdentityRecord를 갱신하고, 각 대화의 다른 기기에 새 installation 추가를 요청한다. 그룹에는 새 기록을 퍼뜨린다(6.1절).
 
 **연결 방향 — 카메라가 있는 쪽이 찍는다** (2026-10-04 UI 목업 결정)
 
@@ -262,14 +262,14 @@ Invite {
 
 **해제 (기기를 잃었을 때)**
 
-1. 남은 기기에서 해제한다. IdentityRecord에서 빼고, 각 대화의 커미터에게 제거를 요청한다.
-2. 제거 커밋이 처리될 때까지 잃은 기기는 새 메시지를 복호할 수 있다. 커미터가 메일박스 기기이거나 큐 서버 시퀀서이면 대개 바로 처리된다(6.1절).
+1. 남은 기기에서 해제한다. IdentityRecord에서 빼고, 각 대화의 다른 기기에 새 기록을 알린다.
+2. 제거 커밋이 처리될 때까지 잃은 기기는 새 메시지를 복호할 수 있다. 새 기록을 들은 멤버 기기가 켜져 있으면 대개 바로 처리된다(6.1절).
 3. 잃은 기기가 잠금 해제된 채 넘어갔을 수 있으면 아이덴티티 교체를 권한다. 새 복구 문구를 만들면 새 PeerId가 되고, 연락처에게는 안전번호 변경으로 보인다.
 
 **복구 (모든 기기를 잃었을 때)**
 
 1. 새 기기에 복구 문구를 입력해 IdentityKey를 되살린다. PeerId가 같으므로 연락처는 같은 사람으로 인식한다.
-2. 새 기기를 IdentityRecord에 게시한다. 연락처의 클라이언트는 새 기기를 발견하면 "새 기기" 안내를 띄우고, 해당 대화의 커미터에게 추가를 요청한다.
+2. 새 기기를 IdentityRecord에 게시한다. 연락처의 클라이언트는 새 기기를 발견하면 "새 기기" 안내를 띄우고, 1:1 대화에 그 기기를 더한다. 그룹은 다른 멤버가 다시 초대해야 한다(M9 설계 8.2절).
 3. **복구되지 않는 것**: 대화 기록과 내 연락처 목록. 연락처 목록은 상대가 다시 연락해 올 때 채워진다.
 
 ---
@@ -319,42 +319,30 @@ Invite {
 
 ## 6. MLS 그룹 계층
 
-### 6.1 멤버 변경 — 변경 요청과 커미터
+### 6.1 멤버 변경 — 서명한 변경과 규칙 하나
 
-MLS는 Commit의 전역 순서를 요구한다. 또 RFC 9420 §12.4는 유효한 proposal을 관찰한 멤버가 애플리케이션 데이터를 보내기 전에 Commit을 보내도록 요구한다(MUST). OpenMLS `create_message`도 대기 중인 proposal이 있으면 `PendingProposal`로 실패한다. 그래서 **proposal을 그룹에 보내지 않는다.**
+(2026-12-23 정정: 이전 절은 메일박스 기기나 큐 서버가 Commit의 순서를 정한다고 했다. 사용자가 서버 없는 방법을 골랐다. 자세한 규칙은 [M9 설계](2026-12-23-m9-groups-design.md) 6·7절이다. 1:1 대화는 [M5 설계](2026-11-01-m5-mls-1to1-design.md) 4절을 따른다.)
 
-```
-- 변경 요청 (멤버·기기 추가/제거, 그룹 나가기)
-    → 애플리케이션 메시지 System { ChangeRequest } 로 그룹에 보낸다. 누구나 보낼 수 있다
-    → 다른 멤버의 proposal 저장소는 늘 비어 있으므로 대화가 막히지 않는다
-- Commit
-    → 커미터만 발행한다. 요청 내용을 by-value proposal로 담는다
-    → 참조형(by-reference) proposal은 쓰지 않는다 (받는 쪽에서 StageCommitError::MissingProposal)
-```
+MLS는 Commit의 전역 순서를 요구한다. 또 RFC 9420 §12.4는 유효한 proposal을 관찰한 멤버가 애플리케이션 데이터를 보내기 전에 Commit을 보내도록 요구한다(MUST). OpenMLS `create_message`도 대기 중인 proposal이 있으면 `PendingProposal`로 실패한다. 그래서 **proposal을 그룹에 보내지 않는다.** Commit은 모든 변경을 by-value로 담는다.
 
-**커미터**
-
-| 그룹 상태 | 커미터 |
-|---|---|
-| 멤버 중 메일박스 기기가 있다 | 알려진 메일박스 installation 중 EndpointId가 가장 작은 것 (결정적) |
-| 메일박스 기기가 하나도 없다 | 큐 서버 시퀀서. 누구나 커밋하고 서버가 순서를 매긴다(`COMMIT_APPEND`) |
-
-- 메일박스가 없는 멤버는 모두 큐 서버를 쓰므로(2.2절) 두 번째 경우에도 시퀀서가 항상 있다. 시퀀서 서버는 그룹을 만들 때 정해 그룹 컨텍스트에 기록한다.
-- 커미터가 24시간 넘게 응답하지 않으면 다음 순위 메일박스 installation이나 시퀀서로 넘긴다.
-- 같은 epoch에 커밋이 둘 생기면 `hash(commit)`이 작은 쪽을 채택한다. 진 쪽을 적용한 멤버가 되돌릴 수 있도록 커밋 직전 상태를 다음 커밋까지 보관한다. 상세 절차는 구현 계획에서 정한다.
-- **키 갱신(Update)은 예외다.** 본인 leaf의 새 키가 필요하므로 커미터가 대신 만들 수 없고, 본인이 Update proposal을 보내야 한다. 그 사이 온라인 멤버의 송신이 잠시 막히므로, 커미터와 직접 연결된 상태에서만 보내고 커미터가 즉시 커밋한다. 시퀀서 그룹에서는 본인이 직접 커밋한다.
-- **애플리케이션 메시지는 커미터와 무관하게 언제나 보낼 수 있다.**
+- **명단**: 초대, 수락, 나가기, 내보내기, 이름 바꾸기는 그 사람의 IdentityKey로 서명한 변경이다. 누가 멤버인지는 이 변경들의 모음만으로 계산한다. 모음은 합치기만 하면 되고 순서가 없다. MLS 상태는 이 명단을 따라간다.
+- **누가 커밋하나**: 그 그룹에서 지금 이어진 기기 가운데 installation id가 가장 작은 기기다. 그 기기가 만들지 않으면 10초마다 다음 기기가 이어받는다.
+- **갈라지면**: 멤버 아닌 사람의 leaf가 적은 쪽, 해제된 기기의 leaf가 적은 쪽, 긴 쪽, 갈라진 자리의 `hash(commit)`이 작은 쪽 순서로 고른다. 되돌릴 수 있게 이전 상태를 5개 앞까지 둔다. 더 깊으면 진 쪽이 재가입한다.
+- **서버**: 순서를 정하는 서버는 없다. 큐 서버를 끈 멤버가 있어도 규칙이 같다.
+- **키 갱신**: 30일 동안 키를 바꾸지 않은 기기가 스스로 Commit을 만든다. Update proposal은 쓰지 않는다.
+- **애플리케이션 메시지는 멤버 변경과 상관없이 언제나 보낼 수 있다.**
 
 ### 6.2 그룹 라이프사이클
 
 | 동작 | MLS 연산 | rev.3 |
 |---|---|---|
-| 그룹 생성 | `create_group` | 커미터 규칙과 시퀀서 서버를 그룹 컨텍스트에 기록 |
-| 멤버 추가 | Add(by value) → Commit + Welcome | 누구나 요청, 커미터가 확정 |
-| 멤버 제거·그룹 나가기 | Remove(by value) → Commit | 누구나 요청(본인 나가기 포함), 커미터가 확정 |
-| 기기 추가·제거 | 위와 같음 | 4.5절 절차에서 요청 |
-| 키 갱신 (PCS) | Update proposal → Commit | 본인이 proposal을 보내고 커미터가 즉시 확정 (6.1절) |
-| 메시지 | `create_message` | **커미터 무관, 항상 가능** |
+| 그룹 생성 | `create_group` | 그룹 id는 만든 사람의 서명에서 나온다. 만든 사람이 방장이고 넘기지 않는다 |
+| 멤버 추가 | Add(by value) → Commit + Welcome | 멤버는 누구나 연락처를 초대한다. 초대받은 사람이 수락해야 들어간다 |
+| 멤버 내보내기 | Remove(by value) → Commit | 방장만. 내보낸 사람은 방장만 다시 부른다 |
+| 그룹 나가기 | Remove(by value) → Commit | 본인이 서명하고 남은 기기가 커밋한다 |
+| 기기 추가·제거 | 위와 같음 | 새 IdentityRecord가 근거다(4.5절) |
+| 키 갱신 (PCS) | 자기 키를 바꾸는 Commit | 30일마다 스스로 (6.1절) |
+| 메시지 | `create_message` | **멤버 변경과 무관, 항상 가능** |
 
 ### 6.3 지연·중복·순서 뒤바뀜 수신
 
@@ -533,10 +521,9 @@ RECV    { queue_id, since_seq, max }              → [ {seq, ct, ts} ]  sig: re
 ACK     { queue_id, upto_seq }                    → { ok }         sig: recipient → 즉시 삭제
 SUB     { queue_id }                              → 스트림          sig: recipient
 DELETE  { queue_id }                              → { ok }         sig: recipient
-COMMIT_APPEND { group_queue_id, commit_ct }       → { seq }        (6.1절 시퀀서)
 ```
 
-제약: `ciphertext ≤ 64 KiB`, 큐당 미수신 ≤ 256개.
+제약: `ciphertext ≤ 64 KiB`, 큐당 미수신 ≤ 256개. 그룹 커밋의 순서를 정하는 명령(`COMMIT_APPEND`)은 만들지 않는다(6.1절, 2026-12-23).
 
 ### 9.3 저장 정책 — 짧게 유지한다
 
@@ -555,14 +542,15 @@ COMMIT_APPEND { group_queue_id, commit_ct }       → { seq }        (6.1절 시
 
 | 관찰자 | 아는 것 |
 |---|---|
-| 푸시 프록시 | 보낸 사람 IP, 받는 기기 토큰, 대화 태그(같은 대화끼리 묶기 가능), 시각. 대화 태그는 받는 기기가 대화마다 한 번 만들고 바꾸지 않는다(`push_store.rs`의 `push_tag`). 그래서 그 대화의 모든 푸시가 묶인다 |
+| 푸시 프록시 | 보낸 사람 IP, 받는 기기 토큰, 대화 태그(같은 대화끼리 묶기 가능), 시각. 대화 태그는 받는 기기가 대화마다 한 번 만들고 바꾸지 않는다(`push_store.rs`의 `push_tag`). 그래서 그 대화의 모든 푸시가 묶인다. 한 그룹 메시지를 여러 기기에 동시에 보내므로 그 기기들이 한 그룹임을 추측할 수 있다 |
 | APNs · FCM · UnifiedPush 서버 | 암호문 크기(버킷)·빈도. 기기가 꺼져 있는 동안 암호문을 잠시 보관 (APNs 앱당 1개·30일, FCM 기기당 100개·28일, ntfy 12시간). APNs·FCM은 푸시마다 같은 대화 태그(`t`)도 본다 |
 | 릴레이 | 양쪽 IP, 시각, 바이트 수 (저장 없음). 베타 동안은 n0가 운영 |
-| 큐 서버 (메일박스 없는 사용자만) | 큐별 트래픽 타이밍·크기, 큐↔기기 매핑(푸시 등록 시), 클라이언트 IP. 한 기기의 큐 전부를 서로 이을 수 있다(교체 전후 포함, 9.4절). 보낸 사람이 큐에 넣는 IP와 자기 큐를 가져가는 IP가 같으면 대화의 두 끝도 이을 수 있다 |
+| 큐 서버 (메일박스 없는 사용자만) | 큐별 트래픽 타이밍·크기, 큐↔기기 매핑(푸시 등록 시), 클라이언트 IP. 한 기기의 큐 전부를 서로 이을 수 있다(교체 전후 포함, 9.4절). 보낸 사람이 큐에 넣는 IP와 자기 큐를 가져가는 IP가 같으면 대화의 두 끝도 이을 수 있다. 한 그룹 메시지가 여러 큐에 동시에 들어오므로 그 큐들이 한 그룹임을 추측할 수 있다. 그룹 이름, 계정 id, 내용은 보지 못한다 |
 | 레코드 릴레이 (IdentityRecord의 DHT 호출이 실패한 때만. 기기에서 "계정 정보 중계"를 끄면 쓰지 않음) | 클라이언트 IP와 함께 게시하거나 찾는 계정 키(연락처의 키 포함), 시각 |
 | DHT 관찰자 | EndpointId별 홈 릴레이 URL, IdentityRecord의 기기 수와 기기마다 installation id·종류(desktop·mobile) (IP는 게시하지 않음). 키에 가까운 DHT 노드는 레코드를 넣거나 찾는 기기의 IP도 본다. 관측된 기기는 앱이 도는 동안 IdentityRecord를 50–60분마다 다시 넣고(`publish_retry.rs`의 `KEEP_ALIVE_S`), iroh는 기기마다 EndpointId 레코드를 한 시간마다 다시 넣는다 |
 | 연결한 상대 | 서로의 IP (P2P에 내재) |
 | 대화 상대 | 내가 메시지를 언제 읽었는지. "읽음 표시 보내기"를 켠 기기에서 메시지가 화면에 보이면 읽음 receipt가 자동으로 간다(`conversation_screen.dart`의 `markVisibleRead`). 이 설정은 기기마다 따로이고 새로 설치하면 꺼져 있다. 이 설정이 생기기 전부터 쓰던 기기는 켜져 있다 |
+| 같은 그룹의 멤버 (연락처가 아니어도) | 서로의 계정 id, 기기 수와 종류, 홈 릴레이, 켜져 있는 시간. 직접 연결되면 IP. "읽음 표시 보내기"를 켠 사람의 읽음 위치(화면에는 수만 보인다). 초대 카드가 참여하기 전에 IP와 켜져 있는 때를 알린다 |
 | 공개 id를 아는 사람 (연락처가 아닌 계정, 삭제한 연락처 포함) | 인증 전에 기기에 dial해 온라인인지 안다. 홀펀칭이 되면 IP도 안다(inferred). 기기는 그 계정의 IdentityRecord를 DHT에서 찾는다. 연락처도 공유 대화도 없는 계정은 기기에 아무것도 남기지 않고, 동시 handshake 8개 중 4개까지만 쓴다(`manager.rs`의 `INCOMING_HANDSHAKES`, `STRANGER_HANDSHAKES`). 연락처 삭제는 차단이 아니다 |
 | 네트워크 관찰자 | 트래픽 존재·타이밍 |
 
@@ -598,7 +586,7 @@ installation(id PK, peer_id, endpoint_id, cert, kind[desktop|mobile],
              is_mailbox, uptime_7d, last_seen, revoked_at)
 contact(peer_id PK, display_name, verified_at, safety_number, added_at)
 conversation(id PK, kind[dm|group], mls_group_id, title,
-             committer_installation, sequencer_url, lamport_max, created_at)
+             lamport_max, created_at)
 member(conversation_id, peer_id, installation_id, role, joined_epoch)
 message(id PK, conversation_id, sender_peer_id, sender_installation, msg_id,
         lamport, prev_hash, sent_at, recv_at, content_json, state)
@@ -640,8 +628,8 @@ async fn create_link_qr() -> Result<LinkQr>;                  // 새 기기 쪽
 async fn accept_link(qr: String) -> Result<()>;               // 기존 기기 쪽
 async fn revoke_installation(installation_id: String) -> Result<()>;
 async fn send_text(conversation_id: String, body: String) -> Result<MessageId>;
-async fn create_group(title: String, members: Vec<PeerId>) -> Result<ConversationId>;
-async fn request_add_member(conversation_id: String, peer: PeerId) -> Result<()>;
+async fn create_group(title: String, my_name: String, invite: Vec<PeerId>) -> Result<ConversationId>;
+async fn invite_to_group(conversation_id: String, peers: Vec<PeerId>) -> Result<()>;
 async fn create_invite() -> Result<InviteTicket>;
 async fn accept_invite(ticket: String) -> Result<ConversationId>;
 async fn load_messages(conversation_id, before: Option<MessageId>, limit: u32)
@@ -720,18 +708,9 @@ trait NameRegistry {
 
 지금: `LocalContactRegistry` → 나중: `EnsRegistry`
 
-### 13.3 `CommitOrderer` — MLS 커밋 순서 ★
+### 13.3 MLS 커밋 순서
 
-```rust
-trait CommitOrderer {
-    async fn append(&self, group: &GroupId, commit: &[u8]) -> Result<u64>;
-    async fn fetch_since(&self, group: &GroupId, seq: u64) -> Result<Vec<(u64, Vec<u8>)>>;
-}
-```
-
-- 메일박스가 있는 그룹: `MailboxCommitterOrderer` (6.1절)
-- 메일박스가 없는 그룹: `QueueSequencerOrderer`
-- 나중: `OnChainOrderer` — **블록체인이 이 설계에서 진짜로 유용해지는 유일한 지점.** XMTP 방식
+순서를 맡는 `CommitOrderer`는 만들지 않는다. 순서는 6.1절의 규칙으로 기기들이 스스로 맞춘다(2026-12-23 정정). 나중에 온체인으로 순서를 정하려면(XMTP 방식) 갈래를 고르는 규칙 자리에 넣는다.
 
 ### 13.4 `Anchor` — 로컬 해시체인 앵커링
 
@@ -823,7 +802,7 @@ struct IdentityBinding {
 | 분실 기기 (해제 전) | 제거 커밋 전까지 새 메시지 복호 | 제거 커밋 이후 메시지 |
 | 복구 문구 유출 | 아이덴티티 완전 탈취 | — 대응: 아이덴티티 교체 |
 | 과거 그룹 멤버 | 재직 중 epoch | 제거 이후 epoch (MLS PCS) |
-| 악의적 커미터 | 멤버 변경 거부/지연, 원치 않는 멤버 추가 시도 | 추가를 은폐 — 모든 멤버가 Commit을 검증한다 |
+| 악의적 그룹 멤버 | 필요 없는 Commit으로 멤버 변경 지연, 재가입 늘리기 | 남의 수락·나가기·내보내기 위조, 멤버가 아닌 사람에게 메시지 열어 주기 — 모든 멤버가 Commit과 서명한 변경을 검증한다 |
 
 **잠긴 기기**: 켠 뒤 한 번 잠금 해제한 기기는 잠겨 있어도 DB 키를 꺼낼 수 있다. 잠긴 화면에서도 푸시 수신기와 handle 갱신 같은 백그라운드 작업이 DB를 열어야 하므로, iOS Keychain 항목은 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`이고 Android Keystore 키는 잠금 해제를 요구하지 않는다(`app/ios/Runner/AccountKeyStore.swift`, `app/android/app/src/main/kotlin/dev/chatproject/chat_app/AccountKeyStore.kt`). 그런 기기에서 잠금 화면을 우회하거나 코드를 실행하는 공격자는 DB를 열 수 있다(inferred). iOS NSE의 상태 파일도 같은 조건에서 읽힌다(11.1절). (2026-12-17 정정: 이전 행은 "기기 탈취 (잠금)"이었다.)
 
@@ -839,8 +818,8 @@ struct IdentityBinding {
 | 2 | VPS 한 대가 푸시 프록시와 큐 서버를 함께 맡음 | VPS 장애 시 푸시·큐 동시 중단 | 감시와 자동 재시작. 규모가 커지면 이중화 |
 | 3 | **한국 모바일망 직접 연결 비율** | 릴레이 부하·지연 | **스파이크 A.** KT LTE ↔ 가정 회선은 12/12 직접 연결. LTE ↔ LTE와 SKT·LG U+는 미측정 |
 | 4 | 메일박스 없는 사용자 비율 | 큐 서버 부하·비용 (rev.2에서는 구성 P의 성패였으나 이제 비용 문제) | 초기 측정 |
-| 5 | 커미터 인수인계 충돌 | 그룹 멤버 변경 지연 | 결정적 해소 + 직전 상태 보관. 상세는 구현 계획 |
-| 6 | 키 갱신(Update) 중 송신 일시 정지 | 짧은 송신 지연 | 커미터와 연결된 상태에서만 보내고 즉시 커밋 |
+| 5 | 커밋 충돌로 갈라짐 | 그룹 멤버 변경 지연 | 정해진 규칙으로 한쪽을 고르고 이전 상태 5개를 둔다. 시뮬레이션에서 모두 모였다([M9 설계](2026-12-23-m9-groups-design.md) 14절). 실제 OpenMLS로는 M9 구현에서 확인한다 |
+| 6 | 키 갱신(Update) 중 송신 일시 정지 | 없음 | Update proposal을 쓰지 않고 자기 Commit으로 바꾼다(6.1절) |
 | 7 | `openmls` / iroh 바인딩 성숙도 | 의존 리스크 | `flutter_rust_bridge`와 C ABI로 직접 래핑 |
 | 8 | 신규 기기의 과거 메시지 | forward secrecy로 복호 불가 | 기기 연결 시 기존 기기가 평문 기록 전송 (3.6절) |
 | 9 | 그룹 규모 상한 | 푸시 팬아웃(받는 기기 수), VPS 발송 부하 | 초기 50명 |
@@ -885,11 +864,11 @@ struct IdentityBinding {
 2. **iroh 직접 연결 1:1** — n0 릴레이, 최소 구성. 저장도 MLS도 없이 두 기기가 실제로 연결되는지만
 3. 아이덴티티: 복구 문구, InstallationCert, IdentityRecord, QR 기기 연결
 4. SQLCipher 저장 + 로컬 에코 + outbox + 중복 제거
-5. MLS 1:1 (변경 요청 → 커미터, 지연 수신 설정)
+5. MLS 1:1 (지연 수신 설정)
 6. **메일박스 기기 동기화** — Windows, Android 상시 연결 모드
 7. 푸시 — 프록시 → FCM, APNs + NSE
 8. **큐 서버 + 메일박스 자동 판정**
-9. MLS 그룹 (커미터 규칙, 시퀀서)
+9. MLS 그룹 (서명한 변경, 서버 없는 커밋 규칙)
 10. 첨부파일
 11. 공개 출시 전: 서울 자체 릴레이로 교체
 

@@ -670,6 +670,36 @@ void main() {
     },
   );
 
+  testWidgets('a resend and a typed text that failed keep their own ids', (
+    t,
+  ) async {
+    await f.open();
+    f.client.rows = [row(1, state: DeliveryState.cancelled, cancelled: true)];
+    await show(t);
+    Future<void> tap(String button, {required bool fails}) async {
+      f.client.sending = (_, _) async => fails
+          ? throw const rust.CoreError(
+              code: rust.ErrorCode.notAvailable,
+              detail: '',
+            )
+          : row(2);
+      await t.tap(find.text(button));
+      await t.pumpAndSettle();
+    }
+
+    await t.enterText(find.byType(TextField), 'Public draft');
+    await tap('보내기', fails: true);
+    await tap('새 메시지로 보내기', fails: true);
+    await tap('새 메시지로 보내기', fails: false);
+    await tap('보내기', fails: false);
+    final [typed, resent, resentAgain, typedAgain] = f.client.tokens;
+    expect(typedAgain, typed);
+    expect(resentAgain, resent);
+    expect(resent, isNot(typed));
+    await tap('새 메시지로 보내기', fails: false);
+    expect(f.client.tokens.last, isNot(resent));
+  });
+
   testWidgets(
     'read marks only intersecting incoming rows and cannot create a refresh loop',
     (t) async {
@@ -748,6 +778,32 @@ void main() {
       expect(f.client.reads.expand((b) => b).any((k) => k.id.first == 3), true);
     },
   );
+
+  for (final own in [false, true]) {
+    testWidgets('opening a chat reads it once without an unread row own=$own', (
+      t,
+    ) async {
+      await f.open();
+      if (own) f.client.rows = [row(1), row(2)];
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await t.pumpWidget(
+        testApp(ConversationScreen(model: f.model, peer: bytes(2))),
+      );
+      await t.pumpAndSettle();
+      expect(f.client.reads, isEmpty, reason: 'nobody looks at it');
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      expect(f.client.reads, [isEmpty]);
+      f.client.changed(2);
+      await t.pumpAndSettle();
+      expect(f.client.reads, hasLength(1));
+      f.client.rows = [row(3, outgoing: false)];
+      f.client.changed(3);
+      await t.pumpAndSettle();
+      expect(f.client.reads, hasLength(2));
+      expect(f.client.reads.last.single.id, bytes(3, 16));
+    });
+  }
 
   testWidgets('failed visible read stops repeating and explicit retry rearms', (
     t,

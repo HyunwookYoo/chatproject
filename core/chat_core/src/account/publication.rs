@@ -371,13 +371,15 @@ impl RecordState {
         })
     }
     pub(crate) fn can_publish(&self, record: &IdentityRecord, local: &LocalAccount) -> bool {
-        self.owns(record, local)
-            && !record.devices.iter().any(|d| {
-                self.tombstones.iter().any(|t| {
-                    t.target_installation == d.installation_id
-                        || t.target_transport == d.transport_public_key
-                })
+        self.owns(record, local) && !self.lists_revoked(record)
+    }
+    pub(crate) fn lists_revoked(&self, record: &IdentityRecord) -> bool {
+        record.devices.iter().any(|d| {
+            self.tombstones.iter().any(|t| {
+                t.target_installation == d.installation_id
+                    || t.target_transport == d.transport_public_key
             })
+        })
     }
     pub(crate) fn restrict_pending(&mut self, local: &LocalAccount) {
         let mut held = false;
@@ -844,6 +846,15 @@ impl RecordState {
         let result = self.allocate(local, record, operation, None, now);
         if result.is_err() {
             self.state = PublicationState::LocalBlocked;
+        } else if operation == PacketOperation::Replacement
+            && let Some(old) = &self.accepted
+        {
+            // The person confirmed that the devices of the record it replaces are out.
+            for device in &old.record.devices {
+                let generation = old.record.generation;
+                let revoke = RevokeIntent::sign(&local.keys, generation, old.hash, device, now)?;
+                self.tombstones.push(revoke);
+            }
         }
         result
     }
@@ -1586,6 +1597,58 @@ mod tests {
         let before = changing.encode();
         assert!(!changing.accept_own(&renewal, 1003));
         assert_eq!(changing.encode(), before);
+    }
+    #[test]
+    fn a_recovery_revokes_the_devices_that_it_replaces() {
+        let mut local = local();
+        local.intent = PublishIntent::Replacement;
+        let peer = local.keys.peer_id();
+        let old = IdentityRecord {
+            generation: Generation([9; 16]),
+            issued_at: 900,
+            expires_at: 2000,
+            devices: [4, 5]
+                .map(|n| RecordDevice {
+                    installation_id: InstallationId([n; 32]),
+                    transport_public_key: [n + 10; 32],
+                    kind: local.cert.kind,
+                })
+                .to_vec(),
+        };
+        let packet = record_packet(&local.keys, &old, 900_000_000).unwrap();
+        let base = SignedRecord::new(packet.clone(), peer).unwrap();
+        let mut records = local.records.clone();
+        records
+            .reconcile(Lookup::Found(packet), &local, 1000, Action::Refresh)
+            .unwrap();
+
+        let revoked: Vec<_> = records.tombstones.iter().map(|t| t.target_installation).collect();
+        assert_eq!(revoked, [4, 5].map(|n| InstallationId([n; 32])));
+        for revoke in &records.tombstones {
+            revoke.verify(peer).unwrap();
+            assert_eq!((revoke.generation, revoke.base_hash), (old.generation, base.hash));
+        }
+        // The recovery goes on as it does when the old record is not found.
+        let mut blind = local.records.clone();
+        blind
+            .reconcile(Lookup::CompletedAbsent, &local, 1000, Action::Refresh)
+            .unwrap();
+        assert!(blind.tombstones.is_empty());
+        for records in [&records, &blind] {
+            let [replacement] = &records.pending[..] else {
+                panic!("one packet waits");
+            };
+            assert!(replacement.status == PacketStatus::Ready);
+            assert!(records.can_publish(&replacement.signed.record, &local));
+        }
+        assert_eq!(records.pending[0].signed.record, blind.pending[0].signed.record);
+        let mut records = RecordState::decode(&records.encode(), peer).unwrap();
+        let new = records.pending[0].signed.packet.clone();
+        records
+            .reconcile(Lookup::Found(new), &local, 1000, Action::Refresh)
+            .unwrap();
+        assert_eq!(records.state, PublicationState::Observed);
+        assert_eq!(records.tombstones.len(), 2);
     }
     #[test]
     fn tombstone_256_and_pending_32_preserve_old_state() {

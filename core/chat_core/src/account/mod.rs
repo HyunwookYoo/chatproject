@@ -26,6 +26,7 @@ pub use record::{
     IdentityRecord, MAX_ACCOUNT_PACKET_BYTES, RECORD_LIFETIME_SECONDS, RECORD_TTL_SECONDS,
     RecordDevice, parse_record, record_hash, record_packet,
 };
+pub(crate) use publication::SignedRecord;
 pub(crate) use record::parse_stored_record;
 
 pub use keys::{
@@ -36,6 +37,8 @@ pub use types::{DeviceKind, FlowId, Generation, InstallationId, PeerId, Secret32
 
 mod manager;
 pub use creation::RecoveryDisplay;
+#[cfg(test)]
+pub(crate) use recovery::local_account;
 pub use crate::message::mailbox_store::ServiceSettings;
 pub use manager::{
     AccountHandle, AccountPhase, AccountView, CandidateInfo, GroupState, MailboxStateView,
@@ -45,7 +48,7 @@ pub use crate::mailbox::verdict::{QueueMode, Verdict};
 
 pub(crate) mod invite;
 mod intro;
-mod contacts;
+pub(crate) mod contacts;
 mod safety;
 pub use invite::parse_invite;
 pub use types::{EndpointHint, InvitePreview, ContactView, SafetyDisplay};
@@ -59,4 +62,4 @@ pub use pair::PairTestStop;
 pub use connection::RemoteRecordView;
 
 #[cfg(all(feature="test-hooks",debug_assertions))]
-pub use manager::{MailboxCounters,MessageMutation,MessagePause,MessagePoint};
+pub use manager::{GroupTrace,GroupWant,group_dials_from_start,group_targets,MailboxCounters,MessageMutation,MessagePause,MessagePoint};

@@ -397,7 +397,7 @@ async fn offline_peer_does_not_starve_other_peer() {
         delivery(&a, online_text.key).await == DeliveryState::Delivered
     );
     let page = messages.list_conversations(None, 50).await.unwrap();
-    let blocked = page.items.iter().find(|x| x.peer == c.peer).unwrap();
+    let blocked = page.items.iter().find(|x| x.peer == Some(c.peer)).unwrap();
     let rows = messages.load_messages(blocked.id, None, 50).await.unwrap();
     assert_eq!(rows.items.len(), 40);
     assert!(

@@ -15,6 +15,7 @@ mod put;
 mod reconcile;
 
 use fetch::Fetch;
+pub(super) use fetch::holds_all;
 use put::Put;
 
 use super::mls::{Origin, Via};
@@ -24,7 +25,7 @@ use crate::mailbox::PAGE_MAX_ENTRIES;
 use crate::mailbox::verdict::{self, QueueMode, Verdict};
 use crate::message::{
     queue_store::{
-        Fetchable, NewQueue, OwnQueue, QueueDbOp, QueueDbReply, QueueState, Queued, ToSend,
+        Fetchable, NewQueue, OwnQueue, QueueDbOp, QueueDbReply, QueueState, Queued, ToSend, Whole,
         Unreached,
     },
     store::{MessageDbOp, MessageDbReply},
@@ -41,8 +42,8 @@ use crate::queue::{
 use std::collections::{BTreeSet, VecDeque};
 use crate::{NetworkOp, NetworkReply, NetworkState};
 use queue_wire::{
-    BASE64URL_NOPAD, Entry, MAX_BODY, MAX_ITEMS, QueueId, RETIRE_MS, ROTATE_MS,
-    Signed, public_key, sign, signing_bytes,
+    BASE64URL_NOPAD, ENTRY_TTL_MS, Entry, MAX_BODY, MAX_ITEMS, MAX_UNACKED, QueueId, RETIRE_MS,
+    ROTATE_MS, Signed, TS_SKEW_MS, public_key, sign, signing_bytes,
 };
 use zeroize::Zeroizing;
 
@@ -128,7 +129,7 @@ impl Shared {
             QueueEvent::Acked { answers, .. } => {
                 counts.acked += ok(&mut answers.iter().map(|(_, a)| a));
             }
-            QueueEvent::Received { .. } => {}
+            QueueEvent::Received { .. } | QueueEvent::GroupSent { .. } => {}
         }
     }
 }
@@ -171,17 +172,17 @@ pub(crate) struct Runtime {
 /// Failed runs in a row, and the scheduler time the next run is due: the M4 back-off (1 s
 /// doubling to 5 min) after a failure, the job's own period after a success.
 #[derive(Default)]
-struct Backoff {
+pub(super) struct Backoff {
     failures: u64,
-    at: u64,
+    pub(super) at: u64,
 }
 
 impl Backoff {
-    fn fail(&mut self, now: u64) {
+    pub(super) fn fail(&mut self, now: u64) {
         self.failures = self.failures.saturating_add(1);
         self.at = now.saturating_add(crate::message::scheduler::retry_delay(self.failures));
     }
-    fn ok(&mut self, now: u64, every: u64) {
+    pub(super) fn ok(&mut self, now: u64, every: u64) {
         self.failures = 0;
         self.at = now.saturating_add(every);
     }
@@ -237,6 +238,15 @@ pub(crate) enum QueueEvent {
         ts: u64,
         url: Arc<str>,
         refused: bool,
+    },
+    /// A `SEND` of a group's items came back: the rows that each stands for and its bytes, with the
+    /// answers in the same order, or why there are none.
+    GroupSent {
+        ticket: u64,
+        group: ConversationId,
+        items: Vec<(Vec<u64>, u64)>,
+        answers: Result<Vec<ItemResult>, QueueError>,
+        url: Arc<str>,
     },
 }
 
@@ -299,7 +309,7 @@ impl AccountHandle {
         Ok(())
     }
     /// How many entries each actor turn of a fetch took, in order (at most
-    /// `PAGE_MAX_ENTRIES` each).
+    /// `PAGE_MAX_ENTRIES` each, or `TURN_ENTRIES` of groups).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub fn queue_test_takes(&self) -> Vec<usize> {
         self.shared
@@ -401,6 +411,7 @@ impl Manager {
         queue.server = server;
         queue.quiet_until = 0;
         queue.due = true;
+        self.group_queues_gone();
         self.queue_fetch_soon();
     }
 
@@ -515,6 +526,18 @@ impl Manager {
                     self.queue_refused(&url);
                 }
                 self.queue_sent(ticket, what, items, answers, ts).await
+            }
+            QueueEvent::GroupSent {
+                ticket,
+                group,
+                items,
+                answers,
+                url,
+            } => {
+                if answers.as_ref().is_err_and(QueueError::refused) {
+                    self.queue_refused(&url);
+                }
+                self.group_queue_answered(ticket, group, items, answers).await
             }
         }
     }

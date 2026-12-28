@@ -50,11 +50,13 @@ pub enum CoreEvent {
 }
 
 /// One conversation of a [`CoreEvent::Notify`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyItem {
     pub conversation: crate::message::ConversationId,
-    pub peer: crate::account::PeerId,
-    /// Messages from the other account stored by this processing and still unread at its end.
+    /// `None` for a group.
+    pub peer: Option<crate::account::PeerId>,
+    /// Messages from the other account stored by this processing and still unread at its end. That the
+    /// person accepted an invite to a group counts as one, here and in `unread`.
     pub new_messages: u32,
     /// The conversation's unread count; with `new_messages == 0` the app only updates (or, at 0,
     /// clears) the conversation's notification.
@@ -72,6 +74,16 @@ pub struct NotifyItem {
     /// the app shows it also when no notification of the conversation is shown (the user
     /// dismissed the generic one).
     pub silenced: bool,
+}
+impl std::fmt::Debug for NotifyItem {
+    /// Never prints the ids, the title or the preview.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyItem")
+            .field("new_messages", &self.new_messages)
+            .field("unread", &self.unread)
+            .field("silenced", &self.silenced)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Receives core events. Return `false` once the receiver is gone; the bus then drops it.

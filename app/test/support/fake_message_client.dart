@@ -29,6 +29,8 @@ MessageView message(
   outgoing: outgoing,
   state: state,
   cancelRequested: false,
+  kind: MessageKind.text,
+  readBy: 0,
 );
 
 ConversationView conversation(int id, {int revision = 1}) => ConversationView(
@@ -221,6 +223,8 @@ class DurableMessageClient extends FakeMessageClient {
       outgoing: true,
       state: DeliveryState.queued,
       cancelRequested: false,
+      kind: MessageKind.text,
+      readBy: 0,
     );
     rows.add(row);
     queued.add(_identity(key));
@@ -255,6 +259,8 @@ class DurableMessageClient extends FakeMessageClient {
       outgoing: row.outgoing,
       state: DeliveryState.cancelled,
       cancelRequested: true,
+      kind: MessageKind.text,
+      readBy: 0,
     );
     rows[index] = cancelled;
     queued.remove(_identity(key));

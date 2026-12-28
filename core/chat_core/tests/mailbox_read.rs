@@ -68,7 +68,7 @@ async fn read_on_a1_marks_a2_read_without_notification_or_receipt() {
         notify_events(&a2)[notified_before..],
         [NotifyItem {
             conversation: conv,
-            peer: b1.peer,
+            peer: Some(b1.peer),
             new_messages: 0,
             unread: 0,
             title: "remote".into(),
@@ -125,7 +125,7 @@ async fn read_reaches_my_devices_while_contact_is_off() {
         notify_events(&a2)[notified_before..],
         [NotifyItem {
             conversation: conv,
-            peer: b_peer,
+            peer: Some(b_peer),
             new_messages: 0,
             unread: 0,
             title: "remote".into(),

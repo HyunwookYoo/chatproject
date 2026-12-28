@@ -19,11 +19,11 @@ use super::mls_group::sql;
 use super::mls_store::{Fault, finish, store_plain};
 use super::scheduler::retry_delay_capped;
 use super::store::{
-    Identity, MessageDbReply, bump, bytes, conversation_id, integer, invalid, uint,
+    Identity, MessageDbReply, bytes, conversation_id, integer, invalid, touch, uint,
 };
 use super::types::{ConversationId, MessageId, MessageKey};
 use crate::CoreError;
-use crate::account::{InstallationId, PeerId};
+use crate::account::{InstallationId, PeerId, contacts::Contact};
 use crate::mailbox::{
     MAILBOX_MAX_DELAY_MS, MAILBOX_RETENTION_MS, PAGE_MAX_ENTRIES, UPTIME_GAP_MS, UPTIME_WINDOW_MS,
     verdict::{MailboxFact, QueueMode},
@@ -82,6 +82,7 @@ pub(super) fn mark_notify(tx: &Transaction, key: MessageKey, holder: Installatio
 /// returns the notification for them (those still unread, per conversation) and for `read`.
 fn take_notify(
     tx: &Transaction,
+    contacts: &[Contact],
     holder: Option<InstallationId>,
     running: &[InstallationId],
     read: &[ConversationId],
@@ -122,7 +123,7 @@ fn take_notify(
         )
         .map_err(sql)?;
     }
-    super::store::notify_items(tx, &keys, read)
+    super::store::notify_items(tx, contacts, &keys, read)
 }
 
 /// Appends one entry; `None` when the same body is already logged, or when it is too large to
@@ -466,6 +467,7 @@ pub(crate) struct QueueFacts {
 pub(super) fn mailbox_op(
     c: &mut Connection,
     identity: Identity,
+    contacts: &[Contact],
     op: MailboxDbOp,
     fault: Fault,
 ) -> R<MessageDbReply> {
@@ -579,7 +581,7 @@ pub(super) fn mailbox_op(
             read,
         } => {
             let tx = c.transaction().map_err(sql)?;
-            let items = take_notify(&tx, holder, &running, &read)?;
+            let items = take_notify(&tx, contacts, holder, &running, &read)?;
             finish(tx, fault)?;
             MailboxDbReply::Notify(items)
         }
@@ -790,6 +792,12 @@ pub(super) fn mailbox_op(
                     "UPDATE OR IGNORE receipt_job SET kind=1 WHERE kind=2;
                      DELETE FROM receipt_job WHERE kind=2;
                      DELETE FROM mls_receipt WHERE kind=2;",
+                )
+                .map_err(sql)?;
+                // Nor are the groups told what the person has read so far.
+                tx.execute(
+                    "DELETE FROM group_read WHERE person=?1",
+                    params![identity.peer.0.as_slice()],
                 )
                 .map_err(sql)?;
             }
@@ -1417,12 +1425,13 @@ fn apply_note(
             .map_err(sql)?;
         }
         if changed > 0 {
-            let revision = bump(tx)?;
-            tx.execute(
-                "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-                params![entry.conversation.0.as_slice(), integer(revision)?],
-            )
-            .map_err(sql)?;
+            let key = MessageKey {
+                conversation: entry.conversation,
+                sender: entry.sender_peer,
+                installation: entry.sender_install,
+                id: msg_id,
+            };
+            touch(tx, &[key])?;
         }
         (changed as u64, changed > 0)
     } else {
@@ -1472,9 +1481,9 @@ fn drop_handoff(
     .map_err(sql)
 }
 
-/// The text logged as entry `seq` (only an App Text entry names its message), from its message
-/// row: `None` for any other entry, an entry no longer kept, or a message no longer here (its
-/// conversation was deleted).
+/// The text logged as entry `seq`, from its message row: `None` for any other entry, an entry no
+/// longer kept, or a message no longer here (its conversation was deleted). An invite and its
+/// answer are not handed over like this: a device before M9 would show their row as a text.
 fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
     let Some((conversation, sender_peer, sender_install, msg_id)) = c
         .query_row(
@@ -1495,7 +1504,7 @@ fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
         return Ok(None);
     };
     c.query_row(
-        "SELECT lamport,prev_hash,sent_at_ms,body FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
+        "SELECT lamport,prev_hash,sent_at_ms,body FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND kind=1",
         params![
             conversation.as_slice(),
             sender_peer.as_slice(),
@@ -1511,7 +1520,6 @@ fn plain_record(c: &Connection, seq: u64) -> R<Option<PlainRecord>> {
                 lamport: uint(r, 0)?,
                 prev_hash: bytes(r, 1)?,
                 sent_at_ms: uint(r, 2)?,
-                // Text, the only kind of message an entry names.
                 kind: 1,
                 body: r.get(3)?,
             })
@@ -1816,7 +1824,7 @@ mod tests {
             peer: PeerId([0; 32]),
             installation: InstallationId([0; 32]),
         };
-        let mut run = |op| mailbox_op(&mut c, me, op, super::super::mls_store::NO_FAULT).unwrap();
+        let mut run = |op| mailbox_op(&mut c, me, &[], op, super::super::mls_store::NO_FAULT).unwrap();
         let read = |reply| match reply {
             MessageDbReply::Mailbox(MailboxDbReply::ServiceSettings(settings)) => settings,
             _ => panic!("missing service settings"),
@@ -1953,7 +1961,7 @@ mod tests {
         };
         let facts = |c: &mut Connection, hourly| {
             let op = MailboxDbOp::QueueFacts { now, hourly };
-            match mailbox_op(c, me, op, super::super::mls_store::NO_FAULT).unwrap() {
+            match mailbox_op(c, me, &[], op, super::super::mls_store::NO_FAULT).unwrap() {
                 MessageDbReply::Mailbox(MailboxDbReply::Queue(facts)) => facts
                     .devices
                     .iter()

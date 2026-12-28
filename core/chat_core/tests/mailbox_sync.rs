@@ -44,7 +44,7 @@ async fn phone_gets_what_mailbox_kept_in_order_once() {
         notify_events(&a1),
         vec![NotifyItem {
             conversation: conv,
-            peer: b1.peer,
+            peer: Some(b1.peer),
             new_messages: 5,
             unread: 5,
             title: "remote".into(),
@@ -261,7 +261,7 @@ async fn sync_killed_after_a_page_notifies_its_texts_after_restart() {
     assert_eq!(notify_count(&a1), 2);
     let item = NotifyItem {
         conversation: conv,
-        peer: b1.peer,
+        peer: Some(b1.peer),
         new_messages: 4,
         unread: 4,
         title: "remote".into(),
@@ -297,7 +297,7 @@ async fn sync_killed_after_a_page_notifies_after_restart_without_its_holder() {
         notify_events(&a1),
         vec![NotifyItem {
             conversation: conv,
-            peer: b1.peer,
+            peer: Some(b1.peer),
             new_messages: 3,
             unread: 3,
             title: "remote".into(),

@@ -13,12 +13,14 @@ pub(crate) enum MessageRequest {
     Cancel(MessageKey),
     Retry(MessageKey),
     Read(ConversationId, Vec<MessageKey>),
+    Group(crate::group::service::GroupRequest),
 }
 pub(crate) enum MessageReply {
     Conversation(ConversationView),
     Conversations(ConversationPage),
     Messages(MessagePage),
     Message(MessageView),
+    Group(crate::group::service::GroupResponse),
     Done,
 }
 impl AccountHandle {

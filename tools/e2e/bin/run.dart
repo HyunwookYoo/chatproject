@@ -9,6 +9,7 @@ import 'package:chat_e2e/src/android_sdk.dart';
 import 'package:chat_e2e/src/controller.dart';
 import 'package:chat_e2e/src/account_scenario.dart';
 import 'package:chat_e2e/src/diagnostic.dart';
+import 'package:chat_e2e/src/group_scenario.dart';
 import 'package:chat_e2e/src/mailbox_scenario.dart';
 import 'package:chat_e2e/src/message_scenario.dart';
 import 'package:chat_e2e/src/emulators.dart';
@@ -83,7 +84,7 @@ Future<void> main(List<String> arguments) async {
     ..addOption(
       'scenario',
       defaultsTo: 'm2',
-      allowed: ['m2', 'm3', 'm3-auth', 'm4', 'm6', 'm7', 'm7-fcm', 'm8'],
+      allowed: ['m2', 'm3', 'm3-auth', 'm4', 'm6', 'm7', 'm7-fcm', 'm8', 'm9'],
     )
     ..addOption('repo-root', mandatory: true);
   late ArgResults options;
@@ -95,9 +96,11 @@ Future<void> main(List<String> arguments) async {
         // M6 needs an Android phone: a Windows app or a second emulator is
         // its mailbox.
         (options['scenario'] == 'm6' && options['profile'] == 'windows') ||
-        // M7 and M8 drive one Android app and two nodes.
+        // M7 and M8 drive one Android app and two nodes, M9 two apps and
+        // three nodes.
         (((options['scenario'] as String).startsWith('m7') ||
-                options['scenario'] == 'm8') &&
+                options['scenario'] == 'm8' ||
+                options['scenario'] == 'm9') &&
             options['profile'] != 'android')) {
       throw const FormatException(
         'Profile requires a supported host and absolute repo root',
@@ -105,7 +108,7 @@ Future<void> main(List<String> arguments) async {
     }
   } on FormatException {
     stderr.writeln(
-      'Usage: dart run bin/run.dart --profile mixed|android|windows --scenario m2|m3|m3-auth|m4|m6|m7|m7-fcm|m8 --repo-root <absolute>',
+      'Usage: dart run bin/run.dart --profile mixed|android|windows --scenario m2|m3|m3-auth|m4|m6|m7|m7-fcm|m8|m9 --repo-root <absolute>',
     );
     exitCode = 64;
     return;
@@ -121,6 +124,8 @@ Future<void> main(List<String> arguments) async {
   final realFcm = options['scenario'] == 'm7-fcm';
   // m8: a local queue server, reached by the app through `adb reverse`.
   final queueScenario = options['scenario'] == 'm8';
+  // m9: a group over the relay alone, with neither server.
+  final groupScenario = options['scenario'] == 'm9';
   final accountScenario = options['scenario'] != 'm2';
   final scenarioName = options['scenario'] as String;
   final logs = await Directory(
@@ -317,6 +322,8 @@ Future<void> main(List<String> arguments) async {
     final appClocks = <String, Future<int> Function()>{};
     final appAirplane = <String, Future<void> Function(bool)>{};
     final appForeground = <String, Future<void> Function()>{};
+    final appNotifications =
+        <String, Future<List<AppNotification>> Function()>{};
     PushPhone? pushPhone;
     for (var i = 1; i <= windowsCount; i++) {
       run.phase = _Phase.windowsStart;
@@ -660,6 +667,16 @@ Future<void> main(List<String> arguments) async {
             '$package/.MainActivity',
           ], requireSuccess: false);
         };
+        appNotifications[name] = () async {
+          final dump = await run.command(sdk.adb, [
+            ...adb,
+            'shell',
+            'dumpsys',
+            'notification',
+            '--noredact',
+          ]);
+          return parseNotifications(dump.stdout as String, package);
+        };
         if (pushScenario && i == 0) {
           var latest = first;
           Future<ProcessResult> shell(List<String> args) => run.command(
@@ -700,16 +717,7 @@ Future<void> main(List<String> arguments) async {
                 throw StateError('Push broadcast failed');
               }
             },
-            notifications: () async {
-              final dump = await run.command(sdk.adb, [
-                ...adb,
-                'shell',
-                'dumpsys',
-                'notification',
-                '--noredact',
-              ]);
-              return parseNotifications(dump.stdout as String, package);
-            },
+            notifications: appNotifications[name]!,
           );
         }
         appClocks[name] = () async {
@@ -804,7 +812,8 @@ Future<void> main(List<String> arguments) async {
       }
     }
     final nodeProcesses = <String, OwnedProcess>{};
-    // `node`, or m7's and m8's second node `mailbox` (A's other device).
+    // `node`, m7's and m8's second node `mailbox` (A's other device), or m9's
+    // `node-2` and `node-3` (other people).
     Future<Participant> launchNode([
       Participant? old,
       String nodeName = 'node',
@@ -822,7 +831,8 @@ Future<void> main(List<String> arguments) async {
         nodeName,
         '--data-dir',
         p.join(logs.path, nodeName),
-        if (mailboxScenario || pushScenario || queueScenario) '--account',
+        if (mailboxScenario || pushScenario || queueScenario || groupScenario)
+          '--account',
         if (queueScenario) ...['--queue-url', _queueUrl],
       ], logDir: logs);
       Participant? next;
@@ -835,18 +845,53 @@ Future<void> main(List<String> arguments) async {
       return next!;
     }
 
-    if (!accountScenario || mailboxScenario || pushScenario || queueScenario) {
+    if (!accountScenario ||
+        mailboxScenario ||
+        pushScenario ||
+        queueScenario ||
+        groupScenario) {
       participants.add(await launchNode());
     }
     if (pushScenario || queueScenario) {
       participants.add(await launchNode(null, 'mailbox'));
+    }
+    if (groupScenario) {
+      for (final name in ['node-2', 'node-3']) {
+        participants.add(await launchNode(null, name));
+      }
     }
     run.phase = _Phase.scenario;
     Participant named(String name) =>
         participants.singleWhere((participant) => participant.name == name);
     await run.wait(
       _traceOnFailure(
-        queueScenario
+        groupScenario
+            ? runGroupScenario(
+                control,
+                GroupCast(
+                  founder: named('node'),
+                  keeper: named('node-2'),
+                  leaver: named('node-3'),
+                  phone: named('android-1'),
+                  removed: named('android-2'),
+                ),
+                airplane: (participant, on) =>
+                    appAirplane[participant.name]!(on),
+                foreground: (participant) => appForeground[participant.name]!(),
+                stop: (participant) =>
+                    run.stop(nodeProcesses[participant.name]!),
+                notifications: (participant) =>
+                    appNotifications[participant.name]!(),
+                evidence: (stage, data) =>
+                    File(
+                      p.join(logs.path, 'group-public-evidence.jsonl'),
+                    ).writeAsStringSync(
+                      '${jsonEncode({'stage': stage, ...data})}\n',
+                      mode: FileMode.append,
+                      flush: true,
+                    ),
+              )
+            : queueScenario
             ? runQueueScenario(
                 control,
                 [named('android-1'), named('mailbox'), named('node')],
@@ -969,6 +1014,8 @@ Future<void> main(List<String> arguments) async {
       timeout: Duration(
         minutes: queueScenario
             ? 20
+            : groupScenario
+            ? 15
             : pushScenario
             ? 12
             : accountScenario
@@ -1033,7 +1080,9 @@ Future<void> main(List<String> arguments) async {
     if (userInterrupted && code == 0) code = 130;
     if (code == 0) {
       stdout.writeln(
-        queueScenario
+        groupScenario
+            ? '$profile M9 PASS: five people in one group, two rival Commits that became one, a text from another member while its sender was off, nothing for the removed one.'
+            : queueScenario
             ? '$profile M8 PASS: phone and its other device off line, texts held in their queues, phone got them once with one alert, a qualified mailbox retired its queue.'
             : pushScenario
             ? realFcm
@@ -1705,7 +1754,7 @@ class _Managed implements OwnedProcess {
 
 /// A fixed scenario op name (tools/ci/write_e2e_summary.py `RPC_OP`).
 final _rpcOp = RegExp(
-  r'^(?:account|message|mailbox|push|queue)_local_[a-z_]{1,48}$',
+  r'^(?:account|message|mailbox|push|queue|group)_local_[a-z_]{1,48}$',
 );
 
 /// The host's 1-minute load average times 100 (Linux), or null.

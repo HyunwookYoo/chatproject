@@ -329,6 +329,60 @@ pub fn mls_account(own: (u8, u8), other: (u8, u8)) -> MlsAccount {
     }
 }
 
+/// Device `own` of the account made from `seed`, without contacts, and the account's record, which
+/// names all `devices`.
+pub fn group_account(seed: u8, own: u8, devices: &[u8], seq: u64) -> (StoredPlaintext, SignedRecord) {
+    let keys = AccountKeys::from_identity(Secret32::from([seed; 32]));
+    let device = derive_device(Secret32::from([own; 32])).unwrap();
+    let mut listed: Vec<_> = devices
+        .iter()
+        .map(|seed| {
+            let device = derive_device(Secret32::from([*seed; 32])).unwrap();
+            RecordDevice {
+                installation_id: device.installation_id(),
+                transport_public_key: device.transport_public_key(),
+                kind: DeviceKind::Desktop,
+            }
+        })
+        .collect();
+    listed.sort_by_key(|device| device.installation_id);
+    let generation = Generation([20; 16]);
+    let record = IdentityRecord {
+        generation,
+        issued_at: 1000,
+        expires_at: 1000 + 86400,
+        devices: listed,
+    };
+    let packet = record_packet(&keys, &record, seq).unwrap();
+    let record = SignedRecord::new(packet, keys.peer_id()).unwrap();
+    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, 1000).unwrap();
+    let records = RecordState {
+        generation,
+        accepted: Some(record.clone()),
+        conflict: None,
+        observed_seq: seq,
+        allocated_seq: seq,
+        tombstones: vec![],
+        pending: vec![],
+        state: PublicationState::Observed,
+    };
+    let state = AccountState::Active(Box::new(LocalAccount {
+        keys,
+        device,
+        cert,
+        revision: 1,
+        intent: PublishIntent::Replacement,
+        records,
+        remote: vec![],
+        contacts: vec![],
+        pairs: Default::default(),
+        invites: Default::default(),
+        removed: Default::default(),
+    }))
+    .encode();
+    (state, record)
+}
+
 /// `stored`, an active account, with `n` more contacts, each with an accepted record of one
 /// device issued at `issued_at` (seconds) and valid for a day.
 pub fn with_contacts(stored: &StoredPlaintext, n: u32, issued_at: u64) -> StoredPlaintext {

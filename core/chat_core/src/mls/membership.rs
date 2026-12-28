@@ -29,6 +29,9 @@ pub(crate) const REJOIN_WINDOW_MS: u64 = 86_400_000;
 /// Minimum time between two rejoins of one conversation.
 pub(crate) const REJOIN_MIN_GAP_MS: u64 = 60_000;
 
+/// The detail of the error for a Commit or a Welcome that no frame carries.
+pub(crate) const TOO_LARGE: &str = "mls commit too large";
+
 fn invalid(detail: &'static str) -> CoreError {
     CoreError::new(ErrorCode::InvalidMessage, detail)
 }
@@ -41,7 +44,7 @@ fn installation_of(credential: &Credential) -> Option<InstallationId> {
         .map(|credential| credential.installation)
 }
 
-fn load_group(p: &MlsProvider, group_id: &[u8]) -> R<MlsGroup> {
+pub(crate) fn load_group(p: &MlsProvider, group_id: &[u8]) -> R<MlsGroup> {
     MlsGroup::load(p.storage(), &group_id_of(group_id))
         .map_err(|_| invalid("mls group state unreadable"))?
         .ok_or_else(|| CoreError::new(ErrorCode::NotAvailable, "mls group not found"))
@@ -90,7 +93,7 @@ pub(crate) fn epoch_authenticator(p: &MlsProvider, group_id: &[u8]) -> R<Vec<u8>
         .to_vec())
 }
 
-fn protocol_message(message: &[u8]) -> Option<ProtocolMessage> {
+pub(crate) fn protocol_message(message: &[u8]) -> Option<ProtocolMessage> {
     if message.len() > MAX_MLS_MESSAGE_BYTES {
         return None;
     }
@@ -229,7 +232,7 @@ fn commit_with_path(
         }
     }
     let previous = snapshot(p)?;
-    match build_commit(p, signer, &mut group, key_packages, removed) {
+    match build_commit(p, signer, &mut group, key_packages, removed, None) {
         Ok((commit, welcome, epoch)) => Ok(Committed {
             commit,
             welcome,
@@ -244,18 +247,26 @@ fn commit_with_path(
     }
 }
 
-fn build_commit(
+/// `context` replaces the GroupContext extensions; a 1:1 group has none.
+pub(crate) fn build_commit(
     p: &MlsProvider,
     signer: &SignatureKeyPair,
     group: &mut MlsGroup,
     key_packages: Vec<KeyPackage>,
     removed: Vec<LeafNodeIndex>,
+    context: Option<Extensions<GroupContext>>,
 ) -> R<(Vec<u8>, Option<Vec<u8>>, u64)> {
-    let bundle = group
+    let mut builder = group
         .commit_builder()
         .force_self_update(true)
         .propose_adds(key_packages)
-        .propose_removals(removed)
+        .propose_removals(removed);
+    if let Some(context) = context {
+        builder = builder
+            .propose_group_context_extensions(context)
+            .map_err(|_| invalid("mls commit failed"))?;
+    }
+    let bundle = builder
         .load_psks(p.storage())
         .map_err(|_| invalid("mls commit failed"))?
         .build(p.rand(), p.crypto(), signer, |_| true)
@@ -267,7 +278,7 @@ fn build_commit(
             .tls_serialize_detached()
             .ok()
             .filter(|bytes| bytes.len() <= MAX_MLS_MESSAGE_BYTES)
-            .ok_or_else(|| invalid("mls commit too large"))
+            .ok_or_else(|| invalid(TOO_LARGE))
     };
     let commit = encode(bundle.commit())?;
     let welcome = bundle.to_welcome_msg().as_ref().map(encode).transpose()?;
@@ -289,6 +300,8 @@ pub(crate) struct Applied {
     pub self_removed: bool,
     /// The installation whose leaf sent the Commit.
     pub committer: InstallationId,
+    /// Who got a new leaf, also one that had another before.
+    pub added: Vec<InstallationId>,
 }
 
 /// Applies a received Commit. Only Add and Remove proposals are accepted, and `verify` vets the
@@ -318,12 +331,13 @@ pub(crate) fn apply_commit(
     }
     let previous = snapshot(p).map_err(|_| fail(CLASS_OTHER))?;
     match apply_staged(p, &mut group, protocol, verify) {
-        Ok((epoch, self_removed, committer)) => Ok(Applied {
+        Ok((epoch, self_removed, committer, added)) => Ok(Applied {
             epoch,
             commit_hash: Sha256::digest(commit).into(),
             previous,
             self_removed,
             committer,
+            added,
         }),
         Err(failure) => {
             let _ = restore_snapshot(p, &previous);
@@ -337,7 +351,7 @@ fn apply_staged(
     group: &mut MlsGroup,
     protocol: ProtocolMessage,
     verify: LeafVerifier<'_>,
-) -> Result<(u64, bool, InstallationId), OpenFailure> {
+) -> Result<(u64, bool, InstallationId, Vec<InstallationId>), OpenFailure> {
     let (message_epoch, current) = (protocol.epoch().as_u64(), group.epoch().as_u64());
     let processed = group
         .process_message(p, protocol)
@@ -352,9 +366,11 @@ fn apply_staged(
     {
         return Err(fail(CLASS_OTHER));
     }
-    for added in staged.add_proposals() {
-        verify_leaf_node(added.add_proposal().key_package().leaf_node(), verify)
-            .map_err(|_| fail(CLASS_OTHER))?;
+    let mut added = Vec::new();
+    for proposal in staged.add_proposals() {
+        let leaf = proposal.add_proposal().key_package().leaf_node();
+        verify_leaf_node(leaf, verify).map_err(|_| fail(CLASS_OTHER))?;
+        added.push(installation_of(leaf.credential()).ok_or(fail(CLASS_OTHER))?);
     }
     if let Some(leaf) = staged.update_path_leaf_node() {
         verify_leaf_node(leaf, verify).map_err(|_| fail(CLASS_OTHER))?;
@@ -363,7 +379,7 @@ fn apply_staged(
     group
         .merge_staged_commit(p, *staged)
         .map_err(|_| fail(CLASS_OTHER))?;
-    Ok((group.epoch().as_u64(), self_removed, committer))
+    Ok((group.epoch().as_u64(), self_removed, committer, added))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

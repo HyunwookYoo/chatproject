@@ -125,6 +125,8 @@ enum Command {
     Mls(mls::MlsTest,oneshot::Sender<Result<mls::MlsTestReply,CoreError>>),
     #[cfg(all(feature="test-hooks",debug_assertions))]
     MailboxTest(mailbox::MailboxTest,oneshot::Sender<Result<mailbox::MailboxTestReply,CoreError>>),
+    #[cfg(all(feature="test-hooks",debug_assertions))]
+    Group(group::GroupTest,oneshot::Sender<Result<group::GroupTestReply,CoreError>>),
     MailboxSyncNow(oneshot::Sender<Result<(),CoreError>>),
     MailboxBackground(oneshot::Sender<Result<u32,CoreError>>),
     MailboxState(oneshot::Sender<Result<MailboxStateView,CoreError>>),
@@ -229,6 +231,8 @@ impl Command {
             Self::Mls(_,reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
             Self::MailboxTest(_,reply)=>{let _=reply.send(Err(error));}
+            #[cfg(all(feature="test-hooks",debug_assertions))]
+            Self::Group(_,reply)=>{let _=reply.send(Err(error));}
             Self::MailboxSyncNow(reply)=>{let _=reply.send(Err(error));}
             Self::MailboxBackground(reply)=>{let _=reply.send(Err(error));}
             Self::MailboxState(reply)=>{let _=reply.send(Err(error));}
@@ -1420,8 +1424,9 @@ impl Manager {
                     }
                     match queued.command {
                         Command::Message(operation, reply) => {
-                            // A queued text goes out at the next turn, not at the next tick.
-                            let queued = matches!(operation, crate::message::service::MessageRequest::Send(..));
+                            // A queued message goes out at the next turn, not at the next tick.
+                            use crate::message::service::MessageRequest as Asked;
+                            let queued = matches!(operation, Asked::Send(..) | Asked::Group(_));
                             let result = self.message_request(operation).await;
                             if queued && result.is_ok() { message_wake.notify_one(); }
                             let _ = reply.send(result);
@@ -1446,6 +1451,8 @@ impl Manager {
                         Command::Mls(test,reply)=>{let result=self.mls_test(test).await;let _=reply.send(result);}
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::MailboxTest(test,reply)=>{let result=self.mailbox_test(test).await;let _=reply.send(result);}
+                        #[cfg(all(feature="test-hooks",debug_assertions))]
+                        Command::Group(test,reply)=>{let result=self.group_test_op(test).await;let _=reply.send(result);}
                         Command::MailboxSyncNow(reply)=>{let result=self.mailbox_sync_now().await;let _=reply.send(result);}
                         Command::MailboxBackground(reply)=>{let result=self.mailbox_background().await;let _=reply.send(result);}
                         Command::MailboxState(reply)=>{let result=self.mailbox_state().await;let _=reply.send(result);}
@@ -1504,11 +1511,14 @@ impl Manager {
                 // Below commands, so a stream of address changes cannot starve them. A new address may reach the record network that the old one did not.
                 // Held while a publication is out, so the attempt it schedules follows that one.
                 _ = network.address_changed(), if self.publishing.is_none() => {
+                    self.messages.group.network_changed();
                     if !self.observed() {
                         self.publish_retry.reset();
                         self.schedule_publish(Duration::ZERO);
                     }
                 }
+                // Below everything else: a long catch-up is many short turns.
+                _ = until(self.messages.group.turn_at) => { self.poll_group().await; }
             }
             self.next_publication().await;
             self.next_connect();
@@ -3265,18 +3275,22 @@ impl Manager {
         let durable = self.local().ok()?.remote.iter().find(|r| r.peer == peer);
         durable.or_else(|| self.auth.strangers.iter().find(|r| r.peer == peer))
     }
-    /// Whether `peer`'s record belongs in account state: this account, a contact, or an account
-    /// whose record is kept for a conversation with it (`delete_contact`, `prune_remote`).
+    /// Whether `peer`'s record belongs in account state: this account, a contact, someone in a
+    /// group with this account, or an account whose record is kept for a conversation with it
+    /// (`delete_contact`, `prune_remote`).
     fn known(&self, peer: PeerId) -> bool {
         self.local().is_ok_and(|local| {
             peer == local.keys.peer_id()
                 || local.contacts.binary_search_by_key(&peer, |c| c.peer).is_ok()
                 || local.remote.binary_search_by_key(&peer, |r| r.peer).is_ok()
-        })
+        }) || self.group_shared(peer)
     }
     /// Whether `conn` comes from a device of a known account, by the transport key the
     /// transport authenticated: one of this account's devices that is not revoked, or one the
-    /// record of an account in account state lists.
+    /// record of an account in account state lists. A member of a group who is no contact is nobody
+    /// that the user chose, so its devices count as a stranger's. This device dials them by itself
+    /// for the group (`choose`), which needs no place here, but it needs one there, where this device
+    /// may count as a stranger too. While both are flooded, entries come through others or the queue.
     fn known_device(&self, conn: &iroh::endpoint::Connection) -> bool {
         let key = *conn.remote_id().as_bytes();
         let Ok(local) = self.local() else {
@@ -3287,7 +3301,8 @@ impl Manager {
         };
         let own = local.records.accepted.as_ref().is_some_and(lists)
             && !local.records.tombstones.iter().any(|t| t.target_transport == key);
-        own || local.remote.iter().any(|r| lists(&r.accepted))
+        let mut remote = local.remote.iter();
+        own || remote.any(|r| lists(&r.accepted) && !self.follows_group_record(r.peer))
     }
     /// Forgets the records of accounts that are not known once no handshake or session with
     /// them needs them.
@@ -3363,7 +3378,7 @@ impl Manager {
     fn restrict_grants(&self) {
         self.restrict_message_acquisitions(self.local().ok());
         for grant in self.auth.registry.apply(
-            |grant| (self.grant_authorized(grant), self.must_close(grant)),
+            |session| self.session_policy(session),
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             self.local().ok().map(|local| local.keys.peer_id()),
         ) {
@@ -3380,12 +3395,14 @@ impl Manager {
         }
     }
     /// Drops the stored records of accounts that are not known: neither a contact nor the peer
-    /// of a conversation with a group. Run when the account loads; a failure leaves them to the
-    /// next load.
+    /// of a conversation with a group nor in a group with this account. Run when the account
+    /// loads; a failure leaves them to the next load.
     async fn prune_remote(&mut self) {
-        let (Ok(request), Ok(local)) = (self.ready(), self.local()) else {
+        let Ok(request) = self.ready() else { return };
+        if self.load_groups(request).await.is_err() {
             return;
-        };
+        }
+        let Ok(local) = self.local() else { return };
         // Both in peer order, as the account keeps its contacts.
         let contacts: Vec<PeerId> = local.contacts.iter().map(|c| c.peer).collect();
         if local.remote.iter().all(|r| contacts.binary_search(&r.peer).is_ok()) {
@@ -3396,7 +3413,11 @@ impl Manager {
         };
         grouped.sort();
         let Ok(local) = self.local() else { return };
-        let known = |peer| contacts.binary_search(peer).is_ok() || grouped.binary_search(peer).is_ok();
+        let known = |peer: &PeerId| {
+            contacts.binary_search(peer).is_ok()
+                || grouped.binary_search(peer).is_ok()
+                || self.placed(*peer).is_some()
+        };
         let remote = local.remote.iter().filter(|r| known(&r.peer)).cloned().collect();
         let _ = self.commit_remote(remote, request).await;
     }
@@ -3429,6 +3450,22 @@ impl Manager {
         self.restrict_grants();
         result
     }
+    /// The same after the records in `left` lost their places. A session with those people goes on under
+    /// their records in memory, so these are there before the sessions are looked at.
+    async fn commit_remote_without(
+        &mut self,
+        left: impl IntoIterator<Item = super::connection::RemoteRecord>,
+        remote: Vec<super::connection::RemoteRecord>,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let before = self.auth.strangers.len();
+        self.auth.strangers.extend(left);
+        let result = self.commit_remote(remote, request).await;
+        if result.is_err() {
+            self.auth.strangers.truncate(before);
+        }
+        result
+    }
     /// Observes `signed` for `peer` (another account) in account state, or, unless `durable` or
     /// the account holds `peer`'s record already, in memory (`strangers`): what a connection
     /// that came in shows of an account that is not known is not written.
@@ -3439,9 +3476,31 @@ impl Manager {
         request: Request,
         durable: bool,
     ) -> Result<(), CoreError> {
+        if self.follows_group_record(peer) {
+            self.keep_member_records(vec![signed.clone()], request).await?;
+            if self.local()?.remote.iter().any(|r| r.peer == peer) {
+                return Ok(());
+            }
+            if self.placed(peer).is_some() {
+                return Err(unavailable(ErrorCode::StorageFull));
+            }
+            // Its session goes on under the record in memory.
+            let revoked = self.revoked_of(peer);
+            match self.auth.strangers.iter_mut().find(|r| r.peer == peer) {
+                Some(held) => drop(held.follow(signed, &revoked)),
+                None => {
+                    self.prune_strangers();
+                    let held = super::connection::RemoteRecord::kept(peer, signed);
+                    self.auth.strangers.push(held);
+                }
+            }
+            self.restrict_grants();
+            return Ok(());
+        }
         let now = self.services.clock.unix_seconds();
         let mut remote = self.local()?.remote.clone();
         let stranger = self.auth.strangers.iter().position(|r| r.peer == peer);
+        let mut left = None;
         let result = if let Some(existing) = remote.iter_mut().find(|r| r.peer == peer) {
             existing.observe(signed, now)
         } else if !durable {
@@ -3457,9 +3516,6 @@ impl Manager {
             self.restrict_grants();
             return result;
         } else {
-            if remote.len() >= 1000 {
-                return Err(unavailable(ErrorCode::StorageFull));
-            }
             // What was seen of the account while it was held in memory carries over.
             let (entry, result) = match stranger {
                 Some(at) => {
@@ -3469,11 +3525,11 @@ impl Manager {
                 }
                 None => (super::connection::RemoteRecord::first(peer, signed, now), Ok(())),
             };
-            remote.push(entry);
-            remote.sort_by_key(|r| r.peer);
+            let contact = self.is_contact(peer);
+            left = self.give_place(&mut remote, entry, contact)?;
             result
         };
-        self.commit_remote(remote, request).await?;
+        self.commit_remote_without(left, remote, request).await?;
         self.auth.strangers.retain(|r| r.peer != peer);
         result
     }
@@ -3497,7 +3553,8 @@ impl Manager {
             return Err(error);
         }
         let mut remote = self.local()?.remote.clone();
-        let entry = remote.iter_mut().find(|r| r.peer == peer).unwrap();
+        let entry = remote.iter_mut().find(|r| r.peer == peer)
+            .ok_or_else(|| unavailable(ErrorCode::RecordUnavailable))?;
         let now = self.services.clock.unix_seconds();
         if !reviewed || signed.hash != hash || signed.seq < entry.floor
             || !signed.current(now) || signed.record.is_expired(now) {
@@ -3507,13 +3564,15 @@ impl Manager {
         entry.accepted = signed;
         entry.conflict = None;
         self.restrict_peer_grants(peer);
-        self.commit_remote(remote, request).await
+        self.commit_remote(remote, request).await?;
+        self.member_confirmed(peer);
+        Ok(())
     }
     /// Closes every session with `peer`'s devices.
     fn restrict_peer_grants(&self, peer: PeerId) {
         self.cancel_message_proofs(peer);
         for grant in self.auth.registry.apply(
-            |grant| (grant.peer != peer, grant.peer == peer),
+            |session| (session.grant.peer != peer, session.grant.peer == peer),
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             self.local().ok().map(|local| local.keys.peer_id()),
         ) {
@@ -3740,7 +3799,10 @@ impl Manager {
             return;
         };
         while let Some(&installation) = c.devices.get(c.tried) {
-            if self.ready_session(c.peer, installation) {
+            let ready = self.ready_session(c.peer, installation);
+            c.met.extend(ready.then_some(installation));
+            let lost = c.again && !c.met.contains(&installation);
+            if ready || lost || self.is_refused_by(installation) {
                 c.tried += 1;
                 continue;
             }
@@ -3752,7 +3814,7 @@ impl Manager {
             c.tried += 1;
             let under = self.held_record(c.peer).map(|r| r.hash);
             if let Ok(request) = self.ready()
-                && self.spawn_dial(c.peer, installation, request, true)
+                && self.spawn_dial(c.peer, installation, request, mls::DialFor::Connect, None)
             {
                 c.dialing = Some(installation);
                 c.under = under.unwrap_or_default();
@@ -3762,6 +3824,13 @@ impl Manager {
             c.last = unavailable(ErrorCode::AccountRestricted);
         }
         let connected = c.devices.iter().any(|i| self.ready_session(c.peer, *i));
+        // Two devices that dial each other at once keep one connection. The other one may be gone
+        // before the one they keep is here.
+        if !connected && !c.met.is_empty() && !c.again {
+            (c.again, c.tried) = (true, 0);
+            self.auth.connecting = Some(c);
+            return self.connect_next();
+        }
         let _ = c.reply.send(if connected { Ok(()) } else { Err(c.last) });
     }
     /// Whether a ready, currently authorized session with that device exists.
@@ -3803,9 +3872,17 @@ impl Manager {
         grant: super::auth::AuthGrant,
         proof_owner: Option<(crate::message::types::MessageKey, u64, InstallationId)>,
     ) -> Result<(), CoreError> {
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if self.messages.mls.barred.contains(&grant.installation) {
+            conn.close(0u32.into(), b"test close");
+            return Err(unavailable(ErrorCode::TransportFailed));
+        }
         if let Err(error) = self.check_message_proof(proof_owner) {
             conn.close(0u32.into(), b"stale message proof");
             return Err(error);
+        }
+        if self.grants_groups_only(&grant) {
+            return self.install_session(conn, grant, true);
         }
         if !self.grant_authorized(&grant) {
             conn.close(0u32.into(), b"account restricted");
@@ -3836,6 +3913,15 @@ impl Manager {
             conn.close(0u32.into(), b"account restricted");
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
+        self.install_session(conn, grant, false)
+    }
+    /// Puts an authenticated connection among the sessions. `group`: see `Session::group`.
+    fn install_session(
+        &mut self,
+        conn: iroh::endpoint::Connection,
+        grant: super::auth::AuthGrant,
+        group: bool,
+    ) -> Result<(), CoreError> {
         // Two devices that dialed each other at once each get both connections (Ruling 21):
         // the one dialed by the device with the smaller installation id wins on both sides,
         // and the other device closes its own dial, the loser. The smaller device cannot tell
@@ -3852,7 +3938,7 @@ impl Manager {
         let wins = |s: &super::connection::Session| {
             let other = s.conn.side().is_client();
             same(s)
-                && s.ready
+                && (s.ready || s.group)
                 && s.conn.close_reason().is_none()
                 && other != dialed
                 && other == smaller
@@ -3887,26 +3973,32 @@ impl Manager {
                 true
             }
         });
-        if sessions.len() >= 32 {
-            conn.close(0u32.into(), b"account capacity");
+        drop(sessions);
+        if !self.make_place(&grant, group) {
+            conn.close(0u32.into(), super::connection::NO_PLACE);
             return Err(unavailable(ErrorCode::Busy));
         }
+        let mut sessions = self.auth.registry.0.lock().unwrap();
         let at = sessions.iter().position(same).unwrap_or(sessions.len());
         sessions.insert(
             at,
             super::connection::Session {
                 conn: conn.clone(),
                 grant: grant.clone(),
-                ready: true,
+                ready: !group,
+                group,
+                refused: Default::default(),
                 cached: self.auth.cached_lookups.contains(&grant.peer),
             },
         );
         drop(sessions);
-        self.bus.publish(crate::CoreEvent::AccountAuthChanged {
-            peer_id: grant.peer.to_string(),
-            installation_id: grant.installation.to_string(),
-            ready: true,
-        });
+        if !group {
+            self.bus.publish(crate::CoreEvent::AccountAuthChanged {
+                peer_id: grant.peer.to_string(),
+                installation_id: grant.installation.to_string(),
+                ready: true,
+            });
+        }
         if dialed {
             self.relay_seen(&conn);
         }
@@ -3919,9 +4011,12 @@ impl Manager {
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             own,
         );
-        // Either side of a session with another own device pulls the other's log (M6).
-        self.mailbox_session_ready(&grant);
-        self.intro_session_up(grant.peer, grant.installation);
+        if !group {
+            // Either side of a session with another own device pulls the other's log (M6).
+            self.mailbox_session_ready(&grant);
+            self.intro_session_up(grant.peer, grant.installation);
+        }
+        self.group_soon();
         Ok(())
     }
     async fn auth_input(&mut self, input: super::connection::Input) {
@@ -3939,6 +4034,7 @@ impl Manager {
             Input::Mls(event)=>self.mls_event(event).await,
             Input::Mailbox(event)=>self.mailbox_event(event).await,
             Input::Push(event)=>self.push_event(event).await,
+            Input::Group(event)=>self.group_event(event).await,
             Input::Queue(event)=>self.queue_event(event).await,
             Input::Relay(event) => self.relay_event(event),
             Input::Incoming(conn) => self.incoming(conn),
@@ -3955,7 +4051,8 @@ impl Manager {
             } => {
                 let result = self.receive_control(&connection, &body).await;
                 let result=result.and_then(|body| {
-                    let gate=if super::auth::payload(&body,16).is_ok() || super::auth::payload(&body,17).is_ok() {Some(self.message_response_gate(&connection, #[cfg(all(feature="test-hooks",debug_assertions))] &body)?)} else {None};
+                    let direct=super::auth::payload(&body,16).is_ok() || super::auth::payload(&body,17).is_ok();
+                    let gate=if direct && !self.is_for_groups_only(&connection) {Some(self.message_response_gate(&connection, #[cfg(all(feature="test-hooks",debug_assertions))] &body)?)} else {None};
                     Ok(super::connection::Response {body,gate})
                 });
                 let _ = reply.send(result);
@@ -4031,6 +4128,7 @@ impl Manager {
             deadline: tokio::time::Instant::now() + INCOMING_LIMIT,
         };
         let backend = self.services.backend();
+        let members = self.recorded_members();
         let cancel = self.auth.cancel.child_token();
         let input = self.auth.send.clone();
         tokio::spawn(async move {
@@ -4038,8 +4136,8 @@ impl Manager {
                 let preface = super::auth::receive_preface(&handshake.conn).await?;
                 let peer = preface.hello.peer;
                 // The lookup of the peer's record, which `incoming_lookup` stores. This account's
-                // own record is the one it holds.
-                let lookup = if peer == own {
+                // own record is the one it holds, and so is a member's that groups gave.
+                let lookup = if peer == own || members.contains(&peer) {
                     None
                 } else {
                     let backend = backend?;
@@ -4092,11 +4190,20 @@ impl Manager {
                 return Err(unavailable(ErrorCode::AccountRestricted));
             }
             let record = match lookup {
-                None => self.local()?.records.accepted.clone().unwrap(),
+                None if peer == self.local()?.keys.peer_id() => {
+                    self.local()?.records.accepted.clone().unwrap()
+                }
+                None => self
+                    .member_record(peer)
+                    .ok_or_else(|| unavailable(ErrorCode::AccountRestricted))?,
                 Some(lookup) => {
                     let durable = self.known(peer);
-                    self.finish_remote_record(peer, lookup, request, durable)
-                        .await?
+                    let found = self.finish_remote_record(peer, lookup, request, durable);
+                    match found.await {
+                        // The user did not confirm that contact's record. Groups go on under it.
+                        Err(error) => self.unconfirmed_record(peer).ok_or(error)?,
+                        Ok(record) => record,
+                    }
                 }
             };
             let Some(AccountState::Active(local)) = self.copy_state() else {
@@ -4110,6 +4217,8 @@ impl Manager {
             Err(error) => return self.incoming_ended(&handshake.conn, Err(error)),
         };
         let hello = (preface.hello.peer, preface.hello.cert.installation_id);
+        let follow = hello.0 != local.keys.peer_id() && self.group_shared(hello.0);
+        let follow = follow.then(|| self.revoked_of(hello.0));
         let clock = self.services.clock.clone();
         let cancel = self.auth.cancel.child_token();
         let input = self.auth.send.clone();
@@ -4122,6 +4231,7 @@ impl Manager {
                 &*clock,
                 preface,
                 &mut evidence,
+                follow.as_ref(),
             );
             let result = tokio::select! {biased;
                 _ = cancel.cancelled() => Err(unavailable(ErrorCode::StorageLocked)),
@@ -4152,13 +4262,16 @@ impl Manager {
             if request.ticket != handshake.ticket {
                 return Err(unavailable(ErrorCode::StorageLocked));
             }
-            if let Some(signed) = evidence {
+            if let Some(signed) = evidence.filter(|signed| !self.is_outdated(peer, signed)) {
                 let local = self.local()?;
                 if local.keys.peer_id() == peer && local.records.is_stale_renewal(&signed) {
                     stale_own = Some(request);
                 }
                 let durable = self.known(peer);
-                self.observe_auth_record(peer, signed, request, durable).await?;
+                let observed = self.observe_auth_record(peer, signed, request, durable).await;
+                if self.unconfirmed_record(peer).is_none() {
+                    observed?;
+                }
             }
             self.install_grant(handshake.conn.clone(), grant?, None)
                 .await
@@ -4200,6 +4313,9 @@ impl Manager {
             self.observe_remote(peer, signed, request, durable).await
         }
     }
+    /// Takes what a device showed of this account's record. A list with a device that this account
+    /// revoked is no news: the lost device can sign its old list again and dial with it at any
+    /// time, and must not close this account's other sessions by that.
     async fn apply_record_change(
         &mut self,
         signed: &super::publication::SignedRecord,
@@ -4213,6 +4329,7 @@ impl Manager {
         let result = if records.conflict.is_none() && signed.hash == previous.hash
             || records.is_stale_renewal(signed)
             || records.accept_own(signed, self.services.clock.unix_seconds())
+            || records.lists_revoked(&signed.record)
         {
             Ok(())
         } else {
@@ -4233,7 +4350,7 @@ impl Manager {
         body: &[u8],
     ) -> Result<Vec<u8>, CoreError> {
         let request = self.ready()?;
-        let (grant, ready) = self
+        let (grant, ready, group) = self
             .auth
             .registry
             .0
@@ -4241,8 +4358,11 @@ impl Manager {
             .unwrap()
             .iter()
             .find(|s| s.conn.stable_id() == conn.stable_id())
-            .map(|s| (s.grant.clone(), s.ready))
+            .map(|s| (s.grant.clone(), s.ready, s.group))
             .ok_or_else(|| unavailable(ErrorCode::AuthFailed))?;
+        if group {
+            return self.receive_for_groups(conn, grant.peer, body, request).await;
+        }
         if let Ok(bytes) = super::auth::payload(body, 2) {
             if self.must_close(&grant) {
                 return Err(unavailable(ErrorCode::AccountRestricted));
@@ -4293,6 +4413,10 @@ impl Manager {
         // Kind 17: MLS group protocol (manager/mls.rs); the frame limit is checked before parsing.
         if let Ok(inner)=super::auth::payload(body,17) {
             return self.receive_mls(conn,&inner,request).await;
+        }
+        // Kind 19: entries of shared groups (manager/group/), also with someone who is no contact.
+        if let Ok(inner)=super::auth::payload(body,crate::group::FRAME_KIND) {
+            return self.receive_group(conn,&inner,request).await;
         }
         let mut frame = (body.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(body);
@@ -4425,22 +4549,25 @@ impl Manager {
         if local.contacts.len() >= super::contacts::MAX_CONTACTS {
             return Err(unavailable(ErrorCode::StorageFull));
         }
-        let record = (local.remote.binary_search_by_key(&peer, |r| r.peer))
-            .err()
-            .filter(|_| local.remote.len() < 1000)
-            .zip(self.auth.strangers.iter().find(|r| r.peer == peer).cloned());
-        let moved = record.is_some();
+        let mut remote = local.remote.clone();
+        let held = self.auth.strangers.iter().find(|r| r.peer == peer).cloned();
+        let held = held.filter(|_| remote.iter().all(|r| r.peer != peer));
+        let moved = held.is_some();
+        let mut left = None;
+        if let Some(record) = held {
+            left = self.give_place(&mut remote, record, true)?;
+        }
         self.commit_local(request, |l| {
             if let Some(nonce) = claim {
                 l.invites.bind(nonce, peer);
             }
             l.contacts.insert(at, contact);
             l.removed.remove(peer);
-            if let Some((at, record)) = record {
-                l.remote.insert(at, record);
-            }
+            l.remote = remote;
         })
         .await?;
+        // As in `commit_remote_without`.
+        self.auth.strangers.extend(left);
         if moved {
             self.auth.strangers.retain(|r| r.peer != peer);
         }
@@ -4479,7 +4606,11 @@ impl Manager {
         self.message_db(cancel, request).await?;
         // Kept, its Welcome would be resent to the removed account for ever.
         self.drop_unjoined_group(conversation, peer, request).await?;
-        let grouped = self.group_peers(request).await?.contains(&peer);
+        // When the groups cannot be read the account may be in one, so its record stays, as for one
+        // that is. `prune_remote` drops it once they can be.
+        let unread = self.load_groups(request).await.is_err();
+        let grouped =
+            unread || self.group_shared(peer) || self.group_peers(request).await?.contains(&peer);
         let record = (!grouped)
             .then(|| self.local().ok()?.remote.iter().find(|r| r.peer == peer).cloned())
             .flatten();
@@ -4499,6 +4630,7 @@ impl Manager {
             self.prune_strangers();
         }
         self.intro_forget(peer);
+        self.follow_group_record_of(peer);
         // Left going, the setup could make a group with an account that is no contact.
         self.stop_group_setup(conversation);
         Ok(())
@@ -5067,6 +5199,9 @@ pub(super) mod messages;
 pub use messages::{MessageMutation,MessagePause,MessagePoint};
 pub(super) mod mls;
 pub use mls::GroupState;
+pub(super) mod group;
+#[cfg(all(feature="test-hooks",debug_assertions))]
+pub use group::{GroupTrace,GroupWant,group_dials_from_start,group_targets};
 mod intro;
 mod publish_retry;
 pub(super) mod mailbox;

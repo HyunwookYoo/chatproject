@@ -212,6 +212,9 @@ impl Manager {
         let Some(server) = self.messages.queue.server.clone() else {
             return;
         };
+        // A group's old queue goes at once, but not while a fetch still takes what is in it.
+        let fetching = self.queue_fetching();
+        self.group_cards_soon();
         let queue = &mut self.messages.queue;
         queue.due = false;
         queue.planned = Some(verdict);
@@ -247,6 +250,13 @@ impl Manager {
                 }
                 QueueAction::Retire { queue } => {
                     retire.push((queue, true));
+                    if let Some(q) = row(queue) {
+                        self.group_queue_gone(q.conversation);
+                    }
+                    None
+                }
+                QueueAction::Delete { .. } if fetching => {
+                    self.messages.queue.due = true;
                     None
                 }
                 QueueAction::Delete { queue } => {
@@ -382,6 +392,7 @@ impl Manager {
             };
             match self.queue_db(op, request).await {
                 Ok(QueueDbReply::Settled { announced }) => {
+                    self.group_cards_soon();
                     if announced > 0 {
                         self.push_deliver_soon();
                     }

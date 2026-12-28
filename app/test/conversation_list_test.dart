@@ -6,10 +6,12 @@ import 'package:chat_app/account/account_model.dart';
 import 'package:chat_app/main.dart';
 import 'package:chat_app/message/screens/conversation_screen.dart';
 import 'package:chat_app/src/rust/api/account.dart' as account;
+import 'package:chat_app/src/rust/api/chat.dart' as rust;
 import 'package:chat_app/message/screens/conversation_list_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/conversation_fixture.dart';
+import 'support/fake_group_client.dart';
 import 'support/fake_message_client.dart';
 import 'support/fake_network_client.dart';
 import 'account_onboarding_test.dart' show ScreenClient;
@@ -222,6 +224,139 @@ void main() {
       expect(t.takeException(), isNull);
     },
   );
+  testWidgets('groups and chats share the list and open their own screens', (
+    t,
+  ) async {
+    await f.open();
+    final g = GroupFixture();
+    await g.open();
+    g.client.conversations = [
+      groupRow(
+        9,
+        last: groupMessage(1, body: '9시에 봐요'),
+        unread: 2,
+        revision: 9,
+      ),
+      groupRow(
+        8,
+        title: '',
+        last: groupMessage(1, sender: 4, body: '지영', kind: MessageKind.joined),
+        revision: 8,
+      ),
+      groupRow(
+        7,
+        title: '떠난 모임',
+        phase: GroupPhase.leaving,
+        last: groupMessage(1, sender: 4, body: '모르는 사람의 글'),
+        revision: 7,
+      ),
+      groupRow(
+        6,
+        title: '새 모임',
+        phase: GroupPhase.joining,
+        last: groupMessage(1, sender: me, body: '네!', readBy: 2),
+        revision: 6,
+      ),
+      ConversationView(
+        id: bytes(1),
+        peer: bytes(2),
+        last: groupMessage(1, body: '주말 등산', kind: MessageKind.invite),
+        unread: BigInt.one,
+        changeRevision: BigInt.one,
+      ),
+    ];
+    final opened = <(String, int)>[];
+    await pumpConversation(
+      t,
+      Scaffold(
+        body: ConversationListScreen(
+          model: g.model,
+          onOpen: (peer) => opened.add(('person', peer.first)),
+          onOpenGroup: (group) => opened.add(('group', group.first)),
+        ),
+      ),
+    );
+    String iso(String name) => '\u2068$name\u2069';
+    for (final text in [
+      iso('주말 등산'),
+      '${iso('민수')}: 9시에 봐요',
+      '미확인 2개',
+      '그룹',
+      '연락처에 없는 ${iso('지영')}님이 참여했어요',
+      '나간 그룹',
+      '모르는 사람의 글',
+      '참여를 기다리는 중',
+      '읽음 2',
+      iso('민수'),
+      '그룹 초대: ${iso('주말 등산')}',
+    ]) {
+      await t.scrollUntilVisible(find.text(text), 100);
+      expect(find.text(text), findsOneWidget, reason: text);
+    }
+    expect(find.text('전달됨'), findsNothing);
+    await t.tap(find.text(iso('민수')));
+    await t.scrollUntilVisible(find.text(iso('주말 등산')), -100);
+    await t.tap(find.text(iso('주말 등산')));
+    expect(opened, [('person', 2), ('group', 9)]);
+    expect(
+      find.text(' (4)'),
+      findsNWidgets(2),
+      reason:
+          'who is not in, or '
+          'out, does not know the number',
+    );
+    expect(g.groups.views, 1, reason: 'only the group that waits is read');
+    await t.pumpWidget(const SizedBox());
+    await g.close();
+  });
+  testWidgets('the list tells who waits to get in from a device that waits', (
+    t,
+  ) async {
+    const waiting = '참여를 기다리는 중';
+    const connecting = '그룹에 연결하는 중이에요. 멤버가 켜지면 이어져요';
+    await f.open();
+    final g = GroupFixture();
+    await g.open();
+    g.groups.others[8] = groupNow(phase: GroupPhase.joining, members: []);
+    g.groups.others[7] = groupNow(
+      phase: GroupPhase.joining,
+      connecting: true,
+      members: [],
+    );
+    g.client.conversations = [
+      for (final id in [8, 7])
+        groupRow(id, phase: GroupPhase.joining, revision: id),
+    ];
+    Finder row(int id, String text) => find.descendant(
+      of: find.byKey(ValueKey(bytes(id).join(','))),
+      matching: find.text(text),
+    );
+    await pumpConversation(
+      t,
+      Scaffold(
+        body: ConversationListScreen(model: g.model, onOpen: (_) {}),
+      ),
+    );
+    expect(row(8, waiting), findsOneWidget);
+    expect(row(7, connecting), findsOneWidget);
+    expect(find.text(waiting), findsOneWidget);
+    expect(find.text(connecting), findsOneWidget);
+    // Another own device accepted an invite to the first group too.
+    g.groups.others[8] = g.groups.others[7]!;
+    g.client.changed(2);
+    await t.pumpAndSettle();
+    expect(row(8, connecting), findsOneWidget);
+    // The list does not guess, and is there also without the answer.
+    g.groups.viewFailure = rust.ErrorCode.notAvailable;
+    g.client.changed(3);
+    await t.pumpAndSettle();
+    expect(find.text(waiting), findsNothing);
+    expect(find.text(connecting), findsNothing);
+    expect(find.byType(ListTile), findsNWidgets(2));
+    expect(g.model.error, isNull);
+    await t.pumpWidget(const SizedBox());
+    await g.close();
+  });
   testWidgets(
     'empty list directs contacts and bounded cursor paging loads older conversations',
     (t) async {
@@ -264,7 +399,7 @@ class _CountedConversation extends ConversationView {
       );
   static int built = 0;
   @override
-  Uint8List get peer {
+  Uint8List? get peer {
     built++;
     return super.peer;
   }

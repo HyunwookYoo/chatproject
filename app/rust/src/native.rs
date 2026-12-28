@@ -383,7 +383,7 @@ pub(crate) fn renew_status(result: Result<u32, NativeError>) -> i32 {
 }
 
 /// One conversation's notification as Kotlin shows it (spec 5.5; M6 channel and id rules).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NativeNotifyItem {
     /// The conversation's first 4 bytes as a signed big-endian i32 (Dart `notificationId`).
     pub id: i32,
@@ -400,6 +400,16 @@ pub struct NativeNotifyItem {
     /// Remove the notification (nothing unread); `title` and `body` are empty.
     pub cancel: bool,
     pub conversation: Vec<u8>,
+}
+impl std::fmt::Debug for NativeNotifyItem {
+    /// Never prints the ids, the title or the body.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeNotifyItem")
+            .field("update", &self.update)
+            .field("silent", &self.silent)
+            .field("cancel", &self.cancel)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Shows notifications for Kotlin. Called on a thread of its own, one batch at a time.
@@ -745,13 +755,36 @@ mod tests {
     fn item(first: [u8; 4], new_messages: u32, unread: u64, title: &str, preview: Option<&str>) -> chat_core::NotifyItem {
         chat_core::NotifyItem {
             conversation: conversation(first),
-            peer: PeerId([3; 32]),
+            peer: Some(PeerId([3; 32])),
             new_messages,
             unread,
             title: title.into(),
             preview: preview.map(str::to_owned),
             silenced: false,
         }
+    }
+    #[test]
+    fn debug_output_has_no_conversation_id_or_name() {
+        let items = native_items(vec![item([0xEE; 4], 1, 1, "hiking", Some("9 am"))], None);
+        let printed = format!("{items:?}");
+        // The notification id is the start of the conversation id.
+        let id = items[0].id.to_string();
+        assert!(!["hiking", "9 am", "238", &id].iter().any(|text| printed.contains(text)), "{printed}");
+    }
+    /// The core gives a group's name as the title and says who wrote in the preview.
+    #[test]
+    fn a_group_shows_its_name_and_the_sender() {
+        let group = |preview| chat_core::NotifyItem {
+            peer: None,
+            ..item([0, 0, 0, 8], 1, 2, "주말 등산", preview)
+        };
+        let items = native_items(vec![group(Some("민수: 9시에 봐요")), group(None)], None);
+        let shown: Vec<_> = items.iter().map(|item| (&item.title[..], &item.body[..])).collect();
+        assert_eq!(shown, [("주말 등산", "민수: 9시에 봐요"), ("주말 등산", "새 메시지 2개")]);
+        // The open one shows nothing, and once it was read its notification goes.
+        assert!(native_items(vec![group(None)], Some(8)).is_empty());
+        let read = chat_core::NotifyItem { unread: 0, ..group(None) };
+        assert!(native_items(vec![read], Some(8))[0].cancel);
     }
     fn recording() -> (Forwarder, mpsc::Receiver<Vec<NativeNotifyItem>>) {
         let forwarder = Forwarder::new();

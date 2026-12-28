@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../core_client.dart';
 import '../account/account_model.dart';
+import '../group/group_client.dart';
 import '../message/message_client.dart';
 import '../message/message_model.dart';
 import '../message/screens/conversation_list_screen.dart';
@@ -26,14 +27,20 @@ class HomeScreen extends StatefulWidget {
     this.network,
     this.account,
     this.messages,
+    this.groups,
     this.onOpenConversation,
+    this.onOpenGroup,
+    this.onNewGroup,
   });
 
   final CoreClient core;
   final NetworkClient? network;
   final AccountModel? account;
   final MessageClient? messages;
+  final GroupClient? groups;
   final ValueChanged<List<int>>? onOpenConversation;
+  final ValueChanged<List<int>>? onOpenGroup;
+  final VoidCallback? onNewGroup;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -79,7 +86,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void didUpdateWidget(HomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.account != widget.account ||
-        oldWidget.messages != widget.messages) {
+        oldWidget.messages != widget.messages ||
+        oldWidget.groups != widget.groups) {
       _messages?.dispose();
       _createMessages();
     }
@@ -90,7 +98,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final messages = widget.messages;
     _messages = account == null || messages == null
         ? null
-        : MessageModel(messages, account: account);
+        : MessageModel(messages, account: account, groups: widget.groups);
   }
 
   @override
@@ -128,6 +136,12 @@ class _HomeScreenState extends State<HomeScreen> {
                     style: TextStyle(fontSize: 30, fontWeight: FontWeight.w700, color: AppColors.text),
                   ),
                   const Spacer(),
+                  if (widget.onNewGroup case final newGroup?)
+                    IconButton(
+                      tooltip: '새 그룹',
+                      icon: const Icon(Icons.group_add_outlined, color: AppColors.textSecondary),
+                      onPressed: newGroup,
+                    ),
                   if (widget.network != null)
                     IconButton(
                       tooltip: '네트워크 측정',
@@ -170,6 +184,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? ConversationListScreen(
                         model: _messages!,
                         onOpen: widget.onOpenConversation!,
+                        onOpenGroup: widget.onOpenGroup,
                       )
                     : const Center(
                         child: Column(

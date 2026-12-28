@@ -2,7 +2,7 @@
 use super::*;
 use crate::account::{
     auth,
-    connection::{Registry, Session},
+    connection::{Registry, Session, unanswered},
 };
 use crate::message::{
     mls_group::{Delivery, DueDelivery},
@@ -35,8 +35,8 @@ pub(crate) enum AttemptOutcome {
     /// The recipient answered the kind 17 frame with the M4 `Reject(UnsupportedVersion)`: it
     /// has not updated yet. The message waits (`waiting_peer_update`), it does not fail.
     PeerUpdateRequired,
-    /// The `App` frame was written and the stream or connection ended without an answer: what a
-    /// released M4 app does with kind 17 (it closes the connection), or a lost answer.
+    /// The `App` frame was written and the other app ended the connection without an answer: what
+    /// a released M4 app does with kind 17, or an app that could not answer or stopped.
     NoReply,
     Transient(ErrorCode),
     Blocked(BlockReason),
@@ -89,6 +89,8 @@ pub(super) struct Runtime {
     pub(super) queue: super::queue::Runtime,
     /// Pending introductions being sent (`manager/intro.rs`).
     pub(super) intro: super::intro::IntroRuntime,
+    /// Group conversations (`manager/group/`).
+    pub(super) group: super::group::Runtime,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     writes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -495,11 +497,14 @@ impl NetworkAttempt {
                 .map_err(|_| ErrorCode::TransportFailed)?;
             written = true;
             send.finish().map_err(|_| ErrorCode::TransportFailed)?;
-            let body = auth::read_frame(&mut recv, 61440)
-                .await
-                .map_err(|_| ErrorCode::PeerNotConnected)?;
+            let Ok(body) = auth::read_frame(&mut recv, 61440).await else {
+                return Err(unanswered(&lease.session.conn));
+            };
             if !self.authority.permits(&lease) {
                 return Err(ErrorCode::AccountRestricted);
+            }
+            if super::mls::refused(&lease.session, &body) {
+                return Ok(AttemptOutcome::Transient(ErrorCode::Busy));
             }
             if let Some(sent) = sent_hash {
                 return app_outcome(&body, sent);
@@ -714,6 +719,7 @@ impl Manager {
         };
         // local() requires this owning actor to be Active; Candidate and PendingImport cannot enqueue.
         let op = match operation {
+            Q::Group(asked) => return self.group_asked(asked, request).await.map(A::Group),
             Q::Open(peer) => MessageDbOp::Open(local.keys.peer_id(), peer),
             Q::Conversations(before, limit) => MessageDbOp::Conversations(before, limit),
             Q::Messages(id, before, limit) => MessageDbOp::Messages(id, before, limit),
@@ -1564,6 +1570,7 @@ impl Manager {
         } else {
             false
         };
+        self.passes_over(&result.lease.session);
         if !settled {
             self.messages.pending.insert(result.key, pending);
         } else if let Some(counted) = self.messages.reencrypt_after.remove(&result.key)
@@ -1867,6 +1874,13 @@ impl Manager {
             a.cancel.cancel();
         }
     }
+    /// A device of `peer` came up while others are dialed for its message. That goes to the one that is
+    /// here, as the row is still due.
+    pub(super) fn stop_acquiring(&mut self, peer: PeerId) {
+        for (_, a) in self.messages.acquiring.extract_if(.., |_, a| a.peer == peer) {
+            a.cancel.cancel();
+        }
+    }
     fn acquisition_snapshot_current(&self, a: &Acquisition, local: &LocalAccount) -> bool {
         let now = self.services.clock.unix_seconds();
         acquisition_current(&self.shared, a.ticket)
@@ -2028,6 +2042,8 @@ impl Manager {
                 }
             }};
         }
+        // Sessions that refuse 1:1 (`manager/group/refusal.rs`): before all that would use them.
+        stage!(poll_refusals);
         // Pending invite introductions (`manager/intro.rs`): before group upkeep, which waits
         // for them.
         stage!(poll_intro);
@@ -2042,6 +2058,8 @@ impl Manager {
         // Server queues (`manager/queue/`): after the verdict `poll_mailbox` works out.
         stage!(poll_queue);
         stage!(poll_outbox);
+        // Group entries (`manager/group/`): last, so a catch-up never goes before a 1:1 text.
+        stage!(poll_group);
     }
 
     async fn poll_outbox(&mut self) {
@@ -2387,7 +2405,10 @@ impl Manager {
         if !self.local_authorized() {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
+        let mut remaining = std::mem::take(&mut self.messages.acquiring.get_mut(&key).unwrap().remaining);
+        remaining.retain(|installation| !self.is_refused_by(*installation));
         let a = self.messages.acquiring.get_mut(&key).unwrap();
+        a.remaining = remaining;
         if a.cancel.is_cancelled() {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
@@ -2473,6 +2494,7 @@ impl Manager {
                     &*clock,
                     &mut evidence,
                     Some(&mut gate),
+                    None,
                 )
                 .await
             };

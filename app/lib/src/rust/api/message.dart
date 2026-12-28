@@ -8,7 +8,7 @@ import 'chat.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `handle`, `id`, `integer`, `invalid`, `page_limit`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 Future<ConversationView> openDm({required List<int> peer}) =>
     RustLib.instance.api.crateApiMessageOpenDm(peer: peer);
@@ -99,16 +99,19 @@ class ConversationPage {
           next == other.next;
 }
 
+/// A 1:1 conversation has a `peer`, a group conversation has a `group`.
 class ConversationView {
   final Uint8List id;
-  final Uint8List peer;
+  final Uint8List? peer;
+  final GroupSummary? group;
   final MessageView? last;
   final BigInt unread;
   final BigInt changeRevision;
 
   const ConversationView({
     required this.id,
-    required this.peer,
+    this.peer,
+    this.group,
     this.last,
     required this.unread,
     required this.changeRevision,
@@ -118,6 +121,7 @@ class ConversationView {
   int get hashCode =>
       id.hashCode ^
       peer.hashCode ^
+      group.hashCode ^
       last.hashCode ^
       unread.hashCode ^
       changeRevision.hashCode;
@@ -129,9 +133,42 @@ class ConversationView {
           runtimeType == other.runtimeType &&
           id == other.id &&
           peer == other.peer &&
+          group == other.group &&
           last == other.last &&
           unread == other.unread &&
           changeRevision == other.changeRevision;
+}
+
+enum GroupPhase {
+  /// Accepted, but no member has let this device in yet.
+  joining,
+  member,
+  leaving,
+  left,
+}
+
+class GroupSummary {
+  final String title;
+  final int members;
+  final GroupPhase phase;
+
+  const GroupSummary({
+    required this.title,
+    required this.members,
+    required this.phase,
+  });
+
+  @override
+  int get hashCode => title.hashCode ^ members.hashCode ^ phase.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GroupSummary &&
+          runtimeType == other.runtimeType &&
+          title == other.title &&
+          members == other.members &&
+          phase == other.phase;
 }
 
 class MessageCursor {
@@ -158,6 +195,23 @@ class MessageCursor {
           id == other.id;
 }
 
+/// What a row of a conversation is. All but `Text` and `Invite` are lines this device writes
+/// into a group conversation itself.
+enum MessageKind {
+  text,
+  invite,
+  joined,
+  left,
+  removed,
+  renamed,
+
+  /// Texts are missing here.
+  gap,
+
+  /// What came before this device joined is not shown.
+  start,
+}
+
 class MessagePage {
   final BigInt revision;
   final List<MessageView> items;
@@ -182,11 +236,20 @@ class MessageView {
   final MessageKey key;
   final BigInt lamport;
   final BigInt sentAtMs;
+
+  /// Of an `Invite` the group's title, empty without one: `group_invite_card` has the rest. Of
+  /// `Renamed` the new title, and of the other lines the name in the group of `key.sender`, whom
+  /// the line is about.
   final String body;
   final bool outgoing;
   final DeliveryState state;
   final bool cancelRequested;
   final BlockReason? block;
+  final MessageKind kind;
+
+  /// People other than the sender who have read this far. Always 0 in a 1:1 conversation. It is
+  /// there for the texts of others too, but it is to be shown on own ones only.
+  final int readBy;
 
   const MessageView({
     required this.key,
@@ -197,6 +260,8 @@ class MessageView {
     required this.state,
     required this.cancelRequested,
     this.block,
+    required this.kind,
+    required this.readBy,
   });
 
   @override
@@ -208,7 +273,9 @@ class MessageView {
       outgoing.hashCode ^
       state.hashCode ^
       cancelRequested.hashCode ^
-      block.hashCode;
+      block.hashCode ^
+      kind.hashCode ^
+      readBy.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -222,5 +289,7 @@ class MessageView {
           outgoing == other.outgoing &&
           state == other.state &&
           cancelRequested == other.cancelRequested &&
-          block == other.block;
+          block == other.block &&
+          kind == other.kind &&
+          readBy == other.readBy;
 }

@@ -33,6 +33,8 @@
 //!   those handles. Read clearing (spec 7): reads here push one `read`, `READ_CLEAR_MS` after the
 //!   first of them, to my devices with an own-device handle and no session. A device it skipped
 //!   for its session gets that `read` once if the session goes within `READ_RECHECK_MS`.
+//! * A group's text is pushed by `group/push.rs` (M9 design 9.4) with `push_send`. Its handles are
+//!   issued here with the others and go to the members on this device's card, not over MLS.
 //! * Receiving (spec 5.3, 5.4, 7): a push's tag names the conversation of one of this device's
 //!   current handles; an unknown one shows nothing. A `cipher` gets its group id back and is
 //!   opened like a received frame (`Via::Push`: no answer is sent), so a copy that also comes
@@ -52,10 +54,11 @@ use super::*;
 use super::mls::{Received, Via};
 use crate::account::connection::{Input, Session};
 use crate::message::{
+    group_store::entries::REFUSED,
     mls_group::Delivery,
     push_store::{
-        FirstAttempt, FrameKind, Issued, PushBatch, PushDbOp, PushDbReply, PushDue, RenewPlan,
-        Tagged,
+        FirstAttempt, FrameKind, Issued, PushBatch, PushDbOp, PushDbReply, PushDue, PushTo,
+        RenewPlan, Tagged, TaggedOf,
     },
     store::{MessageDbOp, MessageDbReply},
     types::{ConversationId, MessageId, MessageKey},
@@ -229,15 +232,15 @@ pub(crate) enum PushEvent {
     /// The proxy answered `gone` for these handles of a `/push` (see `PushBatch`).
     Gone {
         ticket: u64,
-        conversation: Option<ConversationId>,
+        to: PushTo,
         gone: Vec<(InstallationId, Vec<u8>)>,
     },
     /// Whether the network is up, looked at for `push_messages_deleted`.
     Network { ticket: u64, online: bool },
 }
 
-/// A wake push's conversation peer, and what tells its fetch is done.
-type Waking = (PeerId, oneshot::Receiver<()>);
+/// Whose devices can have what a wake push is about, and what tells its fetch is done.
+type Waking = (Whose, oneshot::Receiver<()>);
 
 /// What a received push asks of the actor (`AccountHandle::push_received` and the rest).
 pub(super) enum PushCommand {
@@ -258,9 +261,9 @@ pub(super) enum PushCommand {
         tag: Tag,
         reply: oneshot::Sender<Result<Option<oneshot::Receiver<()>>, CoreError>>,
     },
-    /// Dials the devices of `peer` without a session, and syncs with my devices.
+    /// Dials `whose` devices without a session, and syncs with my devices.
     Fetch {
-        peer: Option<PeerId>,
+        whose: Whose,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     Ingest {
@@ -301,14 +304,34 @@ impl PushCommand {
     }
 }
 
+/// Whose devices a push is about.
+#[derive(Clone, Copy)]
+pub(super) enum Whose {
+    /// This account's own, which every fetch syncs with.
+    Mine,
+    Contact(PeerId),
+    /// Those of the groups' members.
+    Groups,
+}
+
 /// How a received ciphertext opened.
-enum PushOpened {
+pub(super) enum PushOpened {
     /// A text, stored just now or not.
     Text(MessageKey, bool),
     /// Something that is not a text (nothing to show).
     Other,
     /// It could not be opened or taken.
     Failed,
+}
+
+/// What an error says of a pushed ciphertext. Whoever sealed it chose the bytes, so only what is wrong
+/// with the account itself may stop the ones behind it. That a group refuses an entry is not.
+fn unopened(error: CoreError) -> Result<PushOpened, CoreError> {
+    match error.code {
+        _ if error.detail == REFUSED => Ok(PushOpened::Failed),
+        ErrorCode::AccountRestricted | ErrorCode::StorageLocked => Err(error),
+        _ => Ok(PushOpened::Failed),
+    }
 }
 
 impl AccountHandle {
@@ -345,13 +368,13 @@ impl AccountHandle {
             }
             ReceivedPush::Wake { tag } => {
                 // The generic notification first: the fetch may not end in time.
-                let Some((peer, fetched)) = self
+                let Some((whose, fetched)) = self
                     .send(|reply| Command::Push(PushCommand::Wake { tag, reply }))
                     .await?
                 else {
                     return Ok(PushOutcome::UnknownTag);
                 };
-                self.push_fetch(Some(peer), fetched, until).await;
+                self.push_fetch(whose, fetched, until).await;
                 Ok(PushOutcome::Notified)
             }
             ReceivedPush::ReadClear { tag } => {
@@ -361,7 +384,7 @@ impl AccountHandle {
                 else {
                     return Ok(PushOutcome::UnknownTag);
                 };
-                Ok(if self.push_fetch(None, synced, until).await {
+                Ok(if self.push_fetch(Whose::Mine, synced, until).await {
                     PushOutcome::Updated
                 } else {
                     PushOutcome::Nothing
@@ -389,12 +412,12 @@ impl AccountHandle {
     }
 
     /// Fetches for a received push until `done` is told or `until`: starts the network if it is
-    /// off, dials `peer`'s devices and syncs with my devices, and stops the network again if it
+    /// off, dials `whose` devices and syncs with my devices, and stops the network again if it
     /// started it (and no other push still fetches). True when `done` was told in time; the
     /// network then stays up `FETCH_LINGER` longer (within `until`) for the answers on their way.
     async fn push_fetch(
         &self,
-        peer: Option<PeerId>,
+        whose: Whose,
         done: oneshot::Receiver<()>,
         until: tokio::time::Instant,
     ) -> bool {
@@ -402,7 +425,7 @@ impl AccountHandle {
         let online = lease.online(until).await;
         if online {
             let _ = self
-                .send(|reply| Command::Push(PushCommand::Fetch { peer, reply }))
+                .send(|reply| Command::Push(PushCommand::Fetch { whose, reply }))
                 .await;
         }
         let fetched = matches!(tokio::time::timeout_at(until, done).await, Ok(Ok(())));
@@ -810,7 +833,7 @@ impl Manager {
 
     /// Sends one `/push` in a spawned task, bounded by `PUSH_TIMEOUT`; nothing waits for it. A
     /// failure or `limited` is dropped, never sent again (spec 6.2); `gone` results come back.
-    fn push_send(&self, batch: PushBatch, ticket: u64) {
+    pub(super) fn push_send(&self, batch: PushBatch, ticket: u64) {
         if !self.messages.services.push_send {
             return;
         }
@@ -824,7 +847,7 @@ impl Manager {
                 return;
             }
             let PushBatch {
-                conversation,
+                to,
                 targets,
                 request,
             } = batch;
@@ -846,7 +869,7 @@ impl Manager {
                 let _ = mailbox
                     .send(Input::Push(PushEvent::Gone {
                         ticket,
-                        conversation,
+                        to,
                         gone,
                     }))
                     .await;
@@ -885,6 +908,7 @@ impl Manager {
         if changed > 0 {
             push.generation.fetch_add(1, Ordering::SeqCst);
             self.push_reload(request).await?;
+            self.group_cards_soon();
         }
         Ok(())
     }
@@ -907,6 +931,7 @@ impl Manager {
             // A renewal under the old token stores nothing and asks for nothing more.
             self.messages.push.generation.fetch_add(1, Ordering::SeqCst);
             self.push_reload(request).await?;
+            self.group_cards_soon();
         }
         let wall = self.services.clock.wall_ms();
         self.start_renewal(wall, request).await;
@@ -919,6 +944,7 @@ impl Manager {
         let now = self.services.clock.wall_ms();
         self.push_db(PushDbOp::SetEnabled { enabled, now }, request)
             .await?;
+        self.group_cards_soon();
         if enabled {
             self.messages.push.check_at = 0;
         } else {
@@ -961,6 +987,11 @@ impl Manager {
         };
         self.messages.push.waiters.push(reply);
         self.start_renewal(now_ms, request).await;
+    }
+
+    /// Something has a tag without a handle.
+    pub(super) fn push_renew_soon(&mut self) {
+        self.messages.push.check_at = 0;
     }
 
     fn finish_renewal(&mut self, result: Result<RenewSummary, CoreError>) {
@@ -1107,13 +1138,17 @@ impl Manager {
                 };
                 let _ = self.push_db(op, request).await;
             }
-            PushEvent::Gone {
-                ticket,
-                conversation,
-                gone,
-            } => {
+            PushEvent::Gone { ticket, to, gone } => {
                 let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
                     return;
+                };
+                let conversation = match to {
+                    PushTo::Peer(conversation) => Some(conversation),
+                    PushTo::Own => None,
+                    PushTo::Group(group) => {
+                        let handles = gone.into_iter().map(|gone| gone.1).collect();
+                        return self.group_handles_gone(group, handles, request).await;
+                    }
                 };
                 let _ = self
                     .push_db(PushDbOp::Gone { conversation, gone }, request)
@@ -1147,6 +1182,7 @@ impl Manager {
             push.again = Some(push.again.map_or(issued.now, |at| at.max(issued.now)));
         }
         if current && (!issued.handles.is_empty() || issued.own.is_some()) {
+            let conversations: Vec<_> = issued.handles.iter().map(|issued| issued.0).collect();
             match self.push_db(PushDbOp::StoreIssued(issued), request).await {
                 Ok(PushDbReply::Count(stored)) => {
                     summary.issued = u32::try_from(stored).unwrap_or(u32::MAX);
@@ -1159,6 +1195,10 @@ impl Manager {
             }
             if self.push_reload(request).await.is_err() {
                 return;
+            }
+            // A group's goes to the others on this device's card.
+            for conversation in conversations {
+                self.group_card_soon(conversation);
             }
         }
         let (announced, withdrawn) = self.push_seal(request).await;
@@ -1347,8 +1387,8 @@ impl Manager {
                 let result = self.push_read_clear_received(tag).await;
                 let _ = reply.send(result);
             }
-            PushCommand::Fetch { peer, reply } => {
-                let result = self.push_fetch_now(peer).await;
+            PushCommand::Fetch { whose, reply } => {
+                let result = self.push_fetch_now(whose).await;
                 let _ = reply.send(result);
             }
             PushCommand::Ingest { entries, reply } => {
@@ -1375,13 +1415,17 @@ impl Manager {
     }
 
     /// The conversation of a received push's tag: one of this device's current handles, in a
-    /// conversation with a contact.
+    /// conversation with a contact or in a group.
     async fn push_tagged(&mut self, tag: Tag, request: Request) -> Result<Option<Tagged>, CoreError> {
-        let PushDbReply::Tagged(tagged) = self.push_db(PushDbOp::Tagged(tag), request).await?
-        else {
+        let now = self.services.clock.wall_ms();
+        let op = PushDbOp::Tagged { tag, now };
+        let PushDbReply::Tagged(tagged) = self.push_db(op, request).await? else {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
-        Ok(tagged.filter(|t| self.conversation_peer(t.conversation, t.peer).is_some()))
+        Ok(tagged.filter(|t| match t.of {
+            TaggedOf::Contact { peer, .. } => self.conversation_peer(t.conversation, peer).is_some(),
+            TaggedOf::Group { .. } => true,
+        }))
     }
 
     /// Opens a pushed ciphertext of `tagged`'s conversation like a received frame (`Via::Push`),
@@ -1395,7 +1439,14 @@ impl Manager {
         if ciphertext.len() > MAX_MLS_MESSAGE_BYTES {
             return Ok(PushOpened::Failed);
         }
-        let ciphertext = match restore_group_id(&ciphertext, &tagged.group_id) {
+        let (peer, group_id) = match &tagged.of {
+            TaggedOf::Contact { peer, group_id } => (*peer, group_id),
+            TaggedOf::Group { .. } => {
+                let opened = self.group_pushed(tagged.conversation, ciphertext, request);
+                return opened.await.or_else(unopened);
+            }
+        };
+        let ciphertext = match restore_group_id(&ciphertext, group_id) {
             Ok(restored) => restored,
             // Sent with its group id: opened as it is.
             Err(PushCtError::NotStripped) => ciphertext,
@@ -1405,7 +1456,7 @@ impl Manager {
         };
         let opened = self
             .open_received(
-                tagged.peer,
+                peer,
                 None,
                 tagged.conversation,
                 ciphertext,
@@ -1423,15 +1474,7 @@ impl Manager {
                 ..
             }) => Ok(PushOpened::Other),
             Ok(_) => Ok(PushOpened::Failed),
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::AccountRestricted | ErrorCode::StorageLocked
-                ) =>
-            {
-                Err(error)
-            }
-            Err(_) => Ok(PushOpened::Failed),
+            Err(error) => unopened(error),
         }
     }
 
@@ -1454,9 +1497,7 @@ impl Manager {
         if let Some(outcome) = shown {
             return Ok(outcome);
         }
-        let (_, alerted) = self
-            .push_generic(tagged.conversation, tagged.peer, request)
-            .await;
+        let (_, alerted) = self.push_generic(tagged, request).await;
         Ok(if alerted {
             PushOutcome::Notified
         } else {
@@ -1479,13 +1520,13 @@ impl Manager {
         match (seen, new) {
             // Read on another device already: no notification (M6 user decision, spec 5.3).
             // Stored just now, it still ends a generic notification of the conversation, which
-            // is then cleared or updated (Ruling R13).
-            (Some(true), new) => {
-                if new {
-                    self.push_notify(vec![key], Vec::new(), request).await;
-                }
-                Some(PushOutcome::Nothing)
-            }
+            // is then cleared or updated (Ruling R13). An accepted invite alerts, though it is no
+            // message to read.
+            (Some(true), true) => match self.push_notify(vec![key], Vec::new(), request).await {
+                Some(true) => Some(PushOutcome::Notified),
+                _ => Some(PushOutcome::Nothing),
+            },
+            (Some(true), false) => Some(PushOutcome::Nothing),
             // Silent when a generic notification of the conversation alerted already (R13).
             (Some(false), true) => self
                 .push_notify(vec![key], Vec::new(), request)
@@ -1537,10 +1578,13 @@ impl Manager {
     /// and whether it alerted.
     async fn push_generic(
         &mut self,
-        conversation: ConversationId,
-        peer: PeerId,
+        Tagged { conversation, of }: Tagged,
         request: Request,
     ) -> (u64, bool) {
+        let (peer, title) = match of {
+            TaggedOf::Contact { peer, .. } => (Some(peer), String::new()),
+            TaggedOf::Group { title } => (None, title),
+        };
         let (unread, pending) = match self
             .push_db(PushDbOp::Generic(conversation), request)
             .await
@@ -1554,7 +1598,7 @@ impl Manager {
             peer,
             new_messages: u32::from(!pending),
             unread,
-            title: String::new(),
+            title,
             preview: None,
             silenced: pending,
         }]);
@@ -1568,24 +1612,28 @@ impl Manager {
         tag: Tag,
     ) -> Result<Option<Waking>, CoreError> {
         let request = self.ready()?;
-        let Some(Tagged {
-            conversation, peer, ..
-        }) = self.push_tagged(tag, request).await?
-        else {
+        let Some(tagged) = self.push_tagged(tag, request).await? else {
             return Ok(None);
         };
-        let (unread, _) = self.push_generic(conversation, peer, request).await;
+        let conversation = tagged.conversation;
+        let whose = match tagged.of {
+            TaggedOf::Contact { peer, .. } => Whose::Contact(peer),
+            TaggedOf::Group { .. } => Whose::Groups,
+        };
+        let (unread, _) = self.push_generic(tagged, request).await;
         let (tell, told) = oneshot::channel();
         self.messages.push.waking.insert(conversation, (tell, unread));
-        Ok(Some((peer, told)))
+        Ok(Some((whose, told)))
     }
 
-    /// Dials `peer`'s devices without a session, fetches this device's server queues (M8 spec
-    /// 6.4) and syncs with my devices; the dials and the fetch run in spawned tasks.
-    async fn push_fetch_now(&mut self, peer: Option<PeerId>) -> Result<(), CoreError> {
+    /// Dials `whose` devices without a session, fetches this device's server queues (M8 spec 6.4)
+    /// and syncs with my devices; the dials and the fetch run in spawned tasks.
+    async fn push_fetch_now(&mut self, whose: Whose) -> Result<(), CoreError> {
         let request = self.ready()?;
-        if let Some(peer) = peer {
-            self.push_dial_devices(peer, request);
+        match whose {
+            Whose::Mine => {}
+            Whose::Contact(peer) => self.push_dial_devices(peer, request),
+            Whose::Groups => self.group_look_around(),
         }
         self.queue_fetch_soon();
         self.mailbox_sync_now().await
@@ -1610,6 +1658,7 @@ impl Manager {
         for peer in peers {
             self.push_dial_devices(peer, request);
         }
+        self.group_look_around();
         self.queue_fetch_soon();
         let _ = self.mailbox_sync_now().await;
     }
@@ -1669,16 +1718,17 @@ impl Manager {
         Ok(stored)
     }
 
-    /// Fills in each item's title (the contact's alias), and tells a wake push's fetch once a
+    /// Fills in the title of each contact's item (the alias), and tells a wake push's fetch once a
     /// notification of its conversation shows a text in the generic one's place (or clears it).
     /// That notification does not alert again: `notify_items` keeps it silent (Ruling R13).
     pub(super) fn push_notify_items(&mut self, items: &mut [crate::event::NotifyItem]) {
         if let Ok(local) = self.local() {
-            for item in items.iter_mut() {
+            // A group's title comes with it.
+            for item in items.iter_mut().filter(|item| item.peer.is_some()) {
                 item.title = local
                     .contacts
                     .iter()
-                    .find(|c| c.peer == item.peer)
+                    .find(|c| Some(c.peer) == item.peer)
                     .map(|c| c.alias.clone())
                     .unwrap_or_default();
             }
@@ -1800,4 +1850,19 @@ fn push_launch(
             }))
             .await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_errors_of_the_account_stop_an_inbox() {
+        let stops = |code, detail| unopened(CoreError::new(code, detail)).is_err();
+        assert!(stops(ErrorCode::StorageLocked, ""));
+        assert!(stops(ErrorCode::AccountRestricted, ""));
+        assert!(!stops(ErrorCode::AccountRestricted, REFUSED));
+        assert!(!stops(ErrorCode::InvalidMessage, ""));
+        assert!(!stops(ErrorCode::StorageCorrupt, ""));
+    }
 }

@@ -21,7 +21,7 @@ FAILURE_KINDS = set('cleanup command_exit timeout cancelled socket filesystem pr
                     'owned_child_exit timeout_network_start timeout_network_info timeout_connect_peer '
                     'timeout_send_probe_text timeout_set_offline timeout_disconnect_peer '
                     'timeout_network_stop timeout_state_event timeout_probe_event timeout_offline_event'.split())
-SCENARIOS = {'m2', 'm3', 'm3-auth', 'm4', 'm6', 'm7', 'm7-fcm', 'm8'}
+SCENARIOS = {'m2', 'm3', 'm3-auth', 'm4', 'm6', 'm7', 'm7-fcm', 'm8', 'm9'}
 # Fixed public failure texts, shared with tools/e2e/lib/src/diagnostic.dart.
 SHARED = json.loads(
     (pathlib.Path(__file__).resolve().parents[1] / 'e2e' / 'diagnostic_details.json')
@@ -86,7 +86,7 @@ PROBE = {
     'cpus': _int(1, 1024),
 }
 # The command an RPC failed on: a fixed scenario op name, never its arguments.
-RPC_OP = re.compile(r'(?:account|message|mailbox|push|queue)_local_[a-z_]{1,48}')
+RPC_OP = re.compile(r'(?:account|message|mailbox|push|queue|group)_local_[a-z_]{1,48}')
 
 
 # m2's own waits, named by their timeout kind.

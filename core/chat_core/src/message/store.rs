@@ -2,7 +2,7 @@ use super::types::*;
 use super::wire::{Frame, ReceiptFrame, ReceiptKind, TextFrame};
 use crate::{
     CoreError, ErrorCode,
-    account::{InstallationId, PeerId, storage::schema::LocalAccount},
+    account::{InstallationId, PeerId, contacts::Contact, storage::schema::LocalAccount},
     storage::worker::StorageHandle,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -58,6 +58,8 @@ pub(crate) enum MessageDbOp {
     CancelPeer(PeerId, u64),
     Retry(MessageKey, u64),
     ReleasePeer(PeerId, u64),
+    /// What waits for its next try with this person is due (`mls_store::wake`): peer, scheduler time.
+    Wake(PeerId, u64),
     ResetUnlaunched(MessageKey, PrepareToken),
     Receive(TextFrame, [u8; 32], u64, u64),
     Prepare(MessageKey, InstallationId, bool, u64, u64, PrepareTransition),
@@ -97,6 +99,8 @@ pub(crate) enum MessageDbOp {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     SealRouting(ConversationId, crate::mls::payload::Content, u64),
     MlsGroupOp(ConversationId, super::mls_group::GroupOp),
+    /// A group conversation (M9).
+    Group(ConversationId, super::group_store::GroupDbOp),
     /// The device log: pages, cursors, retention (M6).
     Mailbox(super::mailbox_store::MailboxDbOp),
     /// This device's push handles and their delivery (M7).
@@ -120,6 +124,20 @@ pub(crate) enum MessageDbOp {
     RelaySeen([u8; 32], String),
 }
 
+impl MessageDbOp {
+    /// Whether another operation follows at once, so that what is made of the result can wait for it. After
+    /// the last entry that a turn takes, that is the one that reads the group again.
+    pub(crate) fn has_more(&self) -> bool {
+        match self {
+            Self::Observed(op) => op.has_more(),
+            Self::Group(_, op) => {
+                use super::group_store::GroupDbOp::{Take, TakeQueued};
+                matches!(op, Take { .. } | TakeQueued { .. })
+            }
+            _ => false,
+        }
+    }
+}
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 impl MessageDbOp {
     /// The operation's name, for the worker's timing counters.
@@ -136,6 +154,7 @@ impl MessageDbOp {
             Self::CancelPeer(..) => "CancelPeer",
             Self::Retry(..) => "Retry",
             Self::ReleasePeer(..) => "ReleasePeer",
+            Self::Wake(..) => "Wake",
             Self::ResetUnlaunched(..) => "ResetUnlaunched",
             Self::Receive(..) => "Receive",
             Self::Prepare(..) => "Prepare",
@@ -157,6 +176,7 @@ impl MessageDbOp {
             Self::M4Encode(..) => "M4Encode",
             Self::SealRouting(..) => "SealRouting",
             Self::MlsGroupOp(..) => "MlsGroupOp",
+            Self::Group(..) => "Group",
             Self::Mailbox(..) => "Mailbox",
             Self::Push(..) => "Push",
             Self::Queue(..) => "Queue",
@@ -246,7 +266,8 @@ pub(crate) fn conversation_id(local: PeerId, peer: PeerId) -> R<ConversationId> 
     hash.update(b.0);
     Ok(ConversationId(hash.finalize().into()))
 }
-const COLUMNS: &str = "conversation,sender_peer,sender_install,msg_id,lamport,sent_at_ms,body,outgoing,outcome,delivered_at_ms,read_at_ms,cancel_requested,block_reason";
+const COLUMNS: &str = "conversation,sender_peer,sender_install,msg_id,lamport,sent_at_ms,body,outgoing,outcome,delivered_at_ms,read_at_ms,cancel_requested,block_reason,kind,
+    (SELECT count(*) FROM group_read r WHERE r.conversation=message.conversation AND r.since<message.lamport AND r.lamport>=message.lamport AND r.person<>message.sender_peer)";
 pub(super) fn uint(row: &Row<'_>, n: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(n)?;
     value.try_into().map_err(|_| rusqlite::Error::InvalidQuery)
@@ -295,6 +316,18 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<MessageView> {
             Some(3) => Some(BlockReason::Storage),
             _ => return Err(rusqlite::Error::InvalidQuery),
         },
+        kind: match row.get(13)? {
+            TEXT_KIND => MessageKind::Text,
+            INVITE_KIND | ANSWER_KIND => MessageKind::Invite,
+            3 => MessageKind::Joined,
+            4 => MessageKind::Left,
+            5 => MessageKind::Removed,
+            6 => MessageKind::Renamed,
+            7 => MessageKind::Gap,
+            8 => MessageKind::Start,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        read_by: row.get(14)?,
     })
 }
 pub(super) fn find(c: &Connection, key: MessageKey) -> R<Option<MessageView>> {
@@ -311,14 +344,25 @@ fn revision(c: &Connection) -> R<u64> {
 }
 /// Cancels one own text not cancelled yet: no attempt starts again, its outbox job goes, and a
 /// mailbox this device may have handed the ciphertext to stops trying it (Ruling 26).
-fn cancel_row(tx: &Transaction<'_>, key: MessageKey, now: u64) -> R<()> {
+pub(super) fn cancel_row(tx: &Transaction<'_>, key: MessageKey, now: u64) -> R<()> {
     tx.execute("UPDATE message SET cancel_requested=1 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice()]).map_err(sql_error)?;
     let queued=tx.execute("DELETE FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice()]).map_err(sql_error)?;
     if queued>0 {
         super::mailbox_store::record_note(tx,key.conversation,key.sender,key.installation,&crate::mailbox::wire::EntryBody::HandoffWithdraw{msg_id:key.id},now)?;
     }
-    let revision=bump(tx)?;
-    tx.execute("UPDATE conversation SET change_revision=?2 WHERE id=?1",params![key.conversation.0.as_slice(),integer(revision)?]).map_err(sql_error)?;
+    touch(tx,&[key])
+}
+/// Notes that these messages changed: their conversation moves up in the list, unless they are
+/// answers to invites, which nobody sees.
+pub(super) fn touch(tx: &Transaction<'_>, keys: &[MessageKey]) -> R<()> {
+    let revision = integer(bump(tx)?)?;
+    for key in keys {
+        tx.execute(
+            &format!("UPDATE conversation SET change_revision=?5 WHERE id=?1 AND EXISTS(SELECT 1 FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND kind<>{ANSWER_KIND})"),
+            params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice(),revision],
+        )
+        .map_err(sql_error)?;
+    }
     Ok(())
 }
 pub(super) fn bump(tx: &Transaction<'_>) -> R<u64> {
@@ -334,17 +378,29 @@ pub(super) fn bump(tx: &Transaction<'_>) -> R<u64> {
     Ok(next)
 }
 pub(super) fn ensure_conversation(tx: &Transaction<'_>, id: ConversationId, peer: PeerId) -> R<()> {
-    let exists: bool = tx
+    let kind: Option<u8> = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM conversation WHERE id=?1)",
+            "SELECT kind FROM conversation WHERE id=?1",
             params![id.0.as_slice()],
             |r| r.get(0),
         )
+        .optional()
         .map_err(sql_error)?;
-    if !exists {
+    if kind == Some(2) {
+        // `id` is made of the two accounts, and a group's id of its `Found`. So this is no group:
+        // somebody invited to one under this id before the two people met.
+        super::group_store::join::drop_false(tx, id)?;
         let rev = bump(tx)?;
         tx.execute(
-            "INSERT INTO conversation VALUES(?1,?2,0,?3,?4,0)",
+            "UPDATE conversation SET kind=1,peer=?2,change_revision=?3 WHERE id=?1",
+            params![id.0.as_slice(), peer.0.as_slice(), rev as i64],
+        )
+        .map_err(sql_error)?;
+    }
+    if kind.is_none() {
+        let rev = bump(tx)?;
+        tx.execute(
+            "INSERT INTO conversation VALUES(?1,?2,0,?3,?4,0,1)",
             params![
                 id.0.as_slice(),
                 peer.0.as_slice(),
@@ -357,7 +413,7 @@ pub(super) fn ensure_conversation(tx: &Transaction<'_>, id: ConversationId, peer
     Ok(())
 }
 fn conversation(c: &Connection, id: ConversationId) -> R<ConversationView> {
-    let (peer, unread, change): (Vec<u8>, u64, u64) = c
+    let (peer, unread, change): (Option<_>, u64, u64) = c
         .query_row(
             "SELECT peer,unread,change_revision FROM conversation WHERE id=?1",
             params![id.0.as_slice()],
@@ -366,10 +422,14 @@ fn conversation(c: &Connection, id: ConversationId) -> R<ConversationView> {
         .optional()
         .map_err(sql_error)?
         .ok_or_else(|| CoreError::new(ErrorCode::MessageNotFound, "conversation_not_found"))?;
-    let last=c.query_row(&format!("SELECT {COLUMNS} FROM message WHERE conversation=?1 ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT 1"),params![id.0.as_slice()],message_row).optional().map_err(sql_error)?;
+    let last=c.query_row(&format!("SELECT {COLUMNS} FROM message WHERE conversation=?1 AND kind<>{ANSWER_KIND} ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT 1"),params![id.0.as_slice()],message_row).optional().map_err(sql_error)?;
     Ok(ConversationView {
         id,
-        peer: PeerId(peer.try_into().map_err(|_| invalid())?),
+        peer: peer.map(PeerId),
+        group: match peer {
+            Some(_) => None,
+            None => Some(super::group_store::view::summary(c, id)?),
+        },
         last,
         unread,
         change_revision: change,
@@ -409,7 +469,7 @@ pub(crate) fn execute(
                 MessageDbOp::MarkRead(id, ..) => Some(*id),
                 MessageDbOp::SealPending(id, _) | MessageDbOp::BlockPending(id, _) => Some(*id),
                 // Group operations that span conversations (deliveries, holds) pass a zero id.
-                MessageDbOp::MlsGroupOp(id, _) => (id.0 != [0; 32]).then_some(*id),
+                MessageDbOp::MlsGroupOp(id, _) | MessageDbOp::Group(id, _) => (id.0 != [0; 32]).then_some(*id),
                 MessageDbOp::OpenApp(_, id, _, _) => Some(*id),
                 MessageDbOp::Mailbox(super::mailbox_store::MailboxDbOp::ApplyNote { entry, .. }) => {
                     Some(entry.conversation)
@@ -428,6 +488,10 @@ pub(crate) fn execute(
             // when it moved (M6 `Notify`).
             let head = super::mailbox_store::high_water(c)?;
             let mut events = Vec::new();
+            if after > before && let MessageDbReply::GroupDb(reply) = &reply {
+                let others = reply.others().into_iter();
+                events.extend(others.map(|conversation| crate::CoreEvent::MessagesChanged { revision: after, conversation }));
+            }
             if after > before && let Some(conversation) = cid {
                 events.push(crate::CoreEvent::MessagesChanged { revision: after, conversation });
                 if let Some(key) = key && let Some(view) = find(c, key)?
@@ -454,11 +518,14 @@ pub(crate) fn execute(
             release_blocked(c,peer,None,#[cfg(all(feature="test-hooks",debug_assertions))] fault)?;
             Ok(MessageDbReply::Done)
         }
+        MessageDbOp::Wake(peer, now) => {
+            super::mls_store::wake(c, conversation_id(identity.peer, peer)?, now, mls_fault!(fault))?;
+            Ok(MessageDbReply::Done)
+        }
         MessageDbOp::Cancel(key, now) => {
             let tx=c.transaction().map_err(sql_error)?;
-            let view=find(&tx,key)?.ok_or_else(missing)?;
-            if !view.outgoing || key.sender!=identity.peer || key.installation!=identity.installation {return Err(invalid());}
-            if !view.cancel_requested {
+            target(&tx,identity,key,false)?;
+            if !find(&tx,key)?.ok_or_else(missing)?.cancel_requested {
                 cancel_row(&tx,key,now)?;
             }
             let view=find(&tx,key)?.unwrap();
@@ -626,46 +693,7 @@ pub(crate) fn execute(
                     .map_err(sql_error)?;
             }
             let tx = c.transaction().map_err(sql_error)?;
-            ensure_conversation(&tx, cid, peer)?;
-            let (maximum, prev): (u64, Vec<u8>) = tx
-                .query_row(
-                    "SELECT lamport_max,local_prev_hash FROM conversation WHERE id=?1",
-                    params![cid.0.as_slice()],
-                    |r| Ok((uint(r, 0)?, r.get(1)?)),
-                )
-                .map_err(sql_error)?;
-            let lamport = maximum
-                .checked_add(1)
-                .filter(|n| *n <= i64::MAX as u64)
-                .ok_or_else(invalid)?;
-            let frame = TextFrame {
-                key,
-                lamport,
-                prev_hash: prev.try_into().map_err(|_| invalid())?,
-                sent_at_ms: now as u64,
-                body,
-            };
-            // The canonical M4 text frame is never sent (the row is sealed with MLS), but its
-            // hash is the message's `payload_hash` and chain hash, one rule for rows promoted
-            // from M4 and rows made now: M4 receipts for promoted rows keep matching, and
-            // `reconcile` checks a delivered row (outbox row gone) the same way for both.
-            let (wire, hash) = frame.encode();
-            if wire.len() > 61440 {
-                return Err(CoreError::new(
-                    ErrorCode::MessageTooLarge,
-                    "message_frame_too_large",
-                ));
-            }
-            // The row is enqueued awaiting encryption (codec 3); it reserves the size it will
-            // seal to, so sealing it later rarely finds the outbox full.
-            let (count, bytes) = super::mls_store::outbox_usage(&tx)?;
-            let reserved = super::mls_store::reserved_bytes(frame.body.len());
-            if count >= 10_000 || bytes + reserved > super::mls_store::outbox_cap() {
-                return Err(CoreError::new(ErrorCode::StorageFull, "message_queue_full"));
-            }
-            insert_outgoing(&tx, &frame, &hash, 3, &[])?;
-            let rev = bump(&tx)?;
-            tx.execute("UPDATE conversation SET lamport_max=?2,local_prev_hash=?3,change_revision=?4 WHERE id=?1",params![cid.0.as_slice(),lamport as i64,hash.as_slice(),rev as i64]).map_err(sql_error)?;
+            enqueue(&tx, key, peer, TEXT_KIND, body, None, now)?;
             let view = find(&tx, key)?.ok_or_else(invalid)?;
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             if fault == Some(crate::storage::worker::CommitFault::BeforeCommit) {
@@ -689,7 +717,7 @@ pub(crate) fn execute(
         MessageDbOp::SealPending(id, now) => super::mls_store::seal_pending(c, identity, local, id, now, mls_fault!(fault)),
         MessageDbOp::BlockPending(id, reason) => super::mls_store::block_pending(c, identity, id, reason, mls_fault!(fault)),
         MessageDbOp::Reencrypt(key, now, counted) => super::mls_store::reencrypt(c, identity, local, key, now, counted, mls_fault!(fault)),
-        MessageDbOp::OpenApp(from, id, ciphertext, now) => super::mls_store::open_app(c, identity, &from, id, ciphertext, now, mls_fault!(fault)),
+        MessageDbOp::OpenApp(from, id, ciphertext, now) => super::mls_store::open_app(c, identity, local, &from, id, ciphertext, now, mls_fault!(fault)),
         MessageDbOp::MarkWaitingPeerUpdate(key, waiting) => super::mls_store::mark_waiting(c, identity, key, waiting, mls_fault!(fault)),
         MessageDbOp::MlsAcked(key, recipient, now) => super::mls_store::acked(c, identity, key, recipient, now, None, mls_fault!(fault)),
         MessageDbOp::FirstAttempt(op, mut first) => {
@@ -708,16 +736,17 @@ pub(crate) fn execute(
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         MessageDbOp::SealRouting(id, content, issued_at_ms) => super::mls_store::fixture_seal_routing(c, identity, local, id, content, issued_at_ms),
         MessageDbOp::MlsGroupOp(id, op) => super::mls_group::group_op(c, identity, local, id, op, mls_fault!(fault)),
-        MessageDbOp::Mailbox(op) => super::mailbox_store::mailbox_op(c, identity, op, mls_fault!(fault)),
+        MessageDbOp::Mailbox(op) => super::mailbox_store::mailbox_op(c, identity, &local.contacts, op, mls_fault!(fault)),
         MessageDbOp::Push(op) => super::push_store::push_op(c, identity, local, op, mls_fault!(fault)),
         MessageDbOp::Queue(op) => super::queue_store::queue_op(c, identity, local, op, mls_fault!(fault)),
+        MessageDbOp::Group(id, op) => super::group_store::group_op(c, identity, local, id, op, mls_fault!(fault)),
         MessageDbOp::Relays => super::relay_store::load(c).map(MessageDbReply::Relays),
         MessageDbOp::RelaySeen(transport, relay) => {
             super::relay_store::store(c, local, transport, &relay).map(MessageDbReply::RelayStored)
         }
         MessageDbOp::NotifyItems(keys, read) => {
             let tx = c.transaction().map_err(sql_error)?;
-            let items = notify_items(&tx, &keys, &read)?;
+            let items = notify_items(&tx, &local.contacts, &keys, &read)?;
             commit(tx,#[cfg(all(feature="test-hooks",debug_assertions))] fault)?;
             Ok(MessageDbReply::Notify(items))
         }
@@ -727,7 +756,7 @@ pub(crate) fn execute(
                 Some(b) => (integer(b.lamport)?, b.installation.0, b.id.0),
                 None => (0, [0; 32], [0; 16]),
             };
-            let mut q=c.prepare(&format!("SELECT {COLUMNS} FROM message WHERE conversation=?1 AND (?2=0 OR (lamport,sender_install,msg_id)<(?3,?4,?5)) ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT ?6")).map_err(sql_error)?;
+            let mut q=c.prepare(&format!("SELECT {COLUMNS} FROM message WHERE conversation=?1 AND kind<>{ANSWER_KIND} AND (?2=0 OR (lamport,sender_install,msg_id)<(?3,?4,?5)) ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT ?6")).map_err(sql_error)?;
             let mut items = q
                 .query_map(
                     params![
@@ -777,7 +806,9 @@ pub(crate) fn execute(
             } else {
                 (0, [0; 32])
             };
-            let mut q=c.prepare("SELECT id FROM conversation WHERE (?1=0 OR (change_revision,id)<(?2,?3)) ORDER BY change_revision DESC,id DESC LIMIT ?4").map_err(sql_error)?;
+            // A group that the person gave up before getting in, or that only another own device had, is
+            // no conversation. The row stays: a later invite goes on with it.
+            let mut q=c.prepare("SELECT id FROM conversation c WHERE (?1=0 OR (change_revision,id)<(?2,?3)) AND NOT EXISTS(SELECT 1 FROM group_chat g WHERE g.conversation=c.id AND g.phase>0 AND g.joined_at_ms IS NULL AND NOT EXISTS(SELECT 1 FROM message m WHERE m.conversation=c.id)) ORDER BY change_revision DESC,id DESC LIMIT ?4").map_err(sql_error)?;
             let ids = q
                 .query_map(
                     params![before.is_some(), change, id.as_slice(), take + 1],
@@ -808,16 +839,92 @@ pub(crate) fn execute(
         }
     }
 }
+/// `message.kind` of what goes from person to person.
+pub(super) const TEXT_KIND: u8 = 1;
+pub(super) const INVITE_KIND: u8 = 2;
+/// An answer to an invite. Its row is there for the way of a message only: it is never shown.
+pub(super) const ANSWER_KIND: u8 = 9;
+
+/// Puts a message of this installation into its 1:1 conversation with `peer` and into the outbox.
+/// `content` is what is sealed when that is not the text `body`.
+pub(super) fn enqueue(
+    tx: &Transaction<'_>,
+    key: MessageKey,
+    peer: PeerId,
+    kind: u8,
+    body: String,
+    content: Option<crate::mls::payload::Content>,
+    now: i64,
+) -> R<()> {
+    let cid = key.conversation;
+    ensure_conversation(tx, cid, peer)?;
+    let (maximum, prev): (u64, Vec<u8>) = tx
+        .query_row(
+            "SELECT lamport_max,local_prev_hash FROM conversation WHERE id=?1",
+            params![cid.0.as_slice()],
+            |r| Ok((uint(r, 0)?, r.get(1)?)),
+        )
+        .map_err(sql_error)?;
+    let lamport = maximum
+        .checked_add(1)
+        .filter(|n| *n <= i64::MAX as u64)
+        .ok_or_else(invalid)?;
+    let frame = TextFrame {
+        key,
+        lamport,
+        prev_hash: prev.try_into().map_err(|_| invalid())?,
+        sent_at_ms: now as u64,
+        body,
+    };
+    // The canonical M4 text frame is never sent (the row is sealed with MLS), but its
+    // hash is the message's `payload_hash` and chain hash, one rule for rows promoted
+    // from M4 and rows made now: M4 receipts for promoted rows keep matching, and
+    // `reconcile` checks a delivered row (outbox row gone) the same way for both.
+    let (wire, hash) = frame.encode();
+    if wire.len() > 61440 {
+        return Err(CoreError::new(
+            ErrorCode::MessageTooLarge,
+            "message_frame_too_large",
+        ));
+    }
+    let payload = content
+        .map(|content| {
+            crate::mls::payload::ChatMessage {
+                msg_id: key.id,
+                lamport,
+                prev_hash: frame.prev_hash,
+                sent_at_ms: frame.sent_at_ms,
+                content,
+            }
+            .encode_padded()
+        })
+        .transpose()?;
+    // The row is enqueued awaiting encryption (codec 3); it reserves the size it will
+    // seal to, so sealing it later rarely finds the outbox full.
+    let (count, bytes) = super::mls_store::outbox_usage(tx)?;
+    let reserved = match &payload {
+        Some(payload) => super::mls_store::sealed_bytes(payload.len()),
+        None => super::mls_store::reserved_bytes(frame.body.len()),
+    };
+    if count >= 10_000 || bytes + reserved > super::mls_store::outbox_cap() {
+        return Err(CoreError::new(ErrorCode::StorageFull, "message_queue_full"));
+    }
+    insert_outgoing(tx, &frame, &hash, 3, &[], kind, payload.as_ref().map(|p| p.as_slice()))?;
+    tx.execute("UPDATE conversation SET lamport_max=?2,local_prev_hash=?3 WHERE id=?1",params![cid.0.as_slice(),lamport as i64,hash.as_slice()]).map_err(sql_error)?;
+    touch(tx, &[key])
+}
 fn insert_outgoing(
     tx: &Transaction<'_>,
     frame: &TextFrame,
     hash: &[u8; 32],
     codec: u8,
     wire: &[u8],
+    kind: u8,
+    payload: Option<&[u8]>,
 ) -> R<()> {
     let k = frame.key;
     tx.execute(
-        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,1,0,NULL,NULL,1,0,NULL,NULL,?10)",
+        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,1,0,NULL,NULL,1,0,NULL,NULL,?10,?11)",
         params![
             k.conversation.0.as_slice(),
             k.sender.0.as_slice(),
@@ -828,19 +935,21 @@ fn insert_outgoing(
             hash.as_slice(),
             integer(frame.sent_at_ms)?,
             frame.body,
-            [].as_slice() as &[u8]
+            [].as_slice() as &[u8],
+            kind
         ],
     )
     .map_err(sql_error)?;
     tx.execute(
-        "INSERT INTO outbox(conversation,sender_peer,sender_install,msg_id,codec,wire,attempts,retry_delay_ms,next_retry_at_ms,dispatch_state) VALUES(?1,?2,?3,?4,?5,?6,0,1000,0,0)",
+        "INSERT INTO outbox(conversation,sender_peer,sender_install,msg_id,codec,wire,attempts,retry_delay_ms,next_retry_at_ms,dispatch_state,payload) VALUES(?1,?2,?3,?4,?5,?6,0,1000,0,0,?7)",
         params![
             k.conversation.0.as_slice(),
             k.sender.0.as_slice(),
             k.installation.0.as_slice(),
             k.id.0.as_slice(),
             codec,
-            wire
+            wire,
+            payload
         ],
     )
     .map_err(sql_error)?;
@@ -1262,7 +1371,7 @@ fn fill(c: &mut Connection, key: MessageKey, count: u64, target: Option<u64>) ->
             }
         }
         // Stand-in sealed rows (codec 2) of an exact wire size: the quota counts their frames.
-        insert_outgoing(&tx, &frame, &hash, 2, &wire)?;
+        insert_outgoing(&tx, &frame, &hash, 2, &wire, TEXT_KIND, None)?;
         prev = hash;
         jobs += 1;
         total += wire.len() as u64;
@@ -1303,6 +1412,12 @@ pub(crate) enum MessageDbReply {
     /// The reply for a received MLS ciphertext that carried (or carried before) this text; true
     /// when the text came from the other account and was stored just now.
     OpenedText(crate::mls::wire::MlsReply, MessageKey, bool),
+    /// An answer to an invite, stored just now, and what of it the group's log did not have.
+    OpenedAnswer {
+        reply: crate::mls::wire::MlsReply,
+        key: MessageKey,
+        answered: (crate::group::GroupId, Vec<crate::group::EntryHash>),
+    },
     /// The reply for my `Read` receipt from another of my devices that made messages of the
     /// conversation read here just now (M6, spec 6.4), or ended its generic push notification
     /// (Ruling R21).
@@ -1324,6 +1439,7 @@ pub(crate) enum MessageDbReply {
     /// current devices (revoked or no longer listed since). Nothing changed; it is not taken.
     NotCurrent,
     Group(super::mls_group::GroupReply),
+    GroupDb(super::group_store::GroupDbReply),
     Mailbox(super::mailbox_store::MailboxDbReply),
     Push(super::push_store::PushDbReply),
     Queue(super::queue_store::QueueDbReply),
@@ -1438,6 +1554,7 @@ impl MessageDbOp {
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             Self::M4Encode(_) | Self::SealRouting(..) => false,
             Self::MlsGroupOp(_, op) => op.writes(),
+            Self::Group(_, op) => op.writes(),
             Self::Mailbox(op) => op.writes(),
             Self::Push(op) => op.writes(),
             Self::Queue(op) => op.writes(),
@@ -1492,12 +1609,15 @@ impl MessageDbOp {
 /// the next text alerts. One that came read already clears or updates what it shows.
 pub(super) fn notify_items(
     tx: &Transaction<'_>,
+    contacts: &[Contact],
     keys: &[MessageKey],
     read: &[ConversationId],
 ) -> R<Vec<crate::event::NotifyItem>> {
     let keys: std::collections::BTreeSet<MessageKey> = keys.iter().copied().collect();
     let mut counts: std::collections::BTreeMap<ConversationId, u32> =
         read.iter().map(|id| (*id, 0)).collect();
+    // How many of them say that somebody accepted an invite. They are no unread messages.
+    let mut accepts = std::collections::BTreeMap::<ConversationId, u32>::new();
     let mut received = std::collections::BTreeSet::new();
     for k in keys {
         let seen: Option<bool> = tx
@@ -1510,6 +1630,10 @@ pub(super) fn notify_items(
             .map_err(sql_error)?;
         match seen {
             Some(false) => *counts.entry(k.conversation).or_default() += 1,
+            Some(true) if super::group_store::invite::answer_shows(tx, k)? => {
+                *counts.entry(k.conversation).or_default() += 1;
+                *accepts.entry(k.conversation).or_default() += 1;
+            }
             Some(true) => {}
             None => continue,
         }
@@ -1529,18 +1653,28 @@ pub(super) fn notify_items(
                 .query_row(
                     "SELECT peer,unread FROM conversation WHERE id=?1",
                     params![conversation.0.as_slice()],
-                    |r| Ok((bytes::<32>(r, 0)?, uint(r, 1)?)),
+                    |r| Ok((r.get::<_, Option<_>>(0)?, uint(r, 1)?)),
                 )
                 .map_err(sql_error)?;
             let silenced = new_messages > 0 && ended.contains(&conversation);
+            let accepts = accepts.get(&conversation).copied().unwrap_or_default();
+            let unread = unread.saturating_add(accepts.into());
+            let (title, preview) = match peer {
+                Some(_) if accepts > 0 => {
+                    let more = u32::try_from(unread - 1).unwrap_or(u32::MAX);
+                    (String::new(), Some(preview_text(ACCEPTED_TEXT, more)))
+                }
+                // The alias is the actor's (`publish_notify`).
+                Some(_) => (String::new(), last_unread_preview(tx, conversation, unread)?),
+                None => super::group_store::view::notice(tx, contacts, conversation, unread)?,
+            };
             Ok(crate::event::NotifyItem {
                 conversation,
-                peer: PeerId(peer),
+                peer: peer.map(PeerId),
                 new_messages: if silenced { 0 } else { new_messages },
                 unread,
-                // The alias is the actor's (`publish_notify`); the store has no contacts.
-                title: String::new(),
-                preview: last_unread_preview(tx, conversation, unread)?,
+                title,
+                preview,
                 silenced,
             })
         })
@@ -1551,11 +1685,14 @@ pub(crate) const PREVIEW_BYTES: usize = 48;
 /// The start of `body` a notification shows: at most `PREVIEW_BYTES` bytes, cut at a character
 /// boundary.
 pub(crate) fn preview_prefix(body: &str) -> &str {
-    let mut end = body.len().min(PREVIEW_BYTES);
-    while !body.is_char_boundary(end) {
+    prefix(body, PREVIEW_BYTES)
+}
+fn prefix(text: &str, bytes: usize) -> &str {
+    let mut end = text.len().min(bytes);
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    &body[..end]
+    &text[..end]
 }
 /// A notification's body (M7): the start of the last unread text (`preview_prefix`), and
 /// `"<start> 외 N개"` when `more` (N) other messages are unread too.
@@ -1567,22 +1704,48 @@ pub fn preview_text(body: &str, more: u32) -> String {
         format!("{prefix} 외 {more}개")
     }
 }
+/// What a notification shows of an invite to a group with this title, if it has one.
+pub(crate) fn invite_text(title: &str) -> String {
+    match title {
+        "" | super::group_store::invite::NO_TITLE => "그룹 초대".to_owned(),
+        title => {
+            // The end of a long title is cut here, so that the mark after it stays.
+            const BEFORE: &str = "그룹 초대: ";
+            let room = PREVIEW_BYTES - BEFORE.len() - isolated("").len();
+            format!("{BEFORE}{}", isolated(prefix(title, room)))
+        }
+    }
+}
+/// A name that somebody else chose, in a sentence. Its direction ends with it, as with `isolatedName` in
+/// the app.
+fn isolated(name: &str) -> String {
+    format!("\u{2068}{name}\u{2069}")
+}
+/// What a notification shows of a text in a group.
+pub(crate) fn said_by(name: &str, text: &str) -> String {
+    format!("{}: {text}", isolated(name))
+}
+/// What a notification shows of the first answer that accepts an invite.
+pub(crate) const ACCEPTED_TEXT: &str = "그룹 초대를 수락했어요";
 /// `preview_text` of the conversation's last unread text from the other account, the other
 /// unread ones counted; `None` with nothing unread.
 fn last_unread_preview(c: &Connection, conversation: ConversationId, unread: u64) -> R<Option<String>> {
     if unread == 0 {
         return Ok(None);
     }
-    let body: Option<String> = c
+    let last: Option<(String, u8)> = c
         .query_row(
-            "SELECT body FROM message WHERE conversation=?1 AND outgoing=0 AND seen_local=0 ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT 1",
+            "SELECT body,kind FROM message WHERE conversation=?1 AND outgoing=0 AND seen_local=0 ORDER BY lamport DESC,sender_install DESC,msg_id DESC LIMIT 1",
             params![conversation.0.as_slice()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(sql_error)?;
     let more = u32::try_from(unread - 1).unwrap_or(u32::MAX);
-    Ok(body.map(|body| preview_text(&body, more)))
+    Ok(last.map(|(body, kind)| match kind {
+        INVITE_KIND => preview_text(&invite_text(&body), more),
+        _ => preview_text(&body, more),
+    }))
 }
 impl MessageRepo {
     pub(crate) async fn operation(&self, op: MessageDbOp) -> R<MessageDbReply> {
@@ -1694,7 +1857,7 @@ fn receive(
     }
     ensure_conversation(&tx, k.conversation, k.sender)?;
     tx.execute(
-        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,?9,NULL,0,0,NULL,NULL,X'')",
+        "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,?9,NULL,0,0,NULL,NULL,X'',1)",
         params![
             k.conversation.0.as_slice(),
             k.sender.0.as_slice(),
@@ -1752,7 +1915,7 @@ pub(super) fn target(
     let (outgoing, peer) = c
         .prepare_cached(
             "SELECT m.outgoing, c.peer FROM message m JOIN conversation c ON c.id=m.conversation
-             WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=?4",
+             WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=?4 AND c.kind=1",
         )
         .map_err(sql_error)?
         .query_row(
@@ -1895,12 +2058,7 @@ fn apply_receipt(
     let changed=tx.execute("UPDATE message SET delivered_at_ms=coalesce(delivered_at_ms,?5),read_at_ms=CASE WHEN ?6=2 THEN coalesce(read_at_ms,?5) ELSE read_at_ms END WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND (delivered_at_ms IS NULL OR (?6=2 AND read_at_ms IS NULL))",params![k.conversation.0.as_slice(),k.sender.0.as_slice(),k.installation.0.as_slice(),k.id.0.as_slice(),integer(now)?,r.kind.number()]).map_err(sql_error)?;
     tx.execute("DELETE FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![k.conversation.0.as_slice(),k.sender.0.as_slice(),k.installation.0.as_slice(),k.id.0.as_slice()]).map_err(sql_error)?;
     if changed > 0 {
-        let rev = bump(&tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![k.conversation.0.as_slice(), integer(rev)?],
-        )
-        .map_err(sql_error)?;
+        touch(&tx, &[k])?;
     }
     commit(
         tx,
@@ -1971,12 +2129,7 @@ fn attempt_outcome(
         } else {
             tx.execute("UPDATE outbox SET dispatch_state=?5 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",params![k.conversation.0.as_slice(),k.sender.0.as_slice(),k.installation.0.as_slice(),k.id.0.as_slice(),if block.is_some() {2} else {0}]).map_err(sql_error)?;
         }
-        let rev = bump(&tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![k.conversation.0.as_slice(), integer(rev)?],
-        )
-        .map_err(sql_error)?;
+        touch(&tx, &[k])?;
     }
     commit(
         tx,
@@ -2320,9 +2473,11 @@ fn release_blocked(c:&mut Connection,peer:PeerId,key:Option<MessageKey>,
     if let Some(k)=key {values.extend([k.sender.0.to_vec().into(),k.installation.0.to_vec().into(),k.id.0.to_vec().into()]);}
     let filter=format!("conversation=(SELECT id FROM conversation WHERE peer=?1){condition} AND cancel_requested=0 AND delivered_at_ms IS NULL AND outcome=2");
     // Only rows with retained retry work can be released; never recreate terminal payloads.
-    let changed=tx.execute(&format!("UPDATE message SET outcome=0,block_reason=NULL WHERE {filter} AND EXISTS(SELECT 1 FROM outbox o WHERE o.conversation=message.conversation AND o.sender_peer=message.sender_peer AND o.sender_install=message.sender_install AND o.msg_id=message.msg_id AND o.dispatch_state=2)"),rusqlite::params_from_iter(values.iter())).map_err(sql_error)?;
+    let released:Vec<u8>=tx.prepare(&format!("UPDATE message SET outcome=0,block_reason=NULL WHERE {filter} AND EXISTS(SELECT 1 FROM outbox o WHERE o.conversation=message.conversation AND o.sender_peer=message.sender_peer AND o.sender_install=message.sender_install AND o.msg_id=message.msg_id AND o.dispatch_state=2) RETURNING kind"))
+        .and_then(|mut s|s.query_map(rusqlite::params_from_iter(values.iter()),|r|r.get(0))?.collect())
+        .map_err(sql_error)?;
     tx.execute(&format!("UPDATE outbox SET dispatch_state=0,next_retry_at_ms=0 WHERE conversation=(SELECT id FROM conversation WHERE peer=?1){condition} AND dispatch_state=2 AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=outbox.conversation AND m.sender_peer=outbox.sender_peer AND m.sender_install=outbox.sender_install AND m.msg_id=outbox.msg_id AND m.outcome=0 AND m.cancel_requested=0 AND m.delivered_at_ms IS NULL)"),rusqlite::params_from_iter(values.iter())).map_err(sql_error)?;
-    if changed>0 {
+    if released.iter().any(|kind|*kind!=ANSWER_KIND) {
         let rev=bump(&tx)?;
         tx.execute("UPDATE conversation SET change_revision=?2 WHERE peer=?1",params![peer.0.as_slice(),integer(rev)?]).map_err(sql_error)?;
     }
@@ -2340,7 +2495,7 @@ mod due_tests {
         let tx = c.transaction().unwrap();
         for peer in [1u8, 2] {
             tx.execute(
-                "INSERT INTO conversation VALUES(?1,?1,0,?1,0,0)",
+                "INSERT INTO conversation VALUES(?1,?1,0,?1,0,0,1)",
                 params![[peer; 32].as_slice()],
             )
             .unwrap();
@@ -2348,7 +2503,7 @@ mod due_tests {
         for n in 0..=count {
             let peer = if n < count { 1u8 } else { 2 };
             let id = (n as u128).to_be_bytes();
-            tx.execute("INSERT INTO message VALUES(?1,?1,?1,?2,?3,?1,?1,0,0,'body',0,0,NULL,NULL,0,0,NULL,NULL,X'')",params![[peer;32].as_slice(),id.as_slice(),n as i64]).unwrap();
+            tx.execute("INSERT INTO message VALUES(?1,?1,?1,?2,?3,?1,?1,0,0,'body',0,0,NULL,NULL,0,0,NULL,NULL,X'',1)",params![[peer;32].as_slice(),id.as_slice(),n as i64]).unwrap();
             tx.execute(
                 "INSERT INTO receipt_job VALUES(?1,?1,?1,?2,?1,1,0,0)",
                 params![[peer; 32].as_slice(), id.as_slice()],
@@ -2609,11 +2764,11 @@ mod due_tests {
         }
         for peer in 3u8..=18 {
             c.execute(
-                "INSERT INTO conversation VALUES(?1,?1,0,?1,0,0)",
+                "INSERT INTO conversation VALUES(?1,?1,0,?1,0,0,1)",
                 params![[peer; 32].as_slice()],
             )
             .unwrap();
-            c.execute("INSERT INTO message VALUES(?1,?1,?1,?2,0,?1,?1,0,0,'body',0,0,NULL,NULL,0,0,NULL,NULL,X'')",params![[peer;32].as_slice(),[peer;16].as_slice()]).unwrap();
+            c.execute("INSERT INTO message VALUES(?1,?1,?1,?2,0,?1,?1,0,0,'body',0,0,NULL,NULL,0,0,NULL,NULL,X'',1)",params![[peer;32].as_slice(),[peer;16].as_slice()]).unwrap();
             c.execute(
                 "INSERT INTO receipt_job VALUES(?1,?1,?1,?2,?1,1,0,0)",
                 params![[peer; 32].as_slice(), [peer; 16].as_slice()],
@@ -2694,7 +2849,7 @@ fn mark_read(
             return Err(invalid());
         }
         let view = find(&tx, *key)?.ok_or_else(missing)?;
-        if view.outgoing || key.sender == identity.peer || key.sender != current.peer {
+        if view.outgoing || key.sender == identity.peer || Some(key.sender) != current.peer {
             return Err(invalid());
         }
     }
@@ -2744,7 +2899,7 @@ fn mark_read(
     // Ruling R21: what the notification shows follows the read (cancelled once nothing is
     // unread, else updated without alerting); a read that changed nothing leaves it.
     let notify = if changed > 0 || ended {
-        notify_items(&tx, &[], &[id])?
+        notify_items(&tx, &local.contacts, &[], &[id])?
     } else {
         Vec::new()
     };

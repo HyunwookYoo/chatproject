@@ -84,6 +84,8 @@ Future<Map<Symbol, Map<Symbol, dynamic>>> _captureOwnedInputs() async {
       outgoing: true,
       state: chat.DeliveryState.queued,
       cancelRequested: false,
+      kind: message.MessageKind.text,
+      readBy: 0,
     ),
   );
   RustLib.initMock(api: api);
@@ -135,6 +137,8 @@ void main() {
       outgoing: true,
       state: chat.DeliveryState.sentDirect,
       cancelRequested: false,
+      kind: message.MessageKind.text,
+      readBy: 0,
     );
     expect(view.toString().contains(body), isFalse);
     expect(

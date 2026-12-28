@@ -1,7 +1,16 @@
 use super::frame::ALPN;
 use crate::{CoreError, ErrorCode};
+use iroh::address_lookup::{AddressLookup, EndpointData};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+/// What an address lookup answers.
+type Found = futures_util::stream::BoxStream<
+    'static,
+    Result<iroh::address_lookup::Item, iroh::address_lookup::Error>,
+>;
 
 #[derive(Debug, Clone)]
 pub enum NetworkProfile {
@@ -27,6 +36,61 @@ pub fn trust_local_relay_for_test(relay: iroh::RelayUrl, roots: iroh::tls::CaTls
     LOCAL_RELAY_ROOTS.lock().unwrap().push((relay, roots));
 }
 
+/// Devices whose address nobody is asked for now (`NetworkHandle::dial_by_relay`).
+#[derive(Debug, Default)]
+pub(crate) struct Quiet {
+    ids: Mutex<BTreeSet<EndpointId>>,
+    /// Every device whose address was asked for, in order.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(crate) asked: Mutex<Vec<EndpointId>>,
+}
+impl Quiet {
+    /// Nobody is asked for `id`'s address until the answer is dropped.
+    pub(crate) fn keep(&self, id: EndpointId) -> impl Drop + '_ {
+        struct Kept<'a>(&'a Quiet, EndpointId);
+        impl Drop for Kept<'_> {
+            fn drop(&mut self) {
+                self.0.ids.lock().unwrap().remove(&self.1);
+            }
+        }
+        self.ids.lock().unwrap().insert(id);
+        Kept(self, id)
+    }
+}
+/// An address lookup that is not asked for the devices in `quiet`. A dial goes on without it as soon
+/// as it has an address, so one that names a relay works (iroh 1.3.0
+/// `RemotePathState::resolve_remote`).
+#[derive(Debug)]
+pub(crate) struct Asking<T> {
+    pub(crate) lookup: T,
+    pub(crate) quiet: Arc<Quiet>,
+}
+impl<T: AddressLookup> AddressLookup for Asking<T> {
+    fn publish(&self, data: &EndpointData) {
+        self.lookup.publish(data);
+    }
+    fn resolve(&self, id: EndpointId) -> Option<Found> {
+        if self.quiet.ids.lock().unwrap().contains(&id) {
+            return None;
+        }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        self.quiet.asked.lock().unwrap().push(id);
+        self.lookup.resolve(id)
+    }
+}
+/// The endpoint finds addresses in the DHT from now on, and publishes its relay there.
+pub(crate) fn add_dht_lookup(endpoint: &Endpoint, quiet: Arc<Quiet>) -> Result<(), CoreError> {
+    let failed = || CoreError::new(ErrorCode::TransportFailed, "endpoint bind failed");
+    let lookup = iroh_mainline_address_lookup::DhtAddressLookup::builder()
+        .secret_key(endpoint.secret_key().clone())
+        .addr_filter(iroh::address_lookup::AddrFilter::relay_only())
+        .build()
+        .map_err(|_| failed())?;
+    let lookups = endpoint.address_lookup().map_err(|_| failed())?;
+    lookups.add(Asking { lookup, quiet });
+    Ok(())
+}
+
 /// An address lookup a test adds beside an endpoint's own (`NetworkHandle::address_lookup_for_test`):
 /// a lookup of `addr`'s endpoint answers `addr` once `released` holds `true`; others find nothing.
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -36,16 +100,8 @@ pub(crate) struct TestLookup {
     pub(crate) released: tokio::sync::watch::Receiver<bool>,
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
-impl iroh::address_lookup::AddressLookup for TestLookup {
-    fn resolve(
-        &self,
-        id: EndpointId,
-    ) -> Option<
-        futures_util::stream::BoxStream<
-            'static,
-            Result<iroh::address_lookup::Item, iroh::address_lookup::Error>,
-        >,
-    > {
+impl AddressLookup for TestLookup {
+    fn resolve(&self, id: EndpointId) -> Option<Found> {
         use futures_util::StreamExt;
         if id != self.addr.id {
             return None;
@@ -101,10 +157,8 @@ pub(crate) async fn bind_endpoint_on(
         ]);
     let builder = match profile {
         NetworkProfile::Direct => builder.relay_mode(RelayMode::Disabled),
-        NetworkProfile::Public => builder.relay_mode(RelayMode::Default).address_lookup(
-            iroh_mainline_address_lookup::DhtAddressLookup::builder()
-                .addr_filter(iroh::address_lookup::AddrFilter::relay_only()),
-        ),
+        // The transport manager adds the DHT lookup (`add_dht_lookup`).
+        NetworkProfile::Public => builder.relay_mode(RelayMode::Default),
         #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
         NetworkProfile::Local { relay } => {
             let builder = builder.relay_mode(match relay {

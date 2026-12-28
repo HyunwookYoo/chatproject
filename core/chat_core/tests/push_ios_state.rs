@@ -215,3 +215,55 @@ async fn stale_state_files_removed_at_start() {
     assert!(decode_state(&std::fs::read(&path).unwrap()).is_some());
     assert_eq!(std::fs::read(&inbox).unwrap(), b"x", "the inbox is the app's to take");
 }
+
+/// A device that the contact took out has the keys until the next Commit, and the state file has them
+/// for the epochs before that too. Its text is not shown any more, before any Commit or message.
+#[tokio::test]
+async fn a_text_of_a_revoked_device_is_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a1, b1, conv, net, proxy) = ios_receiver(dir.path()).await;
+    let path = state_path(dir.path(), &own_tag(&b1, conv).await);
+    settle!([&a1, &b1], path.exists());
+    offline(&a1, &b1).await;
+    let (_, text) = pushed_text(&a1, &b1, &proxy, 1, "from the lost phone").await;
+    let shown = || nse_preview(&std::fs::read(&path).unwrap(), &text);
+    assert_eq!(shown().as_deref(), Some("from the lost phone"));
+
+    // A has only A2 now, which never comes online.
+    let person = a1.peer;
+    drop(a1);
+    let new = record(A, &[A2], 1);
+    publish(&net, A, &new);
+    online(&b1).await;
+    // No Commit yet.
+    b1.account.message_test_m4_peer(true).await.unwrap();
+    let epoch = state(&b1, conv).await.group_epoch;
+    assert!(b1.account.refresh_record(person).await.is_err());
+    let hash = chat_core::account::record_hash(&new);
+    b1.account.confirm_remote_record(person, hash).await.unwrap();
+    settle!([&b1], shown().is_none());
+    let file = std::fs::read(&path).unwrap();
+    let keys = [b"CNP1\0\0", decode_state(&file).unwrap().snapshot].concat();
+    assert!(nse_preview(&keys, &text).is_some(), "the state has the keys still");
+    assert_eq!(state(&b1, conv).await.group_epoch, epoch);
+}
+
+/// A phone that updates has files that do not name the devices of the contact.
+#[tokio::test]
+async fn an_old_state_file_is_written_anew_at_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a1, b1, conv, _net, _proxy) = ios_receiver(dir.path()).await;
+    let path = state_path(dir.path(), &own_tag(&b1, conv).await);
+    settle!([&a1, &b1], path.exists());
+    let new = std::fs::read(&path).unwrap();
+    let snapshot = decode_state(&new).unwrap().snapshot;
+    std::fs::write(&path, [b"CNP1\0\x06remote", snapshot].concat()).unwrap();
+    b1.account
+        .push_configure(PushConfig {
+            proxy_url: Some(PROXY_URL.into()),
+            platform: Some(Platform::Apns),
+            snapshot_dir: Some(dir.path().into()),
+        })
+        .unwrap();
+    settle!([&a1, &b1], std::fs::read(&path).unwrap() == new);
+}

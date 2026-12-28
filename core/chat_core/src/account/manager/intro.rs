@@ -98,7 +98,9 @@ pub(super) enum IntroOutcome {
 pub(super) fn intro_outcome(result: &Result<MlsReply, ErrorCode>) -> IntroOutcome {
     match result {
         Ok(MlsReply::Introduced(IntroResult::Added | IntroResult::Known)) => IntroOutcome::Accepted,
-        Ok(MlsReply::Busy) | Err(ErrorCode::TransportFailed) => IntroOutcome::Retry,
+        Ok(MlsReply::Busy | MlsReply::GroupsOnly) | Err(ErrorCode::TransportFailed) => {
+            IntroOutcome::Retry
+        }
         Err(ErrorCode::PeerNotConnected | ErrorCode::NetworkTimeout) => IntroOutcome::Silent,
         _ => IntroOutcome::Ended,
     }
@@ -436,6 +438,7 @@ mod tests {
             Ended
         ));
         assert!(matches!(intro_outcome(&Ok(MlsReply::Busy)), Retry));
+        assert!(matches!(intro_outcome(&Ok(MlsReply::GroupsOnly)), Retry));
         assert!(matches!(
             intro_outcome(&Err(ErrorCode::TransportFailed)),
             Retry

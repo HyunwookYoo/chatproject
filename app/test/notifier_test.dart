@@ -5,7 +5,9 @@ import 'package:chat_app/account/account_model.dart';
 import 'package:chat_app/account/screens/contact_preview_screen.dart';
 import 'package:chat_app/mailbox/mailbox_platform.dart';
 import 'package:chat_app/mailbox/notifier.dart';
+import 'package:chat_app/group/group_screen.dart';
 import 'package:chat_app/main.dart';
+import 'package:chat_app/message/room.dart';
 import 'package:chat_app/message/screens/conversation_screen.dart';
 import 'package:chat_app/push/push_platform.dart';
 import 'package:chat_app/src/rust/api/account.dart' as a;
@@ -14,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_group_client.dart';
 import 'support/fake_mailbox.dart';
 import 'support/fake_message_client.dart' as m;
 import 'support/fake_network_client.dart';
@@ -93,6 +96,67 @@ void main() {
     expect(platform.notifications.single.body, '안녕 외 1개');
   });
 
+  r.NotifyItem group(int newMessages, int unread, {String title = 'hiking'}) =>
+      r.NotifyItem(
+        conversation: _bytes(1),
+        newMessages: newMessages,
+        unread: BigInt.from(unread),
+        title: title,
+        preview: unread == 0 ? null : '\u2068민수\u2069: 9시에 봐요',
+        silenced: false,
+      );
+
+  test('a group is notified under its title and ends with its last unread '
+      'text', () {
+    notify([group(1, 1), _item(2, 1, 1)]);
+    expect(platform.notifications, [
+      (
+        id: _id1,
+        title: isolatedName('hiking'),
+        body: '\u2068민수\u2069: 9시에 봐요',
+        update: false,
+      ),
+      (id: 0x02020202, title: '새 메시지', body: '새 메시지 1개', update: false),
+    ]);
+    notify([group(0, 0)]);
+    expect(platform.cancelled, [_id1]);
+    notify([group(1, 1, title: '')]);
+    expect(platform.notifications.last.title, '그룹');
+  });
+
+  test('only the group on screen is quiet, not a chat with the same id', () {
+    notifier.openRoom = GroupRoom(_bytes(1));
+    notify([group(1, 1)]);
+    expect(platform.notifications, isEmpty);
+    notifier.openRoom = PersonRoom(_bytes(1));
+    notify([group(1, 1)]);
+    expect(platform.notifications, hasLength(1));
+  });
+
+  test('a tap finds a group by the 4 bytes and by the whole id', () async {
+    final messages = m.FakeMessageClient()
+      ..conversations = [groupRow(1), m.conversation(5, revision: 2)];
+    addTearDown(messages.controller.close);
+    expect(
+      await conversationRoom(messages, platformId: _id1),
+      GroupRoom(_bytes(1)),
+    );
+    expect(
+      await conversationRoom(messages, conversationId: _bytes(1)),
+      GroupRoom(_bytes(1)),
+    );
+    // A group and a chat share the 4 bytes: nothing says which one was meant.
+    messages.conversations.add(m.conversation(1, revision: 3));
+    expect(await conversationRoom(messages, platformId: _id1), isNull);
+    // The notification says it is a group, and the list says it is a chat.
+    messages.conversations = [m.conversation(1)];
+    notify([group(1, 1)]);
+    expect(
+      await conversationRoom(messages, platformId: _id1, notifier: notifier),
+      isNull,
+    );
+  });
+
   test('unread 0 cancels the conversation notification', () {
     notify([_item(1, 3, 3)]);
     notify([_item(1, 0, 0)]);
@@ -131,7 +195,7 @@ void main() {
   test('a contact notification opens before the first message unless its '
       'short ID is ambiguous', () async {
     // Shown also while that conversation is open: it says who was added.
-    notifier.openPeer = _bytes(7);
+    notifier.openRoom = PersonRoom(_bytes(7));
     bus.add(
       r.ChatEvent.contactIntroduced(
         peer: _bytes(7),
@@ -157,9 +221,9 @@ void main() {
     expect(platform.notifications.last.body, '내 초대로 새 연락처가 추가됐어요');
     final messages = m.FakeMessageClient()..conversations = [];
     addTearDown(messages.controller.close);
-    Future<List<int>?> tap() =>
-        conversationPeer(messages, platformId: _id1, notifier: notifier);
-    expect(await tap(), _bytes(7));
+    Future<Room?> tap() =>
+        conversationRoom(messages, platformId: _id1, notifier: notifier);
+    expect(await tap(), PersonRoom(_bytes(7)));
     messages.conversations = [m.conversation(1)];
     expect(await tap(), isNull);
     messages.conversations = [];
@@ -201,7 +265,7 @@ void main() {
   test(
     'the conversation on screen is not notified while the app is resumed',
     () {
-      notifier.openPeer = _bytes(101);
+      notifier.openRoom = PersonRoom(_bytes(101));
       notify([_item(1, 2, 2)]);
       expect(platform.notifications, isEmpty);
       lifecycle = AppLifecycleState.hidden;
@@ -229,16 +293,19 @@ void main() {
       ..conversations = [
         for (var i = 1; i <= 50; i++) m.conversation(i, revision: 52 - i),
       ];
-    expect(await conversationPeer(messages, platformId: _id1), _bytes(2));
-    expect(await conversationPeer(messages, platformId: 77), isNull);
+    expect(
+      await conversationRoom(messages, platformId: _id1),
+      PersonRoom(_bytes(2)),
+    );
+    expect(await conversationRoom(messages, platformId: 77), isNull);
     final unknown = _bytes(1)..last = 99;
-    expect(await conversationPeer(messages, conversationId: unknown), isNull);
+    expect(await conversationRoom(messages, conversationId: unknown), isNull);
     final other = m.conversation(51)..id.setRange(0, 4, _bytes(1));
     messages.conversations.add(other);
-    expect(await conversationPeer(messages, platformId: _id1), isNull);
+    expect(await conversationRoom(messages, platformId: _id1), isNull);
     expect(
-      await conversationPeer(messages, conversationId: other.id),
-      other.peer,
+      await conversationRoom(messages, conversationId: other.id),
+      PersonRoom(other.peer!),
     );
     await messages.controller.close();
   });
@@ -310,6 +377,55 @@ void main() {
     accounts.dispose();
     await core.controller.close();
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  for (final platformName in [TargetPlatform.windows, TargetPlatform.android]) {
+    testWidgets(
+      'a notification opens the group',
+      (tester) async {
+        final core = FakeNetworkClient();
+        final messages = m.FakeMessageClient()
+          ..conversations = [groupRow(1), m.conversation(5, revision: 2)];
+        final groups = FakeGroupClient(messages);
+        final accounts = AccountModel(ActiveAccountClient());
+        await accounts.open();
+        final channel = FakeMailboxPlatform();
+        await tester.pumpWidget(
+          ChatApp(
+            core: core,
+            network: core,
+            account: accounts,
+            messages: messages,
+            groups: groups,
+            mailbox: FakeMailboxClient()..firstLinkShown = true,
+            mailboxPlatform: channel,
+          ),
+        );
+        // Nobody touched the app yet, as after a start by the tap.
+        channel.onOpenConversation!(_id1);
+        await tester.pumpAndSettle();
+        expect(find.byType(ConversationScreen), findsNothing);
+        expect(
+          tester.widget<GroupScreen>(find.byType(GroupScreen)).group.id,
+          _bytes(1),
+        );
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        channel.onOpenConversation!(0x05050505);
+        await tester.pumpAndSettle();
+        expect(find.byType(GroupScreen), findsNothing);
+        expect(
+          tester
+              .widget<ConversationScreen>(find.byType(ConversationScreen))
+              .peer,
+          _bytes(6),
+        );
+        await tester.pumpWidget(const SizedBox());
+        accounts.dispose();
+        await core.controller.close();
+      },
+      variant: TargetPlatformVariant.only(platformName),
+    );
+  }
 
   testWidgets('a push tag selects the full conversation ID even when a '
       'different conversation has the same notification ID', (tester) async {

@@ -4,6 +4,8 @@
 //!   the conversation has a group. If one says yes this device sends it a `JoinRequest` with a
 //!   new KeyPackage and waits for the Welcome; otherwise it collects KeyPackages from those
 //!   devices and creates the group.
+//! * A device that gets a message of a group it is not in waits 30 s for the Welcome of whoever
+//!   added it, and then asks for the group in the same way (`poll_outside`, M9 spec 16).
 //! * `sync_members` keeps the group in step with both accounts' device lists: one own Commit at
 //!   a time, queued in `mls_delivery` for every other member installation (and a Welcome for
 //!   every added one) until each of them acknowledges it.
@@ -23,17 +25,20 @@
 use super::*;
 use crate::account::{
     Lookup, auth,
-    connection::{Input, Session},
+    connection::{Input, Session, unanswered},
 };
 use crate::message::mls_group::{
-    Committed, DELIVER_WELCOME, Delivery, DueDelivery, GroupOp, GroupReply, Outcome, OwnWelcome,
+    Committed, DELIVER_WELCOME, Delivery, DueDelivery, Giving, GroupOp, GroupReply, Outcome,
+    OwnWelcome,
 };
 use crate::message::store::{MessageDbOp, MessageDbReply, OpenFrom, conversation_id};
 use crate::message::types::{BlockReason, ConversationId, MessageKey};
 use crate::message::wire::{Frame, RejectReason};
 use crate::mls::{
-    group::{CLASS_FUTURE_EPOCH, CLASS_OTHER, CLASS_OUT_OF_ORDER, inspect_key_package},
-    identity::MlsCredential,
+    group::{
+        CLASS_FUTURE_EPOCH, CLASS_NO_GROUP, CLASS_OTHER, CLASS_OUT_OF_ORDER, inspect_key_package,
+    },
+    identity::{MlsCredential, verify_leaf},
     wire::{MlsFrame, MlsReply},
 };
 use sha2::{Digest, Sha256};
@@ -43,12 +48,16 @@ use std::collections::{BTreeMap, BTreeSet};
 const JOIN_WAIT_MS: u64 = 10_000;
 /// Pause before asking again when no device could help.
 const RETRY_MS: u64 = 2_000;
+/// How long the `Welcome` of whoever added this device may take before it asks another device.
+/// After each `JoinRequest` that brought none it waits twice as long, up to `WELCOME_WAIT_MAX_MS`.
+const WELCOME_WAIT_MS: u64 = 30_000;
+const WELCOME_WAIT_MAX_MS: u64 = 300_000;
 /// Pause between two lookups of one account for the holds waiting on it.
-const LOOKUP_RETRY_MS: u64 = 30_000;
+pub(super) const LOOKUP_RETRY_MS: u64 = 30_000;
 /// Pause before planning again while the own Commit is unacknowledged.
 const SYNC_RETRY_MS: u64 = 1_000;
 /// A recipient of a queued Commit/Welcome without a session is dialed at most this often.
-const DIAL_RETRY_MS: u64 = 30_000;
+pub(super) const DIAL_RETRY_MS: u64 = 30_000;
 /// Limit for one such dial and its handshake.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The queued deliveries are looked through for recipients to dial at most this often.
@@ -114,18 +123,31 @@ enum Phase {
     },
 }
 
+/// A conversation from which something came that this device cannot open, as it has no group there:
+/// somebody added it, and the `Welcome` is not here yet.
+struct Outside {
+    peer: PeerId,
+    /// When it asks who has the group (scheduler time).
+    ask_at: u64,
+    /// How many `JoinRequest`s it sent.
+    asks: u32,
+}
+
 /// KeyPackages being collected for one `sync_members` Commit.
 struct Collect {
     peer: PeerId,
     waiting: BTreeSet<InstallationId>,
     key_packages: Vec<Vec<u8>>,
     remove: Vec<InstallationId>,
+    /// A device gave no KeyPackage that can be used.
+    missed: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Runtime {
     /// Conversations that need a group; every poll drives `ensure_group` until it is ready.
     wanted: BTreeMap<ConversationId, PeerId>,
+    outside: BTreeMap<ConversationId, Outside>,
     phases: BTreeMap<ConversationId, Phase>,
     /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation;
     /// each is used for one Welcome from that installation.
@@ -137,6 +159,12 @@ pub(crate) struct Runtime {
     /// Conversations to compare with the device lists, not before the given time.
     sync: BTreeMap<ConversationId, (PeerId, u64)>,
     collecting: BTreeMap<ConversationId, Collect>,
+    /// How many times a conversation was left with a present device that is not in yet, since the
+    /// device lists or the sessions changed.
+    missed: BTreeMap<ConversationId, u64>,
+    /// The lifecycle ticket that the requests in `phases` and `collecting` went out under. An answer
+    /// that comes after it is dropped.
+    ticket: u64,
     /// One delivery per recipient of a conversation at a time, in epoch order.
     pub(super) inflight: BTreeSet<(ConversationId, InstallationId)>,
     /// When each recipient of a queued delivery without a session was last dialed (or found not
@@ -150,7 +178,7 @@ pub(crate) struct Runtime {
     /// the group it joins or creates next.
     rejoins: BTreeMap<ConversationId, (u32, u64)>,
     /// Earliest next lookup per account with holds.
-    lookups: BTreeMap<PeerId, u64>,
+    pub(super) lookups: BTreeMap<PeerId, u64>,
     /// Accounts whose lookup is running in a spawned task.
     looking: BTreeSet<PeerId>,
     /// `mls_hold` was found empty at this (scheduler) time; checked again after
@@ -163,8 +191,8 @@ pub(crate) struct Runtime {
     /// Hash of the device lists and ready sessions seen by the last poll.
     fingerprint: Option<[u8; 32]>,
     /// Accounts that refused kind 17 like an M4 app: they answered the M4 `Reject
-    /// (UnsupportedVersion)`, or, with no sign of MLS ever, closed the stream or connection
-    /// without an answer. Messages for them wait for the update (`waiting_peer_update`), and
+    /// (UnsupportedVersion)`, or, with no sign of MLS ever, closed the connection as that app
+    /// does (`unanswered`). Messages for them wait for the update (`waiting_peer_update`), and
     /// they are not asked again before the back-off ends or their record changes.
     pub(super) outdated: BTreeMap<InstallationId, Outdated>,
     /// Installations of other accounts that answered or sent a kind 17 request properly (this
@@ -183,11 +211,15 @@ pub(crate) struct Runtime {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) hold_delivery: bool,
     /// While true, the answers to this device's group setup requests (`GroupQuery`, and
-    /// `KeyPackageRequest` to create a group) wait in `held_answers` until it is false again.
+    /// `KeyPackageRequest`), and to the dial of a connect, wait in `held_answers` until it is
+    /// false again.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     hold_answers: bool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     held_answers: Vec<MlsEvent>,
+    /// What this device answers a `KeyPackageRequest` with, instead of a KeyPackage of its own.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    key_package_answer: Option<MlsReply>,
     /// The M4-peer fixture: this core behaves like a released M4 app (kind 16 only).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) m4_peer: bool,
@@ -210,6 +242,9 @@ pub(crate) struct Runtime {
     /// While true, the dials `start_dial` spawns wait before they connect.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     dial_hold: tokio::sync::watch::Sender<bool>,
+    /// Whom `mls_test_bar` keeps out.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(super) barred: BTreeSet<InstallationId>,
     /// How many connections this actor finished with: results of the dials `start_dial`
     /// spawned, and accepted ones.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -266,10 +301,10 @@ pub(super) enum Task {
     Lookup {
         peer: PeerId,
     },
-    /// A spawned dial of `installation` (`spawn_dial`), for the connect that is out or not.
+    /// A spawned dial of `installation` (`spawn_dial`).
     Dial {
         installation: InstallationId,
-        connect: bool,
+        what: DialFor,
     },
     /// The pending introduction to `peer`'s inviting installation (`manager/intro.rs`), with
     /// its nonce: the answer is for that introduction only.
@@ -277,6 +312,22 @@ pub(super) enum Task {
         peer: PeerId,
         nonce: [u8; 16],
     },
+}
+
+/// The relay that a member's device names in its card.
+pub(super) struct CardRelay {
+    pub(super) url: iroh::RelayUrl,
+    /// Nobody is asked for another address of the device.
+    pub(super) only: bool,
+}
+/// What a dial is for.
+#[derive(Clone, Copy)]
+pub(super) enum DialFor {
+    /// The connect that is out, whose answer goes back to it (`connect_dialed`).
+    Connect,
+    /// A session that groups want (`manager/group/connect.rs`).
+    Group,
+    Other,
 }
 
 /// A dial of another device that authenticated, ready to be installed.
@@ -309,7 +360,7 @@ pub(super) struct Origin {
 /// How a received kind 17 request reached this device.
 pub(super) enum Via {
     /// Over an authenticated session with the device that sent it; it waits for the answer.
-    Direct(Session),
+    Direct(Box<Session>),
     /// Entry `seq` of own device `holder`'s log (M6 sync): nobody waits for an answer, and
     /// nothing is sent to the original sender.
     Mailbox {
@@ -362,10 +413,12 @@ pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MlsReply,
             .await
             .map_err(|_| ErrorCode::TransportFailed)?;
         send.finish().map_err(|_| ErrorCode::TransportFailed)?;
-        // Sent, and the stream or connection ended without an answer: `PeerNotConnected`.
-        let reply = auth::read_frame(&mut recv, 61_440)
-            .await
-            .map_err(|_| ErrorCode::PeerNotConnected)?;
+        let Ok(reply) = auth::read_frame(&mut recv, 61_440).await else {
+            return Err(unanswered(&session.conn));
+        };
+        if refused(session, &reply) {
+            return Ok(MlsReply::GroupsOnly);
+        }
         if let Ok(inner) = auth::payload(&reply, 16) {
             return Err(match crate::message::wire::decode(&inner) {
                 Ok(Frame::Reject(RejectReason::UnsupportedVersion)) => {
@@ -380,6 +433,17 @@ pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MlsReply,
     tokio::time::timeout(REQUEST_TIMEOUT, work)
         .await
         .unwrap_or(Err(ErrorCode::NetworkTimeout))
+}
+
+/// Whether the answer to a 1:1 request says that the session is for groups only, which its other
+/// clones know from now on.
+pub(super) fn refused(session: &Session, reply: &[u8]) -> bool {
+    let inner = auth::payload(reply, 17);
+    let refused = inner.is_ok_and(|i| MlsReply::decode(&i) == Ok(MlsReply::GroupsOnly));
+    if refused {
+        session.refuse();
+    }
+    refused
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -427,6 +491,7 @@ fn label(body: &[u8]) -> String {
         MlsFrame::Commit { commit, .. } => format!("commit:{}", content_kind(&commit)),
         MlsFrame::Welcome { .. } => "welcome".into(),
         MlsFrame::ContactIntro { .. } => "contact_intro".into(),
+        MlsFrame::GroupsQuery => "groups_query".into(),
     }
 }
 
@@ -436,9 +501,13 @@ pub(crate) enum MlsTest {
     Rejoin(PeerId),
     HoldDelivery(bool),
     HoldAnswers(bool),
+    HeldGone,
+    Dialing(InstallationId),
+    AnswerKeyPackages(Option<MlsReply>),
     Sent,
     SentTo(InstallationId),
     CloseSession(InstallationId),
+    Bar(InstallationId, bool),
     Held,
     Rejoined,
     Recovered,
@@ -447,7 +516,8 @@ pub(crate) enum MlsTest {
     M4Peer(bool),
     M4Close(bool),
     Frames,
-    Exchange(InstallationId, MlsFrame),
+    /// A complete kind 17 envelope to an installation.
+    Exchange(InstallationId, Vec<u8>),
     /// An `Exchange` of the introduction an invite (and a name) makes.
     Intro(String, Option<String>),
     IntroHold(bool),
@@ -492,9 +562,32 @@ impl AccountHandle {
         self.mls_test(MlsTest::HoldDelivery(hold)).await.map(|_| ())
     }
     /// Holds the answers to this device's group setup requests (`GroupQuery`, and
-    /// `KeyPackageRequest` to create a group), or handles the held ones and stops holding.
+    /// `KeyPackageRequest`) and to the dial of a connect, or handles the held ones and stops holding.
     pub async fn mls_test_hold_answers(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldAnswers(hold)).await.map(|_| ())
+    }
+    /// Whether a connection that a dial brought is gone while the answer of the dial is held.
+    pub async fn mls_test_held_gone(&self) -> Result<bool, CoreError> {
+        match self.mls_test(MlsTest::HeldGone).await? {
+            MlsTestReply::Allowed(gone) => Ok(gone),
+            _ => unreachable!(),
+        }
+    }
+    /// Whether a dial of `installation` is out, held or not.
+    pub async fn mls_test_is_dialing(&self, installation: InstallationId) -> Result<bool, CoreError> {
+        match self.mls_test(MlsTest::Dialing(installation)).await? {
+            MlsTestReply::Allowed(dialing) => Ok(dialing),
+            _ => unreachable!(),
+        }
+    }
+    /// Answers every `KeyPackageRequest` with this, or as usual again.
+    pub async fn mls_test_answer_key_packages(
+        &self,
+        answer: Option<MlsReply>,
+    ) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::AnswerKeyPackages(answer))
+            .await
+            .map(|_| ())
     }
     /// Every kind 17 frame this actor sent, as `op` or `op:content type`.
     pub async fn mls_test_sent_frames(&self) -> Result<Vec<String>, CoreError> {
@@ -519,6 +612,17 @@ impl AccountHandle {
         installation: InstallationId,
     ) -> Result<(), CoreError> {
         self.mls_test(MlsTest::CloseSession(installation))
+            .await
+            .map(|_| ())
+    }
+    /// While `bar`, no connection with `installation` becomes a session, whoever dialed it and
+    /// however far it is by now. Sessions that are there stay.
+    pub async fn mls_test_bar(
+        &self,
+        installation: InstallationId,
+        bar: bool,
+    ) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::Bar(installation, bar))
             .await
             .map(|_| ())
     }
@@ -590,10 +694,16 @@ impl AccountHandle {
         installation: InstallationId,
         frame: MlsFrame,
     ) -> Result<MlsReply, CoreError> {
-        match self
-            .mls_test(MlsTest::Exchange(installation, frame))
-            .await?
-        {
+        self.mls_test_exchange_bytes(installation, frame.encode().to_vec())
+            .await
+    }
+    /// `mls_test_exchange` of an envelope that this version may not be able to make.
+    pub async fn mls_test_exchange_bytes(
+        &self,
+        installation: InstallationId,
+        body: Vec<u8>,
+    ) -> Result<MlsReply, CoreError> {
+        match self.mls_test(MlsTest::Exchange(installation, body)).await? {
             MlsTestReply::Reply(reply) => Ok(reply),
             _ => unreachable!(),
         }
@@ -668,6 +778,20 @@ impl Manager {
                 }
                 MlsTestReply::Done
             }
+            MlsTest::HeldGone => {
+                let held = &self.messages.mls.held_answers;
+                MlsTestReply::Allowed(held.iter().any(|event| {
+                    matches!(&event.answer, Answer::Dial(_, Ok((conn, ..))) if conn.close_reason().is_some())
+                }))
+            }
+            MlsTest::Dialing(installation) => {
+                let mut dialing = self.messages.mls.dialing.iter();
+                MlsTestReply::Allowed(dialing.any(|dial| dial.2 == installation))
+            }
+            MlsTest::AnswerKeyPackages(answer) => {
+                self.messages.mls.key_package_answer = answer;
+                MlsTestReply::Done
+            }
             MlsTest::Sent => MlsTestReply::Sent(
                 self.messages
                     .mls
@@ -685,6 +809,15 @@ impl Manager {
                     .map(|(_, label)| label.clone())
                     .collect(),
             ),
+            MlsTest::Bar(installation, bar) => {
+                let barred = &mut self.messages.mls.barred;
+                if bar {
+                    barred.insert(installation);
+                } else {
+                    barred.remove(&installation);
+                }
+                MlsTestReply::Done
+            }
             MlsTest::CloseSession(installation) => {
                 for session in self.auth.registry.0.lock().unwrap().iter() {
                     if session.grant.installation == installation {
@@ -706,12 +839,12 @@ impl Manager {
             MlsTest::Frames => {
                 MlsTestReply::Frames(self.messages.mls.frames.lock().unwrap().clone())
             }
-            MlsTest::Exchange(installation, frame) => self.test_exchange(installation, frame).await?,
+            MlsTest::Exchange(installation, body) => self.test_exchange(installation, &body).await?,
             MlsTest::Intro(invite, name) => {
                 let now = self.services.clock.unix_seconds();
                 let (preview, nonce) = crate::account::invite::parse_with_nonce(&invite, now)?;
                 let frame = MlsFrame::ContactIntro { nonce, name };
-                self.test_exchange(preview.issuing_cert.installation_id, frame)
+                self.test_exchange(preview.issuing_cert.installation_id, &frame.encode())
                     .await?
             }
             MlsTest::IntroHold(hold) => {
@@ -727,7 +860,12 @@ impl Manager {
             }
             MlsTest::Dial(peer, installation) => {
                 let request = self.ready()?;
-                MlsTestReply::Allowed(self.start_dial(peer, installation, request))
+                // The record of a member without a leaf may be only in the group.
+                let what = DialFor::Group;
+                let started = self.start_dial(peer, installation, request)
+                    || self.follows_group_record(peer)
+                        && self.spawn_dial(peer, installation, request, what, None);
+                MlsTestReply::Allowed(started)
             }
             MlsTest::Sessions => MlsTestReply::Sessions(
                 self.messages.mls.settled,
@@ -778,16 +916,14 @@ impl Manager {
     async fn test_exchange(
         &self,
         installation: InstallationId,
-        frame: MlsFrame,
+        body: &[u8],
     ) -> Result<MlsTestReply, CoreError> {
         let session = self
             .mls_sessions()
             .into_iter()
             .find(|s| s.grant.installation == installation)
             .ok_or_else(|| unavailable(ErrorCode::PeerNotConnected))?;
-        let reply = exchange(&session, &frame.encode())
-            .await
-            .map_err(unavailable)?;
+        let reply = exchange(&session, body).await.map_err(unavailable)?;
         Ok(MlsTestReply::Reply(reply))
     }
 
@@ -797,12 +933,30 @@ impl Manager {
         op: GroupOp,
         request: Request,
     ) -> Result<GroupReply, CoreError> {
+        let gives = matches!(
+            op,
+            GroupOp::ApplyCommit { .. }
+                | GroupOp::JoinRequest { .. }
+                | GroupOp::Commit { .. }
+                | GroupOp::Reprocess { .. }
+        );
         match self
             .message_db(MessageDbOp::MlsGroupOp(conversation, op), request)
             .await?
         {
-            MessageDbReply::Group(reply) => Ok(reply),
+            MessageDbReply::Group(reply) => {
+                if gives {
+                    self.push_deliver_soon();
+                }
+                Ok(reply)
+            }
             _ => Err(unavailable(ErrorCode::InvalidMessage)),
+        }
+    }
+    fn giving(&self) -> Giving {
+        Giving {
+            queue_url: self.queue_url(),
+            wall: self.services.clock.wall_ms(),
         }
     }
 
@@ -1048,10 +1202,17 @@ impl Manager {
         }
     }
 
-    /// The installation answered or sent kind 17 properly: it runs M5.
+    /// The installation answered or sent kind 17 properly: it runs M5. If it was not asked until
+    /// now, its account's conversation is looked at again.
     pub(super) fn speaks_mls(&mut self, installation: InstallationId) {
         self.messages.mls.spoke.insert(installation);
-        self.messages.mls.outdated.remove(&installation);
+        if let Some(outdated) = self.messages.mls.outdated.remove(&installation)
+            && let Ok(local) = self.local()
+            && let Ok(conversation) = conversation_id(local.keys.peer_id(), outdated.peer)
+        {
+            let sync = &mut self.messages.mls.sync;
+            sync.insert(conversation, (outdated.peer, 0));
+        }
     }
 
     /// Queued Commits/Welcomes of the conversation for `recipient`, to send ahead of an
@@ -1197,6 +1358,17 @@ impl Manager {
             return Ok(GroupState::Ready);
         }
         self.messages.mls.wanted.insert(conversation, peer);
+        self.look_for_group(conversation, peer, request)
+    }
+
+    /// Asks the present devices of both accounts who has the conversation's group. `queried` joins
+    /// it there, or creates one if none has it and the conversation is `wanted`.
+    fn look_for_group(
+        &mut self,
+        conversation: ConversationId,
+        peer: PeerId,
+        request: Request,
+    ) -> Result<GroupState, CoreError> {
         let now = self.schedule_now();
         match self.messages.mls.phases.get(&conversation) {
             Some(Phase::Joining { since }) if now < since.saturating_add(JOIN_WAIT_MS) => {
@@ -1251,10 +1423,23 @@ impl Manager {
         Ok(GroupState::WaitingForPeer)
     }
 
+    /// The `Welcome`s that did not come in time: whoever has the group is asked for one (M9 spec
+    /// 16). A group is not created for that.
+    fn poll_outside(&mut self, request: Request) -> Result<(), CoreError> {
+        let now = self.schedule_now();
+        let due = self.messages.mls.outside.iter().filter(|(_, o)| o.ask_at <= now);
+        let due: Vec<_> = due.map(|(conversation, o)| (*conversation, o.peer)).collect();
+        for (conversation, peer) in due {
+            self.look_for_group(conversation, peer, request)?;
+        }
+        Ok(())
+    }
+
     /// The conversation stops getting a group: it is not driven again, and answers to the
     /// requests still out find no setup to continue.
     pub(super) fn stop_group_setup(&mut self, conversation: ConversationId) {
         self.messages.mls.wanted.remove(&conversation);
+        self.messages.mls.outside.remove(&conversation);
         self.messages.mls.phases.remove(&conversation);
     }
 
@@ -1357,6 +1542,11 @@ impl Manager {
                 .mls
                 .phases
                 .insert(conversation, Phase::Joining { since });
+            if let Some(outside) = self.messages.mls.outside.get_mut(&conversation) {
+                outside.asks = outside.asks.saturating_add(1);
+                let wait = WELCOME_WAIT_MS << outside.asks.min(4);
+                outside.ask_at = since.saturating_add(wait.min(WELCOME_WAIT_MAX_MS));
+            }
             let body = MlsFrame::JoinRequest {
                 conversation,
                 key_package,
@@ -1366,7 +1556,13 @@ impl Manager {
             self.launch(&session, body, Task::Join { conversation }, request);
             return Ok(());
         }
-        // Nobody has a group: collect KeyPackages from every device that answered and create it.
+        // Nobody has a group. If there is nothing to seal, whatever comes next says whether to ask
+        // once more.
+        if !self.messages.mls.wanted.contains_key(&conversation) {
+            self.messages.mls.outside.remove(&conversation);
+            return Ok(());
+        }
+        // Collect KeyPackages from every device that answered and create it.
         let sessions: Vec<Session> = asked
             .iter()
             .filter_map(|installation| self.mls_session_for(*installation))
@@ -1412,6 +1608,13 @@ impl Manager {
         result: Result<MlsReply, ErrorCode>,
         request: Request,
     ) -> Result<(), CoreError> {
+        let peer = match self.messages.mls.phases.get(&conversation) {
+            Some(Phase::Collecting { peer, .. }) => *peer,
+            _ => return Ok(()),
+        };
+        // Two KeyPackages of one device would make the whole group fail.
+        let own = matches!(&result, Ok(MlsReply::KeyPackage(bytes))
+            if self.is_key_package_of(bytes, peer, installation));
         let Some(Phase::Collecting {
             waiting,
             key_packages,
@@ -1426,7 +1629,7 @@ impl Manager {
         waiting.remove(&installation);
         let of_peer = peer_devices.contains(&installation);
         match result {
-            Ok(MlsReply::KeyPackage(bytes)) => {
+            Ok(MlsReply::KeyPackage(bytes)) if own => {
                 key_packages.push(bytes);
                 *peer_answered |= of_peer;
             }
@@ -1503,6 +1706,7 @@ impl Manager {
         let mls = &mut self.messages.mls;
         mls.phases.remove(&conversation);
         mls.wanted.remove(&conversation);
+        mls.outside.remove(&conversation);
         mls.rejoins.remove(&conversation);
         mls.sync.insert(conversation, (peer, 0));
         // A conversation with a group gets its queue at the next poll (spec 6.3).
@@ -1539,11 +1743,16 @@ impl Manager {
             return;
         }
         self.messages.mls.sync.remove(&conversation);
-        let sessions: Vec<Session> = plan
-            .add
-            .iter()
-            .filter_map(|installation| self.mls_session_for(*installation))
-            .collect();
+        // One that refused kind 17 is asked when something changes, and else when its back-off ends.
+        let again = self.messages.mls.missed.contains_key(&conversation);
+        let sessions = plan.add.iter().filter_map(|i| self.mls_session_for(*i));
+        let (waiting, sessions): (Vec<Session>, Vec<Session>) =
+            sessions.partition(|s| again && self.outdated_now(s.grant.installation));
+        let outdated = &self.messages.mls.outdated;
+        let ends = waiting.iter().filter_map(|s| outdated.get(&s.grant.installation));
+        if let Some(until) = ends.map(|o| o.until).min() {
+            self.messages.mls.sync.insert(conversation, (peer, until));
+        }
         if sessions.is_empty() {
             if !plan.remove.is_empty() {
                 self.commit_members(conversation, peer, Vec::new(), plan.remove, request)
@@ -1558,6 +1767,7 @@ impl Manager {
                 waiting: sessions.iter().map(|s| s.grant.installation).collect(),
                 key_packages: Vec::new(),
                 remove: plan.remove,
+                missed: false,
             },
         );
         let body = MlsFrame::KeyPackageRequest.encode().to_vec();
@@ -1578,13 +1788,22 @@ impl Manager {
         result: Result<MlsReply, ErrorCode>,
         request: Request,
     ) {
+        let Some(peer) = self.messages.mls.collecting.get(&conversation).map(|c| c.peer) else {
+            return;
+        };
+        let key_package = match result {
+            Ok(MlsReply::KeyPackage(bytes)) if self.is_key_package_of(&bytes, peer, installation) => {
+                Some(bytes)
+            }
+            _ => None,
+        };
+        let missed = key_package.is_none();
         let Some(collect) = self.messages.mls.collecting.get_mut(&conversation) else {
             return;
         };
         collect.waiting.remove(&installation);
-        if let Ok(MlsReply::KeyPackage(bytes)) = result {
-            collect.key_packages.push(bytes);
-        }
+        collect.missed |= missed;
+        collect.key_packages.extend(key_package);
         if !collect.waiting.is_empty() {
             return;
         }
@@ -1592,15 +1811,43 @@ impl Manager {
             peer,
             key_packages,
             remove,
+            missed,
             ..
         }) = self.messages.mls.collecting.remove(&conversation)
         else {
             return;
         };
+        if missed {
+            self.sync_again(conversation, peer);
+        }
         if !key_packages.is_empty() || !remove.is_empty() {
             self.commit_members(conversation, peer, key_packages, remove, request)
                 .await;
         }
+    }
+
+    /// The group still differs from the device lists: looked at again after 1 s, doubling up to
+    /// 5 min as long as that goes on.
+    fn sync_again(&mut self, conversation: ConversationId, peer: PeerId) {
+        let now = self.schedule_now();
+        let mls = &mut self.messages.mls;
+        let missed = mls.missed.entry(conversation).or_default();
+        *missed += 1;
+        let at = now.saturating_add(crate::message::scheduler::retry_delay(*missed));
+        mls.sync.insert(conversation, (peer, at));
+    }
+
+    /// Whether `bytes` is a KeyPackage of the device that was asked for it. One that names another
+    /// device would leave the asked one out, and it would be asked for ever.
+    fn is_key_package_of(&self, bytes: &[u8], peer: PeerId, installation: InstallationId) -> bool {
+        let Some(account) = self.recipient_account(peer, installation) else {
+            return false;
+        };
+        let (Ok(info), Some(record)) = (inspect_key_package(bytes), self.held_record(account)) else {
+            return false;
+        };
+        verify_leaf(&info.credential, &info.signature_key, account, &record.record)
+            .is_ok_and(|named| named == installation)
     }
 
     async fn commit_members(
@@ -1617,6 +1864,7 @@ impl Manager {
             add,
             remove,
             now,
+            giving: self.giving(),
         };
         match self.group_db(conversation, op, request).await {
             Ok(GroupReply::Committed(Committed::Busy)) => {
@@ -1624,7 +1872,8 @@ impl Manager {
                 self.messages.mls.sync.insert(conversation, (peer, at));
             }
             Ok(GroupReply::Committed(Committed::Held(lookup))) => self.note_hold(lookup),
-            _ => {}
+            Ok(_) => {}
+            Err(_) => self.sync_again(conversation, peer),
         }
     }
 
@@ -1648,6 +1897,7 @@ impl Manager {
         mls.rejoins.insert(conversation, counters);
         mls.phases.remove(&conversation);
         mls.collecting.remove(&conversation);
+        mls.missed.remove(&conversation);
         mls.sync.remove(&conversation);
         mls.joined_with.remove(&conversation);
         mls.missing.remove(&conversation);
@@ -1827,7 +2077,7 @@ impl Manager {
             lookup,
             drop_unknown,
             now,
-            wall: self.services.clock.wall_ms(),
+            giving: self.giving(),
         };
         let Ok(GroupReply::Reprocessed(settled)) =
             self.group_db(NO_CONVERSATION, op, request).await
@@ -1956,7 +2206,8 @@ impl Manager {
     }
 
     /// Spawns the dial of `peer`'s device `installation` under the record this device holds;
-    /// false when an explicit connect is dialing it or there is no record to dial it under.
+    /// false when an explicit connect is dialing it, it refuses 1:1 on the session it has, or there is
+    /// no record to dial it under.
     pub(super) fn start_dial(
         &mut self,
         peer: PeerId,
@@ -1966,25 +2217,28 @@ impl Manager {
         // Background retries (e.g. handoff to a restarted device) keep their own cadence.
         if self.auth.connecting.as_ref().is_some_and(|c| {
             c.ticket == request.ticket && c.peer == peer && c.dialing == Some(installation)
-        }) {
+        }) || self.is_refused_by(installation)
+        {
             return false;
         }
-        self.spawn_dial(peer, installation, request, false)
+        self.spawn_dial(peer, installation, request, DialFor::Other, None)
     }
 
-    /// `start_dial`, or with `connect` the dial of the connect that is out, whose answer goes
-    /// back to it (`connect_dialed`).
+    /// `start_dial`, whatever the dial is for, and by `relay` if there is one.
     pub(super) fn spawn_dial(
         &mut self,
         peer: PeerId,
         installation: InstallationId,
         request: Request,
-        connect: bool,
+        what: DialFor,
+        relay: Option<CardRelay>,
     ) -> bool {
         if !self.local_authorized() {
             return false;
         }
-        let Some(record) = self.held_record(peer) else {
+        let follow = matches!(what, DialFor::Group);
+        let record = if follow { self.member_record(peer) } else { self.held_record(peer) };
+        let Some(record) = record else {
             return false;
         };
         let Some(id) = self
@@ -1996,6 +2250,12 @@ impl Manager {
         let Some(AccountState::Active(local)) = self.copy_state() else {
             return false;
         };
+        let only = relay.as_ref().is_some_and(|card| card.only);
+        // A dial without a relay gets the one of the last session by itself (`account_target`).
+        let last = relay.is_some().then(|| self.auth.relays.get(&id).cloned());
+        let relays = relay.map(|card| card.url).into_iter().chain(last.flatten());
+        let to = relays.fold(iroh::EndpointAddr::from(id), iroh::EndpointAddr::with_relay_url);
+        let follow = follow.then(|| self.revoked_of(peer));
         let shared = self.shared.clone();
         let clock = self.services.clock.clone();
         let cancel = self.auth.cancel.child_token();
@@ -2015,10 +2275,11 @@ impl Manager {
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));
                 }
-                let connected = shared
-                    .network
-                    .dial_account(iroh::EndpointAddr::from(id))
-                    .await?;
+                let connected = if only {
+                    shared.network.dial_by_relay(to).await?
+                } else {
+                    shared.network.dial_account(to).await?
+                };
                 conn = Some(connected.clone());
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));
@@ -2037,6 +2298,7 @@ impl Manager {
                     &*clock,
                     &mut evidence,
                     None,
+                    follow.as_ref(),
                 )
                 .await?;
                 let renewal = evidence
@@ -2060,10 +2322,7 @@ impl Manager {
                     ticket,
                     peer,
                     installation: None,
-                    task: Task::Dial {
-                        installation,
-                        connect,
-                    },
+                    task: Task::Dial { installation, what },
                     answer: Answer::Dial(evidence.map(Box::new), result),
                 }))
                 .await;
@@ -2140,12 +2399,18 @@ impl Manager {
             },
             None => Ok(()),
         };
+        let mut met = false;
         let result = match (observed, dialed) {
             (Err(error), Ok((conn, ..))) => {
                 conn.close(0u32.into(), b"account record changed");
                 Err(error)
             }
-            (Ok(()), Ok((conn, grant, _))) => self.install_grant(conn, grant, None).await,
+            (Ok(()), Ok((conn, grant, _))) => {
+                let installed = self.install_grant(conn.clone(), grant, None).await;
+                met = installed.is_ok()
+                    && (self.ready_session(peer, installation) || conn.close_reason().is_some());
+                installed
+            }
             (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
         };
         // A connect dials under the record this device holds, which may be older than the one
@@ -2162,6 +2427,7 @@ impl Manager {
             });
         if let Some(c) = self.auth.connecting.as_mut() {
             c.dialing = None;
+            c.met.extend(met.then_some(installation));
             if renewed {
                 c.renewed = true;
                 c.tried -= 1;
@@ -2289,11 +2555,22 @@ impl Manager {
         if self.messages.mls.m4_peer {
             return;
         }
+        // The answers to what an earlier lifecycle asked never come.
+        let mls = &mut self.messages.mls;
+        if mls.ticket != request.ticket {
+            mls.ticket = request.ticket;
+            for (conversation, asked) in std::mem::take(&mut mls.collecting) {
+                mls.sync.insert(conversation, (asked.peer, 0));
+            }
+            mls.phases
+                .retain(|_, p| !matches!(p, Phase::Querying { .. } | Phase::Collecting { .. }));
+        }
         // A changed device list or a new session may change who belongs in each group.
         let fingerprint = self.mls_fingerprint();
         if self.messages.mls.fingerprint != Some(fingerprint) {
             self.messages.mls.fingerprint = Some(fingerprint);
             self.messages.mls.recheck = true;
+            self.messages.mls.missed.clear();
             if let Ok(GroupReply::Groups(groups)) = self
                 .group_db(NO_CONVERSATION, GroupOp::Groups, request)
                 .await
@@ -2314,6 +2591,9 @@ impl Manager {
             if self.ensure_group(conversation, peer).await.is_err() {
                 return;
             }
+        }
+        if self.poll_outside(request).is_err() {
+            return;
         }
         let now = self.schedule_now();
         let due: Vec<(ConversationId, PeerId)> = self
@@ -2338,7 +2618,9 @@ impl Manager {
         if self.messages.mls.hold_answers
             && matches!(
                 event.task,
-                Task::Query { .. } | Task::KeyPackage { sync: false, .. }
+                Task::Query { .. }
+                    | Task::KeyPackage { .. }
+                    | Task::Dial { what: DialFor::Connect, .. }
             )
         {
             self.messages.mls.held_answers.push(event);
@@ -2352,8 +2634,9 @@ impl Manager {
             answer,
         } = event;
         // A device answering a kind 17 request with the M4 refusal has not updated yet; so has
-        // one that just closed the stream or connection, if its account never showed MLS. Any
-        // proper answer from the account means it has updated.
+        // one that closed the connection as that app does, if its account never showed MLS. Any
+        // proper answer from the account means it has updated. Every other failure says nothing
+        // of the app.
         let own = self.local().ok().map(|local| local.keys.peer_id());
         if let Some(installation) = installation {
             match (&answer, Some(answered) != own) {
@@ -2396,18 +2679,24 @@ impl Manager {
                     .remove(&(conversation, installation));
             }
             Task::Intro { peer, nonce } => self.intro_sent(peer, nonce),
-            Task::Dial { installation, connect } => {
+            Task::Dial { installation, what } => {
                 let dialing = &mut self.messages.mls.dialing;
                 if let Some(at) = dialing.iter().position(|d| *d == (ticket, answered, installation)) {
                     dialing.swap_remove(at);
                 }
                 let Answer::Dial(evidence, dialed) = answer else { return };
                 // An explicit dial must answer its caller even if the account changed.
-                if connect {
+                if let DialFor::Connect = what {
                     return self.connect_dialed(ticket, answered, installation, evidence, dialed).await;
                 }
-                if self.ready().is_ok_and(|r| r.ticket == ticket) {
-                    self.dialed(answered, dialed).await;
+                if let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) {
+                    if let DialFor::Group = what {
+                        let dialed = dialed.map(|(conn, grant, _)| (conn, grant));
+                        self.member_dialed(answered, installation, evidence, dialed, request)
+                            .await;
+                    } else {
+                        self.dialed(answered, dialed).await;
+                    }
                 }
                 // A connect waiting on this dial rechecks readiness and authorization before
                 // trying the device itself. A lifecycle change cancels the connect separately.
@@ -2427,7 +2716,9 @@ impl Manager {
         match (task, answer) {
             (Task::Lookup { peer }, Answer::Lookup(lookup)) => {
                 let found = matches!(lookup, Ok(Lookup::Found(_)));
+                let (answered, before) = (lookup.is_ok(), self.good_record(peer));
                 self.looked_up(peer, lookup, request).await;
+                self.member_looked_up(peer, answered, before);
                 self.intro_looked_up(peer, found, request).await;
             }
             (task, Answer::Reply(result)) => {
@@ -2539,7 +2830,7 @@ impl Manager {
             peer: session.grant.peer,
             installation: session.grant.installation,
         };
-        let via = Via::Direct(session);
+        let via = Via::Direct(Box::new(session));
         let reply = match MlsFrame::decode(inner) {
             Ok(MlsFrame::App {
                 conversation,
@@ -2633,6 +2924,10 @@ impl Manager {
                 if !self.mls_trusted(sender) {
                     return Ok(MlsReply::ContactRequired);
                 }
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                if let Some(answer) = &self.messages.mls.key_package_answer {
+                    return Ok(answer.clone());
+                }
                 // Each KeyPackage keeps private keys here until it is used: an installation gets
                 // at most one per `KEY_PACKAGE_GAP_MS`, and only its newest few are kept.
                 let asker = from.installation;
@@ -2687,6 +2982,7 @@ impl Manager {
                     sender_peer: sender,
                     key_package,
                     now,
+                    giving: self.giving(),
                 };
                 match self.group_db(conversation, op, request).await? {
                     GroupReply::Committed(Committed::Done { .. }) => MlsReply::Accepted,
@@ -2720,6 +3016,7 @@ impl Manager {
                     epoch,
                     commit,
                     now,
+                    giving: self.giving(),
                 };
                 let result = match (self.group_db(conversation, op, request).await, logged) {
                     (Err(error), Some(commit)) if error.code == ErrorCode::RecordUnavailable => {
@@ -2872,6 +3169,12 @@ impl Manager {
             MlsFrame::App { .. } => MlsReply::Busy,
             // Only a direct session proves who introduces itself; any other path changes nothing.
             MlsFrame::ContactIntro { .. } => MlsReply::Busy,
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            MlsFrame::GroupsQuery if self.is_m8_peer() => MlsReply::DecryptFailed {
+                class: CLASS_OTHER,
+                epoch: 0,
+            },
+            MlsFrame::GroupsQuery => MlsReply::GroupsSpoken,
         })
     }
 
@@ -3017,7 +3320,16 @@ impl Manager {
             self.speaks_mls(carrier);
         }
         match result {
-            Ok(MessageDbReply::Opened(reply)) => Ok(answer(Some(reply))),
+            Ok(MessageDbReply::Opened(reply)) => {
+                let outside = matches!(reply, MlsReply::DecryptFailed { class: CLASS_NO_GROUP, .. });
+                // A log may be older than this device, and may bring the `Welcome` further on.
+                if outside && matches!(via, Via::Direct(_)) {
+                    let ask_at = self.schedule_now().saturating_add(WELCOME_WAIT_MS);
+                    let since = Outside { peer, ask_at, asks: 0 };
+                    self.messages.mls.outside.entry(conversation).or_insert(since);
+                }
+                Ok(answer(Some(reply)))
+            }
             Ok(MessageDbReply::OpenedText(reply, key, new)) => {
                 // The keyed response checkpoint of tests: the Ack that stores this text.
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -3030,6 +3342,18 @@ impl Manager {
                 Ok(Received {
                     reply: Some(reply),
                     text: Some((key, new)),
+                })
+            }
+            Ok(MessageDbReply::OpenedAnswer {
+                reply,
+                key,
+                answered,
+            }) => {
+                self.text_stored(key, via, request).await;
+                self.group_answered(key.sender, answered, request).await;
+                Ok(Received {
+                    reply: Some(reply),
+                    text: Some((key, true)),
                 })
             }
             // My read on another own device: shown here as read, its notification cleared.

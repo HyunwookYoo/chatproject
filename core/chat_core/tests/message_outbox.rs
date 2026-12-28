@@ -237,7 +237,7 @@ async fn offline_peer_does_not_starve_other_peer() {
     let online = enqueue(&a, &b).await;
     wait_state(&a, online.key, DeliveryState::Delivered).await;
     let page = messages.list_conversations(None, 50).await.unwrap();
-    let blocked = page.items.iter().find(|c| c.peer == offline.peer).unwrap();
+    let blocked = page.items.iter().find(|c| c.peer == Some(offline.peer)).unwrap();
     let rows = messages.load_messages(blocked.id, None, 50).await.unwrap();
     assert_eq!(rows.items.len(), 40);
     assert!(

@@ -24,6 +24,8 @@ use zeroize::Zeroizing;
 #[allow(dead_code)]
 #[path = "account_store.rs"]
 mod support;
+#[path = "online.rs"]
+mod online;
 const NOW: u64 = 1_800_000_000;
 #[derive(Default)]
 struct Backend {
@@ -33,6 +35,8 @@ struct Backend {
     publishes: Mutex<Vec<SignedPacket>>,
     lookup_holds: Mutex<BTreeMap<PeerId,Arc<tokio::sync::Notify>>>,
     lookup_starts: Mutex<Vec<PeerId>>,
+    /// Every account that was looked up.
+    looked_up: Mutex<Vec<PeerId>>,
     /// The push proxy every core started on this backend reaches (M7 `push_network.rs`).
     push: Mutex<Option<Arc<dyn chat_core::push::PushProxy>>>,
     /// The queue server every core started on this backend reaches, as the core with this
@@ -104,6 +108,7 @@ impl chat_core::push::PushProxy for BackendPush {
 impl RecordBackend for Backend {
     fn lookup(&self, peer: PeerId) -> RecordFuture<'_, Lookup> {
         Box::pin(async move {
+            self.looked_up.lock().unwrap().push(peer);
             let hold=self.lookup_holds.lock().unwrap().get(&peer).cloned();
             if let Some(hold)=hold {
                 self.lookup_starts.lock().unwrap().push(peer);
@@ -318,30 +323,17 @@ impl Fixture {
         let account = slot
             .open_account_with_services(protector, services(backend, clock.clone()))
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        // Like `go_online`: long, and it leaves the CPUs to the core that opens.
+        tokio::time::timeout(Duration::from_secs(60), async {
             while account.lifecycle_status() == 1 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap();
         assert_eq!(account.lifecycle_status(), 0);
         account.snapshot().await.unwrap();
-        network.execute(NetworkOp::Start).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let NetworkReply::Info(info) = network.execute(NetworkOp::Info).await.unwrap()
-                else {
-                    panic!()
-                };
-                if info.state == NetworkState::Online {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        online::go_online(&network).await;
         Self {
             _sql: sql_store::Store::from_fixture(account.storage_test_fixture()),
             _dir: dir,

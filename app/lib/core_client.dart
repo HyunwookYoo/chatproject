@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'src/rust/api/chat.dart' as rust;
+import 'group/group_client.dart';
 import 'network/network_client.dart';
 import 'account/account_client.dart';
 import 'message/message_client.dart';
@@ -85,6 +86,7 @@ class FrbCoreClient implements CoreClient, NetworkClient {
   final String? dataDir;
   late final AccountClient account = FrbAccountClient(this);
   late final MessageClient messages = FrbMessageClient(this);
+  late final GroupClient groups = FrbGroupClient(this);
   Stream<rust.ChatEvent>? _events;
 
   @override

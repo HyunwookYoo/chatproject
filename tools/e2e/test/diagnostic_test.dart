@@ -20,9 +20,11 @@ Iterable<String> _calls(String source, String name) sync* {
   }
 }
 
-/// The trailing literal argument without interpolation, if any.
-String? _lastLiteral(String arguments) =>
-    RegExp(r"(?:^|,)\s*'([^'$]*)'\s*,?\s*$").firstMatch(arguments)?.group(1);
+/// The trailing literal argument without interpolation, if any. A wait may name
+/// its own limit after it.
+String? _lastLiteral(String arguments) => RegExp(
+  r"(?:^|,)\s*'([^'$]*)'\s*(?:,\s*within: \w+\s*)?,?\s*$",
+).firstMatch(arguments)?.group(1);
 
 void main() {
   final allowed = loadSafeDetails();
@@ -433,6 +435,7 @@ void main() {
       'mailbox_scenario': ('Mailbox scenario: ', 'Mailbox scenario deadline: '),
       'push_scenario': ('Push scenario: ', 'Push scenario deadline: '),
       'queue_scenario': ('Queue scenario: ', 'Queue scenario deadline: '),
+      'group_scenario': ('Group scenario: ', 'Group scenario deadline: '),
     };
     for (final MapEntry(key: file, value: (code, deadline))
         in prefixes.entries) {

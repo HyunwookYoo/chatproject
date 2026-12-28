@@ -266,7 +266,9 @@ enum NetworkState { stopped, starting, online, failed }
 /// One conversation of a `ChatEvent::Notify`.
 class NotifyItem {
   final Uint8List conversation;
-  final Uint8List peer;
+
+  /// `None` for a group.
+  final Uint8List? peer;
 
   /// Messages from the other account stored by this processing and still unread at its end.
   final int newMessages;
@@ -274,11 +276,12 @@ class NotifyItem {
   /// The conversation's unread count (0: clear its notification).
   final BigInt unread;
 
-  /// The contact's alias; empty without one (show "새 메시지").
+  /// The contact's alias; empty without one (show "새 메시지"). For a group its title.
   final String title;
 
   /// The notification body: the start of the last unread text, with " 외 N개" for the N
   /// other unread ones. `None` when no text is known: show "새 메시지 N개" (N = `unread`).
+  /// In a group the writer's name and ": " come first.
   final String? preview;
 
   /// With `new_messages == 0`: new texts that do not alert (a generic push notification
@@ -287,7 +290,7 @@ class NotifyItem {
 
   const NotifyItem({
     required this.conversation,
-    required this.peer,
+    this.peer,
     required this.newMessages,
     required this.unread,
     required this.title,

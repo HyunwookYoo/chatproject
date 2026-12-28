@@ -102,7 +102,7 @@ async fn unopenable_entry_is_stored_from_plaintext() {
         notify_events(&a1),
         vec![NotifyItem {
             conversation: conv,
-            peer: b1.peer,
+            peer: Some(b1.peer),
             new_messages: 1,
             unread: 1,
             title: "remote".into(),

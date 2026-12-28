@@ -1,6 +1,6 @@
 use super::{
     NetworkInfo, NetworkState, PeerInfo, PeerPath, PeerPhase,
-    endpoint::{NetworkProfile, bind_endpoint, endpoint_ticket, parse_target},
+    endpoint::{NetworkProfile, add_dht_lookup, bind_endpoint, endpoint_ticket, parse_target},
     frame::{ALPN, validate_text},
     session::{self, Prepared, Reply, Session, SessionTag, Write},
 };
@@ -85,6 +85,7 @@ pub(crate) struct Gate {
     /// (`NetworkHandle::stored_relays`). Not capped as `RELAY_HINTS` caps the hints of invites:
     /// the account keeps at most its contacts' devices and its own.
     stored_relays: Mutex<BTreeMap<iroh::EndpointId, iroh::RelayUrl>>,
+    quiet: Arc<super::endpoint::Quiet>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     fail_bind: std::sync::atomic::AtomicBool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -210,10 +211,22 @@ impl NetworkHandle {
         let (reply,result)=oneshot::channel(); self.controls.try_send(Control::AccountDial{target,alpn:crate::account::auth::ALPN,reply}).map_err(|_|err(ErrorCode::Busy))?;
         result.await.map_err(|_|err(ErrorCode::TransportFailed))?
     }
+    /// `dial_account` by the relays that `target` names alone: nobody is asked for the device's
+    /// address meanwhile.
+    pub(crate) async fn dial_by_relay(&self, target: EndpointAddr) -> Result<iroh::endpoint::Connection, CoreError> {
+        let _quiet = self.gate.quiet.keep(target.id);
+        self.dial_account(target).await
+    }
     pub(crate) fn register_pair(&self,input:mpsc::Sender<crate::account::pair::session::Input>)->Result<(),CoreError>{self.controls.try_send(Control::PairRegister(input)).map_err(|_|err(ErrorCode::Busy))}
     pub(crate) async fn dial_pair(&self,target:EndpointAddr)->Result<iroh::endpoint::Connection,CoreError>{
         if self.gate.blocked(){return Err(err(ErrorCode::Busy));}
         let(reply,result)=oneshot::channel();self.controls.try_send(Control::AccountDial{target,alpn:crate::account::pair::ALPN,reply}).map_err(|_|err(ErrorCode::Busy))?;result.await.map_err(|_|err(ErrorCode::TransportFailed))?
+    }
+    /// How often the address lookup of `address_lookup_for_test` was asked for the endpoint
+    /// `transport` so far.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub fn address_lookups_for_test(&self, transport: [u8; 32]) -> usize {
+        self.gate.quiet.asked.lock().unwrap().iter().filter(|id| *id.as_bytes() == transport).count()
     }
     /// How many account dials to the endpoint `transport` were asked for so far.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -835,7 +848,6 @@ impl Manager {
             let notes = self.notes.clone();
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             let hold = self.gate.hold_bind.lock().unwrap().take();
-            #[cfg(all(feature = "test-hooks", debug_assertions))]
             let gate = self.gate.clone();
             self.tasks.spawn(async move {
                         #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -844,6 +856,10 @@ impl Manager {
                         }
                         let binding = Instant::now();
                         let result = tokio::select! { biased; _ = cancel.cancelled() => return, result = bind_endpoint(&profile, key) => result };
+                        let result = result.and_then(|endpoint| {
+                            if matches!(profile, NetworkProfile::Public) { add_dht_lookup(&endpoint, gate.quiet.clone())?; }
+                            Ok(endpoint)
+                        });
                         let bound = binding.elapsed();
                         #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
                         if let Ok(endpoint) = &result
@@ -967,6 +983,7 @@ impl Manager {
         // address lookup beside it while no path is selected (iroh 1.3.0
         // RemoteStateActor::handle_msg_resolve_remote). A relay the device left costs a
         // first try that reaches nothing; the paths the lookup finds are tried as they come.
+        // Only `dial_by_relay` goes without the lookup.
         let stored = self.gate.stored_relays.lock().unwrap().get(&target.id).cloned();
         let hinted = self.relay_hints.get(&target.id).cloned();
         hinted.into_iter().chain(stored).fold(target, EndpointAddr::with_relay_url)
@@ -1107,7 +1124,7 @@ impl Manager {
                             && let Some(lookup) = self.gate.address_lookup.lock().unwrap().clone()
                             && let Ok(lookups) = endpoint.address_lookup()
                         {
-                            lookups.add(lookup);
+                            lookups.add(super::endpoint::Asking { lookup, quiet: self.gate.quiet.clone() });
                         }
                         self.info.endpoint_id = Some(endpoint.id().to_string());
                         self.info.ticket = Some(endpoint_ticket(&endpoint, &self.profile));

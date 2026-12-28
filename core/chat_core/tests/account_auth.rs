@@ -8,7 +8,7 @@ use chat_core::account::{
 };
 use chat_core::{
     CoreConfig, CoreError, CoreEvent, CoreSlot, ErrorCode, EventBus, EventSink, NetworkOp,
-    NetworkReply, NetworkState,
+    NetworkReply,
 };
 use hkdf::Hkdf;
 use pkarr::SignedPacket;
@@ -25,6 +25,8 @@ use zeroize::Zeroizing;
 #[allow(dead_code)]
 #[path = "support/account_store.rs"]
 mod support;
+#[path = "support/online.rs"]
+mod online;
 const NOW: u64 = 1_800_000_000;
 #[derive(Default)]
 struct Backend {
@@ -256,21 +258,7 @@ impl Fixture {
         .unwrap();
         assert_eq!(account.lifecycle_status(), 0);
         account.snapshot().await.unwrap();
-        network.execute(NetworkOp::Start).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let NetworkReply::Info(info) = network.execute(NetworkOp::Info).await.unwrap()
-                else {
-                    panic!()
-                };
-                if info.state == NetworkState::Online {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        online::go_online(&network).await;
         Self {
             _sql: sql_store::Store::from_fixture(account.storage_test_fixture()),
             _dir: dir,
@@ -1041,6 +1029,91 @@ async fn expired_session_accepts_public_record_sync_without_mutation_or_grant() 
     a.account.connect_account(peer).await.unwrap();
 }
 
+/// A lost phone found no record of its account, so it signed the list from before the revoke again.
+/// It dials the PC with that, which has a session with the tablet.
+#[tokio::test]
+async fn an_own_record_with_a_revoked_device_is_no_conflict() {
+    let network = |signed: &SignedPacket| {
+        let peer = PeerId(signed.as_bytes()[..32].try_into().unwrap());
+        Arc::new(Backend {
+            packets: Mutex::new(BTreeMap::from([(peer, signed.clone())])),
+            ..Default::default()
+        })
+    };
+    let all = packet(4, &[31, 32, 33], 4, NOW, NOW + 600, NOW * 1_000_000);
+    let backend = network(&all);
+    let pc = Fixture::new(4, 31, &all, backend.clone()).await;
+    let tablet = Fixture::new(4, 32, &all, backend).await;
+    let (peer, target) = (pc.peer, derive_device(Secret32::from([33; 32])).unwrap());
+    pc.route(&tablet).await;
+    tablet.route(&pc).await;
+    pc.account.connect_account(peer).await.unwrap();
+    pc.account.revoke_device(target.installation_id()).await.unwrap();
+    pc.account.refresh_record(peer).await.unwrap();
+    pc.account.connect_account(peer).await.unwrap();
+    let before = pc.view().await.publication;
+    let tablet_id = tablet.view().await.installation.unwrap();
+    let sessions = async || {
+        let (_, sessions) = pc.account.mls_test_sessions().await.unwrap();
+        sessions.into_iter().map(|session| session.0).collect::<Vec<_>>()
+    };
+    assert_eq!(sessions().await, [tablet_id]);
+
+    let dial = async |device: u8, devices: &[u8], later: u64| {
+        let at = NOW + later;
+        let signed = packet(4, devices, 4, at, at + 600, at * 1_000_000);
+        shows(&pc, 4, device, &signed).await;
+        pc.view().await.publication
+    };
+    for later in 100..103 {
+        let after = dial(33, &[31, 32, 33], later).await;
+        assert!(after == before, "the PC took the old list for news");
+        assert_eq!(sessions().await, [tablet_id]);
+    }
+    // Nobody revoked this one. Whose it is, only the user can tell.
+    let after = dial(34, &[31, 32, 34], 110).await;
+    assert_eq!(after.state, chat_core::account::PublicationState::Conflict);
+    assert!(after.conflict_hash.is_some() && after.observed_seq > before.observed_seq);
+}
+
+/// The tablet has a session with the PC and did not get the revoke of the phone. So it renews the
+/// long list, and sends that on the session.
+#[tokio::test]
+async fn a_renewed_list_from_a_device_that_missed_the_revoke_is_no_conflict() {
+    let all = packet(4, &[31, 32, 33], 4, NOW, NOW + 600, NOW * 1_000_000);
+    let peer = derive_account(&Secret32::from([4; 32])).unwrap().peer_id();
+    let backend = Arc::new(Backend {
+        packets: Mutex::new(BTreeMap::from([(peer, all.clone())])),
+        ..Default::default()
+    });
+    let pc = Fixture::new(4, 31, &all, backend).await;
+    let (_tablet, conn) = raw_peer(&pc, 4, 32, all.clone()).await;
+    let phone = derive_device(Secret32::from([33; 32])).unwrap().installation_id();
+    let revoke = async {
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        // It is lost on the way: nobody answers.
+        read_control(&mut recv).await;
+    };
+    let (revoked, ()) = tokio::join!(pc.account.revoke_device(phone), revoke);
+    assert!(revoked.is_err());
+    let before = pc.view().await.publication;
+    let tombstones = durable_tombstones(&pc.account.storage_test_fixture().handle).await;
+    assert_eq!(tombstones[0].target_installation, phone);
+    let (_, sessions) = pc.account.mls_test_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 1);
+
+    let renewed = packet(4, &[31, 32, 33], 4, NOW + 100, NOW + 700, (NOW + 100) * 1_000_000);
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send_control(&mut send, &control(2, renewed.as_bytes())).await;
+    // It gets the PC's own record for it.
+    let accepted = control(2, all.as_bytes());
+    let answer = tokio::time::timeout(Duration::from_secs(10), read_control(&mut recv)).await;
+    assert_eq!(answer.unwrap(), accepted);
+    assert!(pc.view().await.publication == before, "the PC took the long list for news");
+    assert_eq!(pc.account.mls_test_sessions().await.unwrap().1, sessions);
+    assert!(conn.close_reason().is_none());
+}
+
 #[tokio::test]
 async fn receiver_store_failure_keeps_real_notification_pending_and_never_publishes() {
     let signed = packet(5, &[41, 42, 43], 5, NOW, NOW + 600, NOW * 1_000_000);
@@ -1122,6 +1195,41 @@ async fn future_remote_observation_never_becomes_cache_authority_after_clock_cat
     assert!(a.account.refresh_record(b.peer).await.is_err());
 }
 
+/// A device dials with this record, and stays until it is refused.
+async fn shows(to: &Fixture, seed: u8, device_seed: u8, signed: &SignedPacket) {
+    let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
+    let device = derive_device(Secret32::from([device_seed; 32])).unwrap();
+    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
+    let record = chat_core::account::parse_record(signed, keys.peer_id(), NOW).unwrap();
+    let (_endpoint, conn) = silent_from(to, device_seed).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = raw_hello(keys.peer_id(), record.generation, &cert, &[88; 32]);
+    send_control(&mut send, &control(0, &hello)).await;
+    read_control(&mut recv).await;
+    send_control(&mut send, &control(2, signed.as_bytes())).await;
+    let end = tokio::time::timeout(Duration::from_secs(10), conn.closed()).await;
+    assert!(closed_by_peer(&end.expect("it was not refused")));
+}
+fn raw_hello(
+    peer: PeerId,
+    generation: Generation,
+    cert: &chat_core::account::InstallationCert,
+    nonce: &[u8; 32],
+) -> Vec<u8> {
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.array(5)
+        .unwrap()
+        .u8(1)
+        .unwrap()
+        .bytes(&peer.0)
+        .unwrap()
+        .bytes(&generation.0)
+        .unwrap();
+    let mut hello = e.into_writer();
+    hello.extend(cert.to_bytes());
+    minicbor::Encoder::new(&mut hello).bytes(nonce).unwrap();
+    hello
+}
 // A separately owned loopback installation performs the actual exporter proof,
 // then can exercise controls a normal revoked target is deliberately not sent.
 async fn raw_peer(
@@ -1175,18 +1283,7 @@ async fn raw_peer(
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
         let remote = hello_parts(&read_control(&mut recv).await);
         let nonce = [87; 32];
-        let mut e = minicbor::Encoder::new(Vec::new());
-        e.array(5)
-            .unwrap()
-            .u8(1)
-            .unwrap()
-            .bytes(&peer.0)
-            .unwrap()
-            .bytes(&record.generation.0)
-            .unwrap();
-        let mut hello = e.into_writer();
-        hello.extend(cert.to_bytes());
-        minicbor::Encoder::new(&mut hello).bytes(&nonce).unwrap();
+        let hello = raw_hello(peer, record.generation, &cert, &nonce);
         send_control(&mut send, &control(0, &hello)).await;
         let _ = read_control(&mut recv).await;
         send_control(&mut send, &control(2, signed.as_bytes())).await;
@@ -1888,13 +1985,19 @@ async fn held_incoming_lookup_leaves_reads_answering() {
         .unwrap();
     ready_with(&a, b.peer).await;
 }
+/// Whether the other end closed the connection. It sends its reason. Soon after that it forgets the
+/// connection and answers a late packet with a reset, and one that is read before the reason was
+/// reported takes its place.
+fn closed_by_peer(reason: &iroh::endpoint::ConnectionError) -> bool {
+    use iroh::endpoint::ConnectionError::{ApplicationClosed, Reset};
+    matches!(reason, ApplicationClosed(_) | Reset)
+}
 /// Incoming handshakes that have not authenticated are capped at 8: a contact still
 /// authenticates beside silent connections up to the cap (4 from endpoints of no account, the
 /// rest from devices of another contact), one over it is closed at once, and the handshake's
 /// time limit closes each silent one and frees its slot.
 #[tokio::test]
 async fn incoming_handshakes_are_capped_and_time_limited() {
-    use iroh::endpoint::ConnectionError::ApplicationClosed;
     let (a, b, backend) = pair().await;
     // Contact C's devices may take the slots the endpoints of no account leave.
     let c_peer = derive_account(&Secret32::from([3; 32])).unwrap().peer_id();
@@ -1921,7 +2024,7 @@ async fn incoming_handshakes_are_capped_and_time_limited() {
     let closed = tokio::time::timeout(Duration::from_secs(2), over.closed())
         .await
         .expect("a connection over the cap stayed open");
-    assert!(matches!(closed, ApplicationClosed(_)), "{closed:?}");
+    assert!(closed_by_peer(&closed), "{closed:?}");
     assert!(
         silent_ones
             .iter()
@@ -1931,7 +2034,7 @@ async fn incoming_handshakes_are_capped_and_time_limited() {
     tokio::time::timeout(Duration::from_secs(30), async {
         for (_, conn) in &silent_ones {
             let closed = conn.closed().await;
-            assert!(matches!(closed, ApplicationClosed(_)), "{closed:?}");
+            assert!(closed_by_peer(&closed), "{closed:?}");
         }
     })
     .await
@@ -2028,7 +2131,6 @@ async fn record_of_account_not_known_is_dropped_at_load() {
 /// and the four over their share are closed at once.
 #[tokio::test]
 async fn strangers_leave_handshake_slots_for_known_devices() {
-    use iroh::endpoint::ConnectionError::ApplicationClosed;
     let (a, b, _) = pair().await;
     a.account.contact_test_add(b.peer).await.unwrap();
     a.account.refresh_record(b.peer).await.unwrap();
@@ -2047,7 +2149,7 @@ async fn strangers_leave_handshake_slots_for_known_devices() {
         .filter_map(|(_, conn)| conn.close_reason())
         .collect();
     assert_eq!(closed.len(), 4, "{closed:?}");
-    assert!(closed.iter().all(|c| matches!(c, ApplicationClosed(_))), "{closed:?}");
+    assert!(closed.iter().all(closed_by_peer), "{closed:?}");
 }
 /// A (device 11), and B's device 12 as a raw peer with a session A dialed (`raw_peer`), and B's
 /// record.

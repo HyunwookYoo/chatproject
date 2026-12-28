@@ -56,6 +56,7 @@ Future<Widget> bootstrap(
       core: core,
       account: accountModel,
       messages: core is FrbCoreClient ? core.messages : null,
+      groups: core is FrbCoreClient ? core.groups : null,
       mailbox: core is FrbCoreClient ? const FrbMailboxClient() : null,
       network: core is NetworkClient ? core as NetworkClient : null,
       push: core is FrbCoreClient ? const FrbPushClient() : null,

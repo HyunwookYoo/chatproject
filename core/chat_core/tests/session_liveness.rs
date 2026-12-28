@@ -170,3 +170,83 @@ async fn peer_read_reaches_other_device_when_original_session_is_stale() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// B1 is busy for longer than A1 waits for an answer. The session is as good as before when that
+/// comes after all.
+#[tokio::test]
+async fn an_answer_that_nobody_waits_for_any_more_ends_no_session() {
+    let (mut a, b1, _net, conv) = accounts(&[A1], &[B1]).await;
+    let a1 = a.pop().unwrap();
+    let (a_id, b_id) = (installation(&a1).await, installation(&b1).await);
+    let before = (sessions(&a1, b_id).await, sessions(&b1, a_id).await);
+    let point = chat_core::account::MessagePoint::Response;
+    let mut pause = b1.account.message_test_pause(point).await.unwrap();
+    let key = send(&a1, &b1, 1, "hi").await.key;
+    pause.wait_entered().await;
+    // It was sent, and nobody answered in time.
+    until!(a1.account.message_test_outbox(key).await.unwrap().attempt == Some("written"));
+    pause.release();
+    // B1 reads this one after it is done with the text.
+    let query = MlsFrame::GroupQuery { conversation: conv };
+    a1.account.mls_test_exchange(b_id, query).await.unwrap();
+    assert_eq!((sessions(&a1, b_id).await, sessions(&b1, a_id).await), before);
+}
+
+/// The other device lets the connection of a connect go before this one has taken it, as when it
+/// dialed at the same moment. This one dials once more, and not for ever.
+#[tokio::test]
+async fn a_connect_whose_connection_is_gone_at_once_dials_once_more() {
+    for losses in [1, 2] {
+        let result = connect_losing(losses).await;
+        assert_eq!(result.is_ok(), losses == 1, "{result:?}");
+    }
+}
+/// How many times `from` dialed the device of `seed`.
+fn dials(from: &Fixture, seed: u8) -> usize {
+    let to = derive_device(Secret32::from([seed; 32])).unwrap();
+    let network = from.slot.network().unwrap();
+    network.account_dials_for_test(to.transport_public_key())
+}
+/// The same for a session that was there before, while another device of the account is dialed.
+#[tokio::test]
+async fn a_connect_that_loses_the_session_it_found_dials_that_device() {
+    let id = |seed: u8| derive_device(Secret32::from([seed; 32])).unwrap().installation_id();
+    let after = (B2..).find(|seed| id(*seed) > id(B1)).unwrap();
+    let (mut a, b1, _net, _conv) = accounts(&[A1], &[B1, after]).await;
+    let a1 = a.pop().unwrap();
+    let (a_id, b_id) = (installation(&a1).await, installation(&b1).await);
+    assert_eq!(sessions(&a1, b_id).await.1.len(), 1);
+    let before = dials(&a1, after);
+    a1.account.mls_test_hold_dials(true).await.unwrap();
+    let (account, peer) = (a1.account.clone(), b1.peer);
+    let connect = tokio::spawn(async move { account.connect_account(peer).await });
+    // The connect goes past B1 to the other device, which is never on.
+    until!(a1.account.mls_test_is_dialing(id(after)).await.unwrap());
+    b1.account.mls_test_close_session(a_id).await.unwrap();
+    until!(sessions(&a1, b_id).await.1.is_empty());
+    a1.account.mls_test_hold_dials(false).await.unwrap();
+    connect.await.unwrap().unwrap();
+    assert_eq!(sessions(&a1, b_id).await.1, [true]);
+    assert_eq!(dials(&a1, after), before + 1, "only what was connected is dialed again");
+}
+async fn connect_losing(losses: usize) -> Result<(), CoreError> {
+    let (mut a, b1, _net, _conv) = accounts(&[A1], &[B1]).await;
+    let a1 = a.pop().unwrap();
+    let (a_id, b_id) = (installation(&a1).await, installation(&b1).await);
+    a1.account.mls_test_close_session(b_id).await.unwrap();
+    until!(sessions(&a1, b_id).await.1.is_empty() && sessions(&b1, a_id).await.1.is_empty());
+    a1.account.mls_test_hold_dials(true).await.unwrap();
+    let (account, peer) = (a1.account.clone(), b1.peer);
+    let connect = tokio::spawn(async move { account.connect_account(peer).await });
+    for _ in 0..losses {
+        a1.account.mls_test_hold_answers(true).await.unwrap();
+        a1.account.mls_test_hold_dials(false).await.unwrap();
+        until!(sessions(&b1, a_id).await.1 == [false]);
+        b1.account.mls_test_close_session(a_id).await.unwrap();
+        until!(a1.account.mls_test_held_gone().await.unwrap());
+        a1.account.mls_test_hold_dials(true).await.unwrap();
+        a1.account.mls_test_hold_answers(false).await.unwrap();
+    }
+    a1.account.mls_test_hold_dials(false).await.unwrap();
+    connect.await.unwrap()
+}

@@ -309,6 +309,24 @@ async fn queue_ref_is_not_a_text() {
     }
 }
 
+/// A `GroupRead` has no meaning in a 1:1 conversation: taken (processed_ct), logged and
+/// acknowledged like content this version does not know, and nothing else.
+#[tokio::test]
+async fn a_group_read_in_a_1_1_conversation_does_nothing() {
+    let (a, b, conversation, _) = linked().await;
+    let counts = b.f().message_counts().await.unwrap();
+    let log = b.f().mailbox_state().await.unwrap().entries.len();
+    let listed = b.m.list_conversations(None, 50).await.unwrap();
+    let ct = a.m.mls_seal_group_read(conversation, 9).await.unwrap();
+    let reply =
+        b.m.mls_open_app(a.peer, a.install, conversation, ct.clone(), NOW);
+    assert_eq!(ack(&reply.await.unwrap()), hash(&ct));
+    let after = b.f().message_counts().await.unwrap();
+    assert_eq!(after, (counts.0, counts.1 + 1, counts.2, counts.3));
+    assert_eq!(b.f().mailbox_state().await.unwrap().entries.len(), log + 1);
+    assert_eq!(b.m.list_conversations(None, 50).await.unwrap(), listed);
+}
+
 /// `to` opens `from`'s ciphertext (acknowledged) and returns its `push_peer` rows.
 async fn open_then_peers(
     from: &Side,

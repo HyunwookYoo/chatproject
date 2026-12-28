@@ -19,8 +19,10 @@ pub use client::HttpQueueServer;
 /// Why one queue server request failed. Carries no request or response content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueError {
-    /// No connection, or it broke.
+    /// No connection, so nothing of the request went out.
     Network,
+    /// The connection broke. The server may have taken the request.
+    Broken,
     /// No answer within the request's time limit.
     Timeout,
     /// The server answered with this HTTP status (not 200).
@@ -33,6 +35,7 @@ impl fmt::Display for QueueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             QueueError::Network => f.write_str("queue server unreachable"),
+            QueueError::Broken => f.write_str("queue server connection broke"),
             QueueError::Timeout => f.write_str("queue server timed out"),
             QueueError::Status(code) => write!(f, "queue server answered {code}"),
             QueueError::Malformed => f.write_str("queue server answer malformed"),
@@ -142,7 +145,12 @@ mod tests {
         for code in [408, 429, 500, 502, 503, 399, 200] {
             assert!(!QueueError::Status(code).refused(), "{code}");
         }
-        for error in [QueueError::Network, QueueError::Timeout, QueueError::Malformed] {
+        for error in [
+            QueueError::Network,
+            QueueError::Broken,
+            QueueError::Timeout,
+            QueueError::Malformed,
+        ] {
             assert!(!error.refused());
         }
     }

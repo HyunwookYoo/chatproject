@@ -474,6 +474,62 @@ async fn revoked_device_handles_are_dropped() {
     settle!([&a2], push_state(&a2).await.own.is_empty());
 }
 
+/// M9 spec 16: only a Commit that adds a device makes the others seal their handles again.
+#[tokio::test]
+async fn nothing_is_sealed_again_when_nobody_was_added() {
+    let (a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let [a1, a2] = <[Fixture; 2]>::try_from(a).ok().unwrap();
+    let _proxy = proxy(&net);
+    let (a1_id, a2_id, b1_id) = (
+        installation(&a1).await,
+        installation(&a2).await,
+        installation(&b1).await,
+    );
+    for (f, token) in [(&a1, "token-a1"), (&a2, "token-a2"), (&b1, "token-b1")] {
+        android(f, token).await;
+    }
+    settle!(
+        [&a1, &a2, &b1],
+        peer_handle(&a1, conv, b1_id).await.flatten().is_some()
+            && peer_handle(&a2, conv, b1_id).await.flatten().is_some()
+            && peer_handle(&b1, conv, a1_id).await.flatten().is_some()
+            && peer_handle(&b1, conv, a2_id).await.flatten().is_some()
+    );
+    quiet(&[&a1, &a2, &b1]).await;
+    // A1's log keeps what A2 has not fetched, so A2 goes off.
+    let _a2 = stop(a2);
+    for f in [&a1, &b1] {
+        f.account.mls_test_close_session(a2_id).await.unwrap();
+    }
+    let log = async |f: &Fixture| {
+        let log = f.account.storage_test_fixture().mailbox_state().await.unwrap().entries;
+        let from = |id| log.iter().filter(|row| row.sender_install == id).count();
+        (from(a1_id), from(b1_id))
+    };
+    let before = log(&a1).await;
+    // A key update, and then a Commit that removes A2.
+    let store = async |f: &Fixture| f.account.storage_test_fixture().messages().await.unwrap();
+    let update = store(&b1).await.mls_update(conv, a1.peer, NOW * 1000).await;
+    let epoch = update.unwrap().expect("an own Commit");
+    settle!(
+        [&a1, &b1],
+        state(&a1, conv).await.group_epoch == Some(epoch)
+            && !state(&b1, conv).await.own_commit_unacked.unwrap()
+    );
+    let removed = store(&b1).await;
+    let removed = removed.mls_commit(conv, a1.peer, vec![], vec![a2_id], NOW * 1000).await;
+    let epoch = removed.unwrap().expect("an own Commit");
+    settle!(
+        [&a1, &b1],
+        state(&a1, conv).await.group_epoch == Some(epoch)
+    );
+    // The two Commits, and nothing from A1.
+    assert_eq!(log(&a1).await, (before.0, before.1 + 2));
+    for f in [&a1, &b1] {
+        assert!(push_state(f).await.deliveries.is_empty());
+    }
+}
+
 /// Spec 3: a background renewal starts the core, configures push and asks for what is due at
 /// once; the configuration counts although the actor has not polled since.
 #[tokio::test]

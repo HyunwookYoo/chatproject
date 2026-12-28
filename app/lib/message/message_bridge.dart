@@ -14,7 +14,10 @@ export '../src/rust/api/message.dart'
         ConversationCursor,
         ConversationPage,
         ConversationView,
+        GroupPhase,
+        GroupSummary,
         MessageCursor,
+        MessageKind,
         MessagePage,
         MessageView;
 

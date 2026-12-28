@@ -320,7 +320,7 @@ enum Step {
     Handoff {
         key: HandoffKey,
         ct_hash: [u8; 32],
-        grant: auth::AuthGrant,
+        session: Box<Session>,
         answer: Result<MlsReply, ErrorCode>,
     },
 }
@@ -817,7 +817,7 @@ impl Manager {
         })
     }
 
-    async fn mailbox_db(
+    pub(super) async fn mailbox_db(
         &mut self,
         op: MailboxDbOp,
         request: Request,
@@ -1600,7 +1600,10 @@ impl Manager {
         if now >= at {
             let op = MailboxDbOp::TakeNotify {
                 holder: None,
-                running: mailbox.pulls.keys().copied().chain(fetching).collect(),
+                // The group work notifies its own.
+                running: (mailbox.pulls.keys().copied().chain(fetching))
+                    .chain([crate::message::group_store::entries::NOTIFIER])
+                    .collect(),
                 read: Vec::new(),
             };
             if let Ok(MailboxDbReply::Notify(items)) = self.mailbox_db(op, request).await {
@@ -1791,7 +1794,7 @@ impl Manager {
                     step: Step::Handoff {
                         key,
                         ct_hash,
-                        grant: session.grant.clone(),
+                        session: Box::new(session),
                         answer,
                     },
                 }))
@@ -1868,9 +1871,10 @@ impl Manager {
         ticket: u64,
         (origin, conversation, msg_id): HandoffKey,
         ct_hash: [u8; 32],
-        grant: auth::AuthGrant,
+        session: Session,
         answer: Result<MlsReply, ErrorCode>,
     ) {
+        let grant = &session.grant;
         let mailbox = &mut self.messages.mailbox;
         mailbox.sending.remove(&(origin, conversation, msg_id));
         mailbox.handoff_at = None;
@@ -1879,13 +1883,13 @@ impl Manager {
         };
         let outcome = match answer {
             Ok(MlsReply::Ack { ct_hash: acked })
-                if acked == ct_hash && self.grant_authorized(&grant) =>
+                if acked == ct_hash && self.grant_authorized(grant) =>
             {
                 HandoffOutcome::Acked {
                     receiver: grant.installation,
                 }
             }
-            Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(&grant) => {
+            Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(grant) => {
                 HandoffOutcome::Stop { class, epoch }
             }
             _ => HandoffOutcome::Retry,
@@ -1912,6 +1916,13 @@ impl Manager {
             wall: self.services.clock.wall_ms(),
         };
         let _ = self.mailbox_db(op, request).await;
+        self.passes_over(&session);
+    }
+
+    /// What was handed over for `peer` is due, and its devices may be dialed at once.
+    pub(super) fn mailbox_wake(&mut self, peer: PeerId) {
+        self.messages.mailbox.woken.insert(peer);
+        self.messages.mailbox.dialed.remove(&peer);
     }
 
     /// Ruling 1: a mailbox's `HandoffStop` about a message this device sent. Its peer could not
@@ -2038,10 +2049,10 @@ impl Manager {
             Step::Handoff {
                 key,
                 ct_hash,
-                grant,
+                session,
                 answer,
             } => {
-                self.handoff_answered(ticket, key, ct_hash, grant, answer)
+                self.handoff_answered(ticket, key, ct_hash, *session, answer)
                     .await;
                 return;
             }
@@ -2435,6 +2446,7 @@ impl Manager {
     /// processing when a push brought it (`push_received`, which knows whether it was read
     /// already).
     pub(super) async fn text_stored(&mut self, key: MessageKey, via: &Via, request: Request) {
+        self.messages.group.text_stored();
         match via {
             Via::Direct(_) => self.notify(vec![key], Vec::new(), request).await,
             Via::Push | Via::Queue => {}

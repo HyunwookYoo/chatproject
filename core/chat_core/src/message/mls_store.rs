@@ -6,11 +6,12 @@
 //! A `KvStore` is loaded per operation and `flush`ed into the operation's transaction only on
 //! success. `flush` clears its dirty set before the caller commits, so after any failure the
 //! store (and its provider) is dropped; the next operation loads a fresh one.
+use super::group_store::invite;
 use super::mailbox_store::{record_frame, record_note};
 use super::mls_group::{check_own, group_row, signer_of, sql};
 use super::store::{
-    Identity, MessageDbReply, OpenFrom, bump, bytes, commit, ensure_conversation, find, integer,
-    invalid, missing, receipt_for, schedule_retry, target, uint,
+    ANSWER_KIND, INVITE_KIND, Identity, TEXT_KIND, MessageDbReply, OpenFrom, bump, bytes, cancel_row, commit, ensure_conversation, find, integer,
+    invalid, missing, receipt_for, schedule_retry, target, touch, uint,
 };
 use super::types::*;
 use super::wire::ReceiptKind;
@@ -58,7 +59,7 @@ pub(super) const GLOBAL: [u8; 32] = [0; 32];
 pub(super) const MAX_FRAME: usize = 61_440;
 /// A message that was re-encrypted this many times is given up on.
 const REENCRYPT_CAP: u64 = 3;
-const TEXT_LIMIT: usize = 16_384;
+pub(super) const TEXT_LIMIT: usize = 16_384;
 /// The outbox holds at most this many wire bytes (M4 rule), sealed frames included.
 const OUTBOX_BYTES: u64 = 128 * 1024 * 1024;
 /// Upper bound of what sealing adds to a padded plaintext bucket (MLS framing, AEAD tag,
@@ -76,17 +77,23 @@ pub(super) fn reserved_bytes(body_len: usize) -> u64 {
         .into_iter()
         .find(|bucket| *bucket > body_len + TEXT_HEAD)
         .unwrap_or(crate::mls::payload::MAX_BUCKET);
+    sealed_bytes(bucket)
+}
+/// The same for a payload that is padded already.
+pub(super) fn sealed_bytes(bucket: usize) -> u64 {
     (bucket + SEAL_OVERHEAD).min(MAX_FRAME) as u64
 }
 
 /// `(rows, bytes)` of the outbox for its 10,000 row / 128 MiB caps: a sealed row counts its
 /// frame, a row awaiting encryption what `reserved_bytes` reserves for it.
 pub(super) fn outbox_usage(c: &Connection) -> R<(u64, u64)> {
-    let mut reserve = String::from("CASE");
+    let mut reserve = format!(
+        "CASE WHEN o.payload IS NOT NULL THEN min(length(o.payload)+{SEAL_OVERHEAD},{MAX_FRAME})"
+    );
     for bucket in crate::mls::payload::BUCKETS {
         reserve.push_str(&format!(
             " WHEN length(CAST(m.body AS BLOB))+{TEXT_HEAD}<{bucket} THEN {}",
-            (bucket + SEAL_OVERHEAD).min(MAX_FRAME)
+            sealed_bytes(bucket)
         ));
     }
     reserve.push_str(&format!(" ELSE {MAX_FRAME} END"));
@@ -142,10 +149,10 @@ struct Outgoing {
     message: ChatMessage,
 }
 fn load_outgoing(tx: &Transaction<'_>, key: MessageKey) -> R<Outgoing> {
-    tx.query_row(
-        "SELECT o.codec,o.reencrypts,m.lamport,m.prev_hash,m.sent_at_ms,m.body,o.dispatch_state,o.wire FROM message m JOIN outbox o USING(conversation,sender_peer,sender_install,msg_id) WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=?4 AND m.outgoing=1 AND m.cancel_requested=0",
+    let (mut outgoing, payload) = tx.query_row(
+        "SELECT o.codec,o.reencrypts,m.lamport,m.prev_hash,m.sent_at_ms,m.body,o.dispatch_state,o.wire,o.payload FROM message m JOIN outbox o USING(conversation,sender_peer,sender_install,msg_id) WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=?4 AND m.outgoing=1 AND m.cancel_requested=0",
         params![key.conversation.0.as_slice(), key.sender.0.as_slice(), key.installation.0.as_slice(), key.id.0.as_slice()],
-        |r| Ok(Outgoing {
+        |r| Ok((Outgoing {
             codec: r.get(0)?,
             reencrypts: uint(r, 1)?,
             dispatch_state: uint(r, 6)?,
@@ -157,11 +164,23 @@ fn load_outgoing(tx: &Transaction<'_>, key: MessageKey) -> R<Outgoing> {
                 sent_at_ms: uint(r, 4)?,
                 content: Content::Text { body: r.get(5)? },
             },
-        }),
+        }, r.get::<_, Option<Vec<u8>>>(8)?)),
     )
     .optional()
     .map_err(sql)?
-    .ok_or_else(missing)
+    .ok_or_else(missing)?;
+    if let Some(payload) = payload {
+        outgoing.message = ChatMessage::decode_padded(&payload)?;
+    }
+    Ok(outgoing)
+}
+
+/// Whether this content is a message with a row, not one about a message or a device.
+fn has_row(content: &Content) -> bool {
+    matches!(
+        content,
+        Content::Text { .. } | Content::GroupInvite { .. } | Content::GroupAnswer { .. }
+    )
 }
 
 /// Seals `message`, remembers the ciphertext hash (so this device recognises it if it comes
@@ -202,8 +221,8 @@ pub(super) fn seal_one(
     .map_err(sql)?;
     // Every sealed frame goes into the device log (spec 5.1): a message names its id, a
     // receipt does not.
-    let text = matches!(message.content, Content::Text { .. }).then_some(message.msg_id);
-    record_frame(tx, identity.peer, identity.installation, text, &app, now)?;
+    let id = has_row(&message.content).then_some(message.msg_id);
+    record_frame(tx, identity.peer, identity.installation, id, &app, now)?;
     Ok((hash, frame.to_vec()))
 }
 
@@ -351,18 +370,20 @@ pub(super) fn block_pending(
         identity.installation.0.as_slice(),
         reason
     ];
-    let held = tx
-        .execute(
-            "UPDATE message SET outcome=2,block_reason=?4 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND outgoing=1 AND cancel_requested=0 AND delivered_at_ms IS NULL AND outcome IN (0,1) AND EXISTS(SELECT 1 FROM outbox o WHERE o.conversation=message.conversation AND o.sender_peer=message.sender_peer AND o.sender_install=message.sender_install AND o.msg_id=message.msg_id AND o.codec=3 AND o.dispatch_state=0)",
-            args,
+    let held: Vec<u8> = tx
+        .prepare(
+            "UPDATE message SET outcome=2,block_reason=?4 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND outgoing=1 AND cancel_requested=0 AND delivered_at_ms IS NULL AND outcome IN (0,1) AND EXISTS(SELECT 1 FROM outbox o WHERE o.conversation=message.conversation AND o.sender_peer=message.sender_peer AND o.sender_install=message.sender_install AND o.msg_id=message.msg_id AND o.codec=3 AND o.dispatch_state=0) RETURNING kind",
         )
+        .and_then(|mut q| q.query_map(args, |r| r.get(0))?.collect())
         .map_err(sql)?;
-    if held > 0 {
+    if !held.is_empty() {
         tx.execute(
             "UPDATE outbox SET dispatch_state=2 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND codec=3 AND dispatch_state=0 AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=outbox.conversation AND m.sender_peer=outbox.sender_peer AND m.sender_install=outbox.sender_install AND m.msg_id=outbox.msg_id AND m.outcome=2 AND m.block_reason=?4)",
             args,
         )
         .map_err(sql)?;
+    }
+    if held.iter().any(|kind| *kind != ANSWER_KIND) {
         let revision = bump(&tx)?;
         tx.execute(
             "UPDATE conversation SET change_revision=?2 WHERE id=?1",
@@ -371,7 +392,7 @@ pub(super) fn block_pending(
         .map_err(sql)?;
     }
     finish(tx, fault)?;
-    Ok(MessageDbReply::Count(held as u64))
+    Ok(MessageDbReply::Count(held.len() as u64))
 }
 
 /// Seals a sent message again after the receiver could not open the first ciphertext. The
@@ -440,12 +461,11 @@ pub(super) fn reencrypt(
             params![key.conversation.0.as_slice(), key.sender.0.as_slice(), key.installation.0.as_slice(), key.id.0.as_slice()],
         )
         .map_err(sql)?;
-        let revision = bump(&tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![key.conversation.0.as_slice(), integer(revision)?],
-        )
-        .map_err(sql)?;
+        // Nobody sees an answer to an invite, so nobody can retry it: the next one takes its place.
+        match outgoing.message.content {
+            Content::GroupAnswer { .. } => cancel_row(&tx, key, now)?,
+            _ => touch(&tx, &[key])?,
+        }
     }
     provider.storage().flush(&tx, key.conversation.0)?;
     finish(tx, fault)?;
@@ -468,10 +488,24 @@ pub(super) fn revive_capped(c: &mut Connection, key: MessageKey, fault: Fault) -
             params![key.conversation.0.as_slice(), key.sender.0.as_slice(), key.installation.0.as_slice(), key.id.0.as_slice()],
         )
         .map_err(sql)?;
-        let revision = bump(&tx)?;
+        touch(&tx, &[key])?;
+    }
+    finish(tx, fault)
+}
+
+/// Everything of a 1:1 conversation that waits for its next try is due now. A frame whose turn is
+/// sooner keeps it, and none loses its count.
+pub(super) fn wake(
+    c: &mut Connection,
+    conversation: ConversationId,
+    now: u64,
+    fault: Fault,
+) -> R<()> {
+    let tx = c.transaction().map_err(sql)?;
+    for table in ["outbox", "receipt_job", "mls_delivery", "push_delivery"] {
         tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![key.conversation.0.as_slice(), integer(revision)?],
+            &format!("UPDATE {table} SET next_retry_at_ms=?2 WHERE conversation=?1 AND next_retry_at_ms>?2"),
+            params![conversation.0.as_slice(), integer(now)?],
         )
         .map_err(sql)?;
     }
@@ -796,12 +830,7 @@ pub(super) fn acked(
     )
     .map_err(sql)?;
     if changed > 0 {
-        let revision = bump(&tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![key.conversation.0.as_slice(), integer(revision)?],
-        )
-        .map_err(sql)?;
+        touch(&tx, &[key])?;
         // The other own devices learn it from the log (spec 6.4): their copies show it too.
         record_note(
             &tx,
@@ -902,9 +931,15 @@ fn decrypt_failed(class: u8, epoch: u64) -> MessageDbReply {
 ///   withdraws) the `push_peer` row of the leaf that sealed it, unless that row is from a frame
 ///   sent no earlier (Ruling R10); another device of this account's is only taken. Neither is
 ///   stored, counted unread or notified.
+/// * an invite into a group is shown in the conversation and its card is kept, in the same
+///   transaction. One that this device cannot use is `Rejected`;
+/// * an answer to an invite has a row that is never shown, and what it brings waits in the group's
+///   log, in the same transaction (M9 spec 8.1).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_app(
     c: &mut Connection,
     identity: Identity,
+    local: &LocalAccount,
     from: &OpenFrom,
     conversation: ConversationId,
     ciphertext: Vec<u8>,
@@ -1007,8 +1042,9 @@ pub(super) fn open_app(
     let mut text = None;
     let mut read = false;
     let mut peer_handle = false;
+    let mut answered = None;
     if let Some(message) = message {
-        if matches!(message.content, Content::Text { .. }) {
+        if has_row(&message.content) {
             text = Some(MessageKey {
                 conversation,
                 sender: sender_peer,
@@ -1023,11 +1059,59 @@ pub(super) fn open_app(
                 sender_install,
                 conversation,
                 &message,
+                TEXT_KIND,
                 body,
                 &ct_hash,
                 now,
                 own,
             )?,
+            Content::GroupInvite {
+                invite,
+                title,
+                names,
+                count,
+            } => {
+                let to = match own {
+                    true => conversation_peer(&tx, conversation)?,
+                    false => Some(identity.peer),
+                };
+                let key = text.ok_or_else(invalid)?;
+                match to {
+                    None => Stored::Rejected,
+                    Some(to) => {
+                        let card = (invite.as_slice(), title.as_str(), names.as_slice(), *count);
+                        store_invite(&tx, (local, identity), key, to, &message, card, &ct_hash, now)?
+                    }
+                }
+            }
+            Content::GroupAnswer {
+                group,
+                changes,
+                record,
+                join,
+            } => match invite::Answer::read(sender_peer, *group, changes, record, join.as_deref())
+            {
+                Err(_) => Stored::Rejected,
+                Ok(answer) => {
+                    let stored = store_text(
+                        &tx,
+                        sender_peer,
+                        sender_install,
+                        conversation,
+                        &message,
+                        ANSWER_KIND,
+                        &group.to_string(),
+                        &ct_hash,
+                        now,
+                        own,
+                    )?;
+                    if matches!(stored, Stored::New) && !own {
+                        let put = answer.put(&tx, local, identity.into(), message.msg_id, now as u64)?;
+                        answered = (!put.is_empty()).then_some((*group, put));
+                    }
+                    stored
+                }
+            },
             Content::Receipt {
                 kind: ReceiptKind::Read,
                 targets,
@@ -1069,8 +1153,9 @@ pub(super) fn open_app(
                 )?;
                 Stored::Yes
             }
-            // Content this version does not know is dropped (spec 5.1 `Custom` fallback).
-            Content::Custom { .. } => Stored::Yes,
+            // A `GroupRead` belongs to a group. Content this version does not know is dropped (spec
+            // 5.1 `Custom` fallback).
+            Content::GroupRead { .. } | Content::Custom { .. } => Stored::Yes,
         };
     }
     tx.execute(
@@ -1127,6 +1212,14 @@ pub(super) fn open_app(
     }
     provider.storage().flush(&tx, conversation.0)?;
     finish(tx, fault)?;
+    if let (Some(answered), Some(key)) = (answered, text) {
+        let reply = MlsReply::Ack { ct_hash };
+        return Ok(MessageDbReply::OpenedAnswer {
+            reply,
+            key,
+            answered,
+        });
+    }
     Ok(match (stored, text) {
         (Stored::Rejected, _) => MessageDbReply::Rejected,
         // Only a text stored just now from the other account is new for a notification.
@@ -1266,7 +1359,7 @@ pub(super) fn mark_peer_mls(
 
 /// Whether a decrypted application message was taken (stored, already stored, or nothing to
 /// store) or refused the way M4 refuses a text frame.
-enum Stored {
+pub(super) enum Stored {
     Yes,
     /// Taken, and its text was inserted just now.
     New,
@@ -1287,7 +1380,7 @@ fn apply_receipt(
     now: i64,
 ) -> R<()> {
     let read = kind == ReceiptKind::Read;
-    let mut changed = 0;
+    let mut changed = Vec::new();
     for id in targets {
         let senders: Vec<[u8; 32]> = {
             let mut q = tx
@@ -1326,7 +1419,7 @@ fn apply_receipt(
                 installation.as_slice(),
                 id.0.as_slice()
             ];
-            changed += tx
+            let updated = tx
                 .execute(
                     "UPDATE message SET delivered_at_ms=coalesce(delivered_at_ms,?5),read_at_ms=CASE WHEN ?6 THEN coalesce(read_at_ms,?5) ELSE read_at_ms END WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND (delivered_at_ms IS NULL OR (?6 AND read_at_ms IS NULL))",
                     params![
@@ -1339,6 +1432,14 @@ fn apply_receipt(
                     ],
                 )
                 .map_err(sql)?;
+            if updated > 0 {
+                changed.push(MessageKey {
+                    conversation,
+                    sender: identity.peer,
+                    installation: InstallationId(installation),
+                    id: *id,
+                });
+            }
             if installation == identity.installation.0 {
                 tx.execute(
                     "DELETE FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
@@ -1348,21 +1449,53 @@ fn apply_receipt(
             }
         }
     }
-    if changed > 0 {
-        let revision = bump(tx)?;
-        tx.execute(
-            "UPDATE conversation SET change_revision=?2 WHERE id=?1",
-            params![conversation.0.as_slice(), integer(revision)?],
-        )
-        .map_err(sql)?;
+    if !changed.is_empty() {
+        touch(tx, &changed)?;
     }
     Ok(())
+}
+
+/// Stores a message with an invite to `to` and its card, if that is one: `card` is the signed
+/// `Invite`, the title, the names and the count.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn store_invite(
+    tx: &Transaction<'_>,
+    (local, identity): (&LocalAccount, Identity),
+    key: MessageKey,
+    to: PeerId,
+    message: &ChatMessage,
+    (invite, title, names, count): (&[u8], &str, &[String], u32),
+    ct_hash: &[u8; 32],
+    now: i64,
+) -> R<Stored> {
+    let Some(invite) = invite::read(tx, local, key, invite, to, now as u64)? else {
+        return Ok(Stored::Rejected);
+    };
+    let stored = store_text(
+        tx,
+        key.sender,
+        key.installation,
+        key.conversation,
+        message,
+        INVITE_KIND,
+        &invite::shown_as(title),
+        ct_hash,
+        now,
+        key.sender == identity.peer,
+    )?;
+    if matches!(stored, Stored::New) {
+        invite::keep(tx, key, &invite, title, names, count)?;
+        invite::catch_up(tx, local, identity.into(), &invite)?;
+    }
+    Ok(stored)
 }
 
 /// Stores a received text the way M4 `receive` does (same sender/conversation rules, idempotent
 /// on the logical key and body). What M4 would refuse (an empty or too long body, an
 /// out-of-range lamport or time, a different body or position for a known id) is `Rejected`:
 /// nothing is stored, but the ratchet still moves, and the sender is told it failed for good.
+///
+/// `kind` is `message.kind`. An answer to an invite is stored seen, as nobody will read it.
 ///
 /// `own`: the copy of a text another device of this account sent (spec 5.3). It is stored as
 /// that device's outgoing message (same logical key), shown sent (`SentDirect`), not unread;
@@ -1374,6 +1507,7 @@ fn store_text(
     sender_install: InstallationId,
     conversation: ConversationId,
     message: &ChatMessage,
+    kind: u8,
     body: &str,
     ct_hash: &[u8; 32],
     now: i64,
@@ -1453,7 +1587,7 @@ fn store_text(
             .min()
     };
     // Read on another of my devices: stored seen, never counted unread.
-    let seen = !own && at(&[1]).is_some();
+    let seen = !own && (kind == ANSWER_KIND || at(&[1]).is_some());
     let values = params![
         conversation.0.as_slice(),
         sender_peer.0.as_slice(),
@@ -1467,20 +1601,21 @@ fn store_text(
         body,
         if own { at(&[2, 3]) } else { None },
         if own { at(&[3]) } else { None },
-        own || seen
+        own || seen,
+        kind
     ];
     if own {
         // Sent by this account (outgoing, outcome 1 = sent), seen, nothing to deliver from here;
         // delivered or read as far as the peer already said.
         tx.execute(
-            "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,1,?11,?12,?13,0,NULL,NULL,X'')",
+            "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,1,?11,?12,?13,0,NULL,NULL,X'',?14)",
             values,
         )
         .map_err(sql)?;
     } else {
         ensure_conversation(tx, conversation, sender_peer)?;
         tx.execute(
-            "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,?9,NULL,?13,0,NULL,NULL,X'')",
+            "INSERT INTO message VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0,?9,NULL,?13,0,NULL,NULL,X'',?14)",
             values,
         )
         .map_err(sql)?;
@@ -1497,17 +1632,12 @@ fn store_text(
         )
         .map_err(sql)?;
     }
-    let revision = bump(tx)?;
     tx.execute(
-        "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?4,change_revision=?3 WHERE id=?1",
-        params![
-            conversation.0.as_slice(),
-            lamport,
-            integer(revision)?,
-            i64::from(!own && !seen)
-        ],
+        "UPDATE conversation SET lamport_max=max(lamport_max,?2),unread=unread+?3 WHERE id=?1",
+        params![conversation.0.as_slice(), lamport, i64::from(!own && !seen)],
     )
     .map_err(sql)?;
+    touch(tx, &[key])?;
     // A generic push notification of the conversation ends when this text is notified, also
     // when it came read already (`notify_items`, Ruling R13).
     Ok(Stored::New)
@@ -1557,6 +1687,7 @@ pub(super) fn store_plain(
         record.sender_install,
         record.conversation,
         &message,
+        TEXT_KIND,
         &record.body,
         ct_hash,
         integer(now)?,
@@ -1773,8 +1904,9 @@ pub(super) fn fixture_state(c: &Connection, conversation: ConversationId) -> R<M
     })
 }
 
-/// Test-only: seals a `PushHandle` or `QueueRef` of this device in the conversation's group and
-/// returns the MLS ciphertext. Only the ratchet changes (no frame is queued or logged).
+/// Test-only: seals a content other than a text or a receipt of this device in the
+/// conversation's group and returns the MLS ciphertext. Only the ratchet changes (no frame is
+/// queued or logged).
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(super) fn fixture_seal_routing(
     c: &mut Connection,
@@ -1790,6 +1922,20 @@ pub(super) fn fixture_seal_routing(
             push_handle_message(identity.installation, issued_at_ms, handle)
         }
         Content::QueueRef(queue) => queue_ref_message(identity.installation, issued_at_ms, queue),
+        content @ Content::GroupRead { .. } => ChatMessage {
+            msg_id: MessageId([7; 16]),
+            lamport: 0,
+            prev_hash: [0; 32],
+            sent_at_ms: issued_at_ms,
+            content,
+        },
+        content @ (Content::GroupInvite { .. } | Content::GroupAnswer { .. }) => ChatMessage {
+            msg_id: MessageId(u128::from(issued_at_ms).to_be_bytes()),
+            lamport: 1,
+            prev_hash: [0; 32],
+            sent_at_ms: issued_at_ms,
+            content,
+        },
         _ => return Err(invalid()),
     };
     let tx = c.transaction().map_err(sql)?;
@@ -1816,7 +1962,9 @@ pub(super) fn fixture_clear_commit_flag(c: &Connection, conversation: Conversati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::{Secret32, derive_device};
+    use crate::account::{
+        PublishIntent, Secret32, derive_account, derive_device, local_account,
+    };
     use crate::message::store::conversation_id;
     use crate::mls::identity::{MlsCredential, mls_signer};
     use openmls::prelude::{GroupId, MlsGroup, tls_codec::Serialize as _};
@@ -1838,6 +1986,10 @@ mod tests {
     }
     fn count(c: &Connection, sql: &str) -> i64 {
         c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+    fn account() -> LocalAccount {
+        let keys = derive_account(&Secret32::from([2; 32])).unwrap();
+        local_account(keys, PublishIntent::LocalCreate, 1).unwrap()
     }
 
     /// M7 spec 5.2: a `PushHandle` sealed by another device of this account is taken like any
@@ -1870,7 +2022,7 @@ mod tests {
         {
             let tx = b1_connection.transaction().unwrap();
             tx.execute(
-                "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0)",
+                "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0,1)",
                 params![
                     conversation.0.as_slice(),
                     a_peer.0.as_slice(),
@@ -1895,8 +2047,19 @@ mod tests {
             peer: b_peer,
             installation: b1.installation_id(),
         };
+        let local = account();
         let open = |c: &mut Connection, from: OpenFrom, ciphertext: Vec<u8>| {
-            open_app(c, identity, &from, conversation, ciphertext, 7, NO_FAULT).unwrap()
+            open_app(
+                c,
+                identity,
+                &local,
+                &from,
+                conversation,
+                ciphertext,
+                7,
+                NO_FAULT,
+            )
+            .unwrap()
         };
         let handle = vec![0x42; 100];
 
@@ -2017,7 +2180,7 @@ mod tests {
         {
             let tx = b_connection.transaction().unwrap();
             tx.execute(
-                "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0)",
+                "INSERT INTO conversation VALUES(?1,?2,0,?3,0,0,1)",
                 params![
                     conversation.0.as_slice(),
                     a_peer.0.as_slice(),
@@ -2052,10 +2215,12 @@ mod tests {
             peer: b_peer,
             installation: b_device.installation_id(),
         };
-        let ack = |c: &mut Connection| {
+        let local = account();
+        let open = |c: &mut Connection, ciphertext: &[u8]| {
             open_app(
                 c,
                 identity,
+                &local,
                 &OpenFrom {
                     peer: a_peer,
                     transport: Some(a_device.installation_id()),
@@ -2065,14 +2230,14 @@ mod tests {
                     delivered_receipt: false,
                 },
                 conversation,
-                ciphertext.clone(),
+                ciphertext.to_vec(),
                 5,
                 NO_FAULT,
             )
             .unwrap()
         };
 
-        let reply = ack(&mut b_connection);
+        let reply = open(&mut b_connection, &ciphertext);
         assert!(matches!(
             reply,
             MessageDbReply::Opened(MlsReply::Ack { .. })
@@ -2088,11 +2253,40 @@ mod tests {
         let after = rows(&b_connection);
         assert_ne!(after, before, "the ratchet must have moved");
 
-        let reply = ack(&mut b_connection);
+        let reply = open(&mut b_connection, &ciphertext);
         assert!(matches!(
             reply,
             MessageDbReply::Opened(MlsReply::Ack { .. })
         ));
         assert_eq!(rows(&b_connection), after);
+
+        // A content that a later app sends is `Custom` here, as an invite is for an M8 app
+        // (`payload`): nothing is shown, and the conversation goes on.
+        let meta = "INSERT INTO storage_meta VALUES(1,9,zeroblob(16),X'',NULL,1,0)";
+        b_connection.execute_batch(meta).unwrap();
+        let mut message = |id: u8, content: Content| {
+            let message = ChatMessage {
+                msg_id: MessageId([id; 16]),
+                lamport: u64::from(id),
+                prev_hash: [0; 32],
+                sent_at_ms: 1,
+                content,
+            };
+            let sealed = group::seal(&a, &a_signer, &created.group_id, &message).unwrap();
+            open(&mut b_connection, &sealed)
+        };
+        let custom = Content::Custom {
+            kind: 99,
+            data: vec![1; 300],
+        };
+        let reply = message(1, custom);
+        assert!(matches!(
+            reply,
+            MessageDbReply::Opened(MlsReply::Ack { .. })
+        ));
+        message(2, Content::Text {
+            body: "hello".into(),
+        });
+        assert_eq!(count(&b_connection, "SELECT count(*) FROM message"), 1);
     }
 }

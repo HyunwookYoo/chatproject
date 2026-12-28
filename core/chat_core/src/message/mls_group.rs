@@ -4,6 +4,8 @@
 //! `mls_store`, every operation is one SQL transaction carrying the MLS state it changed.
 use super::mailbox_store::record_frame;
 use super::mls_store::{Fault, GLOBAL, MAX_FRAME, NO_FAULT, finish};
+use super::push_store::{self, FrameKind, Routing};
+use super::queue_store::announced_queue;
 use super::store::{Identity, MessageDbReply, bytes, ensure_conversation, integer, invalid, uint};
 use super::types::*;
 use crate::account::{
@@ -14,6 +16,7 @@ use crate::mls::{
     identity::{MlsCredential, mls_signer, verify_leaf},
     kv::KvStore,
     membership::{self, ForkDecision},
+    payload::{push_handle_message, queue_ref_message},
     wire::MlsFrame,
 };
 use crate::{CoreError, ErrorCode};
@@ -23,6 +26,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 type R<T> = Result<T, CoreError>;
 
@@ -32,7 +36,7 @@ pub(crate) const DELIVER_COMMIT: u8 = 1;
 pub(crate) const DELIVER_WELCOME: u8 = 2;
 /// This installation keeps at most this many unused KeyPackages (the private keys of the ones
 /// it handed out); beyond that the oldest are deleted.
-pub(crate) const KEY_PACKAGES_TOTAL: i64 = 64;
+pub(crate) const KEY_PACKAGES_TOTAL: usize = 64;
 /// Held Commits/Welcomes are capped per conversation and in total; the oldest go first.
 const HOLDS_PER_CONVERSATION: i64 = 32;
 const HOLDS_TOTAL: i64 = 1024;
@@ -41,6 +45,15 @@ const HOLD_WELCOME: u8 = 2;
 const HOLD_JOIN_REQUEST: u8 = 3;
 /// `[tag][first_commit_hash 32][sender peer 32][conversation peer 32]` before the frame body.
 const HOLD_HEADER: usize = 97;
+
+/// What a device that a Commit adds gets from this one (`give`) needs beside the tables.
+#[derive(Default)]
+pub(crate) struct Giving {
+    /// The server that this device's queues are on.
+    pub queue_url: Option<Arc<str>>,
+    /// Wall-clock time.
+    pub wall: u64,
+}
 
 /// Changes to a conversation's group, each one SQL transaction (spec 4.4-4.6). `now` is the
 /// scheduler time used for delivery retries; `wall` (and `now` in `Rejoin`) is wall-clock time
@@ -91,6 +104,7 @@ pub(crate) enum GroupOp {
         sender_peer: PeerId,
         key_package: Vec<u8>,
         now: u64,
+        giving: Giving,
     },
     /// A received Commit leading to `epoch`: applied, held, or settled as a fork (spec 4.5).
     ApplyCommit {
@@ -99,6 +113,7 @@ pub(crate) enum GroupOp {
         epoch: u64,
         commit: Vec<u8>,
         now: u64,
+        giving: Giving,
     },
     /// A Commit from another own device's log (M6) that cannot be vetted because `peer`'s
     /// record is not here: held, like one naming a missing device, until the record is looked
@@ -119,6 +134,7 @@ pub(crate) enum GroupOp {
         add: Vec<Vec<u8>>,
         remove: Vec<InstallationId>,
         now: u64,
+        giving: Giving,
     },
     /// One own Commit with no proposals, only a path update (C1): every member moves to a new
     /// epoch whose sender ratchets all start over. Refused (`Busy`) while an own Commit is
@@ -157,7 +173,7 @@ pub(crate) enum GroupOp {
         lookup: PeerId,
         drop_unknown: bool,
         now: u64,
-        wall: u64,
+        giving: Giving,
     },
     /// Every conversation with a group, and its peer.
     Groups,
@@ -641,12 +657,18 @@ pub(super) fn group_op(
             }
             let key_package = group::new_key_package(&provider, &signer, &credential)?;
             provider.storage().flush(&tx, GLOBAL)?;
-            // A KeyPackage row's key is `[10]"KeyPackage"...`; rowids grow with each insert.
-            tx.execute(
-                "DELETE FROM mls_kv WHERE scope=zeroblob(32) AND substr(key,1,11)=X'0A4B65795061636B616765' AND rowid NOT IN (SELECT rowid FROM mls_kv WHERE scope=zeroblob(32) AND substr(key,1,11)=X'0A4B65795061636B616765' ORDER BY rowid DESC LIMIT ?1)",
-                params![KEY_PACKAGES_TOTAL],
-            )
-            .map_err(sql)?;
+            // A KeyPackage row's key is `[10]"KeyPackage"...`; rowids grow with each insert. Those of
+            // requests for a group conversation do not count: each goes when its request can no
+            // longer be answered (`group_store::entries::prune`).
+            let keys: Vec<Vec<u8>> = tx
+                .prepare("SELECT key FROM mls_kv WHERE scope=zeroblob(32) AND substr(key,1,11)=X'0A4B65795061636B616765' ORDER BY rowid DESC")
+                .and_then(|mut rows| rows.query_map([], |r| r.get(0))?.collect())
+                .map_err(sql)?;
+            let asked = provider.storage().last_resorts()?;
+            let direct = keys.iter().filter(|key| asked.iter().all(|row| row.0 != **key));
+            for old in direct.skip(KEY_PACKAGES_TOTAL) {
+                tx.execute("DELETE FROM mls_kv WHERE key=?1", params![old]).map_err(sql)?;
+            }
             finish(tx, fault)?;
             GroupReply::KeyPackage(key_package)
         }
@@ -718,6 +740,7 @@ pub(super) fn group_op(
             epoch,
             commit,
             now,
+            giving,
         } => GroupReply::Outcome(apply(
             c,
             identity,
@@ -732,6 +755,7 @@ pub(super) fn group_op(
             },
             epoch,
             &commit,
+            &giving,
             fault,
         )?),
         GroupOp::HoldCommit {
@@ -770,6 +794,7 @@ pub(super) fn group_op(
             sender_peer,
             key_package,
             now,
+            giving,
         } => GroupReply::Committed(join_request(
             c,
             identity,
@@ -783,6 +808,7 @@ pub(super) fn group_op(
                 wall: now,
             },
             &key_package,
+            &giving,
             fault,
         )?),
         GroupOp::Plan { peer } => GroupReply::Plan(plan(c, identity, local, conversation, peer)?),
@@ -791,6 +817,7 @@ pub(super) fn group_op(
             add,
             remove,
             now,
+            giving,
         } => GroupReply::Committed(own_commit(
             c,
             identity,
@@ -801,6 +828,7 @@ pub(super) fn group_op(
             &remove,
             false,
             now,
+            &giving,
             fault,
         )?),
         GroupOp::Update { peer, now } => GroupReply::Committed(own_commit(
@@ -813,6 +841,7 @@ pub(super) fn group_op(
             &[],
             true,
             now,
+            &Giving::default(),
             fault,
         )?),
         GroupOp::Rejoin { now } => {
@@ -860,7 +889,7 @@ pub(super) fn group_op(
             lookup,
             drop_unknown,
             now,
-            wall,
+            giving,
         } => GroupReply::Reprocessed(reprocess(
             c,
             identity,
@@ -868,7 +897,7 @@ pub(super) fn group_op(
             lookup,
             drop_unknown,
             now,
-            wall,
+            &giving,
         )?),
         GroupOp::Groups => {
             let mut q = c
@@ -1320,6 +1349,7 @@ fn apply(
     arrival: Arrival,
     epoch: u64,
     commit: &[u8],
+    giving: &Giving,
     fault: Fault,
 ) -> R<Outcome> {
     check_conversation(identity, arrival.peer, conversation)?;
@@ -1361,6 +1391,7 @@ fn apply(
             finish(tx, fault)?;
             return Ok(Outcome::Removed);
         }
+        let added = applied.added.clone();
         settle_applied(
             &tx,
             &provider,
@@ -1372,6 +1403,7 @@ fn apply(
             arrival.sender_peer != identity.peer,
             None,
         )?;
+        give(&tx, identity, local, conversation, arrival.peer, &added, arrival.now, giving)?;
         finish(tx, fault)?;
         return Ok(Outcome::Ack);
     }
@@ -1432,6 +1464,7 @@ fn apply(
                 finish(tx, fault)?;
                 return Ok(Outcome::Removed);
             }
+            let added = applied.added.clone();
             settle_applied(
                 &tx,
                 &provider,
@@ -1443,6 +1476,7 @@ fn apply(
                 arrival.sender_peer != identity.peer,
                 Some(epoch),
             )?;
+            give(&tx, identity, local, conversation, arrival.peer, &added, arrival.now, giving)?;
             finish(tx, fault)?;
             Ok(Outcome::Adopted)
         }
@@ -1548,9 +1582,58 @@ fn plan(
     }))
 }
 
+/// A Commit gave `added` new leaves in the conversation with `peer`: what this device sealed
+/// before does not open there, so its `PushHandle` and `QueueRef` are sealed for them once more,
+/// in the transaction of the Commit (M9 spec 16).
+#[allow(clippy::too_many_arguments)]
+fn give(
+    tx: &Transaction<'_>,
+    identity: Identity,
+    local: &LocalAccount,
+    conversation: ConversationId,
+    peer: PeerId,
+    added: &[InstallationId],
+    now: u64,
+    giving: &Giving,
+) -> R<()> {
+    if added.is_empty() {
+        return Ok(());
+    }
+    let routing = Routing {
+        identity,
+        local,
+        wall: giving.wall,
+        now,
+    };
+    let me = identity.installation;
+    // Only the other account pushes to this device.
+    let theirs = match group_row(tx, conversation)? {
+        Some(row) => {
+            let provider = MlsProvider::new(KvStore::load_scope(tx, conversation.0)?);
+            membership::peer_installations(&provider, &row.group_id, peer)?
+        }
+        None => Vec::new(),
+    };
+    let theirs: Vec<_> = theirs.into_iter().filter(|i| added.contains(i)).collect();
+    if !theirs.is_empty()
+        && let Some((handle, issued_at_ms)) = push_store::announced_handle(tx, conversation)?
+    {
+        let message = push_handle_message(me, issued_at_ms, handle);
+        routing.seal(tx, conversation, &message, FrameKind::PushHandle, &theirs)?;
+    }
+    if let Some(url) = &giving.queue_url
+        && let Some((queue, created_at_ms)) = announced_queue(tx, conversation, url)?
+    {
+        let message = queue_ref_message(me, created_at_ms, Some(queue));
+        routing.seal(tx, conversation, &message, FrameKind::QueueRef, added)?;
+    }
+    Ok(())
+}
+
 /// A `JoinRequest`: the asking installation (named by its KeyPackage) is added, replacing its
 /// old leaf if it has one. When its account's record does not list it yet, the request is held
 /// like a Commit and the record looked up again (spec 4.2).
+#[allow(clippy::too_many_arguments)]
 fn join_request(
     c: &mut Connection,
     identity: Identity,
@@ -1558,6 +1641,7 @@ fn join_request(
     conversation: ConversationId,
     arrival: Arrival,
     key_package: &[u8],
+    giving: &Giving,
     fault: Fault,
 ) -> R<Committed> {
     let asker = key_package_installation(key_package)?;
@@ -1571,6 +1655,7 @@ fn join_request(
         &[asker],
         false,
         arrival.now,
+        giving,
         fault,
     )?;
     if let Committed::Held(lookup) = committed
@@ -1600,6 +1685,7 @@ fn own_commit(
     remove: &[InstallationId],
     update: bool,
     now: u64,
+    giving: &Giving,
     fault: Fault,
 ) -> R<Committed> {
     check_conversation(identity, peer, conversation)?;
@@ -1705,6 +1791,7 @@ fn own_commit(
             peer_mls: row.peer_mls,
         },
     )?;
+    give(&tx, identity, local, conversation, peer, &added, now, giving)?;
     finish(tx, fault)?;
     Ok(Committed::Done {
         epoch: committed.epoch,
@@ -1905,7 +1992,7 @@ fn reprocess(
     lookup: PeerId,
     drop_unknown: bool,
     now: u64,
-    wall: u64,
+    giving: &Giving,
 ) -> R<Vec<(ConversationId, PeerId, Outcome)>> {
     let held: Vec<([u8; 32], [u8; 32], Vec<u8>)> = {
         let mut q = c
@@ -1921,7 +2008,7 @@ fn reprocess(
     let mut settled = Vec::new();
     for (conversation, hash, body) in held {
         let conversation = ConversationId(conversation);
-        let outcome = match reprocess_one(c, identity, local, conversation, &body, now, wall) {
+        let outcome = match reprocess_one(c, identity, local, conversation, &body, now, giving) {
             // Storage trouble leaves the hold for the next pass.
             Err(error) if error.code == ErrorCode::StorageUncertain => return Err(error),
             outcome => outcome,
@@ -1958,7 +2045,7 @@ fn reprocess_one(
     conversation: ConversationId,
     body: &[u8],
     now: u64,
-    wall: u64,
+    giving: &Giving,
 ) -> R<Outcome> {
     if body.len() < HOLD_HEADER {
         return Err(invalid());
@@ -1970,7 +2057,7 @@ fn reprocess_one(
         peer: PeerId(body[65..97].try_into().map_err(|_| invalid())?),
         hold: false,
         now,
-        wall,
+        wall: giving.wall,
     };
     match (tag, MlsFrame::decode(&body[HOLD_HEADER..])?) {
         (
@@ -2010,6 +2097,7 @@ fn reprocess_one(
             arrival,
             epoch,
             &commit,
+            giving,
             NO_FAULT,
         ),
         (
@@ -2027,6 +2115,7 @@ fn reprocess_one(
                     conversation,
                     arrival,
                     &key_package,
+                    giving,
                     NO_FAULT,
                 )? {
                     Committed::Done { .. } => Outcome::Ack,

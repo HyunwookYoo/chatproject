@@ -473,6 +473,38 @@ class SummaryTests(unittest.TestCase):
                                '--diagnostic-file', str(diagnostic))
             self.assertNotEqual(result.returncode, 0)
 
+    def test_m9_sides_are_fixed_values(self):
+        base = {'phase': 'scenario', 'failure_kind': 'timeout', 'command_exit_code': None,
+                'detail': 'Group scenario deadline: three_left', 'scenario': 'm9',
+                'android_crash': False, 'last_view': 'other', 'participant': 'node-2',
+                'rpc_op': 'group_local_facts', 'android': None,
+                'waits': [{'name': 'group_local_view', 'ms': 40}],
+                'transport': None, 'push': None, 'queue': None}
+        facts = {'m9_tip_founder': 'a', 'm9_tip_keeper': 'b', 'm9_tip_leaver': 'none',
+                 'm9_phase_removed': 'Left', 'm9_members_phone': 'p3', 'm9_devices_phone': 'd3',
+                 'm9_made_founder': 'c2',
+                 'm9_epoch_phone': 'e4', 'm9_links_phone': 'l2', 'm9_waiting_phone': 'w0',
+                 'm9_lost_phone': 'no', 'm9_texts_phone': 't1', 'm9_network_phone': 'Online'}
+        bad = [{'m9_tip_founder': 'PRIVATE_TOKEN'}, {'m9_group_founder': 'a'},
+               {'m9_title_phone': 'PRIVATE_TOKEN'}]
+        for value, ok in [(facts, True)] + [(value, False) for value in bad]:
+            with self.subTest(facts=value), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                diagnostic = root / 'diagnostic.json'
+                diagnostic.write_text(json.dumps({**base, 'facts': value}))
+                result = self.call(root, '--profile', 'android', '--stage', 'scenario',
+                                   '--outcome', 'failure', '--exit-code', '1',
+                                   '--diagnostic-file', str(diagnostic))
+                if ok:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    summary = json.loads((root / 'summary.json').read_text())
+                    self.assertEqual({key: summary[key] for key in base}, base)
+                    self.assertEqual(summary['facts'], facts)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('PRIVATE_TOKEN', result.stdout + result.stderr)
+                    self.assertFalse((root / 'summary.json').exists())
+
     def test_detail_list_is_fixed_public_text(self):
         self.assertEqual(DETAILS, sorted(set(DETAILS)))
         for detail in DETAILS:

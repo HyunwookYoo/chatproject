@@ -154,7 +154,7 @@ impl From<chat_core::NotifyItem> for NotifyItem {
     fn from(item: chat_core::NotifyItem) -> Self {
         Self {
             conversation: item.conversation.0.to_vec(),
-            peer: item.peer.0.to_vec(),
+            peer: item.peer.map(|p| p.0.to_vec()),
             new_messages: item.new_messages,
             unread: item.unread,
             title: item.title,
@@ -554,10 +554,50 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_has_no_conversation_id_or_name() {
+        let conversation = chat_core::ConversationId([0xEE; 32]);
+        let peer = chat_core::account::PeerId([0xEE; 32]);
+        let key = chat_core::MessageKey {
+            conversation,
+            sender: peer,
+            installation: chat_core::account::InstallationId([3; 32]),
+            id: chat_core::MessageId([4; 16]),
+        };
+        let item = chat_core::NotifyItem {
+            conversation,
+            peer: Some(peer),
+            new_messages: 1,
+            unread: 1,
+            title: "hiking".into(),
+            preview: Some("9 am".into()),
+            silenced: false,
+        };
+        let cursor = chat_core::ConversationCursor { change_revision: 1, id: conversation };
+        let event = |event: chat_core::CoreEvent| format!("{:?}", ChatEvent::from(event));
+        for printed in [
+            format!("{:?}", crate::api::chat::MessageKey::from(key)),
+            format!("{:?}", NotifyItem::from(item.clone())),
+            format!("{:?}", crate::api::message::ConversationCursor::from(cursor)),
+            event(chat_core::CoreEvent::MessagesChanged { revision: 1, conversation }),
+            event(chat_core::CoreEvent::MessageStateChanged {
+                revision: 1,
+                key,
+                state: chat_core::DeliveryState::Read,
+                cancel_requested: false,
+            }),
+            event(chat_core::CoreEvent::Notify { items: vec![item] }),
+            event(chat_core::CoreEvent::ContactIntroduced { peer, conversation, alias: "hiking".into() }),
+        ] {
+            let hidden = ["hiking", "9 am", "238"];
+            assert!(!hidden.iter().any(|text| printed.contains(text)), "{printed}");
+        }
+    }
+
+    #[test]
     fn notify_keeps_every_conversation_item() {
         let item = |n: u8, new_messages, unread, title: &str, preview: Option<&str>| chat_core::NotifyItem {
             conversation: chat_core::ConversationId([n; 32]),
-            peer: chat_core::account::PeerId([n + 1; 32]),
+            peer: Some(chat_core::account::PeerId([n + 1; 32])),
             new_messages,
             unread,
             title: title.into(),
@@ -572,7 +612,7 @@ mod tests {
                 items: vec![
                     NotifyItem {
                         conversation: vec![1; 32],
-                        peer: vec![2; 32],
+                        peer: Some(vec![2; 32]),
                         new_messages: 5,
                         unread: 7,
                         title: "Alice".into(),
@@ -581,7 +621,7 @@ mod tests {
                     },
                     NotifyItem {
                         conversation: vec![3; 32],
-                        peer: vec![4; 32],
+                        peer: Some(vec![4; 32]),
                         new_messages: 0,
                         unread: 0,
                         title: String::new(),
@@ -765,9 +805,57 @@ impl From<chat_core::BlockReason> for crate::api::message::BlockReason {
         match v { chat_core::BlockReason::Account => Self::Account, chat_core::BlockReason::ContactRequired => Self::ContactRequired, chat_core::BlockReason::Storage => Self::Storage }
     }
 }
+impl From<chat_core::MessageKind> for crate::api::message::MessageKind {
+    fn from(v: chat_core::MessageKind) -> Self {
+        use chat_core::MessageKind as K;
+        match v { K::Text => Self::Text, K::Invite => Self::Invite, K::Joined => Self::Joined, K::Left => Self::Left, K::Removed => Self::Removed, K::Renamed => Self::Renamed, K::Gap => Self::Gap, K::Start => Self::Start }
+    }
+}
+impl From<chat_core::GroupPhase> for crate::api::message::GroupPhase {
+    fn from(v: chat_core::GroupPhase) -> Self {
+        use chat_core::GroupPhase as P;
+        match v { P::Joining => Self::Joining, P::Member => Self::Member, P::Leaving => Self::Leaving, P::Left => Self::Left }
+    }
+}
+impl From<chat_core::InviteState> for crate::api::group::InviteState {
+    fn from(v: chat_core::InviteState) -> Self {
+        use chat_core::InviteState as S;
+        match v { S::Open => Self::Open, S::Expired => Self::Expired, S::Joined => Self::Joined, S::Declined => Self::Declined }
+    }
+}
+impl From<chat_core::InviteCard> for crate::api::group::InviteCard {
+    fn from(v: chat_core::InviteCard) -> Self {
+        Self { group: v.group.0.to_vec(), inviter: v.inviter.0.to_vec(), title: v.title, names: v.names, count: v.count, expires_at_ms: v.expires_at_ms, state: v.state.into() }
+    }
+}
+impl From<chat_core::GroupView> for crate::api::group::GroupView {
+    fn from(v: chat_core::GroupView) -> Self {
+        use crate::api::group::{FormerMember, GroupMember};
+        let member = |m: chat_core::GroupMember| GroupMember { peer: m.peer.0.to_vec(), name: m.name, owner: m.owner, me: m.me, contact: m.contact };
+        let former = |m: chat_core::FormerMember| FormerMember { peer: m.peer.0.to_vec(), name: m.name };
+        Self {
+            id: v.id.0.to_vec(),
+            title: v.title,
+            phase: v.phase.into(),
+            connecting: v.connecting,
+            i_am_owner: v.i_am_owner,
+            members: v.members.into_iter().map(member).collect(),
+            former: v.former.into_iter().map(former).collect(),
+            invited: v.invited.into_iter().map(|p| p.0.to_vec()).collect(),
+            full: v.full,
+        }
+    }
+}
+impl From<chat_core::GroupSummary> for crate::api::message::GroupSummary {
+    fn from(v: chat_core::GroupSummary) -> Self {
+        Self { title: v.title, members: v.members, phase: v.phase.into() }
+    }
+}
 impl From<chat_core::MessageView> for crate::api::message::MessageView {
     fn from(v: chat_core::MessageView) -> Self {
-        Self { key: v.key.into(), lamport: v.lamport, sent_at_ms: v.sent_at_ms, body: v.body, outgoing: v.outgoing, state: v.state.into(), cancel_requested: v.cancel_requested, block: v.block.map(Into::into) }
+        // The app words an invite without a title itself.
+        let body = if v.is_untitled_invite() { String::new() } else { v.body };
+        Self { key: v.key.into(), lamport: v.lamport, sent_at_ms: v.sent_at_ms, body, outgoing: v.outgoing, state: v.state.into(), cancel_requested: v.cancel_requested, block: v.block.map(Into::into), kind: v.kind.into(), read_by: v.read_by }
     }
 }
 impl From<chat_core::MessagePage> for crate::api::message::MessagePage {
@@ -777,7 +865,7 @@ impl From<chat_core::MessagePage> for crate::api::message::MessagePage {
 }
 impl From<chat_core::ConversationView> for crate::api::message::ConversationView {
     fn from(v: chat_core::ConversationView) -> Self {
-        Self { id: v.id.0.to_vec(), peer: v.peer.0.to_vec(), last: v.last.map(Into::into), unread: v.unread, change_revision: v.change_revision }
+        Self { id: v.id.0.to_vec(), peer: v.peer.map(|p| p.0.to_vec()), group: v.group.map(Into::into), last: v.last.map(Into::into), unread: v.unread, change_revision: v.change_revision }
     }
 }
 impl From<chat_core::ConversationPage> for crate::api::message::ConversationPage {

@@ -1,22 +1,25 @@
 //! Public record acceptance and authenticated connection IO; storage remains in Manager.
 use super::{
-    PeerId, RecordFuture, RevocationNotifier, RevokeIntent,
+    InstallationId, PeerId, RecordFuture, RevocationNotifier, RevokeIntent,
     auth::{self, AuthGrant},
     clock::Clock,
     publication::{Recipient, SignedRecord},
     wire,
 };
+use crate::group::roster::rank;
 use crate::{CoreError, ErrorCode};
 use iroh::endpoint::Connection;
 use minicbor::{Decoder, Encoder, data::Type};
 use std::{
     cmp::Ordering,
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering as Atomic}},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+/// Other accounts whose records the account state holds. As many as contacts, so that one always fits.
+pub(crate) const MAX_REMOTE: usize = super::contacts::MAX_CONTACTS;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteRecordView {
     pub peer: PeerId,
@@ -85,6 +88,35 @@ impl RemoteRecord {
             Err(conflict(comparison))
         }
     }
+    /// The record of a group member this account does not have as a contact, as the group keeps it.
+    pub(crate) fn kept(peer: PeerId, found: SignedRecord) -> Self {
+        Self {
+            peer,
+            floor: found.seq,
+            conflict: None,
+            accepted: found,
+        }
+    }
+    /// Takes the record that counts (`rank`), whatever generation and devices it names: that is how
+    /// a group picks the record of a member, and all member devices must agree on it. `revoked` are
+    /// the devices that the groups know this person revoked. Nobody confirmed a safety number that a
+    /// change could put in doubt. Whether that changed what is kept.
+    pub(crate) fn follow(
+        &mut self,
+        found: SignedRecord,
+        revoked: &BTreeSet<InstallationId>,
+    ) -> bool {
+        let newer = rank(&found, revoked) > rank(&self.accepted, revoked);
+        if !newer && self.conflict.is_none() && self.floor == self.accepted.seq {
+            return false;
+        }
+        if newer {
+            self.accepted = found;
+        }
+        self.floor = self.accepted.seq;
+        self.conflict = None;
+        true
+    }
 }
 fn conflict(comparison: RemoteRecordComparison) -> CoreError {
     use std::io::Write;
@@ -126,7 +158,7 @@ pub(crate) fn decode_cache(input: &[u8], own: PeerId) -> Result<Vec<RemoteRecord
         .array()
         .map_err(|_| wire::invalid())?
         .ok_or_else(wire::invalid)?;
-    if count > 1000 {
+    if count > MAX_REMOTE as u64 {
         return Err(wire::invalid());
     }
     let mut cache: Vec<RemoteRecord> = Vec::with_capacity(count as usize);
@@ -184,6 +216,8 @@ pub(crate) enum Input {
     Mailbox(super::manager::mailbox::MailboxEvent),
     /// A push proxy reply, or how a sent `PushHandle` frame ended (M7).
     Push(super::manager::push::PushEvent),
+    /// The answer to a question of the group work (M9).
+    Group(super::manager::group::GroupEvent),
     /// A queue server reply (M8).
     Queue(super::manager::queue::QueueEvent),
     /// A read or write of the relays stored for the devices this account keeps.
@@ -246,6 +280,10 @@ pub(crate) struct Connecting {
     /// Whether a device was dialed again under a renewal of the record it showed
     /// (`Manager::connect_dialed`), which happens once per connect.
     pub(crate) renewed: bool,
+    /// The devices that were connected, even if that connection is gone by now.
+    pub(crate) met: BTreeSet<super::InstallationId>,
+    /// Whether those were gone through a second time (`Manager::connect_next`).
+    pub(crate) again: bool,
     /// How the last device that failed ended.
     pub(crate) last: CoreError,
 }
@@ -264,16 +302,62 @@ impl Connecting {
             dialing: None,
             under: [0; 32],
             renewed: false,
+            met: BTreeSet::new(),
+            again: false,
             last: CoreError::new(ErrorCode::AccountRestricted, "Account operation unavailable"),
         }
     }
 }
+/// Closes a connection. If it is closed already, `close_reason` goes on saying how.
+fn close_once(conn: &Connection, reason: &[u8]) {
+    if conn.close_reason().is_none() {
+        conn.close(0u32.into(), reason);
+    }
+}
+/// Why a connection ends on which this device could not answer a request, or stopped.
+const STREAM_ENDED: &[u8] = b"account stream ended";
+/// What a request that was sent and got no answer means. `PeerNotConnected` if the other app ended
+/// the connection as a released M4 app does over a request that it does not know, else
+/// `TransportFailed`: a connection that was replaced or got lost says nothing of the other app.
+pub(crate) fn unanswered(conn: &Connection) -> ErrorCode {
+    use iroh::endpoint::ConnectionError::ApplicationClosed;
+    match conn.close_reason() {
+        Some(ApplicationClosed(close)) if close.reason == STREAM_ENDED => ErrorCode::PeerNotConnected,
+        _ => ErrorCode::TransportFailed,
+    }
+}
+/// Why a connection ends that this device has no place for.
+pub(crate) const NO_PLACE: &[u8] = b"account capacity";
 #[derive(Clone)]
 pub(crate) struct Session {
     pub(crate) conn: Connection,
     pub(crate) grant: AuthGrant,
     pub(crate) ready: bool,
+    /// It carries kind 19 and nothing else, and is not `ready`. It is proven only by a contact's
+    /// account record that the user did not confirm yet, or `refused`.
+    pub(crate) group: bool,
+    /// The other device said that it takes nothing 1:1 on it (`MlsReply::GroupsOnly`).
+    pub(crate) refused: Arc<AtomicBool>,
     pub(crate) cached: bool,
+}
+impl Session {
+    /// Whether nothing is under way on the session in the registry that this is. A request that is
+    /// out and an answer that is being written each hold a clone of it.
+    pub(crate) fn is_idle(&self) -> bool {
+        Arc::strong_count(&self.refused) == 1
+    }
+    pub(crate) fn refuses(&self) -> bool {
+        self.refused.load(Atomic::Acquire)
+    }
+    pub(crate) fn refuse(&self) {
+        self.refused.store(true, Atomic::Release);
+    }
+    pub(crate) fn device(&self) -> crate::group::DeviceId {
+        crate::group::DeviceId {
+            installation: self.grant.installation,
+            peer: self.grant.peer,
+        }
+    }
 }
 #[derive(Clone, Default)]
 pub(crate) struct Registry(
@@ -326,7 +410,7 @@ pub(crate) fn close_name(conn: &Connection) -> &'static str {
     use iroh::endpoint::ConnectionError as E;
     const PEER: [(&[u8], &str); 7] = [
         (b"simultaneous dial", "peer_simultaneous_dial"),
-        (b"account stream ended", "peer_stream_ended"),
+        (STREAM_ENDED, "peer_stream_ended"),
         (b"new account proof", "peer_new_proof"),
         (b"account restricted", "peer_restricted"),
         (b"account authentication failed", "peer_auth_failed"),
@@ -368,12 +452,12 @@ impl Registry {
     }
     pub(crate) fn apply(
         &self,
-        mut policy: impl FnMut(&AuthGrant) -> (bool, bool),
+        mut policy: impl FnMut(&Session) -> (bool, bool),
         #[cfg(all(feature = "test-hooks", debug_assertions))] own: Option<PeerId>,
     ) -> Vec<AuthGrant> {
         let mut removed = vec![];
         self.0.lock().unwrap().retain_mut(|session| {
-            let (ready, close) = policy(&session.grant);
+            let (ready, close) = policy(session);
             if session.ready && (!ready || close || session.conn.close_reason().is_some()) {
                 removed.push(session.grant.clone());
             }
@@ -390,7 +474,7 @@ impl Registry {
                     } else {
                         close_name(&session.conn)
                     });
-                session.conn.close(0u32.into(), b"account restricted");
+                close_once(&session.conn, b"account restricted");
                 false
             } else {
                 true
@@ -548,11 +632,13 @@ pub(crate) fn reader(
             match tokio::select! {biased;_=cancel.cancelled()=>break "cancelled",result=tokio::time::timeout(Duration::from_secs(10),work)=>result}
             {
                 Ok(Ok(())) => {}
+                // The other device waits no more. It would take an end now for one by an old app.
+                Ok(Err("write")) if conn.close_reason().is_none() => {}
                 Ok(Err(end)) => break end,
                 Err(_) => break "timeout",
             }
         };
-        conn.close(0u32.into(), b"account stream ended");
+        close_once(&conn, STREAM_ENDED);
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             let mut trace = trace.lock().unwrap();

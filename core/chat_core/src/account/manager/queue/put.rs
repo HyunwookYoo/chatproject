@@ -41,12 +41,9 @@
 
 use super::*;
 use super::super::messages::Reach;
-use crate::message::queue_store::{Queued, frame_hash};
+use crate::message::group_store::queue::QueueItem;
+use crate::message::queue_store::{Queued, SEND_BODY_JSON, SEND_ITEM_JSON, frame_hash};
 
-/// The JSON of one `SEND` item around its base64 `ct` (the queue id, signature, time, keys),
-/// with room to spare; and around all the items.
-const SEND_ITEM_JSON: usize = 256;
-const SEND_BODY_JSON: usize = 64;
 /// How often the standing pass runs while nothing asks for it sooner: the outbox's longest gap
 /// between two attempts of a text.
 const STANDING_EVERY_MS: u64 = 300_000;
@@ -157,6 +154,56 @@ impl Manager {
     /// Whether a queue server address is configured: frames are put into other devices' queues.
     pub(in crate::account::manager) fn queue_on(&self) -> bool {
         self.messages.queue.server.is_some()
+    }
+
+    /// The address of the queue server while requests may go to it.
+    pub(in crate::account::manager) fn queue_open(&self) -> Option<Arc<str>> {
+        let server = self.messages.queue.server.as_ref()?;
+        (!self.queue_quiet()).then(|| server.url.clone())
+    }
+
+    /// One `SEND` of a group's items, in a spawned task. It waits for no request of a 1:1
+    /// conversation, and none waits for it.
+    pub(in crate::account::manager) fn queue_send_group(
+        &self,
+        group: ConversationId,
+        items: Vec<QueueItem>,
+        request: Request,
+    ) {
+        let Some(server) = self.messages.queue.server.clone() else {
+            return;
+        };
+        let ts = self.services.clock.wall_ms();
+        let mut sent = Vec::new();
+        let mut sends = Vec::new();
+        for item in items {
+            let signed = Signed::Send { ct: &item.ct };
+            let sig = sign(
+                &item.sender_secret,
+                &signing_bytes(&signed, &item.queue_id, ts),
+            );
+            sends.push(SendItem {
+                queue_id: b64(&item.queue_id),
+                ct: b64(&item.ct),
+                ts,
+                sig: b64(&sig),
+            });
+            sent.push((item.rows, item.ct.len() as u64));
+        }
+        let mailbox = self.auth.send.clone();
+        let ticket = request.ticket;
+        tokio::spawn(async move {
+            let answers = ask(server.client.send(sends), sent.len()).await;
+            let _ = mailbox
+                .send(Input::Queue(QueueEvent::GroupSent {
+                    ticket,
+                    group,
+                    items: sent,
+                    answers,
+                    url: server.url,
+                }))
+                .await;
+        });
     }
 
     /// Spec 8.1: the attempt of text or receipt `reach.key` did not reach every device; those

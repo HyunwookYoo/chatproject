@@ -4,6 +4,7 @@
 pub mod account;
 pub mod error;
 pub mod event;
+mod group;
 mod mailbox;
 pub mod runtime;
 pub mod message;
@@ -33,7 +34,22 @@ pub use account::{AccountHandle, CandidateInfo};
 #[path = "storage/fixture.rs"]
 pub mod storage_fixture;
 
+/// The rules every member device runs, for the simulation in `tests/group_convergence.rs`.
+#[cfg(all(feature = "test-hooks", debug_assertions))]
+pub mod group_fixture {
+    pub use crate::group::choose::{Tip, compare, ends};
+    pub use crate::group::roster::{Person, Roster};
+    pub use crate::group::wire::{GroupFrame, GroupHello, GroupReply, MyGroup, OpenInvite};
+    pub use crate::group::work::{Work, grant, turn_wait_ms, work};
+    pub use crate::group::{ChangeId, CommitHash, DeviceId, EntryHash, GroupId, MAX_PEOPLE, StayId, TIP_COMMITS};
+}
+
+pub use group::GroupId;
+pub use group::service::{
+    FormerMember, GroupHandle, GroupMember, GroupView, InviteCard, InviteState,
+};
 pub use message::{
     BlockReason, ConversationCursor, ConversationId, ConversationPage, ConversationView,
-    DeliveryState, MessageCursor, MessageHandle, MessageId, MessageKey, MessagePage, MessageView,
+    DeliveryState, GroupPhase, GroupSummary, MessageCursor, MessageHandle, MessageId, MessageKey,
+    MessageKind, MessagePage, MessageView,
 };

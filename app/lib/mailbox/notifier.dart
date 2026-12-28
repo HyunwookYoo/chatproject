@@ -4,8 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import '../account/screens/contact_preview_screen.dart' show isolatedName;
+import '../group/group_text.dart' show groupTitle;
 import '../message/message_bridge.dart' show ConversationCursor;
 import '../message/message_client.dart';
+import '../message/room.dart';
 import '../src/rust/api/chat.dart' as rust;
 import 'mailbox_platform.dart';
 
@@ -15,7 +17,8 @@ int notificationId(List<int> conversation) => ByteData.sublistView(
   Uint8List.fromList(conversation.take(4).toList()),
 ).getInt32(0);
 
-Future<List<int>?> conversationPeer(
+/// What a tapped notification opens. Null if that cannot be told for sure.
+Future<Room?> conversationRoom(
   MessageClient messages, {
   List<int>? conversationId,
   int? platformId,
@@ -23,18 +26,18 @@ Future<List<int>?> conversationPeer(
 }) async {
   assert((conversationId == null) != (platformId == null));
   try {
-    List<int>? match;
+    Room? match;
     ConversationCursor? before;
     do {
       final page = await messages.listConversations(before: before, limit: 50);
       for (final conversation in page.items) {
         if (conversationId != null) {
           if (listEquals(conversation.id, conversationId)) {
-            return conversation.peer;
+            return Room.of(conversation);
           }
         } else if (notificationId(conversation.id) == platformId) {
           if (match != null) return null;
-          match = conversation.peer;
+          match = Room.of(conversation);
         }
       }
       before = page.next;
@@ -43,7 +46,7 @@ Future<List<int>?> conversationPeer(
         notifier != null &&
         notifier._shown.containsKey(platformId)) {
       final shown = notifier._shown[platformId];
-      if (match != null && !listEquals(match, shown)) return null;
+      if (match != null && match != shown) return null;
       return shown;
     }
     return match;
@@ -57,8 +60,8 @@ Future<List<int>?> conversationPeer(
 }
 
 /// One notification per conversation from `ChatEvent.notify` (M6 spec 4):
-/// the contact's alias, and the core's preview or else the unread count
-/// (M7); and one for an account added through my invite (invite consent
+/// the contact's alias or the group's title, and the core's preview or else
+/// the unread count (M7); and one for an account added through my invite (invite consent
 /// spec 4). Not on Android, where Kotlin posts them (M7 spec 5.5).
 class Notifier {
   Notifier({
@@ -88,14 +91,14 @@ class Notifier {
   final AppLifecycleState? Function() _lifecycle;
   late final StreamSubscription<rust.ChatEvent> _subscription;
 
-  /// The peer of the conversation on screen, if any.
-  List<int>? openPeer;
+  /// The conversation on screen, if any.
+  Room? openRoom;
 
-  final _shown = <int, List<int>?>{};
+  final _shown = <int, Room?>{};
 
-  void _remember(int id, List<int> peer) {
-    final previous = _shown.putIfAbsent(id, () => List.of(peer));
-    if (!listEquals(previous, peer)) _shown[id] = null;
+  void _remember(int id, Room room) {
+    final previous = _shown.putIfAbsent(id, () => room);
+    if (previous != room) _shown[id] = null;
   }
 
   void _item(rust.NotifyItem item) {
@@ -105,6 +108,8 @@ class Notifier {
       unawaited(platform.cancelNotification(id));
       return;
     }
+    final peer = item.peer;
+    final room = peer == null ? GroupRoom(item.conversation) : PersonRoom(peer);
     // No new messages: only the count of a shown notification changes. New
     // texts a generic push notification alerted for (silenced, Ruling R13) go
     // to the platform as an update even when this run showed none (Windows
@@ -113,16 +118,18 @@ class Notifier {
     if (item.newMessages == 0 && !item.silenced && !_shown.containsKey(id)) {
       return;
     }
-    if (_lifecycle() == AppLifecycleState.resumed &&
-        listEquals(openPeer, item.peer)) {
-      return;
-    }
-    _remember(id, item.peer);
-    final alias = aliasOf(item.peer);
+    if (_lifecycle() == AppLifecycleState.resumed && openRoom == room) return;
+    _remember(id, room);
     unawaited(
       platform.notify(
         id: id,
-        title: alias == null ? '새 메시지' : isolatedName(alias),
+        title: switch (room) {
+          GroupRoom() => groupTitle(item.title),
+          PersonRoom(:final peer) => switch (aliasOf(peer)) {
+            final alias? => isolatedName(alias),
+            null => '새 메시지',
+          },
+        },
         body: item.preview ?? '새 메시지 ${item.unread}개',
         update: item.newMessages == 0,
       ),
@@ -133,7 +140,7 @@ class Notifier {
   /// first message from them replaces it (same id).
   void _introduced(List<int> peer, List<int> conversation, String alias) {
     final id = notificationId(conversation);
-    _remember(id, peer);
+    _remember(id, PersonRoom(peer));
     unawaited(
       platform.notify(
         id: id,

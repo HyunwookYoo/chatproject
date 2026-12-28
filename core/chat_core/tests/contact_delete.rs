@@ -65,7 +65,7 @@ async fn listed(f: &Fixture, peer: PeerId) -> Option<ConversationId> {
         .unwrap()
         .items
         .iter()
-        .find(|c| c.peer == peer)
+        .find(|c| c.peer == Some(peer))
         .map(|c| c.id)
 }
 
