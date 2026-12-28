@@ -72,6 +72,18 @@ impl Branch {
 fn standing(g: &Group<'_>, device: DeviceId) -> R<Standing> {
     Ok(stands(g, &Branch::read(g)?, device))
 }
+/// The first epoch whose entries every device of somebody else with a leaf can open.
+pub(super) fn all_in_since(g: &Group<'_>) -> R<u64> {
+    let on = Branch::read(g)?;
+    let others = on.leaves.iter().map(|leaf| leaf.device);
+    let since = others
+        .filter(|device| device.peer != g.me.peer)
+        .map(|device| match stands(g, &on, device) {
+            Standing::Leaf { from } => from,
+            _ => 0,
+        });
+    Ok(since.max().unwrap_or(0))
+}
 fn stands(g: &Group<'_>, on: &Branch, device: DeviceId) -> Standing {
     let allowed = g.now.allows(device);
     let Some((epoch, tip)) = on.state else {
@@ -516,17 +528,16 @@ pub(super) fn shown(
 }
 /// `by` has all it may have up to `after`. Only this device's own texts and its last Commit wait for
 /// somebody to have them.
-pub(super) fn fetched(g: &Group<'_>, by: DeviceId, after: u64, met: bool) -> R<Vec<MessageKey>> {
+pub(super) fn fetched(g: &Group<'_>, by: DeviceId, after: u64, met: Met) -> R<Vec<MessageKey>> {
     queue::given_up_to(g, after, by)?;
     let unproven = states::current(g)?.filter(|state| state.unproven);
     let hashes = rows(
         g.tx,
-        "SELECT t.hash FROM group_text t JOIN message m USING(conversation,msg_id) JOIN group_entry e ON e.conversation=t.conversation AND e.hash=t.hash WHERE t.conversation=?1 AND m.outgoing=1 AND (m.outcome=0 OR ?4 AND t.sealed=1) AND e.seq<=?2 UNION SELECT hash FROM group_entry WHERE conversation=?1 AND kind=3 AND commit_hash=?3 AND seq<=?2",
+        "SELECT t.hash FROM group_text t JOIN message m USING(conversation,msg_id) JOIN group_entry e ON e.conversation=t.conversation AND e.hash=t.hash WHERE t.conversation=?1 AND m.outgoing=1 AND NOT(t.sealed=2 AND m.outcome=1) AND e.seq<=?2 UNION SELECT hash FROM group_entry WHERE conversation=?1 AND kind=3 AND commit_hash=?3 AND seq<=?2",
         params![
             g.id.0.as_slice(),
             integer(after)?,
-            unproven.as_ref().map(|state| state.hash.0.as_slice()),
-            met
+            unproven.as_ref().map(|state| state.hash.0.as_slice())
         ],
         |r| bytes(r, 0).map(EntryHash),
     )?;
@@ -594,7 +605,7 @@ pub(super) fn status(g: &Group<'_>) -> R<GroupStatus> {
         roster: g.now.clone(),
         phase: g.phase,
         state: state.is_some(),
-        waiting: texts::waiting(g)?,
+        waiting: texts::waiting(g, &leaves)?,
         lost,
         missed: if reads { missed::newest(g)? } else { 0 },
         untold: reads && missed::untold(g)?.is_some(),

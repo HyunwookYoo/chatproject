@@ -56,6 +56,16 @@ type R<T> = Result<T, CoreError>;
 /// The detail of the error for a group that this device does not have.
 pub(crate) const NOT_FOUND: &str = "group_not_found";
 
+/// Whether this device is where the others are (`Known::met`), so that they can open what it seals.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Met {
+    Yes,
+    /// It hears from none of them where they are.
+    Unknown,
+    /// One of them is where this device has not been, or has yet to say where it is, or this device is on a
+    /// branch that lost.
+    Behind,
+}
 pub(crate) enum GroupDbOp {
     /// Founds a group and invites these contacts. It has no id yet, so the operation's is zero.
     Create {
@@ -200,12 +210,14 @@ pub(crate) enum GroupDbOp {
     Read {
         lamport: u64,
     },
-    /// Another device has these entries. `met`, also of the next ones: see `Known::has_met_others`.
+    /// Another device has these entries.
     Handed {
         hashes: Vec<EntryHash>,
         by: DeviceId,
-        met: bool,
+        met: Met,
     },
+    /// A device gave everything it has.
+    GaveAll,
     Status,
     Facts {
         to: DeviceId,
@@ -258,7 +270,7 @@ pub(crate) enum GroupDbOp {
     Fetched {
         by: DeviceId,
         after: u64,
-        met: bool,
+        met: Met,
     },
     /// Which of these each of the devices may have.
     Shown {
@@ -325,7 +337,7 @@ pub(crate) enum GroupDbOp {
         taken: Vec<u64>,
         not: Vec<(u64, NotTaken)>,
         back: u64,
-        met: bool,
+        met: Met,
         now: u64,
     },
     /// Nobody has the missed texts, so a line says that they are missing.
@@ -479,7 +491,7 @@ pub struct Taken {
     pub parent: Option<CommitHash>,
     /// The entry waits for these changes.
     pub changes: Vec<ChangeId>,
-    /// A text waits for the state it was sealed in.
+    /// A text waits for the state it was sealed in, or this person read texts that are not here.
     pub ahead: bool,
     pub moved: bool,
     /// Own texts that only a branch this device left has. They wait to be sealed again.
@@ -832,6 +844,10 @@ pub(super) fn group_op(
         GroupDbOp::Read { lamport } => GroupDbReply::Read(texts::read(&load()?, lamport)?),
         GroupDbOp::Handed { hashes, by, met } => {
             GroupDbReply::Handed(entries::handed(&load()?, &hashes, by, met)?)
+        }
+        GroupDbOp::GaveAll => {
+            texts::end_read_ahead(&tx, group)?;
+            GroupDbReply::Done
         }
         GroupDbOp::Status => GroupDbReply::Status(Box::new(serve::status(&load()?)?)),
         GroupDbOp::Facts { to, skip, epoch } => serve::facts(&load()?, to, skip, epoch)?,

@@ -9,6 +9,7 @@ use super::sync::{Fault, in_turn};
 use super::*;
 use crate::account::invite::relay_hint;
 use crate::mailbox::verdict::{QueueMode, wants_queue};
+use crate::message::group_store::Met;
 use crate::message::group_store::queue::{NotTaken, OwnQueue, Reach};
 use crate::queue::{ItemResult, QueueError};
 
@@ -120,7 +121,7 @@ impl Manager {
             taken,
             not,
             back,
-            met: self.known_group(group).is_some_and(|known| known.has_met_others()),
+            met: self.known_group(group).map_or(Met::Unknown, |known| known.met(None)),
             now,
         };
         let stored = self.groups_db(group, op, request).await.is_ok();

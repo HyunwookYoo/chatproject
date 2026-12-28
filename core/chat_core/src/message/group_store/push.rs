@@ -136,6 +136,62 @@ pub(super) fn wait_for(g: &Group<'_>, text: MessageId, wall: u64) -> R<()> {
     )?;
     Ok(())
 }
+/// A text was sealed again, as `hash`. It also has to reach the devices that got their leaf after it was
+/// sealed before and could not open it then. The others were told of it already.
+pub(super) fn wait_for_newcomers(
+    g: &Group<'_>,
+    text: MessageId,
+    hash: EntryHash,
+    leaves: &[Leaf],
+    wall: u64,
+) -> R<()> {
+    let before = one(
+        g.tx,
+        "SELECT max(seq) FROM group_entry WHERE conversation=?1 AND kind=2 AND maker_peer=?2 AND maker_install=?3 AND msg_id=?4 AND hash<>?5",
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice(),
+            text.0.as_slice(),
+            hash.0.as_slice()
+        ],
+        |r| r.get::<_, Option<i64>>(0),
+    )?;
+    let Some(before) = before.flatten() else {
+        return Ok(());
+    };
+    let commits = rows(
+        g.tx,
+        "SELECT seq,came,went FROM group_entry WHERE conversation=?1 AND kind=3 AND came IS NOT NULL ORDER BY seq",
+        params![g.id.0.as_slice()],
+        |r| {
+            let (seq, went) = (r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(2)?);
+            Ok((seq, r.get::<_, Vec<u8>>(1)?, went.unwrap_or_default()))
+        },
+    )?;
+    let (old, new) = commits.split_at(commits.partition_point(|commit| commit.0 < before));
+    for to in leaves.iter().map(|leaf| leaf.device) {
+        let id = [to.installation.0, to.peer.0].concat();
+        let has = |devices: &[u8]| devices.chunks(64).any(|one| one == id);
+        let last = old.iter().rfind(|(_, came, went)| has(came) || has(went));
+        let was_in = last.is_some_and(|(_, came, _)| has(came));
+        if to.peer == g.me.peer || was_in || !new.iter().any(|(_, came, _)| has(came)) {
+            continue;
+        }
+        write(
+            g.tx,
+            "INSERT OR IGNORE INTO group_unpushed SELECT conversation,?2,peer,installation,?5 FROM group_card WHERE conversation=?1 AND peer=?3 AND installation=?4 AND push_gone=0",
+            params![
+                g.id.0.as_slice(),
+                text.0.as_slice(),
+                to.peer.0.as_slice(),
+                to.installation.0.as_slice(),
+                integer(wall)?
+            ],
+        )?;
+    }
+    Ok(())
+}
 /// `by` has this entry.
 pub(super) fn given(g: &Group<'_>, hash: EntryHash, by: DeviceId) -> R<()> {
     write(
