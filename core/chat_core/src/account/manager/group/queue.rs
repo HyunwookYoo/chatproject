@@ -220,8 +220,8 @@ impl Manager {
         if self.load_groups(request).await.is_ok()
             && let Some(known) = self.known_group(group)
         {
-            (known.queue_read, known.card_at) = (true, 0);
-            known.queue_whole = whole.map(|asked_at| (now, asked_at));
+            known.card_at = 0;
+            known.queue_ended(whole.map(|asked_at| (now, asked_at)));
             self.group_soon();
         }
     }
