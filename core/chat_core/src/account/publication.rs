@@ -437,10 +437,32 @@ impl RecordState {
                 .as_ref()
                 .is_some_and(|accepted| self.same_shape(found, accepted))
     }
+    /// `found` is an older copy of my accepted record (`older_copy`) and no change to the list
+    /// waits: no evidence of a change, so never a conflict.
+    pub(crate) fn is_older_copy(&self, found: &SignedRecord, now: u64) -> bool {
+        self.pending.iter().all(|p| p.operation == PacketOperation::Renew)
+            && !self.lists_revoked(&found.record)
+            && self.accepted.as_ref().is_some_and(|accepted| {
+                accepted.seq >= self.observed_seq && older_copy(found, accepted, now)
+            })
+    }
+    /// Drops a held conflict that is only an older copy (`is_older_copy`), as earlier versions
+    /// saved it; true when it did. The renewals held with it are ready again as they were signed,
+    /// so one that the network had refused is refused again.
+    pub(crate) fn drop_older_conflict(&mut self, now: u64) -> bool {
+        if !self.conflict.as_ref().is_some_and(|c| self.is_older_copy(c, now)) {
+            return false;
+        }
+        self.conflict = None;
+        for pending in &mut self.pending {
+            pending.status = PacketStatus::Ready;
+        }
+        self.state = PublicationState::LocalBlocked;
+        true
+    }
     /// Ruling R30: another of my devices shows, as its authentication evidence, an older record
     /// of the accepted shape (`same_shape`, lower seq) — it has not observed a renewal this
-    /// device took already. Stale: ignored, never a conflict. Lookups keep holding a lower seq
-    /// (M3 5.1).
+    /// device took already. Stale: ignored, never a conflict. For lookups see `is_older_copy`.
     pub(crate) fn is_stale_renewal(&self, found: &SignedRecord) -> bool {
         self.conflict.is_none()
             && self
@@ -485,8 +507,6 @@ impl RecordState {
             && !self.removed(local)
     }
     fn hold(&mut self, found: SignedRecord, now: u64) -> CoreError {
-        // Only the diagnostic below reads the time.
-        let _ = now;
         #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
         {
             use std::io::Write;
@@ -528,8 +548,10 @@ impl RecordState {
                 self.pending.is_empty(),
             );
         }
+        // An older copy must not take the place of a real conflict: it would then be dropped.
+        let older = self.is_older_copy(&found, now);
         self.observed_seq = self.observed_seq.max(found.seq);
-        if self.conflict.as_ref().is_none_or(|c| found.seq >= c.seq) {
+        if self.conflict.as_ref().is_none_or(|c| !older && found.seq >= c.seq) {
             self.conflict = Some(found);
         }
         for pending in &mut self.pending {
@@ -1087,6 +1109,11 @@ fn optional_bytes<const N: usize>(d: &mut Decoder<'_>) -> Result<Option<[u8; N]>
     } else {
         Ok(Some(wire::bytes(d)?))
     }
+}
+/// `found` is an older copy of `accepted`: a lower seq, the same generation and the same devices.
+/// Expired or not, it shows no change.
+pub(crate) fn older_copy(found: &SignedRecord, accepted: &SignedRecord, now: u64) -> bool {
+    found.seq < accepted.seq && same_shape(found, accepted, &[]) && found.current(now)
 }
 
 /// The one "same authority" rule for two signed packets of one account (Rulings R28, R30,

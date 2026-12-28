@@ -2183,19 +2183,27 @@ impl Manager {
         lookup: Result<super::Lookup, CoreError>,
     ) -> Result<(), CoreError> {
         self.ensure_ready(request)?;
+        let now = self.services.clock.unix_seconds();
+        if matches!(action, Action::Refresh) {
+            let mut records = self.local()?.records.clone();
+            if records.drop_older_conflict(now) {
+                self.commit_records(records, request).await?;
+            }
+        }
         let local = self.publishable(action)?;
         let peer = local.keys.peer_id();
-        let now = self.services.clock.unix_seconds();
-        if local.records.pending.is_empty()
-            && Self::local_authorized_at(local, now)
-            && let Ok(super::Lookup::Found(packet)) = &lookup
-            && let Ok(candidate) = super::publication::SignedRecord::new(packet.clone(), peer)
-            && Self::stale_lookup(&candidate, local.records.accepted.as_ref().unwrap(), now)
-        {
-            // This lookup supplies no fresh publication base. Keep valid local
-            // authority without observing the old packet or persisting changes.
-            return Err(unavailable(ErrorCode::RecordUnavailable));
-        }
+        let older = matches!(&lookup, Ok(super::Lookup::Found(packet))
+            if super::publication::SignedRecord::new(packet.clone(), peer)
+                .is_ok_and(|found| local.records.is_older_copy(&found, now)));
+        let lookup = match action {
+            // An older copy of my record says no more than a lookup that finds nothing (M3 5.1).
+            Action::Refresh if older => Ok(super::Lookup::CompletedAbsent),
+            // It is no fresh base for a change to the list.
+            Action::Revoke(_) if older && local.records.conflict.is_none() => {
+                return Err(unavailable(ErrorCode::RecordUnavailable));
+            }
+            _ => lookup,
+        };
         if matches!(action, Action::Refresh)
             && matches!(lookup, Ok(super::Lookup::CompletedAbsent))
             && local.records.pending.is_empty()
@@ -4334,8 +4342,12 @@ impl Manager {
         {
             Ok(())
         } else {
+            // As in `hold`, an older copy does not take the place of a real conflict.
+            let older = records.is_older_copy(signed, self.services.clock.unix_seconds());
             records.observed_seq = records.observed_seq.max(signed.seq);
-            records.conflict = Some(signed.clone());
+            if records.conflict.is_none() || !older {
+                records.conflict = Some(signed.clone());
+            }
             records.state = PublicationState::Conflict;
             for pending in &mut records.pending {
                 pending.status = PacketStatus::Held;

@@ -1,5 +1,10 @@
 # Manual Retained Stale Conflict Recovery Implementation Plan
 
+> **Changed on 2026-12-28.** An older copy of the accepted record (lower seq, same generation, same devices) is no
+> longer a conflict, expired or not. For my own record a lookup that returns one counts as a lookup that finds nothing,
+> and a saved conflict of that kind is dropped at the next lookup. The current rule is in
+> [M3 design 5.1](../specs/2026-10-18-m3-account-devices-design.md). The manual resend below stays, but the next lookup now ends the case it was made for.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development. Steps use checkbox syntax for tracking.
 
 **Goal:** Add explicit, guarded, byte-identical resend of an accepted signed own record so later real lookup and normal confirmation can recover a retained older conflict.

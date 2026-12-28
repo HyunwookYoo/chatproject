@@ -1,5 +1,10 @@
 # M4 stale account lookup prevention
 
+> **Changed on 2026-12-28.** An older copy of the accepted record (lower seq, same generation, same devices) is no
+> longer a conflict, expired or not. For my own record a lookup that returns one counts as a lookup that finds nothing,
+> and a saved conflict of that kind is dropped at the next lookup. The current rule is in
+> [M3 design 5.1](2026-10-18-m3-account-devices-design.md). This replaces the eligibility and own-record behavior described below.
+
 User approved this bounded prevention and immediate subagent execution on 2026-10-25. This supplements M3 account design sections 5.1/5.2; it does not relax authenticated control or resolve saved conflicts.
 
 ## Evidence and goal

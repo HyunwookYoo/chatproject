@@ -292,19 +292,18 @@ async fn stale_lookup_own_unavailable_preserves_durable_authority_and_tombstone(
     );
     let mut h = Harness::new(local, Some(old.packet.clone())).await;
     let before = h.bytes();
+    let accepted = h.manager.local().unwrap().records.accepted.clone().unwrap();
     assert!(h.manager.local_authorized());
+    // As after a lookup that finds nothing, the accepted packet is put again.
+    h.manager.publication(Action::Refresh).await.unwrap();
     assert_eq!(
-        h.manager
-            .publication(Action::Refresh)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::RecordUnavailable
+        *h.backend.published_bytes.lock().unwrap(),
+        [accepted.packet.as_bytes().to_vec()]
     );
     assert_eq!(h.bytes(), before);
     assert_eq!(h.manager.revision, 1);
     assert!(h.manager.local_authorized());
-    h.no_effects();
+    assert_eq!(h.backend.notified.load(Ordering::SeqCst), 0);
     h.reload().await;
     assert_eq!(h.bytes(), before);
     assert!(h.manager.local_authorized());
@@ -320,7 +319,8 @@ async fn stale_lookup_own_unavailable_preserves_durable_authority_and_tombstone(
         ErrorCode::RecordUnavailable
     );
     assert_eq!(h.bytes(), before);
-    h.no_effects();
+    assert_eq!(h.backend.published.load(Ordering::SeqCst), 1);
+    assert_eq!(h.backend.notified.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -367,7 +367,8 @@ async fn stale_lookup_remote_uses_cached_provenance_without_installing_grant() {
 
 #[tokio::test]
 async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
-    // Every row must retain evidence rather than use the accepted cache.
+    // Every row must retain evidence rather than use the accepted cache, but for an expired older
+    // copy of my own record, which is no evidence.
     for case in [
         "equal",
         "generation",
@@ -396,35 +397,36 @@ async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
         }
         let candidate = signed(&local.keys, &record, seq);
         let mut h = Harness::new(local, Some(candidate.packet.clone())).await;
-        let result = h
-            .manager
-            .publication(Action::Refresh)
-            .await
-            .unwrap_err()
-            .code;
-        assert_eq!(
-            result,
-            if case == "future" {
-                ErrorCode::AccountRestricted
-            } else {
-                ErrorCode::RecordConflict
-            },
-            "{case}"
-        );
-        assert_eq!(
-            h.manager
-                .local()
-                .unwrap()
-                .records
-                .conflict
-                .as_ref()
-                .unwrap()
-                .hash,
-            candidate.hash,
-            "{case}"
-        );
-        assert!(!h.manager.local_authorized(), "{case}");
-        h.no_effects();
+        let result = h.manager.publication(Action::Refresh).await;
+        if case == "expired" {
+            result.unwrap();
+            assert!(h.manager.local().unwrap().records.conflict.is_none());
+            assert!(h.manager.local_authorized());
+        } else {
+            assert_eq!(
+                result.unwrap_err().code,
+                if case == "future" {
+                    ErrorCode::AccountRestricted
+                } else {
+                    ErrorCode::RecordConflict
+                },
+                "{case}"
+            );
+            assert_eq!(
+                h.manager
+                    .local()
+                    .unwrap()
+                    .records
+                    .conflict
+                    .as_ref()
+                    .unwrap()
+                    .hash,
+                candidate.hash,
+                "{case}"
+            );
+            assert!(!h.manager.local_authorized(), "{case}");
+            h.no_effects();
+        }
 
         let remote = local_fixture(2);
         let accepted = remote.records.accepted.as_ref().unwrap().clone();
@@ -515,33 +517,34 @@ async fn stale_lookup_ineligible_authority_keeps_own_strict_path() {
         local.records.accepted = Some(signed(&local.keys, &accepted, ACCEPTED_SEQ));
         let mut h = Harness::new(local, Some(candidate.packet)).await;
         let before = h.bytes();
-        let code = h
-            .manager
-            .publication(Action::Refresh)
-            .await
-            .unwrap_err()
-            .code;
+        let result = h.manager.publication(Action::Refresh).await.map_err(|e| e.code);
         assert_eq!(
-            code,
-            if case == "current_tombstone" {
-                ErrorCode::AccountRestricted
-            } else {
-                ErrorCode::RecordConflict
+            result,
+            match case {
+                "current_tombstone" | "accepted_future" => Err(ErrorCode::AccountRestricted),
+                "higher_floor" => Err(ErrorCode::RecordConflict),
+                // An older copy of the accepted record, handled as a lookup that finds nothing.
+                _ => Ok(()),
             },
             "{case}"
         );
         if case == "current_tombstone" {
             assert_eq!(h.bytes(), before);
         } else {
-            assert!(
+            assert_eq!(
                 h.manager.local().unwrap().records.conflict.is_some(),
+                case == "higher_floor",
                 "{case}"
             );
         }
         if case == "pending" {
-            assert!(h.manager.local().unwrap().records.pending[0].status == PacketStatus::Held);
+            assert!(h.manager.local().unwrap().records.pending[0].status == PacketStatus::Ready);
         }
-        h.no_effects();
+        if result.is_err() {
+            h.no_effects();
+        } else {
+            assert_eq!(h.backend.published.load(Ordering::SeqCst), 1, "{case}");
+        }
     }
 }
 
@@ -660,16 +663,16 @@ async fn stale_lookup_revalidates_time_after_lookup_await() {
     );
     let mut h = Harness::new(local, Some(candidate.packet)).await;
     *h.backend.clock_after_lookup.lock().unwrap() = Some((h.clock.clone(), 2000));
+    // The accepted record expired meanwhile: it is renewed, not put again as it was.
+    h.manager.publication(Action::Refresh).await.unwrap();
+    let records = &h.manager.local().unwrap().records;
+    assert!(records.conflict.is_none());
+    assert_eq!(records.pending[0].signed.record.issued_at, 2000);
     assert_eq!(
-        h.manager
-            .publication(Action::Refresh)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::RecordConflict
+        *h.backend.published_bytes.lock().unwrap(),
+        [records.pending[0].signed.packet.as_bytes().to_vec()]
     );
-    assert!(h.manager.local().unwrap().records.conflict.is_some());
-    h.no_effects();
+    assert!(!h.manager.local_authorized());
     let mut local = local_fixture(1);
     let remote = local_fixture(2);
     let accepted = remote.records.accepted.as_ref().unwrap().clone();
@@ -859,6 +862,99 @@ async fn a_saved_conflict_with_an_older_packet_of_the_same_list_heals_at_the_nex
         *h.backend.lookup.lock().unwrap() = Some(sent.packet);
         h.manager.publication(Action::Refresh).await.unwrap();
         assert!(h.manager.local_authorized());
+    }
+}
+
+/// A saved conflict of that kind is dropped even when the lookup gets no answer, and a renewal
+/// that was held with it goes out again as it was signed.
+#[tokio::test]
+async fn a_saved_conflict_with_an_older_packet_heals_when_a_lookup_gets_no_answer() {
+    let mut local = local_fixture(1);
+    local.records.tombstones.clear();
+    let accepted = local.records.accepted.as_ref().unwrap().clone();
+    let renewal = signed(&local.keys, &accepted.record, ACCEPTED_SEQ + 20);
+    local.records.pending.push(PacketIntent {
+        signed: renewal.clone(),
+        base_hash: Some(accepted.hash),
+        operation: PacketOperation::Renew,
+        status: PacketStatus::Held,
+        revoke_nonce: None,
+        recipients: None,
+    });
+    local.records.conflict = Some(signed(&local.keys, &accepted.record, OLD_SEQ));
+    local.records.state = PublicationState::Conflict;
+    let mut h = Harness::new(local, None).await;
+    h.backend.unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.manager.publication(Action::Refresh).await.unwrap_err().code,
+        ErrorCode::RecordUnavailable
+    );
+    h.reload().await;
+    let records = &h.manager.local().unwrap().records;
+    assert!(records.conflict.is_none());
+    assert_eq!(records.state, PublicationState::LocalBlocked);
+    h.no_effects();
+    h.backend.unavailable.store(false, Ordering::SeqCst);
+    h.manager.publication(Action::Refresh).await.unwrap();
+    assert_eq!(
+        *h.backend.published_bytes.lock().unwrap(),
+        [renewal.packet.as_bytes().to_vec()]
+    );
+    *h.backend.lookup.lock().unwrap() = Some(renewal.packet);
+    h.manager.publication(Action::Refresh).await.unwrap();
+    assert_eq!(h.manager.local().unwrap().records.state, PublicationState::Observed);
+}
+
+/// A real conflict stays, with its own evidence, whichever way an older copy of the accepted
+/// record comes in after it.
+#[tokio::test]
+async fn an_older_packet_does_not_end_or_replace_another_conflict() {
+    for case in ["membership", "generation", "equal", "add_waits"] {
+        let mut local = local_fixture(1);
+        local.records.tombstones.clear();
+        let accepted = local.records.accepted.as_ref().unwrap().clone();
+        let older = signed(&local.keys, &accepted.record, OLD_SEQ);
+        let mut record = accepted.record.clone();
+        let mut seq = OLD_SEQ - 1;
+        match case {
+            "membership" => record.devices[0].kind = DeviceKind::Mobile,
+            "generation" => record.generation = Generation([9; 16]),
+            "equal" => {
+                record.issued_at += 1;
+                seq = ACCEPTED_SEQ;
+            }
+            "add_waits" => local.records.pending.push(PacketIntent {
+                signed: signed(&local.keys, &accepted.record, ACCEPTED_SEQ + 20),
+                base_hash: Some(accepted.hash),
+                operation: PacketOperation::Add,
+                status: PacketStatus::Held,
+                revoke_nonce: None,
+                recipients: None,
+            }),
+            _ => unreachable!(),
+        }
+        let held = signed(&local.keys, &record, seq);
+        local.records.conflict = Some(held.clone());
+        local.records.state = PublicationState::Conflict;
+        let mut h = Harness::new(local, Some(older.packet.clone())).await;
+        for step in ["confirm", "authentication", "refresh", "refresh again"] {
+            let result = match step {
+                "confirm" => h.manager.publication(Action::Confirm(held.hash)).await,
+                "authentication" => {
+                    let request = h.manager.ready().unwrap();
+                    h.manager.apply_record_change(&older, request).await
+                }
+                _ => h.manager.publication(Action::Refresh).await,
+            };
+            assert_eq!(result.unwrap_err().code, ErrorCode::RecordConflict, "{case} {step}");
+            let records = &h.manager.local().unwrap().records;
+            assert_eq!(records.state, PublicationState::Conflict, "{case} {step}");
+            if case != "add_waits" {
+                assert_eq!(records.conflict.as_ref().unwrap().hash, held.hash, "{case} {step}");
+            }
+            assert!(!h.manager.local_authorized(), "{case} {step}");
+        }
+        h.no_effects();
     }
 }
 
