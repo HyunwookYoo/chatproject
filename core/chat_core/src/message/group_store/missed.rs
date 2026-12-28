@@ -79,8 +79,8 @@ pub(crate) enum Carried {
     Unknown,
 }
 /// The text that an entry carries. Another device of this account gets any. One of somebody else gets
-/// what this account wrote, if it may have the entry and its person did not come after that: an entry of a
-/// branch that lost does not show that. The answer does not tell why there is none.
+/// what this account wrote, if it may have the entry and that was not written `alone`, which an entry of a
+/// branch that lost does not show. The answer does not tell why there is none.
 pub(super) fn plain(g: &Group<'_>, to: DeviceId, hash: EntryHash) -> R<Carried> {
     if !g.now.allows(to) {
         return Ok(Carried::Unknown);
@@ -115,7 +115,7 @@ pub(super) fn plain(g: &Group<'_>, to: DeviceId, hash: EntryHash) -> R<Carried> 
     )?;
     let text = text.filter(|text| own || text.sender_peer == g.me.peer);
     if let Some(text) = text.as_ref().filter(|_| !own)
-        && (text.lamport <= texts::came(g, to.peer)?
+        && (texts::alone(g, text.sender_install, text.msg_id)?
             || serve::shown(g, &[hash], &[to])? != [[hash]])
     {
         return Ok(Carried::Unknown);

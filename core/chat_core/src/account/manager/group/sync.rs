@@ -20,7 +20,7 @@ use crate::account::manager::mls;
 use crate::group::KEEP_BACK;
 use crate::group::card::StateInfo;
 use crate::group::wire::{MyGroup, OpenInvite};
-use crate::message::group_store::{Carried, Judged};
+use crate::message::group_store::{Carried, Judged, Met};
 use crate::mls::wire::{MlsFrame, MlsReply};
 use iroh::endpoint::{Connection, ConnectionError};
 
@@ -1357,7 +1357,9 @@ impl Manager {
                 let op = GroupDbOp::Handed {
                     hashes,
                     by: device,
-                    met: self.known_group(group).is_some_and(|known| known.has_met_others()),
+                    met: self
+                        .known_group(group)
+                        .map_or(Met::Unknown, |known| known.met(Some(device))),
                 };
                 self.groups_db(group, op, request).await?;
                 self.group_has_witness(group);
@@ -1685,7 +1687,9 @@ impl Manager {
                 if !self.serves(group, from, request).await || i64::try_from(after).is_err() {
                     return Ok(GroupReply::Refused);
                 }
-                let met = self.known_group(group).is_some_and(|known| known.has_met_others());
+                let met = self
+                    .known_group(group)
+                    .map_or(Met::Unknown, |known| known.met(Some(from)));
                 let op = GroupDbOp::Fetched { by: from, after, met };
                 self.groups_db(group, op, request).await?;
                 self.group_has_witness(group);

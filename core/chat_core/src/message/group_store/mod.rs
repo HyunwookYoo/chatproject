@@ -56,6 +56,16 @@ type R<T> = Result<T, CoreError>;
 /// The detail of the error for a group that this device does not have.
 pub(crate) const NOT_FOUND: &str = "group_not_found";
 
+/// Whether this device is where the others are (`Known::met`), so that they can open what it seals.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Met {
+    Yes,
+    /// It hears from none of them where they are.
+    Unknown,
+    /// One of them is where this device has not been, or has yet to say where it is, or this device is on a
+    /// branch that lost.
+    Behind,
+}
 pub(crate) enum GroupDbOp {
     /// Founds a group and invites these contacts. It has no id yet, so the operation's is zero.
     Create {
@@ -200,11 +210,11 @@ pub(crate) enum GroupDbOp {
     Read {
         lamport: u64,
     },
-    /// Another device has these entries. `met`, also of the next ones: see `Known::has_met_others`.
+    /// Another device has these entries.
     Handed {
         hashes: Vec<EntryHash>,
         by: DeviceId,
-        met: bool,
+        met: Met,
     },
     /// A device gave everything it has.
     GaveAll,
@@ -260,7 +270,7 @@ pub(crate) enum GroupDbOp {
     Fetched {
         by: DeviceId,
         after: u64,
-        met: bool,
+        met: Met,
     },
     /// Which of these each of the devices may have.
     Shown {
@@ -327,7 +337,7 @@ pub(crate) enum GroupDbOp {
         taken: Vec<u64>,
         not: Vec<(u64, NotTaken)>,
         back: u64,
-        met: bool,
+        met: Met,
         now: u64,
     },
     /// Nobody has the missed texts, so a line says that they are missing.

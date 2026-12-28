@@ -546,7 +546,8 @@ async fn a_text_sealed_before_its_writer_gets_on_is_sealed_again() {
         net.settle().await;
         assert_eq!(net.epoch(1, group).await, 1, "{pruned} {own}");
         assert_eq!(net.sealed(1, group).await.0, 1, "{pruned} {own}");
-        assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+        // Nobody else can open that.
+        assert_eq!(net.state_of(1, key).await, DeliveryState::Queued);
         if own {
             net.cut(1, 3).await;
             net.link(0, 1).await;
@@ -561,6 +562,7 @@ async fn a_text_sealed_before_its_writer_gets_on_is_sealed_again() {
         net.all_show(group, &[0, 1, 2], &["from behind"]).await;
         assert_eq!(net.lacks(2, group).await, 0, "{pruned} {own}");
         assert_eq!(net.sealed(1, group).await.0, 2, "{pruned} {own}");
+        assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
     }
 }
 
@@ -659,34 +661,261 @@ async fn a_text_written_alone_is_for_nobody_who_came_after() {
     assert_eq!(net.read_by(0, alone).await, 0);
 }
 
-/// 1 was in when 0 wrote, and 2 came after that. 0 is far on when it meets 2, and then it meets 1.
+/// 1 has written while only its own device 0 was in, and has not sealed that yet when it hears of 2.
 #[tokio::test]
-async fn a_text_sealed_far_behind_is_for_nobody_who_came_after() {
+async fn a_text_written_alone_and_never_sealed_is_for_nobody_who_came_after() {
+    let net = GroupNet::new(&[&[0, 1], &[2]]).await;
+    let group = net.found(&[0, 1]).await;
+    let alone = net.text(1, group, 1, "before the guest").await;
+    net.admit(group, 0, &[2]).await;
+    net.reread(group, &[0, 2]).await;
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        net.link(a, b).await;
+        net.settle().await;
+    }
+    let both = net.text(1, group, 2, "welcome").await;
+    net.settle().await;
+    net.pass(12_000, 1_000).await;
+    net.all_show(group, &[0, 2], &["welcome"]).await;
+    assert_eq!(net.alerts(2, group), 1);
+    assert_eq!(net.state_of(1, alone).await, DeliveryState::Queued);
+    assert_eq!(net.state_of(1, both).await, DeliveryState::SentDirect);
+}
+
+/// 1 wrote while only its own device 0 was in, on a branch that lost. 2 came in on the other one, and may
+/// have the entry by its epoch. Neither 1 nor 0 tells it what is in there.
+#[tokio::test]
+async fn a_text_written_alone_on_a_branch_that_lost_is_for_nobody_who_came_after() {
+    for (apart, name) in [((2, 2), "switch"), ((7, 12), "rejoin")] {
+        let net = GroupNet::new(&[&[0, 1], &[2]]).await;
+        let group = net.found(&[0, 1]).await;
+        for n in 0..3 {
+            net.never_commit(n, true).await;
+        }
+        net.commits(group, 1, &[], apart.0).await;
+        let key = net.text(1, group, 1, "to myself").await;
+        net.pass(12_000, 1_000).await;
+        assert_eq!(net.sealed(1, group).await.0, 1);
+        net.admit(group, 0, &[2]).await;
+        net.commits(group, 0, &[2], apart.1).await;
+        for n in 0..3 {
+            net.never_commit(n, false).await;
+        }
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            net.link(a, b).await;
+            net.settle().await;
+        }
+        net.pass(120_000, 5_000).await;
+        net.together(group, 0, &[1, 2]).await;
+        assert_eq!(net.texts(0, group).await, ["to myself"], "{name}");
+        assert_eq!(net.texts(2, group).await, [""; 0], "{name}");
+        assert_eq!(net.alerts(2, group), 0, "{name}");
+        let state = net.state_of(1, key).await;
+        assert_eq!(state, DeliveryState::Queued, "{name}");
+    }
+}
+
+/// 1 was off while 3 came in and the group went on, and writes before it knows. It meets only 0, and the
+/// others hear what 0 passes on. The text goes out when 1 is where they are, so all of them get it.
+#[tokio::test]
+async fn a_text_written_far_behind_reaches_everybody_who_is_in_when_it_goes_out() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    for n in 0..4 {
+        net.never_commit(n, true).await;
+    }
+    net.admit(group, 0, &[3]).await;
+    net.commits(group, 0, &[2, 3], 11).await;
+    let key = net.text(1, group, 1, "from behind").await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.0, 1);
+    net.link(0, 1).await;
+    net.settle().await;
+    for n in [2, 3] {
+        net.link(0, n).await;
+        net.settle().await;
+    }
+    net.pass(12_000, 1_000).await;
+    net.together(group, 0, &[1, 2, 3]).await;
+    net.all_show(group, &[0, 1, 2, 3], &["from behind"]).await;
+    for n in [0, 2, 3] {
+        assert_eq!(net.alerts(n, group), 1, "{n}");
+        assert_eq!(net.lacks(n, group).await, 0, "{n}");
+    }
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+    assert_eq!(net.sealed(1, group).await.0, 2);
+}
+
+/// 2 is in, and 1 has not heard of that when it writes and seals. The others can open the text, and 2 never
+/// could. It goes out when 1 meets 0, so 2 gets it too.
+#[tokio::test]
+async fn a_text_goes_to_somebody_whom_its_writer_had_not_heard_of() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.admit(group, 0, &[2]).await;
+    net.reread(group, &[0, 2]).await;
+    let key = net.text(1, group, 1, "hello all").await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(1, group).await.0, 1);
+    net.link(0, 1).await;
+    net.settle().await;
+    net.link(0, 2).await;
+    net.settle().await;
+    net.pass(12_000, 1_000).await;
+    net.all_show(group, &[0, 1, 2], &["hello all"]).await;
+    assert_eq!((net.alerts(0, group), net.alerts(2, group)), (1, 1));
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+}
+
+/// 1 got the text of 0 in time: at once, or as soon as 0 was there again. 2 came in after that, and gets
+/// nothing of it however far the group goes on.
+#[tokio::test]
+async fn a_text_that_went_out_is_not_sealed_again_for_whoever_comes_later() {
+    for at_once in [true, false] {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.found(&[0, 1]).await;
+        for n in 0..3 {
+            net.never_commit(n, true).await;
+        }
+        if at_once {
+            net.link(0, 1).await;
+            net.settle().await;
+        }
+        let key = net.text(0, group, 1, "for 1").await;
+        net.pass(12_000, 1_000).await;
+        if !at_once {
+            net.link(0, 1).await;
+            net.settle().await;
+        }
+        assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+        net.cut(0, 1).await;
+        net.admit(group, 0, &[2]).await;
+        net.commits(group, 0, &[1, 2], 11).await;
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            net.link(a, b).await;
+            net.settle().await;
+        }
+        net.pass(12_000, 1_000).await;
+        net.together(group, 0, &[1, 2]).await;
+        net.all_show(group, &[0, 1], &["for 1"]).await;
+        net.all_show(group, &[2], &[]).await;
+        assert_eq!(net.alerts(2, group), 0, "{at_once}");
+        assert_eq!(net.lacks(2, group).await, 0, "{at_once}");
+        assert_eq!(net.sealed(0, group).await.0, 1, "{at_once}");
+        assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+    }
+}
+
+/// Nobody had the text of 0 when 2 came in and the group went on, so it has not gone out yet: 1, who was
+/// in when it was written, and 2 both get it.
+#[tokio::test]
+async fn a_text_that_nobody_had_goes_to_whoever_is_in_by_then() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
     let group = net.found(&[0, 1]).await;
     for n in 0..3 {
         net.never_commit(n, true).await;
     }
-    let key = net.text(0, group, 1, "for 1").await;
+    let key = net.text(0, group, 1, "to all").await;
     net.pass(12_000, 1_000).await;
     net.admit(group, 0, &[2]).await;
     net.commits(group, 0, &[2], 11).await;
+    assert_eq!(net.state_of(0, key).await, DeliveryState::Queued);
     net.link(0, 2).await;
     net.settle().await;
     net.pass(12_000, 1_000).await;
-    net.all_show(group, &[2], &[]).await;
-    assert_eq!(net.state_of(0, key).await, DeliveryState::Queued);
+    net.all_show(group, &[2], &["to all"]).await;
     net.link(0, 1).await;
     net.settle().await;
+    net.pass(12_000, 1_000).await;
+    net.all_show(group, &[0, 1, 2], &["to all"]).await;
+    assert_eq!((net.alerts(1, group), net.alerts(2, group)), (1, 1));
+    assert_eq!(net.lacks(1, group).await, 0);
+    assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+}
+
+/// 1 wrote on a branch that lost. 0 was in and could not open that, so the text goes out again on the
+/// other branch, also to 2, who came in there.
+#[tokio::test]
+async fn a_text_from_a_branch_that_lost_reaches_everybody_who_is_in() {
+    for (apart, name) in [((1, 2), "switch"), ((7, 12), "rejoin")] {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.found(&[0, 1]).await;
+        for n in 0..3 {
+            net.never_commit(n, true).await;
+        }
+        net.commits(group, 1, &[], apart.0).await;
+        let key = net.text(1, group, 1, "to all").await;
+        net.pass(12_000, 1_000).await;
+        assert_eq!(net.sealed(1, group).await.0, 1);
+        net.admit(group, 0, &[2]).await;
+        net.commits(group, 0, &[2], apart.1).await;
+        for n in 0..3 {
+            net.never_commit(n, false).await;
+        }
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            net.link(a, b).await;
+            net.settle().await;
+        }
+        net.pass(120_000, 5_000).await;
+        net.together(group, 0, &[1, 2]).await;
+        net.all_show(group, &[0, 1, 2], &["to all"]).await;
+        let alerts = (net.alerts(0, group), net.alerts(2, group));
+        assert_eq!(alerts, (1, 1), "{name}");
+        assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+    }
+}
+
+/// An own device has the text, and nobody else does until 2 comes.
+#[tokio::test]
+async fn a_text_that_only_own_devices_have_is_not_sent() {
+    let net = GroupNet::new(&[&[0, 1], &[2]]).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    let key = net.text(0, group, 1, "hi").await;
+    net.settle().await;
+    net.pass(12_000, 1_000).await;
+    net.all_show(group, &[1], &["hi"]).await;
+    assert_eq!(net.state_of(0, key).await, DeliveryState::Queued);
+    net.link(0, 2).await;
+    net.settle().await;
+    net.all_show(group, &[2], &["hi"]).await;
+    assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+}
+
+/// 3 is a new device of the person of 1, so what it writes stands above what 1 knew long before. 2, who
+/// was in all that time, cannot open its text and meets only 1.
+#[tokio::test]
+async fn an_own_device_gives_the_text_of_a_newer_one_to_whoever_was_in() {
+    let net = GroupNet::new(&[&[0], &[1, 3], &[2]]).await;
+    let group = net.found(&[0, 1]).await;
+    for n in 0..4 {
+        net.never_commit(n, true).await;
+    }
+    for id in 1..=5 {
+        net.text(0, group, id, "past").await;
+    }
+    net.link(0, 1).await;
+    net.settle().await;
+    net.cut(0, 1).await;
+    net.admit(group, 0, &[2]).await;
+    net.commits(group, 0, &[1, 2], 1).await;
+    net.admit(group, 0, &[3]).await;
+    net.reread(group, &[0, 3]).await;
+    net.pass(5_000, 1_000).await;
+    let key = net.text(3, group, 1, "from the new phone").await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.sealed(3, group).await.0, 1);
+    net.commits(group, 0, &[1, 2], 14).await;
+    net.link(1, 3).await;
+    net.settle().await;
+    net.cut(1, 3).await;
     net.link(1, 2).await;
     net.settle().await;
     net.pass(12_000, 1_000).await;
-    net.together(group, 0, &[1, 2]).await;
-    net.all_show(group, &[0, 1], &["for 1"]).await;
-    net.all_show(group, &[2], &[]).await;
-    assert_eq!((net.alerts(1, group), net.alerts(2, group)), (1, 0));
-    assert_eq!(net.lacks(2, group).await, 0);
-    assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+    assert!(net.lamport(1, key).await < 6);
+    net.all_show(group, &[2], &["from the new phone"]).await;
+    assert_eq!(net.alerts(2, group), 1);
 }
 
 /// The person of 1 and 2 was in when 0 wrote, and has 2 in place of 1 by now.
@@ -703,38 +932,6 @@ async fn a_text_sealed_far_behind_reaches_a_phone_that_replaced_another() {
     net.pass(12_000, 1_000).await;
     net.all_show(group, &[2], &["for whoever was in"]).await;
     assert_eq!(net.alerts(2, group), 1);
-}
-
-/// 1 wrote on a branch that lost, where 2 was not. It goes to 0, who was in, and not to 2, who came in on
-/// the other branch.
-#[tokio::test]
-async fn a_text_from_a_branch_that_lost_is_for_nobody_who_came_after() {
-    for (apart, name) in [((1, 2), "switch"), ((7, 12), "rejoin")] {
-        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-        let group = net.found(&[0, 1]).await;
-        for n in 0..3 {
-            net.never_commit(n, true).await;
-        }
-        net.commits(group, 1, &[], apart.0).await;
-        net.text(1, group, 1, "for 0").await;
-        net.pass(12_000, 1_000).await;
-        assert_eq!(net.sealed(1, group).await.0, 1);
-        net.admit(group, 0, &[2]).await;
-        net.commits(group, 0, &[2], apart.1).await;
-        for n in 0..3 {
-            net.never_commit(n, false).await;
-        }
-        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
-            net.link(a, b).await;
-            net.settle().await;
-        }
-        net.pass(120_000, 5_000).await;
-        net.together(group, 0, &[1, 2]).await;
-        assert_eq!(net.texts(0, group).await, ["for 0"], "{name}");
-        assert_eq!(net.texts(2, group).await, [""; 0], "{name}");
-        let alerts = (net.alerts(0, group), net.alerts(2, group));
-        assert_eq!(alerts, (1, 0), "{name}");
-    }
 }
 
 #[tokio::test]

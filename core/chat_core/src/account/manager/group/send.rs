@@ -6,6 +6,7 @@
 use super::sync::{Out, Question, TURN_ENTRIES, in_turn};
 use super::*;
 use crate::group::{ALONE_MS, READ_EVERY_MS};
+use crate::message::group_store::Met;
 use crate::message::group_store::entries::NOTIFIER;
 use crate::message::group_store::texts::Due;
 use crate::message::mailbox_store::{MailboxDbOp, MailboxDbReply};
@@ -65,7 +66,8 @@ impl Known {
     /// in; or until it is clear that nobody is there, which holds also while somebody fills the queue
     /// faster than it can be read.
     ///
-    /// One that was sealed before and is late waits for `has_met_others`.
+    /// What was sealed before waits for `has_met_others`: then it shows whether that is sent, or has to be
+    /// sealed again.
     pub(super) fn to_seal(&self, now: u64, linked_by: u64) -> Option<Due> {
         if self.seal_after > now {
             return None;
@@ -75,7 +77,7 @@ impl Known {
         let (met, alone) = (self.has_met(), linked_by <= now);
         let texts = self.waiting.text_since;
         let due = texts.is_some_and(|since| met || alone && passed(since, ALONE_MS));
-        if due || self.waiting.late && self.has_met_others() {
+        if due || self.waiting.unsure && self.has_met_others() {
             return Some(Due::Text);
         }
         let read = self.waiting.read_after;
@@ -95,9 +97,24 @@ impl Known {
         let mut stands = self.stands.iter();
         let met = stands.any(|(device, stand)| {
             let other = device.peer != self.me && self.members.contains(device);
-            stand.gave && !stand.ahead && other
+            // The Welcome that brings this device there may have come since it gave everything.
+            stand.gave && !(stand.ahead && self.is_apart(*device)) && other
         });
         !self.lost && (met || self.has_whole_queue())
+    }
+    /// `by` is linked and takes something from this device, if it may be that it did not say yet where it
+    /// is.
+    pub(super) fn met(&self, by: Option<DeviceId>) -> Met {
+        let mut others = self.members.iter().filter(|device| device.peer != self.me);
+        let silent =
+            by.is_some_and(|by| self.stands.get(&by).is_none_or(|stand| stand.tip.is_none()));
+        if self.has_met_others() {
+            Met::Yes
+        } else if self.lost || silent || others.any(|device| self.is_apart(*device)) {
+            Met::Behind
+        } else {
+            Met::Unknown
+        }
     }
     fn has_whole_queue(&self) -> bool {
         self.queue_read && self.queue_whole.is_some()

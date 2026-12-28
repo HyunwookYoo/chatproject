@@ -46,8 +46,8 @@ pub(super) const UNREADABLE: u8 = 5;
 pub(crate) const NOTIFIER: InstallationId = InstallationId([0; 32]);
 /// `message.kind` of the lines a change makes.
 pub(super) const JOINED_LINE: u8 = 3;
-const LEFT_LINE: u8 = 4;
-const REMOVED_LINE: u8 = 5;
+pub(super) const LEFT_LINE: u8 = 4;
+pub(super) const REMOVED_LINE: u8 = 5;
 const RENAMED_LINE: u8 = 6;
 /// What was before this one cannot be seen.
 const START_LINE: u8 = 8;
@@ -1534,12 +1534,12 @@ pub(super) fn carries(g: &Group<'_>, hash: EntryHash, maker: DeviceId, text: Mes
     Ok(())
 }
 
-/// `by` has these entries. A queued text is then sent, and an own Commit no longer unproven.
+/// `by` has these entries. A queued text may then be `sent`, and an own Commit is no longer unproven.
 pub(super) fn handed(
     g: &Group<'_>,
     hashes: &[EntryHash],
     by: DeviceId,
-    met: bool,
+    met: Met,
 ) -> R<Vec<MessageKey>> {
     let mut sent = Vec::new();
     if by == g.me || !g.now.allows(by) {
@@ -1557,16 +1557,19 @@ pub(super) fn handed(
         if let Some(Some(commit)) = commit {
             states::prove(g, commit)?;
         }
-        sent.extend(self::sent(g, *hash, met)?);
+        sent.extend(self::sent(g, *hash, by.peer, met)?);
     }
     if !sent.is_empty() {
         g.changed()?;
     }
     Ok(sent)
 }
-/// Something else than this device has the entry. If it carries a queued text, that is sent now. `met`:
-/// this device is where the others are.
-pub(super) fn sent(g: &Group<'_>, hash: EntryHash, met: bool) -> R<Option<MessageKey>> {
+/// A device of `by` has the entry, or its queue. If it carries a queued text, that may be sent now
+/// (`texts::landed`). Own devices do not make it that.
+pub(super) fn sent(g: &Group<'_>, hash: EntryHash, by: PeerId, met: Met) -> R<Option<MessageKey>> {
+    if by == g.me.peer {
+        return Ok(None);
+    }
     let text = one(
         g.tx,
         "SELECT msg_id FROM group_text WHERE conversation=?1 AND hash=?2",
@@ -1574,20 +1577,7 @@ pub(super) fn sent(g: &Group<'_>, hash: EntryHash, met: bool) -> R<Option<Messag
         |r| bytes(r, 0).map(MessageId),
     )?;
     let Some(id) = text else { return Ok(None) };
-    if met {
-        texts::landed(g, hash)?;
-    }
-    let changed = write(
-        g.tx,
-        "UPDATE message SET outcome=1 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND outcome=0",
-        params![
-            g.id.0.as_slice(),
-            g.me.peer.0.as_slice(),
-            g.me.installation.0.as_slice(),
-            id.0.as_slice()
-        ],
-    )?;
-    Ok((changed > 0).then_some(MessageKey {
+    Ok(texts::landed(g, id, hash, met)?.then_some(MessageKey {
         conversation: g.id,
         sender: g.me.peer,
         installation: g.me.installation,

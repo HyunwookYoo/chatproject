@@ -1185,7 +1185,7 @@ impl Fixture {
         let op = GroupDbOp::Handed {
             hashes: hashes.to_vec(),
             by,
-            met: true,
+            met: Met::Yes,
         };
         answer!(self.group(group, op).await?, GroupDbReply::Handed(keys) => keys)
     }
@@ -1288,7 +1288,7 @@ impl Fixture {
         by: DeviceId,
         after: u64,
     ) -> R<Vec<MessageKey>> {
-        answer!(self.group(group, GroupDbOp::Fetched { by, after, met: false }).await?, GroupDbReply::Handed(keys) => keys)
+        answer!(self.group(group, GroupDbOp::Fetched { by, after, met: Met::Unknown }).await?, GroupDbReply::Handed(keys) => keys)
     }
     pub async fn group_shown(
         &self,
@@ -1517,7 +1517,7 @@ impl Fixture {
             },
             not: not.collect(),
             back,
-            met: false,
+            met: Met::Unknown,
             now,
         };
         answer!(self.group(group, op).await?, GroupDbReply::Handed(sent) => sent)

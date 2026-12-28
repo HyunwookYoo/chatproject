@@ -695,22 +695,22 @@ async fn a_stranger_learns_nothing_of_a_group_by_its_id() {
     }
 }
 
-/// `2` came in after the first text and may not have it. That it gets a list with that text in it
-/// does not make the text sent.
+/// `1` came in after the first text, which was written while nobody else was in, and may not have it. That
+/// it gets a list with that text in it does not make the text sent.
 #[tokio::test]
 async fn a_text_that_was_not_given_does_not_count_as_sent() {
-    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
-    let group = net.found(&[0, 1]).await;
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.found(&[0]).await;
     let before = net.write(0, group, "before").await;
-    net.admit(group, 0, &[2]).await;
-    net.reread(group, &[0, 2]).await;
-    net.link(0, 2).await;
+    net.admit(group, 0, &[1]).await;
+    net.reread(group, &[0, 1]).await;
+    net.link(0, 1).await;
     net.settle().await;
     let after = net.write(0, group, "after").await;
     net.store(0).group_queue_texts(group).await.unwrap();
     net.spread(0, group, &[before, after]).await;
     net.settle().await;
-    assert_eq!(net.texts(2, group).await, ["after"]);
+    assert_eq!(net.texts(1, group).await, ["after"]);
     let messages = net.core(0).account.messages();
     let page = messages.load_messages(group, None, 50).await.unwrap();
     let state = |body: &str| page.items.iter().find(|m| m.body == body).unwrap().state;
