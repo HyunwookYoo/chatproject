@@ -28,7 +28,8 @@ const NAMES: usize = 200;
 const INVITE_KIND: u8 = 2;
 
 /// Which messages (`m`) go. A text of this device goes once it is sealed, as another device cannot
-/// get that ciphertext any more. An invite that can still be answered comes with the usual sync.
+/// get that ciphertext any more, or when it never will be: it was written alone in its group and goes to
+/// nobody (`group_store::texts`). An invite that can still be answered comes with the usual sync.
 const GIVEN: &str = "m.kind BETWEEN 1 AND 7
     AND (m.outgoing=0 OR m.delivered_at_ms IS NOT NULL
          OR (m.cancel_requested=0 AND (m.outcome=1
@@ -36,7 +37,7 @@ const GIVEN: &str = "m.kind BETWEEN 1 AND 7
                  AND o.sender_peer=m.sender_peer AND o.sender_install=m.sender_install
                  AND o.msg_id=m.msg_id AND o.codec=2))
              OR (m.outcome=0 AND EXISTS(SELECT 1 FROM group_text t WHERE t.conversation=m.conversation
-                 AND t.msg_id=m.msg_id AND t.hash IS NOT NULL)))))
+                 AND t.msg_id=m.msg_id AND (t.hash IS NOT NULL OR t.sealed=2))))))
     AND NOT (m.kind=2 AND m.outgoing=0 AND EXISTS(SELECT 1 FROM group_invite i
          WHERE i.conversation=m.conversation AND i.msg_id=m.msg_id AND i.inviter=m.sender_peer
          AND i.sender_install=m.sender_install AND i.state=0 AND i.expires_at_ms>:now))";

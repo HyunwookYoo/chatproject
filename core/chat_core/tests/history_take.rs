@@ -1391,6 +1391,40 @@ async fn what_was_read_elsewhere_in_a_group_comes_in_read() {
     assert_eq!(taker.count("mailbox_notify").await, 2);
 }
 
+/// The giver says itself what was read. What an own device said before its first head does not count for
+/// that, and what it says later does.
+#[tokio::test]
+async fn an_unread_text_of_the_history_stays_unread() {
+    let taker = Taker::offered().await;
+    let group = taker.group_create("hiking", "me", 1_000).await.unwrap();
+    let said = async |from: u8, to: u8| {
+        let sql = format!("UPDATE group_chat SET ahead_from={from},ahead_to={to}");
+        taker.rows(&sql).await;
+    };
+    let head = || {
+        let HistoryItem::Head(head) = group_head("hiking", &[], Vec::new()) else {
+            unreachable!()
+        };
+        let conversation = group;
+        HistoryItem::Head(HistoryHead {
+            conversation,
+            ..head
+        })
+    };
+    let unread = |n| {
+        HistoryItem::Text(HistoryText {
+            seen: false,
+            ..text(group, peer(1), n)
+        })
+    };
+    said(1, 6).await;
+    taker.take(vec![head(), unread(2)], TEXTS).await;
+    assert_eq!(taker.unread(group).await, 1);
+    said(6, 9).await;
+    taker.take(vec![head(), unread(8), unread(3)], before(2)).await;
+    assert_eq!(taker.unread(group).await, 2);
+}
+
 #[tokio::test]
 async fn a_conversation_that_began_after_the_heads_comes_with_its_text() {
     let taker = Taker::offered().await;

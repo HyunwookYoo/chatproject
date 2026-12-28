@@ -462,6 +462,13 @@ impl Taking<'_> {
                 shows
             }
         };
+        // This giver says of each text whether it was read, so what another device said before is not
+        // needed for them. What it says from now on is.
+        write(
+            tx,
+            "UPDATE group_chat SET ahead_from=ahead_to WHERE conversation=?1 AND NOT EXISTS(SELECT 1 FROM history_head WHERE conversation=?1 AND installation=?2)",
+            params![id.0.as_slice(), self.from.0.as_slice()],
+        )?;
         // A text that is written here now goes below all that is still to come.
         write(
             tx,

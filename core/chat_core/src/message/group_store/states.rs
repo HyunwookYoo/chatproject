@@ -662,14 +662,10 @@ fn lost_texts(g: &Group<'_>, old: &State, new: &State) -> R<Vec<MessageId>> {
             sealed,
             |r| bytes(r, 0).map(MessageId),
         )?;
-        if !here.is_empty() {
-            write(
-                g.tx,
-                "UPDATE group_text SET hash=NULL,commit_hash=NULL WHERE conversation=?1 AND commit_hash=?2",
-                sealed,
-            )?;
-            texts.extend(here);
+        for id in &here {
+            texts::unseal(g, *id)?;
         }
+        texts.extend(here);
     }
     Ok(texts)
 }

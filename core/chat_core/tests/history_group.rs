@@ -42,7 +42,7 @@ impl GroupNet {
         let (founder, guest) = if founded { (OLD, MINA) } else { (MINA, OLD) };
         let group = net.create(founder, &[]).await;
         net.text(founder, group, 90, "before the guest").await;
-        // Nobody else ever gets this one: it is sealed before the guest is in.
+        // Nobody else ever gets this one: it was written alone.
         net.settle_after(500).await;
         net.comes(group, founder, guest).await;
         // The list goes by the time of the last texts.
@@ -670,4 +670,40 @@ async fn a_text_written_meanwhile_is_at_the_bottom() {
             assert_eq!(last.1, "written meanwhile", "{comes:?}");
         }
     }
+}
+
+/// The new device writes before the hand-over, which brings the line that Mina came. She was in long before
+/// that text, so it is for her.
+#[tokio::test]
+async fn a_line_of_the_history_makes_no_text_one_written_alone() {
+    let (net, group) = GroupNet::with_past(true).await;
+    net.door(false).await;
+    net.links_new().await;
+    net.settle_after(500).await;
+    let key = net.text(NEW, group, 50, "to Mina").await;
+    net.hands_over(OLD, NEW).await;
+    net.door(true).await;
+    net.all_in(group, &[NEW]).await;
+    net.pass_until(async || net.shows(MINA, key).await).await;
+}
+
+/// The same with a text that only the old device has when the line comes. Mina has gone on so far by then
+/// that it has to be sealed again.
+#[tokio::test]
+async fn a_line_of_the_history_keeps_no_text_from_being_sealed_again() {
+    let (net, group) = GroupNet::with_past(true).await;
+    net.link(OLD, NEW).await;
+    net.all_in(group, &[NEW]).await;
+    net.cut(OLD, MINA).await;
+    let key = net.text(NEW, group, 50, "to Mina").await;
+    net.pass_until(async || net.shows(OLD, key).await).await;
+    net.hands_over(OLD, NEW).await;
+    for _ in 0..11 {
+        let store = net.store(MINA);
+        let made = store.group_make(group, None, &[], &[], &[], WALL).await;
+        made.unwrap();
+    }
+    net.reread(group, &[MINA]).await;
+    net.link(OLD, MINA).await;
+    net.pass_until(async || net.shows(MINA, key).await).await;
 }

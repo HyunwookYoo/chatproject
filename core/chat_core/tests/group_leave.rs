@@ -1021,12 +1021,20 @@ async fn a_leave_that_does_not_count_is_told_before_the_device_is_done() {
 /// that the one of 1 does and is the one that counts, so 1 waits for nobody to hear its own.
 #[tokio::test]
 async fn a_leave_that_another_one_covers_is_not_waited_for() {
-    let (net, group) = GroupNet::team(&[&[0], &[1, 2]]).await;
+    // The smaller id counts, and ids are random. This one leaves room for a smaller one: each of the 256
+    // below is that with a chance of at least 1 in 4.
+    let (net, group, stays, own) = loop {
+        let (net, group) = GroupNet::team(&[&[0], &[1, 2]]).await;
+        let stays = net.stays(1, group, 1).await;
+        let own = net.person(1).leave(group, &stays);
+        if own.id.0[0] > 63 {
+            break (net, group, stays, own);
+        }
+    };
     for (a, b) in [(0, 1), (0, 2), (1, 2)] {
         net.cut(a, b).await;
     }
-    let (person, stays) = (net.person(1), net.stays(1, group, 1).await);
-    let own = person.leave(group, &stays);
+    let person = net.person(1);
     let more = (0..=u8::MAX).map(|n| {
         let mut all = [stays.clone(), vec![StayId([n; 32])]].concat();
         all.sort();

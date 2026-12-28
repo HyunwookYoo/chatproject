@@ -76,6 +76,9 @@ pub(crate) enum GroupTestOp {
     /// Seals bytes that are no message.
     SealBytes(Vec<u8>),
     QueueTexts,
+    /// The branch of its own texts lost, and the version of the app before noted that: they wait to be
+    /// sealed again, and still count as sent to whoever could open them.
+    LostBefore,
     /// Puts bytes into the log as an `App` of the current epoch, also ones that nobody can read.
     Plant {
         body: Vec<u8>,
@@ -253,6 +256,19 @@ pub(super) fn test_op(
             write(
                 tx,
                 "UPDATE message SET outcome=0 WHERE conversation=?1 AND kind=1 AND outgoing=1",
+                id,
+            )?;
+            GroupTestReply::Known
+        }
+        GroupTestOp::LostBefore => {
+            write(
+                tx,
+                "UPDATE group_text SET hash=NULL,commit_hash=NULL,sealed=2 WHERE conversation=?1",
+                id,
+            )?;
+            write(
+                tx,
+                "UPDATE message SET outcome=1 WHERE conversation=?1 AND kind=1 AND outgoing=1",
                 id,
             )?;
             GroupTestReply::Known
@@ -1185,7 +1201,7 @@ impl Fixture {
         let op = GroupDbOp::Handed {
             hashes: hashes.to_vec(),
             by,
-            met: true,
+            met: Met::Yes,
         };
         answer!(self.group(group, op).await?, GroupDbReply::Handed(keys) => keys)
     }
@@ -1288,7 +1304,7 @@ impl Fixture {
         by: DeviceId,
         after: u64,
     ) -> R<Vec<MessageKey>> {
-        answer!(self.group(group, GroupDbOp::Fetched { by, after, met: false }).await?, GroupDbReply::Handed(keys) => keys)
+        answer!(self.group(group, GroupDbOp::Fetched { by, after, met: Met::Unknown }).await?, GroupDbReply::Handed(keys) => keys)
     }
     pub async fn group_shown(
         &self,
@@ -1305,6 +1321,10 @@ impl Fixture {
     /// Its own texts wait again until another device has them.
     pub async fn group_queue_texts(&self, group: GroupId) -> R<()> {
         answer!(self.group_test(group, GroupTestOp::QueueTexts).await?, GroupTestReply::Known => ())
+    }
+    /// The version before left its own texts so when their branch lost.
+    pub async fn group_lost_before(&self, group: GroupId) -> R<()> {
+        answer!(self.group_test(group, GroupTestOp::LostBefore).await?, GroupTestReply::Known => ())
     }
     pub async fn group_plant(&self, group: GroupId, body: &[u8], waits: bool) -> R<EntryHash> {
         let body = body.to_vec();
@@ -1517,7 +1537,7 @@ impl Fixture {
             },
             not: not.collect(),
             back,
-            met: false,
+            met: Met::Unknown,
             now,
         };
         answer!(self.group(group, op).await?, GroupDbReply::Handed(sent) => sent)

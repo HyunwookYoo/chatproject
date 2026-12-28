@@ -574,12 +574,14 @@ async fn own_texts_go_by_how_they_stand() {
         named("group sent", Text::sent(store.me, group, 11, 1)),
         named("got over mls", Text::from(friend(1), talk, 12)),
         named("got before mls", Text::from(friend(1), talk, 13)),
+        named("group for nobody", Text::sent(store.me, group, 14, 0)),
     ];
     store.put(&put).await;
     store.wait(&put[6], 2).await;
     store.wait(&put[7], 3).await;
-    for (text, hash) in [(&put[8], hex(&[1; 32])), (&put[9], "NULL".into())] {
-        let sealed = u8::from(hash != "NULL");
+    let none = || "NULL".to_string();
+    for (n, hash, sealed) in [(8, hex(&[1; 32]), 1), (9, none(), 0), (13, none(), 2)] {
+        let text = &put[n];
         store
             .run(&format!(
                 "INSERT INTO group_text VALUES({},{},{hash},NULL,{sealed},0)",
@@ -597,7 +599,7 @@ async fn own_texts_go_by_how_they_stand() {
         ))
         .await;
     store.give().await;
-    let mut expected: Vec<_> = [0, 1, 3, 6, 8, 10, 11, 12]
+    let mut expected: Vec<_> = [0, 1, 3, 6, 8, 10, 11, 12, 13]
         .iter()
         .map(|n| put[*n].given())
         .collect();
@@ -606,7 +608,7 @@ async fn own_texts_go_by_how_they_stand() {
     got.sort_by_key(|text| text.lamport);
     assert_eq!(bodies(&got), bodies(&expected));
     assert_eq!(got, expected);
-    assert_eq!(store.row().await.total, 8);
+    assert_eq!(store.row().await.total, 9);
 }
 
 #[tokio::test]
