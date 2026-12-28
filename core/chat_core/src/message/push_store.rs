@@ -2066,11 +2066,10 @@ pub(super) mod tests {
         assert_eq!(rows(&c), [(1, 0)]);
         // The answer to a frame that was replaced: the same message, sealed again.
         let replaced = (conv, to, FrameKind::PushHandle, [5].as_slice());
-        assert_eq!(
-            delivered(&mut c, replaced, Delivery::Settled, 5, NO_FAULT).unwrap(),
-            0
-        );
-        assert_eq!(rows(&c), [(1, 0)]);
+        for late in [Delivery::Settled, Delivery::Retry] {
+            assert_eq!(delivered(&mut c, replaced, late, 5, NO_FAULT).unwrap(), 0);
+            assert_eq!(rows(&c), [(1, 0)]);
+        }
         let handle = (conv, to, FrameKind::PushHandle, handle_frame);
         assert_eq!(
             delivered(&mut c, handle, Delivery::Acked, 5, NO_FAULT).unwrap(),

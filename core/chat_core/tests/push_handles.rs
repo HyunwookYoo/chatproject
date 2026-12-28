@@ -286,12 +286,14 @@ async fn renewal_reaches_offline_contact_through_my_mailbox() {
 }
 
 /// `a1` and `b1` each make a group of the conversation, and no device of `all` delivers a `Welcome`
-/// until the test lets it. Theirs is the only group there is. The one of `stays` would stay.
+/// until the test lets it. No other device has a group. A1's has `with_a1` too. The one of `stays`
+/// would stay.
 async fn groups_apart(
     a1: &Fixture,
     b1: &Fixture,
     all: &[&Fixture],
     conv: ConversationId,
+    with_a1: Option<&Fixture>,
     stays: PeerId,
 ) {
     let store = async |f: &Fixture| f.account.storage_test_fixture().messages().await.unwrap();
@@ -301,11 +303,12 @@ async fn groups_apart(
     }
     let (ma, mb) = (store(a1).await, store(b1).await);
     loop {
-        let (ka, kb) = (
-            ma.mls_key_package().await.unwrap(),
-            mb.mls_key_package().await.unwrap(),
-        );
-        let of_a = ma.mls_create_group(conv, b1.peer, vec![kb], NOW * 1000).await.unwrap();
+        let ka = ma.mls_key_package().await.unwrap();
+        let mut in_a = vec![mb.mls_key_package().await.unwrap()];
+        if let Some(f) = with_a1 {
+            in_a.push(store(f).await.mls_key_package().await.unwrap());
+        }
+        let of_a = ma.mls_create_group(conv, b1.peer, in_a, NOW * 1000).await.unwrap();
         let of_b = mb.mls_create_group(conv, a1.peer, vec![ka], NOW * 1000).await.unwrap();
         // The smaller first-Commit hash stays.
         if (of_a.first_commit_hash < of_b.first_commit_hash) == (stays == a1.peer) {
@@ -333,7 +336,7 @@ async fn step(all: &[&Fixture], ms: u64) {
 async fn handle_that_nobody_can_open_is_given_up() {
     let (a1, b1, net, conv) = setup(&[B1]).await;
     let _proxy = proxy(&net);
-    groups_apart(&a1, &b1, &[&a1, &b1], conv, a1.peer).await;
+    groups_apart(&a1, &b1, &[&a1, &b1], conv, None, a1.peer).await;
     android(&a1, "token-a1").await;
     settle!([&a1, &b1], push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
     let (mut rounds, mut tries) = (0, 0);
@@ -360,7 +363,7 @@ async fn mailbox_gives_up_a_handle_of_a_lost_group() {
     let _proxy = proxy(&net);
     let (a1_id, a2_id) = (installation(&a1).await, installation(&a2).await);
     let all = [&a1, &a2, &b1];
-    groups_apart(&a1, &b1, &all, conv, b1.peer).await;
+    groups_apart(&a1, &b1, &all, conv, None, b1.peer).await;
     a1.account.message_test_hold_scheduler(true).await.unwrap();
     let text = send(&a1, &b1, 1, "of a lost group").await.key;
     android(&a1, "token-a1").await;
@@ -421,7 +424,7 @@ async fn push_turned_off_in_a_lost_group_is_told_after_the_join() {
         peer_handle(&b1, conv, a1_id).await.flatten().is_some()
             && push_state(&a1).await.deliveries.is_empty()
     );
-    groups_apart(&a1, &b1, &[&a1, &b1], conv, b1.peer).await;
+    groups_apart(&a1, &b1, &[&a1, &b1], conv, None, b1.peer).await;
     a1.account.push_set_enabled(false).await.unwrap();
     settle!([&a1, &b1], push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
     assert!(peer_handle(&b1, conv, a1_id).await.flatten().is_some());
@@ -434,6 +437,36 @@ async fn push_turned_off_in_a_lost_group_is_told_after_the_join() {
         [&a1, &b1],
         peer_handle(&b1, conv, a1_id).await == Some(None)
             && push_state(&a1).await.deliveries.is_empty()
+    );
+}
+
+/// B1 leaves its own group for one that A1 made for both devices of A. B1's handle, which it sealed in
+/// its own group, reaches both of them.
+#[tokio::test]
+async fn both_devices_of_a_contact_get_the_handle_after_the_join() {
+    let (a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let [a1, a2] = <[Fixture; 2]>::try_from(a).ok().unwrap();
+    let _proxy = proxy(&net);
+    let b1_id = installation(&b1).await;
+    let all = [&a1, &a2, &b1];
+    groups_apart(&a1, &b1, &all, conv, Some(&a2), a1.peer).await;
+    android(&b1, "token-b1").await;
+    settle!(all, {
+        let sent = push_state(&b1).await.deliveries;
+        sent.len() == 2 && sent.iter().all(|d| d.attempts >= 1)
+    });
+    for f in [&a1, &a2] {
+        assert_eq!(peer_handle(f, conv, b1_id).await, None);
+    }
+
+    for f in all {
+        f.account.mls_test_hold_delivery(false).await.unwrap();
+    }
+    settle!(
+        all,
+        peer_handle(&a1, conv, b1_id).await.flatten().is_some()
+            && peer_handle(&a2, conv, b1_id).await.flatten().is_some()
+            && push_state(&b1).await.deliveries.is_empty()
     );
 }
 

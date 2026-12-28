@@ -687,7 +687,13 @@ async fn announced_while_groups_cross(stays: bool, leaves: bool) {
     };
     announce(true).await;
     // Every frame was refused at least once.
-    quiet(&both).await;
+    for (f, early) in both.into_iter().zip([stays, leaves]) {
+        settle!(both, {
+            let sent = push_state(f).await.deliveries;
+            let refused: Vec<_> = sent.iter().filter(|d| d.attempts >= 1).map(|d| d.kind).collect();
+            !early || refused == [1, 2]
+        });
+    }
     for f in both {
         f.account.mls_test_hold_delivery(false).await.unwrap();
     }
