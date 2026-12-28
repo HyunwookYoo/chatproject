@@ -21,12 +21,17 @@ class HistoryOfferScreen extends StatefulWidget {
   State<HistoryOfferScreen> createState() => _HistoryOfferScreenState();
 }
 
+enum _Step { asking, giving, given }
+
 class _HistoryOfferScreenState extends State<HistoryOfferScreen> {
-  bool _given = false;
+  _Step _step = _Step.asking;
 
   Future<void> _give() async {
+    if (_step != _Step.asking) return;
+    _step = _Step.giving;
     final given = await orSayFailed(context, widget.model.give(widget.to));
-    if (given && mounted) setState(() => _given = true);
+    if (!mounted) return;
+    setState(() => _step = given == true ? _Step.given : _Step.asking);
   }
 
   void _close() => Navigator.of(context).pop();
@@ -66,11 +71,9 @@ class _HistoryOfferScreenState extends State<HistoryOfferScreen> {
     return [
       if (view == null)
         const Text(historyWaiting)
-      else if (view.role == HistoryRole.give &&
-          view.state == HistoryState.done) ...[
-        HistoryLine(view, givenText(view)),
-        UnsentWarning(view),
-      ] else
+      else if (view.role == HistoryRole.give && view.state == HistoryState.done)
+        HistoryLine(view, givenText(view))
+      else
         HistoryTile(model: widget.model, installation: widget.to),
       const SizedBox(height: 24),
       FilledButton(onPressed: _close, child: const Text('닫기')),
@@ -81,7 +84,9 @@ class _HistoryOfferScreenState extends State<HistoryOfferScreen> {
   Widget build(BuildContext context) => PopScope(
     onPopInvokedWithResult: (didPop, _) {
       // However the person left the question, it is not asked again.
-      if (didPop && !_given) sayHistory(context, '내 기기에서 언제든 넘길 수 있어요');
+      if (didPop && _step == _Step.asking) {
+        sayHistory(context, '내 기기에서 언제든 넘길 수 있어요');
+      }
     },
     child: Scaffold(
       appBar: AppBar(title: const Text('대화 기록 넘기기')),
@@ -96,7 +101,7 @@ class _HistoryOfferScreenState extends State<HistoryOfferScreen> {
                 listenable: widget.model,
                 builder: (context, _) => Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: _given ? _show() : _ask(),
+                  children: _step == _Step.given ? _show() : _ask(),
                 ),
               ),
             ),

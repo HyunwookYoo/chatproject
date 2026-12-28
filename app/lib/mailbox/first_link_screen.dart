@@ -7,16 +7,8 @@ import 'mailbox_model.dart';
 /// shown it yet (spec 8.1: right after linking the PC, or the first run after
 /// the update).
 class FirstLinkGate extends StatefulWidget {
-  const FirstLinkGate({
-    super.key,
-    required this.model,
-    required this.child,
-    this.onClosed,
-  });
+  const FirstLinkGate({super.key, required this.model, required this.child});
   final MailboxModel model;
-
-  /// The person is done with the screen.
-  final VoidCallback? onClosed;
   final Widget child;
   @override
   State<FirstLinkGate> createState() => _FirstLinkGateState();
@@ -35,14 +27,13 @@ class _FirstLinkGateState extends State<FirstLinkGate> {
   void _check() {
     if (_shown || !widget.model.firstLinkDue) return;
     _shown = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      await Navigator.of(context).push(
+      Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => FirstLinkScreen(model: widget.model),
         ),
       );
-      if (mounted) widget.onClosed?.call();
     });
     WidgetsBinding.instance.scheduleFrame();
   }

@@ -13,8 +13,8 @@ class HistoryBanner extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: model,
     builder: (context, _) {
-      final view = model.taking;
-      if (view == null && !model.hint) return const SizedBox.shrink();
+      final views = model.taking;
+      if (views.isEmpty && !model.hint) return const SizedBox.shrink();
       return Container(
         margin: const EdgeInsets.only(top: 8),
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
@@ -25,14 +25,23 @@ class HistoryBanner extends StatelessWidget {
         child: Row(
           children: [
             Expanded(
-              child: view == null
+              child: views.isEmpty
                   ? const Text(
                       '쓰던 기기에서 대화 기록을 넘길 수 있어요. '
                       '쓰던 기기의 내 기기 화면에서 시작하세요.',
                     )
-                  : HistoryLine(view, takingLine(view)),
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // Two givers can end alike.
+                        for (final MapEntry(key: line, value: view) in {
+                          for (final view in views) takingLine(view): view,
+                        }.entries)
+                          HistoryLine(view, line),
+                      ],
+                    ),
             ),
-            if (view == null || view.ended)
+            if (views.every((view) => view.ended))
               IconButton(
                 tooltip: '닫기',
                 icon: const Icon(Icons.close, color: AppColors.textSecondary),

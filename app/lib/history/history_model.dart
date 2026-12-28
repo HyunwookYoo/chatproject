@@ -22,6 +22,10 @@ class HistoryModel extends ChangeNotifier {
   late final StreamSubscription<rust.ChatEvent> _subscription;
   bool _closed = false;
   int _events = 0;
+
+  /// The reads that began, and the last one of them that was shown.
+  int _reads = 0;
+  int _shownRead = 0;
   Future<void>? _starting;
 
   /// The last hand-over with each device in each role, ended ones too.
@@ -37,15 +41,18 @@ class HistoryModel extends ChangeNotifier {
   /// This device was just linked, and no other one has begun to give yet.
   bool get hint => _new && !views.any((view) => view.role == HistoryRole.take);
 
-  /// What to say of taking above the conversations: what goes on, or else what ended since the app
-  /// started and was not dismissed.
-  HistoryView? get taking {
+  /// What to say of taking above the conversations: the one that goes on, or else all that ended
+  /// since the app started and were not dismissed, first those that lack something.
+  List<HistoryView> get taking {
     final takes = views.where((view) => view.role == HistoryRole.take);
-    return takes
-            .where((view) => view.state == HistoryState.running)
-            .firstOrNull ??
-        takes.where((view) => !view.ended).firstOrNull ??
-        takes.where((view) => view._endedAt > _seenUntil).firstOrNull;
+    final going =
+        takes.where((view) => view.state == HistoryState.running).firstOrNull ??
+        takes.where((view) => !view.ended).firstOrNull;
+    if (going != null) return [going];
+    final news = takes.where((view) => view._endedAt > _seenUntil);
+    bool all(HistoryView view) =>
+        view.state == HistoryState.done && view.lost == 0;
+    return [...news.where((view) => !all(view)), ...news.where(all)];
   }
 
   /// The hand-over with a device that goes on, or else the last one.
@@ -60,14 +67,19 @@ class HistoryModel extends ChangeNotifier {
   }
 
   /// The account is open: reads what there is, once.
-  Future<void> start() => _starting ??= _read();
+  Future<void> start() => _starting ??= refresh();
 
-  Future<void> _read() async {
+  /// Reads the views again. Texts are written and delivered after a hand-over ended too, and
+  /// `unsent` counts them.
+  Future<void> refresh() async {
     final events = _events;
+    final read = ++_reads;
     try {
       final views = await client.views();
       // An event since then is followed by one more for whatever it did not have.
-      if (events == _events) _show(views);
+      if (events != _events || read < _shownRead) return;
+      _shownRead = read;
+      _show(views);
     } catch (failure) {
       _starting = null;
       _log(failure);
@@ -89,16 +101,17 @@ class HistoryModel extends ChangeNotifier {
     }
   }
 
-  // Each of these is true once the core took it. `views` follow with an event.
-  Future<bool> give(List<int> installation) =>
+  // Each of these is true once the core took it, and null if it was not asked, as another call is
+  // still on its way. `views` follow with an event.
+  Future<bool?> give(List<int> installation) =>
       _call(() => client.give(installation));
-  Future<bool> stop(List<int> installation) =>
+  Future<bool?> stop(List<int> installation) =>
       _call(() => client.stop(installation));
-  Future<bool> retry(List<int> installation) =>
+  Future<bool?> retry(List<int> installation) =>
       _call(() => client.retry(installation));
 
-  Future<bool> _call(Future<void> Function() call) async {
-    if (busy) return false;
+  Future<bool?> _call(Future<void> Function() call) async {
+    if (busy) return null;
     busy = true;
     _changed();
     try {

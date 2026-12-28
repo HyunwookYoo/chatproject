@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../theme/tokens.dart';
 import 'history_client.dart';
 import 'history_model.dart';
 import 'history_text.dart';
@@ -43,7 +42,7 @@ class HistoryTile extends StatelessWidget {
   Widget _standing(BuildContext context, HistoryView view) {
     final gives = view.role == HistoryRole.give;
     final what = gives ? '대화 기록 넘기기' : '대화 기록 받기';
-    final (String, String, Future<bool> Function(List<int>))? action =
+    final (String, String, Future<bool?> Function(List<int>))? action =
         switch (view.state) {
           HistoryState.waiting ||
           HistoryState.running ||
@@ -61,7 +60,6 @@ class HistoryTile extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           HistoryLine(view, historyLine(view)),
-          UnsentWarning(view),
           if (action case (final label, final spoken, final call))
             TextButton(
               onPressed: model.busy
@@ -77,25 +75,4 @@ class HistoryTile extends StatelessWidget {
       ),
     );
   }
-}
-
-/// Whoever clears the device away after giving loses the texts it still sends (M9b spec 5.4).
-class UnsentWarning extends StatelessWidget {
-  const UnsentWarning(this.view, {super.key});
-  final HistoryView view;
-
-  @override
-  Widget build(BuildContext context) =>
-      view.role == HistoryRole.give &&
-          view.state == HistoryState.done &&
-          view.unsent > 0
-      ? Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: Text(
-            '아직 전달되지 않은 글이 ${grouped(view.unsent)}개 있어요. '
-            '이 기기를 정리하면 그 글은 전달되지 않을 수 있어요.',
-            style: const TextStyle(color: AppColors.warning),
-          ),
-        )
-      : const SizedBox.shrink();
 }

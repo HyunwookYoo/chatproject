@@ -18,6 +18,7 @@ import 'package:chat_app/message/screens/conversation_screen.dart';
 import 'package:chat_app/push/push_model.dart';
 import 'package:chat_app/push/push_platform.dart';
 import 'package:chat_app/src/rust/api/account.dart' as a;
+import 'package:chat_app/src/rust/api/chat.dart' as rust show ErrorCode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -38,6 +39,9 @@ const _hint = '쓰던 기기에서 대화 기록을 넘길 수 있어요. 쓰던
 const _waiting = '상대 기기를 기다리는 중이에요. 두 기기의 앱을 열어 두세요';
 const _end = '모두 넘겼어요. 새 기기에서 대화를 확인한 뒤 이 기기를 정리하세요.';
 const _notification = '새 메시지를 알림으로 알려 드릴까요?';
+
+/// Also if another page covers it.
+final _offer = find.byType(HistoryOfferScreen, skipOffstage: false);
 
 /// The model of the tests was made before this.
 final _noon = DateTime(2026, 12, 28, 12);
@@ -86,6 +90,19 @@ Future<(UiPairClient, FakeHistoryClient)> _oldDevice(
     await account.controller.close();
   });
   return (account, client);
+}
+
+void _awayAndBack(WidgetTester t) {
+  for (final state in [
+    AppLifecycleState.inactive,
+    AppLifecycleState.hidden,
+    AppLifecycleState.paused,
+    AppLifecycleState.hidden,
+    AppLifecycleState.inactive,
+    AppLifecycleState.resumed,
+  ]) {
+    t.binding.handleAppLifecycleStateChanged(state);
+  }
 }
 
 /// Links a new device up to the screen that says so.
@@ -269,6 +286,163 @@ void main() {
   );
 
   testWidgets(
+    'the question waits until it is known whether the first-link screen is due',
+    (t) async {
+      final box = FakeMailboxClient()..failure = rust.ErrorCode.notAvailable;
+      final mailbox = MailboxModel(box, FakeMailboxPlatform());
+      addTearDown(mailbox.dispose);
+      final (account, _) = await _oldDevice(t, mailbox: mailbox);
+      await _link(t, account);
+      await hit(t, '완료');
+      expect(_offer, findsNothing);
+      box.failure = null;
+      account.emit();
+      await t.pumpAndSettle();
+      expect(find.byType(FirstLinkScreen), findsOneWidget);
+      expect(_offer, findsNothing);
+      await hit(t, '확인');
+      expect(find.text(_question), findsOneWidget);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets('the question does not cover a page of the person', (t) async {
+    final (account, client) = await _oldDevice(t);
+    client.summaryWait = Completer();
+    await _link(t, account);
+    await t.tap(find.text('완료'));
+    await t.pump();
+    final navigator = t.state<NavigatorState>(find.byType(Navigator));
+    final chat = MaterialPageRoute<void>(builder: (_) => const Text('CHAT'));
+    unawaited(navigator.push(chat));
+    await t.pumpAndSettle();
+    client.summaryWait!.complete();
+    await t.pumpAndSettle();
+    account.emit();
+    await t.pumpAndSettle();
+    expect(find.text('CHAT'), findsOneWidget);
+    expect(_offer, findsNothing);
+    navigator.removeRoute(chat);
+    await t.pumpAndSettle();
+    expect(find.text(_question), findsOneWidget);
+    await hit(t, '나중에');
+    account.emit();
+    await t.pumpAndSettle();
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(_offer, findsNothing);
+  });
+
+  for (final again in ['resume', 'event']) {
+    testWidgets('a summary that could not be read is read again, $again', (
+      t,
+    ) async {
+      final (account, client) = await _oldDevice(t);
+      client.fails = true;
+      await _link(t, account);
+      await hit(t, '완료');
+      expect(_offer, findsNothing);
+      // The home of the account will do too, but not a page on it.
+      await t.pageBack();
+      await t.pumpAndSettle();
+      await hit(t, '초대 붙여넣기');
+      client.fails = false;
+      switch (again) {
+        case 'resume':
+          _awayAndBack(t);
+        default:
+          client.changed([]);
+      }
+      await t.pumpAndSettle();
+      expect(_offer, findsNothing);
+      await t.tap(find.byTooltip('취소'));
+      await t.pumpAndSettle();
+      expect(find.text(_question), findsOneWidget);
+      await hit(t, '나중에');
+      client.changed([]);
+      await t.pumpAndSettle();
+      expect(_offer, findsNothing);
+    });
+    testWidgets('a summary read again asks on the same page, $again', (
+      t,
+    ) async {
+      final (account, client) = await _oldDevice(t);
+      client.fails = true;
+      await _link(t, account);
+      await hit(t, '완료');
+      client.fails = false;
+      if (again == 'resume') {
+        _awayAndBack(t);
+      } else {
+        client.changed([]);
+      }
+      await t.pumpAndSettle();
+      expect(find.text(_question), findsOneWidget);
+    });
+  }
+
+  for (final fails in [false, true]) {
+    testWidgets('leaving while the giving begins, fails=$fails', (t) async {
+      final (account, client) = await _oldDevice(t);
+      await _link(t, account);
+      await hit(t, '완료');
+      client.callWait = Completer();
+      await t.tap(find.text('모두 넘기기'));
+      await t.pump();
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.byType(DevicesScreen), findsOneWidget);
+      expect(find.text(_later), findsNothing);
+      client.fails = fails;
+      client.callWait!.complete();
+      await t.pumpAndSettle();
+      expect(client.calls, ['give:7']);
+      expect(find.text(_later), findsNothing);
+      expect(find.text(_failed), fails ? findsOneWidget : findsNothing);
+    });
+  }
+
+  testWidgets('a second tap within one frame does nothing', (t) async {
+    final (client, _) = await _devices(t);
+    await hit(t, '대화 기록 넘기기');
+    Future<void> twice(String button) async {
+      final core = client.callWait = Completer();
+      await t.tap(find.text(button));
+      await t.tap(find.text(button));
+      core.complete();
+      await t.pumpAndSettle();
+    }
+
+    await twice('모두 넘기기');
+    expect(client.calls, ['give:7']);
+    expect(find.text(_failed), findsNothing);
+    client.changed([handOver(HistoryRole.give, HistoryState.running)]);
+    await t.pumpAndSettle();
+    await twice('그만두기');
+    expect(client.calls, ['give:7', 'stop:7']);
+    expect(find.text(_failed), findsNothing);
+  });
+
+  testWidgets('the warning is right again without an event', (t) async {
+    HistoryView done(int unsent) => handOver(
+      HistoryRole.give,
+      HistoryState.done,
+      ended: _noon,
+      unsent: unsent,
+    );
+    final (_, client) = await _oldDevice(t);
+    client.changed([done(0)]);
+    client.all = [done(3)];
+    await hit(t, '내 기기');
+    expect(find.textContaining('전달되지 않은 글이 3개'), findsOneWidget);
+    client.all = [done(0)];
+    _awayAndBack(t);
+    await t.pumpAndSettle();
+    expect(find.text('모두 넘겼어요 · 12월 28일'), findsOneWidget);
+    expect(find.textContaining('전달되지 않은'), findsNothing);
+  });
+
+  testWidgets(
     'the notification question comes after the one about the history',
     (t) async {
       final host = FakePushHost()..state = NotificationPermission.granted;
@@ -416,6 +590,29 @@ void main() {
     client.changed([handOver(HistoryRole.give, HistoryState.running)]);
     await t.pumpAndSettle();
     expect(find.byType(Text), findsNothing);
+    // Both ends of two givers are told, one that lacks something first.
+    now = DateTime(2026, 12, 28, 9);
+    model.dismiss();
+    final done = handOver(HistoryRole.take, HistoryState.done, ended: _noon);
+    client.changed([
+      done,
+      handOver(HistoryRole.take, HistoryState.partial, device: 8, ended: _noon),
+    ]);
+    await t.pumpAndSettle();
+    expect(
+      t.getTopLeft(find.text('일부만 받았어요 · 5,120 / 8,214')).dy,
+      lessThan(t.getTopLeft(find.text('모두 받았어요')).dy),
+    );
+    client.changed([
+      done,
+      handOver(HistoryRole.take, HistoryState.done, device: 8, ended: _noon),
+    ]);
+    await t.pumpAndSettle();
+    expect(find.text('모두 받았어요'), findsOneWidget);
+    now = DateTime(2026, 12, 28, 13);
+    await t.tap(find.byTooltip('닫기'));
+    await t.pumpAndSettle();
+    expect(find.byType(Text), findsNothing);
     // Of two givers one waits for the other.
     client.changed([
       handOver(HistoryRole.take, HistoryState.waiting),
@@ -559,6 +756,28 @@ void main() {
     expect(model.of(bytes(8)), isNull);
   });
 
+  test('of two lists the one asked for last stays', () async {
+    final client = FakeHistoryClient()
+      ..all = [handOver(give, HistoryState.waiting)];
+    final model = _model(client);
+    final slow = client.viewsWait = Completer();
+    final first = model.start();
+    client
+      ..all = [handOver(give, HistoryState.running)]
+      ..viewsWait = null;
+    await model.refresh();
+    slow.complete();
+    await first;
+    expect(model.of(bytes(7))?.state, HistoryState.running);
+    // An event since the question is newer than the answer.
+    final late = client.viewsWait = Completer();
+    final again = model.refresh();
+    client.changed([handOver(give, HistoryState.done, ended: _noon)]);
+    late.complete();
+    await again;
+    expect(model.of(bytes(7))?.state, HistoryState.done);
+  });
+
   test('a list that could not be read is asked for again', () async {
     final client = FakeHistoryClient()
       ..fails = true
@@ -613,6 +832,22 @@ void main() {
     await _devices(t, views: [handOver(give, HistoryState.running)]);
     expect(find.bySemanticsLabel('넘기는 중, 8,214개 가운데 5,120개'), findsOneWidget);
     expect(find.bySemanticsLabel('대화 기록 넘기기 그만두기'), findsOneWidget);
+    semantics.dispose();
+  });
+
+  testWidgets('a screen reader hears the warning with the end', (t) async {
+    final semantics = t.ensureSemantics();
+    final (client, _) = await _devices(t);
+    await hit(t, '대화 기록 넘기기');
+    await hit(t, '모두 넘기기');
+    client.changed([
+      handOver(give, HistoryState.done, ended: _noon, unsent: 2),
+    ]);
+    await t.pumpAndSettle();
+    final said = t.getSemantics(find.text(_end));
+    expect(said.label, contains(_end));
+    expect(said.label, contains('아직 전달되지 않은 글이 2개 있어요.'));
+    expect(said.flagsCollection.isLiveRegion, isTrue);
     semantics.dispose();
   });
 

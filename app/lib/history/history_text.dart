@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../theme/tokens.dart';
 import 'history_client.dart';
 
 /// 8214 as 8,214.
@@ -52,30 +53,52 @@ String givenText(HistoryView view) =>
     '${view.lost > 0 ? _lost(view) : '모두 넘겼어요'}. '
     '새 기기에서 대화를 확인한 뒤 이 기기를 정리하세요.';
 
-/// [line] of a hand-over, for a screen reader as a sentence. It is told of every change but the
-/// numbers.
+/// [line] of a hand-over, for a screen reader as a sentence, and the warning that belongs to it. A
+/// screen reader is told of every change but the numbers.
 class HistoryLine extends StatelessWidget {
   const HistoryLine(this.view, this.line, {super.key});
   final HistoryView view;
   final String line;
 
   @override
-  Widget build(BuildContext context) => Semantics(
-    liveRegion: view.state != HistoryState.running,
-    child: Text(
-      line,
-      semanticsLabel: line.replaceFirst(
-        ' · ${_progress(view)}',
-        ', ${grouped(view.total)}개 가운데 ${grouped(view.count)}개',
+  Widget build(BuildContext context) => MergeSemantics(
+    child: Semantics(
+      liveRegion: view.state != HistoryState.running,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            line,
+            semanticsLabel: line.replaceFirst(
+              ' · ${_progress(view)}',
+              ', ${grouped(view.total)}개 가운데 ${grouped(view.count)}개',
+            ),
+          ),
+          // Whoever clears the device away after giving loses the texts it still sends.
+          if (view.role == HistoryRole.give &&
+              view.state == HistoryState.done &&
+              view.unsent > 0)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                '아직 전달되지 않은 글이 ${grouped(view.unsent)}개 있어요. '
+                '이 기기를 정리하면 그 글은 전달되지 않을 수 있어요.',
+                style: const TextStyle(color: AppColors.warning),
+              ),
+            ),
+        ],
       ),
     ),
   );
 }
 
-/// Waits for a call and says so if it did not get through.
-Future<bool> orSayFailed(BuildContext context, Future<bool> call) async {
+/// Waits for a call and says so if it did not get through, also if the person left meanwhile.
+Future<bool?> orSayFailed(BuildContext context, Future<bool?> call) async {
+  final messenger = ScaffoldMessenger.of(context);
   final done = await call;
-  if (!done && context.mounted) sayHistory(context, historyFailed);
+  if (done == false && messenger.mounted) {
+    messenger.showSnackBar(const SnackBar(content: Text(historyFailed)));
+  }
   return done;
 }
 

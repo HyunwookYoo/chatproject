@@ -50,6 +50,9 @@ class MailboxModel extends ChangeNotifier {
   /// Windows shows the first-link screen once (spec 8.1).
   bool get firstLinkDue => windows && loaded && !firstLinkShown;
 
+  /// The first-link screen will not come any more. Unknown until [loaded].
+  bool get firstLinkDone => !windows || loaded && firstLinkShown;
+
   /// The account is Active: load the setting once and tell the platform. On
   /// screen the network starts at once (user decision 2026-11-15); a launch in
   /// the background waits until the app is resumed. Becoming Active syncs

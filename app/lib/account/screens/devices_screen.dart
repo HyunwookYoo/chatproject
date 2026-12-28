@@ -21,10 +21,14 @@ class DevicesScreen extends StatefulWidget {
     required this.model,
     required this.onPair,
     this.history,
+    this.onTop,
   });
   final AccountModel model;
   final void Function(a.PairResumeView?) onPair;
   final HistoryModel? history;
+
+  /// Called whenever this screen is the one the person looks at.
+  final VoidCallback? onTop;
   @override
   State<DevicesScreen> createState() => _DevicesScreenState();
 }
@@ -38,6 +42,13 @@ class _DevicesScreenState extends State<DevicesScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (hasConversations(model.snapshot)) unawaited(widget.history?.refresh());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (ModalRoute.isCurrentOf(context) == true) widget.onTop?.call();
   }
 
   @override
