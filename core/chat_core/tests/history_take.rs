@@ -239,6 +239,21 @@ fn text(conversation: ConversationId, sender: PeerId, n: u8) -> HistoryText {
         invite: None,
     }
 }
+/// The hash that a text from before MLS has: of its frame.
+fn before_mls_hash(text: &HistoryText) -> [u8; 32] {
+    let key = &text.key;
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.array(10).unwrap().u8(1).unwrap().u8(0).unwrap();
+    for id in [&key.conversation.0[..], &key.id.0, &key.sender.0] {
+        e.bytes(id).unwrap();
+    }
+    e.bytes(&key.installation.0).unwrap();
+    e.u64(text.lamport).unwrap();
+    e.bytes(&text.prev_hash).unwrap();
+    e.u64(text.sent_at_ms).unwrap();
+    e.str(&text.body).unwrap();
+    Sha256::digest(e.into_writer()).into()
+}
 fn items<const N: usize>(texts: [HistoryText; N]) -> Vec<HistoryItem> {
     texts.into_iter().map(HistoryItem::Text).collect()
 }
@@ -595,6 +610,34 @@ async fn a_text_from_before_mls_is_read_without_a_receipt() {
     // Nor does reading it again make one.
     messages.mark_read(id, keys.to_vec(), NOW).await.unwrap();
     assert_eq!(taker.count("receipt_job").await, 1);
+}
+
+/// Whether the read was stored is not known; the store finds the text as it should be and goes on.
+#[tokio::test]
+async fn an_uncertain_read_of_a_text_from_before_mls_is_settled() {
+    for (fault, left) in [
+        (CommitFault::BeforeCommit, 1),
+        (CommitFault::AfterCommit, 0),
+    ] {
+        let taker = Taker::offered().await;
+        let (them, id) = (peer(1), taker.direct(peer(1)));
+        let mut old = HistoryText {
+            seen: false,
+            over_mls: false,
+            ..taker.text(them, them, 1)
+        };
+        old.payload_hash = before_mls_hash(&old);
+        let key = old.key;
+        let head = taker.direct_head(them, 9, 1);
+        taker.take([vec![head], items([old])].concat(), None).await;
+        let messages = taker.messages().await.unwrap();
+        taker.message_fault(fault).await;
+        let read = messages.mark_read(id, vec![key], NOW).await;
+        assert_eq!(read.unwrap_err().code, ErrorCode::StorageUncertain);
+        assert_eq!(taker.unread(id).await, left);
+        messages.mark_read(id, vec![key], NOW).await.unwrap();
+        assert_eq!(taker.unread(id).await, 0);
+    }
 }
 
 #[tokio::test]

@@ -982,14 +982,13 @@ pub(crate) fn reconcile(c: &mut Connection, pending: PendingMessage) -> R<()> {
         // MLS ciphertext hash) is not an M4 frame: its wire is not the canonical M4 encoding. A
         // promoted M4 row keeps its canonical payload hash even after it is sealed.
         let mls:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND codec IN (2,3)) OR EXISTS(SELECT 1 FROM processed_ct WHERE codec=2 AND sender_peer=?2 AND sender_install=?3 AND hash=?5)",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice(),hash.as_slice()],|r|r.get(0)).map_err(sql_error)?;
-        if !m.outgoing {
-            let processed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM processed_ct WHERE codec IN (1,2) AND sender_peer=?1 AND sender_install=?2 AND hash=?3)",params![key.sender.0.as_slice(),key.installation.0.as_slice(),hash.as_slice()],|r|r.get(0)).map_err(sql_error)?;
-            if !processed || wire.is_some() {
-                return Err(CoreError::new(
-                    ErrorCode::StorageCorrupt,
-                    "message_outcome_invalid",
-                ));
-            }
+        // A received text has no `processed_ct` row when another own device handed it over and it
+        // is from before MLS (`came_here`): its hash, checked below, says that it is whole.
+        if !m.outgoing && wire.is_some() {
+            return Err(CoreError::new(
+                ErrorCode::StorageCorrupt,
+                "message_outcome_invalid",
+            ));
         }
         let frame = TextFrame {
             key,
