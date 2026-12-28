@@ -707,3 +707,26 @@ async fn a_line_of_the_history_keeps_no_text_from_being_sealed_again() {
     net.link(OLD, MINA).await;
     net.pass_until(async || net.shows(MINA, key).await).await;
 }
+
+/// The warning on the old device counts what somebody else is still to get, and not what the person wrote
+/// alone, also in a group that is still theirs alone.
+#[tokio::test]
+async fn a_text_written_alone_is_not_unsent() {
+    let (net, group) = GroupNet::with_past(true).await;
+    let own = net.create(OLD, &[]).await;
+    net.text(OLD, own, 70, "to myself").await;
+    net.settle_after(500).await;
+    net.moves(group, After).await;
+    let unsent = async || {
+        let give = handover(net.core(OLD), HistoryRole::Give, net.core(NEW));
+        give.await.unwrap().unsent
+    };
+    net.go_on(15).await;
+    assert_eq!(unsent().await, 0);
+    net.cut(OLD, MINA).await;
+    net.cut(NEW, MINA).await;
+    net.text(OLD, group, 71, "to Mina").await;
+    net.pass_until(async || unsent().await == 1).await;
+    net.link(OLD, MINA).await;
+    net.pass_until(async || unsent().await == 0).await;
+}

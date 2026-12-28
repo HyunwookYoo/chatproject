@@ -22,6 +22,8 @@ const FRAME: usize = 61_434;
 const ID: HistoryId = HistoryId([1; 16]);
 const OTHER_ID: HistoryId = HistoryId([2; 16]);
 const INVITE: u8 = 2;
+const JOINED: u8 = 3;
+const LEFT: u8 = 4;
 const START: u8 = 8;
 const ANSWER: u8 = 9;
 
@@ -1377,5 +1379,53 @@ async fn unsent_counts_what_only_this_device_sends() {
         .run("UPDATE message SET outcome=1 WHERE body='sent'")
         .await;
     store.give().await;
+    assert_eq!(store.row().await.unsent, 3);
+}
+
+/// The warning is about texts that somebody can still miss when the old device is cleared. One that was
+/// written alone goes to nobody else, however long it stays without the mark "sent".
+#[tokio::test]
+async fn unsent_leaves_out_what_was_written_alone() {
+    let store = store().await;
+    let group = store.group_create("hike", "me", 1_000).await.unwrap();
+    let mine = |n| Text::sent(store.me, group, n, 0);
+    // The app's own lines about the person of friend(1).
+    let line = |n, kind| {
+        let from = DeviceId {
+            installation: InstallationId([0; 32]),
+            ..friend(1)
+        };
+        Text {
+            kind,
+            ..Text::from(from, group, n)
+        }
+    };
+    let put = [
+        mine(1),
+        line(2, JOINED),
+        mine(3),
+        mine(4),
+        line(5, LEFT),
+        mine(6),
+        mine(7),
+        mine(8),
+    ];
+    store.put(&put).await;
+    // The last three: for nobody, not sealed yet, and cancelled.
+    for (text, hash, sealed) in [
+        (&put[0], Some([1; 32]), 1),
+        (&put[2], Some([3; 32]), 1),
+        (&put[3], Some([4; 32]), 2),
+        (&put[5], None, 2),
+        (&put[6], None, 0),
+        (&put[7], Some([8; 32]), 1),
+    ] {
+        let hash = hash.map_or("NULL".into(), |hash| hex(&hash));
+        let row = format!("{},{},{hash},NULL,{sealed},0", hex(&group.0), hex(&text.key.id.0));
+        store.run(&format!("INSERT INTO group_text VALUES({row})")).await;
+    }
+    store.run("UPDATE message SET cancel_requested=1 WHERE body='text 8'").await;
+    store.give().await;
+    // 3 and 4, which friend(1) was in for, and 7.
     assert_eq!(store.row().await.unsent, 3);
 }

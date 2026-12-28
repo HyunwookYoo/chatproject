@@ -3,7 +3,7 @@
 //! A row of `history_give` with state 0, 1 or 4 is the permission. `max_row` is the end of what was
 //! here when it was given, and `history_skip` has what of that the usual sync brings the other
 //! device, or what may go only later. Those texts and the ones above `max_row` go last.
-use super::super::group_store::{Group, one, rows as list, serve, view, write};
+use super::super::group_store::{Group, one, rows as list, serve, texts, view, write};
 use super::super::store::{bytes, integer, sql_error, uint};
 use super::super::types::{ConversationId, GroupPhase, MessageId, MessageKey};
 use super::{GiveRow, Here, HistoryDbReply, R};
@@ -639,19 +639,38 @@ pub(super) fn rows(here: &Here<'_>) -> R<Vec<GiveRow>> {
     Ok(gives)
 }
 
-/// Own texts that no other device sends: those in the outbox, also if they show as sent, and those of
-/// groups that nobody has yet. An answer to an invite (kind 9) is no text that a person can see.
+/// Own texts that no other device sends and that somebody else may still get: those in the outbox, also if
+/// they show as sent, and those of groups that nobody has yet. An answer to an invite (kind 9) is no text
+/// that a person can see. What was written alone in a group goes to nobody else (`texts::alone`).
 pub(super) fn unsent(here: &Here<'_>) -> R<u32> {
-    here.tx
+    let mut unsent = here
+        .tx
         .query_row(
-            "SELECT (SELECT count(*) FROM outbox JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE m.kind<>9)+(SELECT count(*) FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?1 AND m.sender_install=?2 AND m.msg_id=t.msg_id WHERE m.outcome=0 AND m.cancel_requested=0)",
-            params![
-                here.me.peer.0.as_slice(),
-                here.me.installation.0.as_slice()
-            ],
+            "SELECT count(*) FROM outbox JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE m.kind<>9",
+            [],
             |r| r.get(0),
         )
-        .map_err(sql_error)
+        .map_err(sql_error)?;
+    let open = list(
+        here.tx,
+        "SELECT t.conversation,t.msg_id,t.hash IS NOT NULL FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?1 AND m.sender_install=?2 AND m.msg_id=t.msg_id WHERE m.outcome=0 AND m.cancel_requested=0 AND (t.hash IS NOT NULL OR t.sealed<2) ORDER BY t.conversation",
+        params![
+            here.me.peer.0.as_slice(),
+            here.me.installation.0.as_slice()
+        ],
+        |r| {
+            let sealed: bool = r.get(2)?;
+            Ok((ConversationId(bytes(r, 0)?), MessageId(bytes(r, 1)?), sealed))
+        },
+    )?;
+    for texts in open.chunk_by(|one, next| one.0 == next.0) {
+        let g = Group::load(here.tx, texts[0].0, here.local, here.me.into())?;
+        for (_, id, sealed) in texts {
+            let alone = *sealed && texts::alone(&g, here.me.installation, *id)?;
+            unsent += u32::from(!alone);
+        }
+    }
+    Ok(unsent)
 }
 
 #[cfg(test)]

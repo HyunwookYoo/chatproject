@@ -42,7 +42,7 @@ use crate::mls::payload::{ChatMessage, Content};
 /// What this device stored after its own text is such a line, unless its time is older: then it came with a
 /// history. The time this device came in at bounds that, for a clock that was set back. A text of another
 /// device may come here long after it was written, so there only the times tell.
-pub(super) fn alone(g: &Group<'_>, maker: InstallationId, id: MessageId) -> R<bool> {
+pub(in crate::message) fn alone(g: &Group<'_>, maker: InstallationId, id: MessageId) -> R<bool> {
     let lines = rows(
         g.tx,
         "SELECT l.sender_peer,l.kind FROM message t JOIN group_chat c USING(conversation) JOIN message l USING(conversation) WHERE t.conversation=?1 AND t.sender_peer=?2 AND t.sender_install=?3 AND t.msg_id=?4 AND l.sender_install=zeroblob(32) AND l.kind IN (?6,?7,?8) AND iif(?3=?5,l.rowid>t.rowid AND l.recv_at_ms>=min(t.sent_at_ms,c.joined_at_ms),l.recv_at_ms>=t.sent_at_ms) ORDER BY l.rowid DESC",
