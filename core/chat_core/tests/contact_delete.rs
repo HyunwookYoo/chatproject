@@ -652,7 +652,7 @@ async fn text_goes_to_the_device_that_still_has_me() {
 }
 
 /// Spec 13.6: both devices of B removed A. Each is asked once, then the text is held; the user's
-/// retry asks each once more.
+/// retry asks each once more. That is so too when one of them has shown since that it has A.
 #[tokio::test]
 async fn text_no_device_takes_is_held_and_not_asked_again() {
     let (a1, b1, b2, _conv) = two_devices().await;
@@ -669,6 +669,19 @@ async fn text_no_device_takes_is_held_and_not_asked_again() {
 
     a1.account.messages().retry_send(key).await.unwrap();
     until!(held(&a1, key).await && app_ciphertexts(&a1).await.len() - before == 4);
+
+    // Both add A back. B2 shows it with a text and goes off, and nothing tells A1 of B1.
+    for b in [&b1, &b2] {
+        b.account.intro_test_hold(true).await.unwrap();
+        befriend(b, &a1).await;
+    }
+    let shown = send(&b2, &a1, 1, "back").await.key;
+    until!(message(&a1, shown).await.is_some());
+    gone(&b2, &a1).await;
+    assert!(held(&a1, key).await);
+    a1.account.messages().retry_send(key).await.unwrap();
+    until!(delivery(&a1, key).await == DeliveryState::Delivered);
+    assert_eq!(bodies(&b1, a1.peer).await, ["1"]);
 }
 
 /// Spec 13.6: both devices of B removed A, the text is held, and B2 goes off. A new session with
