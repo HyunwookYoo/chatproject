@@ -1147,13 +1147,15 @@ async fn pc_and_phone<const N: usize>(
     let (mut a, b1, net, conv) = queue_accounts(&seeds).await;
     let server = queue_server(&net);
     let proxy = proxy(&net);
+    // First: a device ignores a queue that is announced to it before it has the server's address.
+    configure(&b1, QUEUE_URL);
+    settle!([&b1], !active(&b1).await.is_empty());
     let mut ids = Vec::new();
     for (n, f) in a.iter().enumerate() {
         configure(f, QUEUE_URL);
         android(f, &format!("token-{n}")).await;
         ids.push(installation(f).await);
     }
-    configure(&b1, QUEUE_URL);
     settle!(a.iter().chain([&b1]), {
         let mut announced = announced_by(&b1).await;
         for (f, id) in a.iter().zip(&ids) {
