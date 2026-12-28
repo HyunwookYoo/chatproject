@@ -15,6 +15,7 @@ use super::{
 };
 use crate::CoreError;
 use crate::group::card::list;
+use crate::group::wire::ENTRY_HEAD;
 use crate::group::{MAX_NAME_BYTES, MAX_PEOPLE, MAX_TITLE_BYTES};
 use crate::mailbox::wire::{
     MAX_PLAIN_BODY, array, blob, conversation, finish, fixed, install, int, invalid, open, peer,
@@ -56,7 +57,7 @@ const MAX_KIND: u8 = 7;
 const MAX_INVITE_STATE: u8 = 2;
 
 /// What is left for items in a `Page`, `[1, 24, [item, ...], next, failed]`: the longest `next` is
-/// `[0, conversation, part]`.
+/// `[0, conversation, part]`. An item is a byte string that holds its CBOR.
 const ROOM: usize = MAX_INNER - (1 + 1 + 2 + 3 + (1 + 1 + 34 + 5) + 5);
 
 /// A request between two devices of an account about a hand-over.
@@ -334,96 +335,45 @@ fn take_item(d: &mut Decoder<'_>) -> R<HistoryItem> {
     })
 }
 
-/// What is still to come in an array, a map or a tag.
-enum Open {
-    Items(u64),
-    /// Of an endless array.
-    Endless,
-    /// Of an endless map, before a key and before its value.
-    Key,
-    Value,
+fn item_inner(item: &HistoryItem) -> Zeroizing<Vec<u8>> {
+    let mut e = Encoder::new(Vec::new());
+    put_item(&mut e, item);
+    finish(e)
 }
-/// Passes over one item, whatever it is. `Decoder::skip` would also take a break where none belongs.
-fn skip(d: &mut Decoder<'_>) -> R<()> {
-    let mut open = Vec::new();
-    loop {
-        let begun = match d.datatype().map_err(|_| invalid())? {
-            Type::Array | Type::ArrayIndef => {
-                let items = d.array().map_err(|_| invalid())?;
-                items.map_or(Open::Endless, Open::Items)
-            }
-            Type::Map | Type::MapIndef => {
-                let pairs = d.map().map_err(|_| invalid())?;
-                pairs.map_or(Open::Key, |n| Open::Items(n.saturating_mul(2)))
-            }
-            Type::Tag => {
-                d.tag().map_err(|_| invalid())?;
-                Open::Items(1)
-            }
-            Type::Break => {
-                let Some(Open::Endless | Open::Key) = open.pop() else {
-                    return Err(invalid());
-                };
-                d.set_position(d.position() + 1);
-                Open::Items(0)
-            }
-            _ => {
-                d.skip().map_err(|_| invalid())?;
-                Open::Items(0)
-            }
-        };
-        if !matches!(begun, Open::Items(0)) {
-            open.push(begun);
-            continue;
-        }
-        // An item has ended, and with it all that it was the last one of.
-        loop {
-            match open.last_mut() {
-                None => return Ok(()),
-                Some(Open::Items(1)) => {
-                    open.pop();
-                    continue;
-                }
-                Some(Open::Items(n)) => *n -= 1,
-                Some(Open::Endless) => {}
-                Some(at @ Open::Key) => *at = Open::Value,
-                Some(at @ Open::Value) => *at = Open::Key,
-            }
-            break;
-        }
-    }
-}
-
 /// The item that these bytes are, if this build can read it.
 fn read_item(bytes: &[u8]) -> Option<HistoryItem> {
     let item = take_item(&mut Decoder::new(bytes)).ok()?;
-    let mut e = Encoder::new(Vec::new());
-    put_item(&mut e, &item);
-    (e.into_writer() == bytes).then_some(item)
+    (*item_inner(&item) == *bytes).then_some(item)
+}
+
+fn page_inner(
+    items: &[impl AsRef<[u8]>],
+    next: Option<&HistoryAt>,
+    failed: u32,
+) -> Zeroizing<Vec<u8>> {
+    let mut e = start(5, RE_PAGE);
+    e.array(items.len() as u64).unwrap();
+    for item in items {
+        e.bytes(item.as_ref()).unwrap();
+    }
+    put_maybe(&mut e, next, put_at);
+    e.u32(failed).unwrap();
+    finish(e)
 }
 /// Reads the page in `inner` after its op. An item that this build cannot read, as a newer one may
 /// send, is left out and counted: the page would be the same if it was asked for again.
 fn take_page(d: &mut Decoder<'_>, inner: &[u8]) -> R<HistoryPage> {
-    let count = array(d, PAGE_ITEMS)?;
-    let first = d.position();
-    let mut items = Vec::new();
-    for _ in 0..count {
-        let at = d.position();
-        skip(d)?;
-        items.extend(read_item(&inner[at..d.position()]));
+    let mut raw = Vec::new();
+    for _ in 0..array(d, PAGE_ITEMS)? {
+        raw.push(d.bytes().map_err(|_| invalid())?);
     }
-    let raw = &inner[first..d.position()];
     let next = maybe(d, take_at)?;
-    let failed: u32 = small(d)?;
-    let mut e = start(5, RE_PAGE);
-    e.array(count as u64).unwrap();
-    e.writer_mut().extend_from_slice(raw);
-    put_maybe(&mut e, next.as_ref(), put_at);
-    e.u32(failed).unwrap();
-    if *finish(e) != *inner {
+    let failed = small(d)?;
+    if *page_inner(&raw, next.as_ref(), failed) != *inner {
         return Err(invalid());
     }
-    let left_out = (count - items.len()) as u32;
+    let items: Vec<_> = raw.iter().filter_map(|bytes| read_item(bytes)).collect();
+    let left_out = (raw.len() - items.len()) as u32;
     Ok(HistoryPage {
         items,
         next,
@@ -513,19 +463,14 @@ impl HistoryFrame {
 impl HistoryReply {
     /// The canonical CBOR body, without the account envelope.
     pub(crate) fn inner(&self) -> Zeroizing<Vec<u8>> {
-        let mut e;
         match self {
             Self::Page(page) => {
-                e = start(5, RE_PAGE);
-                e.array(page.items.len() as u64).unwrap();
-                page.items.iter().for_each(|item| put_item(&mut e, item));
-                put_maybe(&mut e, page.next.as_ref(), put_at);
-                e.u32(page.failed).unwrap();
+                let items: Vec<_> = page.items.iter().map(item_inner).collect();
+                page_inner(&items, page.next.as_ref(), page.failed)
             }
-            Self::Gone => e = start(2, RE_GONE),
-            Self::Later => e = start(2, RE_LATER),
+            Self::Gone => finish(start(2, RE_GONE)),
+            Self::Later => finish(start(2, RE_LATER)),
         }
-        finish(e)
     }
 
     pub(crate) fn decode(inner: &[u8]) -> R<Self> {
@@ -557,9 +502,7 @@ pub(crate) fn page(
     };
     let mut used = 0;
     for (item, after) in items {
-        let mut e = Encoder::new(Vec::new());
-        put_item(&mut e, &item);
-        let size = e.into_writer().len();
+        let size = ENTRY_HEAD + item_inner(&item).len();
         if size > ROOM {
             page.failed += 1;
         } else if page.items.len() == PAGE_ITEMS || used + size > ROOM {
@@ -743,6 +686,14 @@ mod tests {
             failed: 0,
         });
         assert_eq!(hex(&empty.inner()), "8501181880f600");
+        let one = HistoryReply::Page(HistoryPage {
+            items: vec![direct()],
+            next: None,
+            failed: 0,
+        });
+        let (talk, person) = ("bb".repeat(32), "cd".repeat(32));
+        let item = format!("85005820{talk}19012c1b000001a3185c50005820{person}");
+        assert_eq!(hex(&one.inner()), format!("85011818815852{item}f600"));
         assert_eq!(hex(&HistoryReply::Gone.inner()), "82011819");
         assert_eq!(hex(&HistoryReply::Later.inner()), "8201181a");
     }
@@ -778,18 +729,11 @@ mod tests {
     }
 
     fn item_bytes(item: &HistoryItem) -> Vec<u8> {
-        let mut e = Encoder::new(Vec::new());
-        put_item(&mut e, item);
-        e.into_writer()
+        item_inner(item).to_vec()
     }
     /// A page as another build may send it: its items are any bytes.
     fn page_bytes(items: &[Vec<u8>], next: Option<HistoryAt>, failed: u32) -> Vec<u8> {
-        let mut e = start(5, RE_PAGE);
-        e.array(items.len() as u64).unwrap();
-        e.writer_mut().extend(items.concat());
-        put_maybe(&mut e, next.as_ref(), put_at);
-        e.u32(failed).unwrap();
-        e.into_writer()
+        page_inner(items, next.as_ref(), failed).to_vec()
     }
     fn read_page(inner: &[u8]) -> R<HistoryPage> {
         match MailboxReply::decode(inner)? {
@@ -823,24 +767,24 @@ mod tests {
         assert!(frame_reads(&[&req[..], &[5]].concat()));
         assert!(!frame_reads(&[&req[..], &[0x18, 5]].concat()));
 
-        // The frame of a page: the head of its items, `next` and `failed`, beside a wrong item.
+        // The frame of a page around a wrong item: its items, `next` and `failed`.
         let page = |parts: [&[u8]; 3]| {
-            let inner = [&[0x85, 1, 0x18, 24], parts[0], &[0], parts[1], parts[2]].concat();
+            let inner = [&[0x85, 1, 0x18, 24][..], &parts.concat()].concat();
             MailboxReply::decode(&inner).is_ok()
         };
-        assert!(page([&[0x81], &[0x82, 2, 5], &[2]]));
-        assert!(!page([&[0x98, 1], &[0x82, 2, 5], &[2]]), "long head");
-        assert!(!page([&[0x9f], &[0xff, 0x82, 2, 5], &[2]]), "endless items");
-        assert!(!page([&[0x82], &[0x82, 2, 5], &[2]]), "an item too few");
-        assert!(!page([&[0x81], &[0x82, 2, 0x18, 5], &[2]]), "long place");
-        assert!(!page([&[0x81], &[0x82, 3, 5], &[2]]), "unknown step");
-        assert!(!page([&[0x81], &[0x82, 2, 5], &[0x18, 2]]), "long count");
-        assert!(!page([
-            &[0x81],
-            &[0x82, 2, 5],
-            &[0x1b, 0, 0, 0, 1, 0, 0, 0, 0]
-        ]));
-        assert!(!page([&[0x81], &[0x82, 2, 5], &[2, 0]]), "trailing");
+        let (items, next) = (&[0x81, 0x41, 0][..], &[0x82, 2, 5][..]);
+        assert!(page([items, next, &[2]]));
+        assert!(!page([&[0x98, 1, 0x41, 0], next, &[2]]), "long head");
+        assert!(!page([&[0x9f, 0x41, 0, 0xff], next, &[2]]), "endless items");
+        assert!(!page([&[0x82, 0x41, 0], next, &[2]]), "an item too few");
+        assert!(!page([&[0x81, 0], next, &[2]]), "no byte string");
+        assert!(!page([&[0x81, 0x58, 1, 0], next, &[2]]), "long length");
+        assert!(!page([&[0x81, 0x5f, 0x41, 0, 0xff], next, &[2]]), "endless");
+        assert!(!page([items, &[0x82, 2, 0x18, 5], &[2]]), "long place");
+        assert!(!page([items, &[0x82, 3, 5], &[2]]), "unknown step");
+        assert!(!page([items, next, &[0x18, 2]]), "long count");
+        assert!(!page([items, next, &[0x1b, 0, 0, 0, 1, 0, 0, 0, 0]]));
+        assert!(!page([items, next, &[2, 0]]), "trailing");
 
         // An item is left out alone.
         let head = item_bytes(&direct());
@@ -923,6 +867,9 @@ mod tests {
         let [first, last] = good.each_ref().map(item_bytes);
         let mut newer = plain_text("a".into());
         newer.kind = 8;
+        let mut no_text = last.clone();
+        let at = no_text.windows(6).position(|part| part == b"hidden");
+        no_text[at.unwrap()] = 0xff;
         let next = Some(HistoryAt::Last { after: 7 });
         for wrong in [
             // Unknown tags, the second with more fields than any item of this build.
@@ -932,6 +879,8 @@ mod tests {
             vec![0x80],
             vec![5],
             vec![0xf6],
+            // Not UTF-8.
+            no_text,
         ] {
             let read = |items: &[Vec<u8>], failed| read_page(&page_bytes(items, next, failed));
             let items = [first.clone(), wrong.clone(), last.clone()];
@@ -946,48 +895,24 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_item_is_passed_over_whatever_is_in_it() {
-        let read = |item: &[u8]| {
-            let items = [item.to_vec(), item_bytes(&direct())];
-            read_page(&page_bytes(&items, None, 0))
-        };
-        // `[_ {_ "a": [1, (_ h'07')]}, 1(1.5), {1: 2}]`
-        let mixed = [
-            0x9f, 0xbf, 0x61, b'a', 0x82, 1, 0x5f, 0x41, 7, 0xff, 0xff, 0xc1, 0xf9, 0x3e, 0, 0xa1,
-            1, 2, 0xff,
-        ];
-        let deep = |head: u8, end: &[u8]| [&vec![head; 30_000][..], end].concat();
-        for item in [
-            &mixed[..],
-            &deep(0x81, &[0]),
-            &deep(0xc1, &[0]),
-            &deep(0x9f, &[0xff; 30_000]),
-        ] {
-            let page = read(item).unwrap();
-            assert_eq!((page.items, page.failed), (vec![direct()], 1));
-        }
+    fn broken_bytes_in_an_item_leave_the_others() {
+        let good = [direct(), text("hidden text".into())];
+        let [first, last] = good.each_ref().map(item_bytes);
         for broken in [
-            // Breaks where none belongs, and an endless array without one.
-            &[0xff][..],
-            &[0x82, 1, 0xff],
-            &[0x9f, 0x82, 1, 0xff],
-            &[0xbf, 1, 0xff],
-            &[0xc1, 0xff],
-            &[0x9f],
-            // A reserved head, and an integer among the parts of a byte string.
-            &[0x1c],
-            &[0x5f, 1, 0xff],
-            // Lengths with nothing behind them.
-            &[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-            &[0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-            &[0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-            &deep(0x81, &[]),
+            vec![0x82, 1, 0xff],
+            vec![0x1c],
+            Vec::new(),
+            first[..first.len() - 1].to_vec(),
+            [&first[..], &[0]].concat(),
+            // Deep nesting, and lengths with nothing behind them.
+            vec![0x81; 30_000],
+            [&[0x9b][..], &[0xff; 8]].concat(),
+            [&[0x5b][..], &[0xff; 8]].concat(),
         ] {
-            assert!(
-                read(broken).is_err(),
-                "{:02x?}",
-                &broken[..broken.len().min(9)]
-            );
+            let items = [first.clone(), broken, last.clone()];
+            let page = read_page(&page_bytes(&items, None, 0)).unwrap();
+            assert_eq!(page.items, good);
+            assert_eq!((page.next, page.failed), (None, 1));
         }
     }
 

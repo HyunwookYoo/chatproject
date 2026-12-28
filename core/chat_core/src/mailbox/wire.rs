@@ -3,10 +3,11 @@
 //! Every inner body is canonical CBOR `[1, op, ...]` and at most `MAX_INNER` (61,434 B), so the
 //! complete account envelope `auth::envelope(18, inner)` stays within the 61,440 B frame limit.
 //! Requests use ops 0-5 and 16-19 and replies ops 8-14 and 24-26, so a request can never be read as
-//! a reply. Ops from 16 on are read and written by `history::wire`, by the same rules. Decoding
-//! follows `mls::wire`: the size is checked before anything is parsed, byte strings and text are
-//! borrowed (never allocated from a length claim) until their length is checked, array lengths
-//! are bounded before any element is read, and the result must re-encode to exactly the input.
+//! a reply. Decoding follows `mls::wire`: the size is checked before anything is parsed, byte
+//! strings and text are borrowed (never allocated from a length claim) until their length is
+//! checked, array lengths are bounded before any element is read, and the result must re-encode to
+//! exactly the input. Ops from 16 on are read and written by `history::wire`, by the same rules but
+//! for the items of a history page: one that cannot be read is left out.
 use super::PAGE_MAX_ENTRIES;
 use crate::account::{InstallationId, PeerId};
 use crate::history::wire::{self as history, HistoryFrame, HistoryReply};
