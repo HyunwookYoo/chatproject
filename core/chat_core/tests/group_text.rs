@@ -1128,6 +1128,45 @@ async fn a_text_for_the_first_who_came_in_reaches_them() {
     assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
 }
 
+/// The devices in front of the writer are linked and never commit. It does not wait 10 s for each of them.
+#[tokio::test]
+async fn whoever_wrote_to_a_newcomer_waits_for_nobody_in_front() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let group = net.at_the_door(&[0, 1, 2], &[3]).await;
+    let writer = (0..3).max_by_key(|n| net.id(*n)).unwrap();
+    net.link(writer, 3).await;
+    net.settle().await;
+    net.never_commit(writer, false).await;
+    net.pass(5_000, 100).await;
+    assert!(!net.is_in(3, group).await, "it has no text to wait for");
+    let key = net.text(writer, group, 1, "welcome").await;
+    net.pass(1_000, 100).await;
+    net.all_show(group, &[0, 1, 2, 3], &["welcome"]).await;
+    assert_eq!(net.alerts(3, group), 1);
+    assert_eq!(net.state_of(writer, key).await, DeliveryState::SentDirect);
+}
+
+/// The first in turn and the writer let 2 in at the same moment, so there are two branches.
+#[tokio::test]
+async fn a_text_for_a_newcomer_shows_once_when_two_commits_meet() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.at_the_door(&[0, 1], &[2]).await;
+    let key = net.text(1, group, 1, "welcome").await;
+    net.settle().await;
+    for n in [0, 1] {
+        let made = net.store(n).group_commit(group, false, WALL).await;
+        assert!(made.unwrap().is_some());
+    }
+    net.reread(group, &[0, 1]).await;
+    net.let_in(group, 0, &[2]).await;
+    net.link(1, 2).await;
+    net.pass(60_000, 5_000).await;
+    net.together(group, 0, &[1, 2]).await;
+    net.all_show(group, &[0, 1, 2], &["welcome"]).await;
+    assert_eq!((net.alerts(0, group), net.alerts(2, group)), (1, 1));
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+}
+
 /// 2 goes again, is removed, or asked with something that no Commit can use. Then the text is sent as it is.
 #[tokio::test]
 async fn a_text_does_not_wait_for_whoever_gets_no_leaf() {
