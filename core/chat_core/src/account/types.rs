@@ -90,7 +90,8 @@ pub struct ContactView {
     pub alias: String,
     /// Local independent-channel confirmation of the full account safety digest.
     pub verified: bool,
-    /// Sticky notice after a fresh proof uses a different installation.
+    /// The account's list has a device that the one before did not have. Stays until
+    /// `dismiss_new_device`.
     pub new_device: bool,
     /// True unless an authorized live B3 grant currently proves this peer.
     pub device_unverified: bool,

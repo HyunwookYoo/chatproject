@@ -1,5 +1,10 @@
 # M4 Stale Account Lookup Implementation Plan
 
+> **Changed on 2026-12-28.** An older copy of the accepted record (lower seq, same generation, same devices) is no
+> longer a conflict, expired or not. For my own record a lookup that returns one counts as a lookup that finds nothing,
+> and a saved conflict of that kind is dropped at the next lookup. The current rule is in
+> [M3 design 5.1](../specs/2026-10-18-m3-account-devices-design.md). This replaces the eligibility and own-record behavior described below.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development. Steps use checkbox syntax for tracking.
 
 **Goal:** Prevent eligible stale same-membership account-DHT results from creating new conflicts while preserving fresh proof and publication authority rules.

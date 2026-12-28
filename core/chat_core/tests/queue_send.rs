@@ -1482,13 +1482,7 @@ async fn revoked_device_and_deleted_contact_get_nothing_late() {
             let newer = packet(A, &[left], A, at, until, at * 1_000_000);
             publish(&net, A, &newer);
             b1.clock.set_unix_seconds(NOW + 1);
-            // The changed record ends the sessions, and B's user looks at it first.
-            assert!(b1.account.refresh_record(pc.peer).await.is_err());
-            quiet(&[&pc, &b1]).await;
-            assert!(phone.pushes().is_empty());
-            let hash = chat_core::account::record_hash(&newer);
-            let confirmed = b1.account.confirm_remote_record(pc.peer, hash).await;
-            confirmed.unwrap();
+            b1.account.refresh_record(pc.peer).await.unwrap();
         }
         phone.is_told_nothing(&pc, &b1).await;
     }

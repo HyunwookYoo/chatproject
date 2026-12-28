@@ -238,9 +238,7 @@ async fn a_text_of_a_revoked_device_is_not_shown() {
     // No Commit yet.
     b1.account.message_test_m4_peer(true).await.unwrap();
     let epoch = state(&b1, conv).await.group_epoch;
-    assert!(b1.account.refresh_record(person).await.is_err());
-    let hash = chat_core::account::record_hash(&new);
-    b1.account.confirm_remote_record(person, hash).await.unwrap();
+    b1.account.refresh_record(person).await.unwrap();
     settle!([&b1], shown().is_none());
     let file = std::fs::read(&path).unwrap();
     let keys = [b"CNP1\0\0", decode_state(&file).unwrap().snapshot].concat();

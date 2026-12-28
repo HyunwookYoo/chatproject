@@ -1317,6 +1317,7 @@ impl Manager {
                 known_installation: None,
                 new_device: false,
                 intro: None,
+                left: Vec::new(),
             };
             self.add_contact(contact, None, request).await?;
         }
@@ -2020,6 +2021,7 @@ impl Manager {
                 .await
                 .is_ok()
                 && found
+                && !self.auth.cached_lookups.contains(&peer)
         };
         self.reprocess(peer, fresh, request).await;
     }
@@ -2239,7 +2241,7 @@ impl Manager {
         }
         let follow = matches!(what, DialFor::Group);
         let record = if follow { self.member_record(peer) } else { self.held_record(peer) };
-        let Some(record) = record else {
+        let Some(record) = record.filter(|_| follow || !self.is_out(peer, installation)) else {
             return false;
         };
         let Some(id) = self
@@ -2285,12 +2287,12 @@ impl Manager {
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));
                 }
-                // A device presenting another record than this one fails the handshake. The
+                // A device presenting a newer record than this one fails the handshake. The
                 // record it showed is not observed here: record changes belong to the lookup
-                // and record-review flows (a lagging device must not raise a conflict). One
-                // exception (Ruling R35): my other device's renewal of my record, which the
-                // grant was made on; the actor takes it only as a renewal (`dialed`). A
-                // connect observes what it showed, as it always did (`connect_dialed`).
+                // and record-review flows. One exception (Ruling R35): my other device's
+                // renewal of my record, which the grant was made on; the actor takes it only
+                // as a renewal (`dialed`). A connect observes what it showed, as it always did
+                // (`connect_dialed`).
                 let grant = auth::authenticate(
                     connected.clone(),
                     peer,
@@ -2454,7 +2456,8 @@ impl Manager {
     }
 
     /// The account to dial `recipient` under: this one if its record lists the device (none if
-    /// this account revoked it), else the conversation's `peer` if its record lists it.
+    /// this account revoked it), else the conversation's `peer` if its record lists it (none if it
+    /// is out).
     pub(super) fn recipient_account(
         &self,
         peer: PeerId,
@@ -2480,13 +2483,13 @@ impl Manager {
             .remote
             .iter()
             .find(|r| r.peer == peer)
-            .filter(|r| lists(&r.accepted))
+            .filter(|r| lists(&r.accepted) && !self.is_out(peer, recipient))
             .map(|_| peer)
     }
 
     /// The current devices of `peer` as this device holds its record: those its accepted
-    /// record lists, and for this account without the ones it revoked (by installation or
-    /// transport key, as the group's leaf vetting drops them).
+    /// record lists, without the ones of a contact that are out, and for this account without the ones it
+    /// revoked (by installation or transport key, as the group's leaf vetting drops them).
     pub(super) fn current_installations(&self, peer: PeerId) -> Vec<InstallationId> {
         let Ok(local) = self.local() else {
             return Vec::new();
@@ -2515,6 +2518,7 @@ impl Manager {
                 })
             })
             .map(|d| d.installation_id)
+            .filter(|installation| !self.is_out(peer, *installation))
             .collect()
     }
 
@@ -2530,6 +2534,9 @@ impl Manager {
             for remote in &local.remote {
                 hash.update(remote.peer.0);
                 hash.update(remote.accepted.hash);
+            }
+            for out in local.contacts.iter().flat_map(|c| &c.left) {
+                hash.update(out.0);
             }
         }
         let mut sessions: Vec<([u8; 32], [u8; 32])> = self

@@ -1526,7 +1526,9 @@ impl Manager {
                 // No receipt is accepted from a closed/restricted grant. The known
                 // completed attempt may still release its retained retry job.
                 if pending.receipt.is_none() {
-                    let block = if self.grant_authorized(&result.lease.session.grant) {
+                    // If only that device is out of the list, the text goes on to the others.
+                    let others = self.local_authorized() && self.held_record(pending.peer).is_some();
+                    let block = if others || self.grant_authorized(&result.lease.session.grant) {
                         None
                     } else {
                         reach = None;
@@ -2038,7 +2040,7 @@ impl Manager {
             && Self::local_authorized_at(local, now)
             && local.contacts.iter().any(|c| c.peer == a.peer)
             && a.snapshot.as_ref().is_none_or(|snapshot| {
-                local
+                !self.is_out(a.peer, snapshot.installation) && local
                     .records
                     .accepted
                     .as_ref()
@@ -2590,8 +2592,12 @@ impl Manager {
         }
         let mut remaining = std::mem::take(&mut self.messages.acquiring.get_mut(&key).unwrap().remaining);
         let receipt = self.messages.acquiring[&key].receipt;
+        // The list may be another one since these were chosen.
+        let listed = self.current_installations(self.messages.acquiring[&key].peer);
         remaining.retain(|installation| {
-            !self.is_refused_by(*installation) && (receipt || !self.refuses_texts(*installation))
+            listed.contains(installation)
+                && !self.is_refused_by(*installation)
+                && (receipt || !self.refuses_texts(*installation))
         });
         let a = self.messages.acquiring.get_mut(&key).unwrap();
         a.remaining = remaining;
@@ -2787,9 +2793,9 @@ impl Manager {
         }
         .await;
         if let Err(e) = result
-            && !self.retry_renewed(proof.key, proof.installation)
+            && let Err(code) = self.retry_renewed(proof.key, proof.installation, e.code)
         {
-            self.finish_acquisition(proof.key, e.code).await;
+            self.finish_acquisition(proof.key, code).await;
         }
     }
     /// A proof to `installation` that ended without a session goes again, once per acquisition,
@@ -2797,30 +2803,27 @@ impl Manager {
     /// still lists the device: the renewal the device showed (taken from the exchange) or one a
     /// lookup brought meanwhile. A text goes out under the stored record (`stored_record`),
     /// which may be older than the one the peer shows now, and the record of another account
-    /// must match exactly (M3 5.2).
-    fn retry_renewed(&mut self, key: MessageKey, installation: InstallationId) -> bool {
-        let Ok(request) = self.ready() else {
-            return false;
-        };
-        let Some(a) = self.messages.acquiring.get(&key) else {
-            return false;
-        };
-        let Some(snapshot) = &a.snapshot else {
-            return false;
-        };
-        if a.renewed || a.phase != AcquisitionPhase::Proof(installation) {
-            return false;
+    /// must match exactly (M3 5.2). If the device is out of the list by now, the text goes on to the
+    /// ones that are in it. Else how the acquisition ends: `code`, or that nobody is left to dial.
+    fn retry_renewed(
+        &mut self,
+        key: MessageKey,
+        installation: InstallationId,
+        code: ErrorCode,
+    ) -> Result<(), ErrorCode> {
+        let request = self.ready().map_err(|_| code)?;
+        let a = self.messages.acquiring.get(&key).ok_or(code)?;
+        let snapshot = a.snapshot.as_ref().ok_or(code)?;
+        let record = self.held_record(a.peer).ok_or(code)?;
+        let listed = record.record.devices.iter().any(|d| {
+            d.installation_id == installation && d.transport_public_key == snapshot.transport
+        }) && !self.is_out(a.peer, installation);
+        if a.phase != AcquisitionPhase::Proof(installation)
+            || listed && (a.renewed || record.hash == snapshot.remote)
+        {
+            return Err(code);
         }
-        let renewed = self.held_record(a.peer).is_some_and(|r| {
-            r.hash != snapshot.remote
-                && r.record.devices.iter().any(|d| {
-                    d.installation_id == installation
-                        && d.transport_public_key == snapshot.transport
-                })
-        });
-        if !renewed {
-            return false;
-        }
+        let others = proof_devices(&record, a.receipt, key);
         let cancel = self.auth.cancel.child_token();
         let a = self.messages.acquiring.get_mut(&key).unwrap();
         a.snapshot = None;
@@ -2828,13 +2831,17 @@ impl Manager {
             self.acquisition_snapshot_current(&self.messages.acquiring[&key], local)
         });
         if !current {
-            return false;
+            return Err(code);
         }
         let a = self.messages.acquiring.get_mut(&key).unwrap();
-        a.renewed = true;
-        a.remaining.insert(0, installation);
+        if listed {
+            a.renewed = true;
+            a.remaining.insert(0, installation);
+        } else {
+            a.remaining = others;
+        }
         a.cancel = cancel;
-        self.start_message_proof(key, request).is_ok()
+        self.start_message_proof(key, request).map_err(|e| e.code)
     }
     async fn finish_acquisition(&mut self, key: MessageKey, code: ErrorCode) {
         let Some(a) = self.messages.acquiring.get_mut(&key) else {
