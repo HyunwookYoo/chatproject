@@ -650,6 +650,7 @@ mod tests {
 
     /// `history_changed.hex` holds the bytes of the event as Dart gets them. The test
     /// `history events keep every field` of `message_bridge_test.dart` reads the same file.
+    /// When the event changes, the `left` side of the last failure is the new content.
     #[test]
     fn history_events_keep_every_field() {
         use crate::api::history as f;
@@ -687,6 +688,14 @@ mod tests {
         let bytes: String = serializer.cursor.into_inner().iter().map(|b| format!("{b:02x}")).collect();
         let fixture: String = include_str!("../../test/support/history_changed.hex").split_whitespace().collect();
         assert_eq!(bytes, fixture);
+    }
+
+    /// Nothing listens here, so an event that is passed on fails. One held back would not.
+    #[test]
+    fn the_sink_passes_history_events_on() {
+        let sink = FrbSink(StreamSink::deserialize("1".into()));
+        let event = chat_core::CoreEvent::HistoryChanged { views: Vec::new() };
+        assert!(!chat_core::EventSink::send(&sink, event));
     }
 
     #[test]

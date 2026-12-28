@@ -1,6 +1,5 @@
 // Correspondence tests intentionally access generated codecs and the actual API.
 // ignore_for_file: invalid_use_of_internal_member, invalid_use_of_protected_member
-// ignore_for_file: implementation_imports
 
 import 'dart:async';
 import 'dart:convert';
@@ -19,7 +18,9 @@ import 'package:chat_app/message/message_bridge.dart' as message;
 import 'package:chat_app/src/rust/frb_generated.dart';
 import 'package:chat_app/src/rust/frb_generated.io.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+// ignore: implementation_imports
 import 'package:flutter_rust_bridge/src/generalized_frb_rust_binding/generalized_frb_rust_binding.dart';
+// ignore: implementation_imports
 import 'package:flutter_rust_bridge/src/main_components/port_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
