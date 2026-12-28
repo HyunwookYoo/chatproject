@@ -831,14 +831,50 @@ fn lines(g: &Group<'_>, before: &Roster, fact: &Fact, wall: u64) -> R<()> {
     Ok(())
 }
 /// The line over everything this device will ever see of the group. It comes from the stay, so
-/// there is one for each time the person is in the group.
+/// there is one for each time the person is in the group. After a hand-over it goes where the history
+/// says, which may be nowhere.
 pub(super) fn start(g: &Group<'_>, wall: u64) -> R<()> {
     // Nobody, if the Welcome came after the person was removed again.
     let me = g.now.people.get(&g.me.peer);
     let Some((me, stay)) = me.and_then(|me| Some((me, me.stays.first()?))) else {
         return Ok(());
     };
-    line(g, START_LINE, g.me.peer, ChangeId(stay.0), &me.name, wall)
+    let id = &stay.0[..16];
+    let said = one(
+        g.tx,
+        "SELECT lamport FROM history_start WHERE conversation=?1 AND line=?2 AND from_install=zeroblob(32)",
+        params![g.id.0.as_slice(), id],
+        |r| r.get::<_, Option<i64>>(0),
+    )?;
+    match said {
+        Some(Some(at)) => put_start(g.tx, g.id, (g.me.peer, &me.name), id, at, wall),
+        Some(None) => Ok(()),
+        None => line(g, START_LINE, g.me.peer, ChangeId(stay.0), &me.name, wall),
+    }
+}
+/// Writes that line at a place in the history, if it is not here.
+pub(in crate::message) fn put_start(
+    tx: &Transaction<'_>,
+    group: GroupId,
+    (me, name): (PeerId, &str),
+    id: &[u8],
+    at: i64,
+    wall: u64,
+) -> R<()> {
+    write(
+        tx,
+        "INSERT OR IGNORE INTO message SELECT id,?2,zeroblob(32),?3,min(?4,lamport_max),zeroblob(32),zeroblob(32),?5,?5,?6,0,1,NULL,NULL,1,0,NULL,NULL,X'',?7 FROM conversation WHERE id=?1",
+        params![
+            group.0.as_slice(),
+            me.0.as_slice(),
+            id,
+            at,
+            integer(wall)?,
+            name,
+            START_LINE
+        ],
+    )?;
+    Ok(())
 }
 /// The id of the line comes from the change, so a change makes it once.
 pub(super) fn line(
@@ -850,7 +886,7 @@ pub(super) fn line(
     wall: u64,
 ) -> R<()> {
     let wall = integer(wall)?;
-    write(
+    let new = write(
         g.tx,
         "INSERT OR IGNORE INTO message SELECT ?1,?2,zeroblob(32),?3,min(lamport_max,9223372036854775806)+1,zeroblob(32),?4,?5,?5,?6,0,1,NULL,NULL,1,0,NULL,NULL,X'',?7 FROM conversation WHERE id=?1",
         params![
@@ -863,11 +899,13 @@ pub(super) fn line(
             kind
         ],
     )?;
-    write(
-        g.tx,
-        "UPDATE conversation SET lamport_max=(SELECT max(lamport) FROM message WHERE conversation=?1) WHERE id=?1",
-        params![g.id.0.as_slice()],
-    )?;
+    if new > 0 {
+        write(
+            g.tx,
+            "UPDATE conversation SET lamport_max=min(lamport_max,9223372036854775806)+1 WHERE id=?1",
+            params![g.id.0.as_slice()],
+        )?;
+    }
     Ok(())
 }
 

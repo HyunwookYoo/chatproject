@@ -69,14 +69,26 @@ async fn history(f: &Fixture) -> Vec<(chat_core::ConversationView, Vec<MessageVi
                 DeliveryState::Failed | DeliveryState::Blocked | DeliveryState::Cancelled
             )
         });
-        texts.iter_mut().for_each(|text| text.read_by = 0);
+        for text in &mut texts {
+            text.read_by = 0;
+            // Each device has the time when it wrote this line itself.
+            if text.kind == chat_core::MessageKind::Start {
+                text.sent_at_ms = 0;
+            }
+        }
         texts.sort_by_key(|text| (text.lamport, text.key.installation, text.key.id));
         found.push((talk, texts));
     }
     found
 }
+/// `x` gave to `y`. A text that `x` still sends shows as sent on `y`, as its other copies do.
 async fn same_history(x: &Fixture, y: &Fixture) {
-    let (x, y) = (history(x).await, history(y).await);
+    let (mut x, y) = (history(x).await, history(y).await);
+    for text in x.iter_mut().flat_map(|(_, texts)| texts) {
+        if text.outgoing && text.state == DeliveryState::Queued {
+            text.state = DeliveryState::SentDirect;
+        }
+    }
     let list = |of: &[(chat_core::ConversationView, _)]| -> Vec<_> {
         of.iter().map(|(talk, _)| talk.clone()).collect()
     };

@@ -123,8 +123,6 @@ pub(super) fn take(
     if over || (in_heads(&row.at) && !in_heads(&page.next)) {
         changed.extend(sort(here)?);
     }
-    changed.sort();
-    changed.dedup();
     write(
         here.tx,
         "UPDATE history_take SET state=?2,at=?3,got=got+?4,lost=min(lost+?5,?6),heard_at_ms=?7,told=0,ended_at_ms=?8 WHERE installation=?1",
@@ -146,8 +144,11 @@ pub(super) fn take(
             "INSERT INTO history_start SELECT conversation,line,zeroblob(32),lamport FROM history_start WHERE from_install=?1 ON CONFLICT DO UPDATE SET lamport=min(lamport,excluded.lamport)",
             params![from.0.as_slice()],
         )?;
+        changed.extend(move_starts(here)?);
         forget(here, from)?;
     }
+    changed.sort();
+    changed.dedup();
     Ok(HistoryDbReply::Took {
         next: page.next,
         changed,
@@ -270,6 +271,21 @@ fn forget(here: &Here<'_>, from: InstallationId) -> R<()> {
     }
     Ok(())
 }
+/// Moves the lines over what this device sees of its groups to where the history says, or hides them as
+/// an answer to an invite is: a row that is deleted would give its rowid to another one. Returns the
+/// conversations that changed.
+fn move_starts(here: &Here<'_>) -> R<Vec<ConversationId>> {
+    rows_of(
+        here.tx,
+        "UPDATE message SET lamport=coalesce(min(s.lamport,c.lamport_max),message.lamport),kind=iif(s.lamport IS NULL,?3,?2)
+         FROM history_start s JOIN conversation c ON c.id=s.conversation
+         WHERE s.from_install=zeroblob(32) AND message.conversation=s.conversation AND message.sender_peer=?1 AND message.sender_install=zeroblob(32) AND message.msg_id=s.line
+             AND message.kind=?2 AND message.lamport IS NOT min(s.lamport,c.lamport_max)
+         RETURNING conversation",
+        params![here.me.peer.0.as_slice(), START_KIND, ANSWER_KIND],
+        |r| bytes(r, 0).map(ConversationId),
+    )
+}
 /// Puts the conversation list in the order of the last texts, of which some may be still to come.
 /// Returns the conversations if the order was another one: each has a new place then.
 fn sort(here: &Here<'_>) -> R<Vec<ConversationId>> {
@@ -351,6 +367,7 @@ impl Taking<'_> {
         };
         let far = head.lamport_max > self.most(id)?;
         let lamport_max = if far { 0 } else { integer(head.lamport_max)? };
+        let mut new_starts = Vec::new();
         let shows = match &head.of {
             HeadOf::Direct { peer } => {
                 if !self.is_direct(id, *peer) {
@@ -382,7 +399,8 @@ impl Taking<'_> {
                 if !join::can_be_group(tx, self.here.local, id)? {
                     return Ok(false);
                 }
-                let mut shows = join::was_in(tx, id, title, *members, self.now)?;
+                let never_in = join::was_in(tx, id, title, *members, self.now)?;
+                let mut shows = never_in;
                 for (person, name) in names {
                     let new = write(
                         tx,
@@ -402,6 +420,10 @@ impl Taking<'_> {
                             lamport
                         ],
                     )?;
+                    if let Some(at) = lamport.filter(|_| never_in) {
+                        let me = names.iter().find(|name| name.0 == self.here.me.peer);
+                        new_starts.push((line, at, me.map_or("-", |me| &me.1)));
+                    }
                 }
                 shows
             }
@@ -417,6 +439,9 @@ impl Taking<'_> {
             "INSERT OR REPLACE INTO history_head VALUES(?1,?2,?3)",
             params![self.from.0.as_slice(), id.0.as_slice(), last_at_ms],
         )?;
+        for (line, at, name) in new_starts {
+            entries::put_start(tx, id, (self.here.me.peer, name), &line.0, at, self.now)?;
+        }
         if shows {
             self.changed.push(id);
         }
@@ -424,11 +449,17 @@ impl Taking<'_> {
     }
 
     /// Nothing is made of a text but its rows: no receipt, no log entry and no delivery. One that is
-    /// here stays as it is.
+    /// here stays as it is, and a line goes further down if the giver has it there: without the older
+    /// texts this device put it too far up.
     fn text(&mut self, text: &HistoryText) -> R<bool> {
         let (here, key) = (self.here, text.key);
         let (tx, me) = (here.tx, here.me.peer);
         if find(tx, key)?.is_some() {
+            if !matches!(text.kind, TEXT_KIND | INVITE_KIND)
+                && text.lamport <= self.most(key.conversation)?
+            {
+                self.lower_line(text)?;
+            }
             return Ok(true);
         }
         let with = match self.is_direct(key.conversation, key.sender) {
@@ -580,6 +611,30 @@ impl Taking<'_> {
         }
         self.changed.push(key.conversation);
         Ok(true)
+    }
+    fn lower_line(&mut self, text: &HistoryText) -> R<()> {
+        let key = text.key;
+        let moved = write(
+            self.here.tx,
+            "UPDATE OR IGNORE message SET lamport=?5 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND kind=?6 AND lamport<?5",
+            params![
+                key.conversation.0.as_slice(),
+                key.sender.0.as_slice(),
+                key.installation.0.as_slice(),
+                key.id.0.as_slice(),
+                integer(text.lamport)?,
+                text.kind
+            ],
+        )?;
+        if moved > 0 {
+            write(
+                self.here.tx,
+                "UPDATE conversation SET lamport_max=max(lamport_max,?2) WHERE id=?1",
+                params![key.conversation.0.as_slice(), integer(text.lamport)?],
+            )?;
+            self.changed.push(key.conversation);
+        }
+        Ok(())
     }
     /// Another sender's message with the same device and message id has this place.
     fn is_taken(&self, key: MessageKey, lamport: i64) -> R<bool> {

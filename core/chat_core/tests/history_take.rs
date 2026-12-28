@@ -11,6 +11,7 @@ use chat_core::storage_fixture::{
     HistoryDbReply, HistoryEnd, HistoryHead, HistoryId, HistoryInvite, HistoryItem, HistoryPage,
     HistoryText, MessageId, MessageKey, StartLine, TakeRow, TestPerson, change_bytes,
 };
+use chat_core::group_fixture::StayId;
 use chat_core::{DeliveryState, ErrorCode, MessageKind, MessageView};
 use sha2::{Digest, Sha256};
 
@@ -1254,6 +1255,99 @@ async fn what_two_givers_say_of_a_start_is_joined() {
             row(counts, 4, Some(2)),
         ]
     );
+}
+
+/// A group of `taker` with a line (kind 3) that its log brought, and the entry of it.
+async fn with_line(taker: &Taker) -> (ConversationId, HistoryText, Vec<u8>) {
+    let group = taker.group_create("hiking", "me", 1_000).await.unwrap();
+    let guest = TestPerson::new(9);
+    let accept = guest.accept(group, "Mina", &taker.person, StayId(group.0), &[]);
+    let line = HistoryText {
+        key: MessageKey {
+            installation: InstallationId([0; 32]),
+            id: MessageId(accept.id.0[..16].try_into().unwrap()),
+            ..text(group, guest.peer(), 1).key
+        },
+        kind: 3,
+        lamport: 35,
+        body: "Mina".into(),
+        delivered_at_ms: None,
+        ..text(group, guest.peer(), 1)
+    };
+    (group, line, accept.entry)
+}
+
+/// The group's log and a giver both bring it, in either order.
+#[tokio::test]
+async fn a_line_goes_where_most_was_before_it() {
+    for from_log_first in [true, false] {
+        let taker = Taker::offered().await;
+        let (group, line, entry) = with_line(&taker).await;
+        let me = taker.group_device().await.unwrap();
+        let from_log = async || taker.group_take(group, me, &entry, 2_000).await.unwrap();
+        if from_log_first {
+            from_log().await;
+            assert_eq!(taker.views(group).await[0].lamport, 1);
+        }
+        let head = group_head_at(group, 40, 40, "hiking", &[], Vec::new());
+        let old = text(group, peer(1), 30);
+        let took = taker.take(vec![head, HistoryItem::Text(line.clone())], TEXTS).await;
+        assert_eq!(took.changed, [group]);
+        taker.take(items([old]), before(9)).await;
+        from_log().await;
+        assert_eq!(taker.bodies(group).await, ["Mina", "text 30"]);
+        assert_eq!(taker.views(group).await[0].lamport, 35);
+        // Another giver came into the group later, so the line is further up there.
+        let lower = HistoryText { lamport: 2, ..line };
+        assert!(taker.take(items([lower]), before(8)).await.changed.is_empty());
+        assert_eq!(taker.views(group).await[0].lamport, 35);
+        // The texts up to 40 are still to come.
+        let new = taker.group_write(group, 7, "new").await.unwrap();
+        let views = taker.views(group).await;
+        assert_eq!((views[0].key, views[0].lamport), (new, 41));
+    }
+}
+
+/// A group that this device was never in, which has no such line of its own.
+#[tokio::test]
+async fn a_start_line_is_put_moved_or_hidden() {
+    let taker = Taker::offered().await;
+    taker.offer(OTHER, ID).await;
+    let head = |starts| group_head("hiking", &[(peer(1), "Mina")], starts);
+    let first = vec![start(1, Some(5)), start(2, None), start(3, Some(i64::MAX as u64))];
+    taker.take(vec![head(first)], TEXTS).await;
+    let old = items([text(GROUP, peer(1), 6), text(GROUP, peer(1), 4)]);
+    taker.take(old, None).await;
+    let shown = async |group| {
+        let views = taker.views(group).await.into_iter();
+        views.map(|v| (v.kind, v.lamport)).collect::<Vec<_>>()
+    };
+    let (text, line) = (MessageKind::Text, MessageKind::Start);
+    // A place that is too far away keeps nobody from writing.
+    assert_eq!(shown(GROUP).await, [(line, 40), (text, 6), (line, 5), (text, 4)]);
+    assert_eq!(taker.unread(GROUP).await, 0);
+    assert_eq!(
+        taker.rows("SELECT lamport_max FROM conversation").await,
+        [[Value::from(40)]]
+    );
+
+    let second = vec![start(1, Some(3)), start(2, Some(1)), start(3, None)];
+    taker.take_of(OTHER, vec![head(second)], TEXTS).await;
+    let took = taker.take_of(OTHER, Vec::new(), None).await;
+    assert_eq!(took.changed, [GROUP]);
+    assert_eq!(shown(GROUP).await, [(text, 6), (text, 4), (line, 3)]);
+
+    // This device founded this one, and the giver came into it later: it sees more than the giver.
+    let founded = taker.group_create("mine", "me", 1_000).await.unwrap();
+    taker.offer(GIVER, HistoryId([8; 16])).await;
+    let line = StartLine {
+        id: MessageId(founded.0[..16].try_into().unwrap()),
+        lamport: Some(5),
+    };
+    let head = group_head_at(founded, 9, 9, "mine", &[], vec![line]);
+    let op = take(GIVER, HistoryId([8; 16]), vec![head], None);
+    taker.op(op).await;
+    assert_eq!(shown(founded).await, []);
 }
 
 #[tokio::test]
