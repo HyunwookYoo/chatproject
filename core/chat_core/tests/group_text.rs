@@ -1058,6 +1058,189 @@ async fn a_text_sealed_far_behind_reaches_a_phone_that_replaced_another() {
     assert_eq!(net.alerts(2, group), 1);
 }
 
+// Somebody is in, and has no leaf yet
+
+impl GroupNet {
+    /// These people accept an invite of `by`, whose group is as old as they know, and ask for a leaf.
+    /// Whoever `by` is linked to hears of it.
+    async fn come(&self, group: GroupId, by: usize, guests: &[usize]) {
+        let mut asked = Vec::new();
+        for n in guests {
+            let (person, founder) = (self.person(*n), StayId(group.0));
+            let accept = person.accept(group, &self.name(*n), &self.person(by), founder, &[]);
+            let record = person.published(&self.records[&self.cores[*n].account]);
+            let join = self.store(*n).group_ask(group, WALL).await.unwrap();
+            for entry in [&accept.entry, &record.entry, &join] {
+                asked.push(self.change(by, group, entry).await);
+            }
+        }
+        self.spread(by, group, &asked).await;
+        self.reread(group, guests).await;
+        self.settle().await;
+    }
+    /// The founders are linked, and `guests` are in as far as they know. None of them commits.
+    async fn at_the_door(&self, founders: &[usize], guests: &[usize]) -> GroupId {
+        let group = self.found(founders).await;
+        for n in founders {
+            self.never_commit(*n, true).await;
+        }
+        for (at, a) in founders.iter().enumerate() {
+            for b in &founders[at + 1..] {
+                self.link(*a, *b).await;
+            }
+        }
+        self.settle().await;
+        self.come(group, 0, guests).await;
+        for (n, guest) in founders.iter().zip(guests.iter().cycle()) {
+            let status = self.store(*n).group_status(group).await.unwrap();
+            assert!(status.roster.people.contains_key(&self.id(*guest).peer));
+            assert!(!status.tip.leaves.contains(&self.id(*guest)));
+        }
+        group
+    }
+    /// `by` commits again, and the guests are there for it.
+    async fn let_in(&self, group: GroupId, by: usize, guests: &[usize]) {
+        self.never_commit(by, false).await;
+        for n in guests {
+            self.link(by, *n).await;
+        }
+        self.all_in(group, guests).await;
+        self.pass(12_000, 1_000).await;
+    }
+}
+
+/// Everybody has read that 2 joined, and 1 writes before 2 has a leaf. 0 gets the text at once. It is not
+/// sent before 2 has it, and until then it goes round in no circle.
+#[tokio::test]
+async fn a_text_for_whoever_just_came_in_reaches_them() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.at_the_door(&[0, 1], &[2]).await;
+    let key = net.text(1, group, 1, "welcome").await;
+    net.settle().await;
+    net.all_show(group, &[0], &["welcome"]).await;
+    assert_eq!(net.alerts(0, group), 1);
+    net.pass(60_000, 5_000).await;
+    assert_eq!(net.state_of(1, key).await, DeliveryState::Queued);
+    assert_eq!(net.sealed(1, group).await.0, 1);
+    net.let_in(group, 0, &[2]).await;
+    net.all_show(group, &[0, 1, 2], &["welcome"]).await;
+    assert_eq!((net.alerts(0, group), net.alerts(2, group)), (1, 1));
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+    net.pass(60_000, 5_000).await;
+    assert_eq!(net.sealed(1, group).await.0, 2);
+    assert_eq!(net.lacks(2, group).await, 0);
+}
+
+/// The same in a group where nobody else was in before 1.
+#[tokio::test]
+async fn a_text_for_the_first_who_came_in_reaches_them() {
+    let net = GroupNet::new(&[&[0], &[1]]).await;
+    let group = net.at_the_door(&[0], &[1]).await;
+    let key = net.text(0, group, 1, "welcome").await;
+    net.pass(20_000, 1_000).await;
+    assert_eq!(net.state_of(0, key).await, DeliveryState::Queued);
+    net.let_in(group, 0, &[1]).await;
+    net.all_show(group, &[0, 1], &["welcome"]).await;
+    assert_eq!(net.alerts(1, group), 1);
+    assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+}
+
+/// 2 goes again, is removed, or asked with something that no Commit can use. Then the text is sent as it is.
+#[tokio::test]
+async fn a_text_does_not_wait_for_whoever_gets_no_leaf() {
+    for why in ["left", "removed", "refused"] {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.at_the_door(&[0, 1], &[2]).await;
+        let key = net.text(1, group, 1, "welcome").await;
+        net.settle().await;
+        assert_eq!(net.state_of(1, key).await, DeliveryState::Queued, "{why}");
+        match why {
+            "left" => {
+                let stays = net.stays(0, group, 2).await;
+                let leave = net.person(2).leave(group, &stays);
+                let leave = net.change(0, group, &leave.entry).await;
+                net.spread(0, group, &[leave]).await;
+            }
+            "removed" => {
+                let groups = net.core(0).account.groups();
+                groups.remove(group, net.id(2).peer).await.unwrap();
+            }
+            _ => {
+                net.store(1).group_forget(group, net.id(2)).await.unwrap();
+                net.reread(group, &[1]).await;
+            }
+        }
+        net.settle().await;
+        assert_eq!(
+            net.state_of(1, key).await,
+            DeliveryState::SentDirect,
+            "{why}"
+        );
+        assert_eq!(net.sealed(1, group).await.0, 1, "{why}");
+        net.all_show(group, &[0], &["welcome"]).await;
+        assert_eq!(net.alerts(0, group), 1, "{why}");
+    }
+}
+
+/// 2 and 3 come at once, and 4 only when 1 has written.
+#[tokio::test]
+async fn a_text_reaches_all_who_come_in_while_it_waits() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3], &[4]]).await;
+    let group = net.at_the_door(&[0, 1], &[2, 3]).await;
+    let key = net.text(1, group, 1, "welcome").await;
+    net.settle().await;
+    net.come(group, 0, &[4]).await;
+    net.let_in(group, 0, &[2, 3, 4]).await;
+    net.all_show(group, &[0, 1, 2, 3, 4], &["welcome"]).await;
+    for n in [0, 2, 3, 4] {
+        assert_eq!(net.alerts(n, group), 1, "{n}");
+    }
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+    assert_eq!(net.sealed(1, group).await.0, 2);
+}
+
+/// 1 ends right after 0 took the text, and 0 is gone when 1 is back. 1 lets 2 in by itself.
+#[tokio::test]
+async fn a_text_for_whoever_just_came_in_outlives_its_writers_app() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.at_the_door(&[0, 1], &[2]).await;
+    let key = net.text(1, group, 1, "welcome").await;
+    net.settle().await;
+    assert_eq!(net.alerts(0, group), 1);
+    net.stop(1).await;
+    net.stop(0).await;
+    net.open(1).await;
+    assert_eq!(net.state_of(1, key).await, DeliveryState::Queued);
+    net.let_in(group, 1, &[2]).await;
+    net.all_show(group, &[2], &["welcome"]).await;
+    assert_eq!(net.alerts(2, group), 1);
+    net.open(0).await;
+    net.link(0, 1).await;
+    net.settle().await;
+    net.pass(12_000, 1_000).await;
+    net.all_show(group, &[0, 1, 2], &["welcome"]).await;
+    assert_eq!(net.alerts(0, group), 0, "a second one after its start");
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
+    assert_eq!(net.sealed(1, group).await.0, 2);
+}
+
+/// 1 and 2 are of one person, and 2 writes. 1 may let 3 in, and only 2 can seal the text again.
+#[tokio::test]
+async fn an_own_device_writes_for_whoever_just_came_in() {
+    let net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
+    let group = net.at_the_door(&[0, 1, 2], &[3]).await;
+    let key = net.text(2, group, 1, "welcome").await;
+    net.settle().await;
+    net.all_show(group, &[0, 1], &["welcome"]).await;
+    assert_eq!(net.state_of(2, key).await, DeliveryState::Queued);
+    net.let_in(group, 1, &[3]).await;
+    net.all_show(group, &[0, 1, 2, 3], &["welcome"]).await;
+    let alerts = [0, 1, 2, 3].map(|n| net.alerts(n, group));
+    assert_eq!(alerts, [1, 0, 0, 1]);
+    assert_eq!(net.state_of(2, key).await, DeliveryState::SentDirect);
+    assert_eq!(net.sealed(2, group).await.0, 2);
+}
+
 #[tokio::test]
 async fn an_offline_text_goes_out_after_10_s_without_a_peer() {
     let net = GroupNet::new(&[&[0], &[1]]).await;
