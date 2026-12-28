@@ -16,9 +16,21 @@ bool pendingImportStored(a.AccountView view) =>
     view.publication.accepted != null;
 
 class PairScreen extends StatefulWidget {
-  const PairScreen({super.key, required this.model, this.resume});
+  const PairScreen({
+    super.key,
+    required this.model,
+    this.resume,
+    this.onLinkedAsNew,
+    this.onLinkedTo,
+  });
   final AccountModel model;
   final a.PairResumeView? resume;
+
+  // The public list has the new device. One of these is called, once, while this screen is there.
+  final VoidCallback? onLinkedAsNew;
+
+  /// Gets the new device, on the one that linked it.
+  final ValueChanged<List<int>>? onLinkedTo;
   @override
   State<PairScreen> createState() => _PairScreenState();
 }
@@ -102,12 +114,23 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
         model.snapshot?.phase == a.AccountPhase.active) {
       // Also with no flow: an earlier link of this device has just finished.
       if (!_leaving) _letGo();
+      _finish(a.PairRole.new_);
       _leave();
-    } else if (!_linked && _isLinked()) {
-      _linked = true;
+    } else if (_isLinked()) {
+      _finish(_transferred!.localRole);
       if (_transferred!.localRole == a.PairRole.new_) _leave();
     }
     setState(() {});
+  }
+
+  void _finish(a.PairRole role) {
+    if (_linked) return;
+    _linked = true;
+    if (role == a.PairRole.new_) {
+      widget.onLinkedAsNew?.call();
+    } else if (_transferred?.remoteInstallation case final device?) {
+      widget.onLinkedTo?.call(device);
+    }
   }
 
   /// The new device has the keys and nothing is left for the flow to do.

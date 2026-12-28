@@ -12,6 +12,8 @@ import 'group/group_client.dart';
 import 'group/group_model.dart';
 import 'group/group_screen.dart';
 import 'group/new_group_screen.dart';
+import 'history/history_client.dart';
+import 'history/history_model.dart';
 import 'home/home_screen.dart';
 import 'mailbox/mailbox_client.dart';
 import 'mailbox/mailbox_model.dart';
@@ -51,6 +53,7 @@ class ChatApp extends StatefulWidget {
     this.account,
     this.messages,
     this.groups,
+    this.history,
     this.mailbox,
     this.mailboxPlatform = const ChannelMailboxPlatform(),
     this.push,
@@ -62,6 +65,7 @@ class ChatApp extends StatefulWidget {
   final AccountModel? account;
   final MessageClient? messages;
   final GroupClient? groups;
+  final HistoryClient? history;
   final MailboxClient? mailbox;
   final MailboxPlatform mailboxPlatform;
   final NetworkClient? network;
@@ -83,6 +87,7 @@ class _ChatAppState extends State<ChatApp> {
   MailboxModel? _mailbox;
   Notifier? _notifier;
   PushModel? _push;
+  HistoryModel? _history;
 
   @override
   void initState() {
@@ -91,6 +96,9 @@ class _ChatAppState extends State<ChatApp> {
     if (account == null) return;
     account.addListener(_accountChanged);
     _accountChanged();
+    if (widget.history case final HistoryClient history) {
+      _history = HistoryModel(history);
+    }
     if (widget.push case final PushClient push) {
       _push = PushModel(push, widget.pushHost, proxyUrl: widget.pushUrl)
         ..onOpen = (conversation) =>
@@ -127,6 +135,7 @@ class _ChatAppState extends State<ChatApp> {
     unawaited(_notifier?.dispose());
     _mailbox?.dispose();
     _push?.dispose();
+    _history?.dispose();
     super.dispose();
   }
 
@@ -228,6 +237,7 @@ class _ChatAppState extends State<ChatApp> {
             account: widget.account,
             messages: widget.messages,
             groups: widget.groups,
+            history: _history,
             onOpenConversation: (peer) => _open(context, PersonRoom(peer)),
             onOpenGroup: (group) => _open(context, GroupRoom(group)),
             onNewGroup: switch (widget.groups) {
@@ -244,6 +254,7 @@ class _ChatAppState extends State<ChatApp> {
                   model: widget.account!,
                   mailbox: _mailbox,
                   push: _push,
+                  history: _history,
                   onOpenConversation: widget.messages == null
                       ? null
                       : (peer) => _open(context, PersonRoom(peer)),

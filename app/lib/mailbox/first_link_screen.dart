@@ -1,13 +1,22 @@
 import 'package:flutter/material.dart';
 
+import '../group/on_top.dart';
 import 'mailbox_model.dart';
 
 /// Shows [FirstLinkScreen] once over [child] when the Windows PC has not
 /// shown it yet (spec 8.1: right after linking the PC, or the first run after
 /// the update).
 class FirstLinkGate extends StatefulWidget {
-  const FirstLinkGate({super.key, required this.model, required this.child});
+  const FirstLinkGate({
+    super.key,
+    required this.model,
+    required this.child,
+    this.onClosed,
+  });
   final MailboxModel model;
+
+  /// The person is done with the screen.
+  final VoidCallback? onClosed;
   final Widget child;
   @override
   State<FirstLinkGate> createState() => _FirstLinkGateState();
@@ -26,13 +35,14 @@ class _FirstLinkGateState extends State<FirstLinkGate> {
   void _check() {
     if (_shown || !widget.model.firstLinkDue) return;
     _shown = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
-      Navigator.of(context).push(
+      await Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => FirstLinkScreen(model: widget.model),
         ),
       );
+      if (mounted) widget.onClosed?.call();
     });
     WidgetsBinding.instance.scheduleFrame();
   }
@@ -64,7 +74,7 @@ class _FirstLinkScreenState extends State<FirstLinkScreen> {
       mailbox: _mailbox,
       autostart: _autostart,
     );
-    if (done && mounted) Navigator.of(context).pop();
+    if (done && mounted) closeScreen(context);
   }
 
   @override

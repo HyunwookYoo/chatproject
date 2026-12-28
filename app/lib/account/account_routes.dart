@@ -3,11 +3,15 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, listEquals;
+import '../history/history_client.dart' show HistorySummary;
+import '../history/history_model.dart';
+import '../history/history_offer_screen.dart';
 import '../mailbox/first_link_screen.dart';
 import '../mailbox/mailbox_model.dart';
 import '../mailbox/mailbox_settings_screen.dart';
 import '../push/notification_permission_screen.dart';
 import '../push/notification_settings_screen.dart';
+import '../message/message_model.dart' show hasConversations;
 import '../push/push_model.dart';
 import '../src/rust/api/account.dart' as a;
 import 'account_model.dart';
@@ -46,6 +50,7 @@ class AccountRoutes extends StatefulWidget {
     this.onOpenConversation,
     this.mailbox,
     this.push,
+    this.history,
   });
   final AccountModel model;
   final Widget child;
@@ -53,6 +58,7 @@ class AccountRoutes extends StatefulWidget {
   final ValueChanged<List<int>>? onOpenConversation;
   final MailboxModel? mailbox;
   final PushModel? push;
+  final HistoryModel? history;
   @override
   State<AccountRoutes> createState() => _AccountRoutesState();
 }
@@ -76,6 +82,9 @@ class _AccountRoutesState extends State<AccountRoutes>
 
   /// The notification question was shown in this run.
   bool _pushAsked = false;
+
+  /// The device that was just linked, until the question whether to hand over the history.
+  ({List<int> to, Future<HistorySummary?> summary})? _linked;
   AccountModel get model => widget.model;
   @override
   void initState() {
@@ -143,6 +152,7 @@ class _AccountRoutesState extends State<AccountRoutes>
       unawaited(widget.mailbox?.accountActive());
       unawaited(widget.push?.start());
     }
+    if (hasConversations(model.snapshot)) unawaited(widget.history?.start());
   }
 
   /// The page after onboarding: the notification question while the platform
@@ -406,14 +416,52 @@ class _AccountRoutesState extends State<AccountRoutes>
     });
   }
 
-  void _pair([a.PairResumeView? resume]) => Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) => PairScreen(model: model, resume: resume),
-    ),
-  );
+  Future<void> _pair([a.PairResumeView? resume]) async {
+    final history = widget.history;
+    ({List<int> to, Future<HistorySummary?> summary})? linked;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PairScreen(
+          model: model,
+          resume: resume,
+          onLinkedAsNew: history?.linkedAsNew,
+          // Read ahead, so that the question comes as the screen closes.
+          onLinkedTo: history == null
+              ? null
+              : (device) => linked = (to: device, summary: history.summary()),
+        ),
+      ),
+    );
+    if (!mounted || linked == null) return;
+    _linked = linked;
+    await _askHistory();
+  }
+
+  /// Asks once whether to hand the history to the device that was just linked. On Windows
+  /// [FirstLinkScreen] goes first and calls this when it closes. The notification question is a page
+  /// of this route, so it comes to light after this one.
+  Future<void> _askHistory() async {
+    final history = widget.history;
+    final linked = _linked;
+    if (history == null || linked == null) return;
+    final summary = await linked.summary;
+    if (!mounted || _linked != linked || widget.mailbox?.firstLinkDue == true) {
+      return;
+    }
+    _linked = null;
+    if (summary == null || summary.texts == BigInt.zero) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            HistoryOfferScreen(model: history, to: linked.to, summary: summary),
+      ),
+    );
+  }
+
   void _devices() => Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) => DevicesScreen(model: model, onPair: _pair),
+      builder: (_) =>
+          DevicesScreen(model: model, onPair: _pair, history: widget.history),
     ),
   );
   void _mailboxSettings(MailboxModel mailbox) => Navigator.of(context).push(
@@ -697,6 +745,8 @@ class _AccountRoutesState extends State<AccountRoutes>
       ),
     );
     final mailbox = widget.mailbox;
-    return mailbox == null ? page : FirstLinkGate(model: mailbox, child: page);
+    return mailbox == null
+        ? page
+        : FirstLinkGate(model: mailbox, onClosed: _askHistory, child: page);
   }
 }
