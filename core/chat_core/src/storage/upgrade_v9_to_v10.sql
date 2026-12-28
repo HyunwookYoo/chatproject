@@ -49,7 +49,7 @@ CREATE TABLE history_head (
     PRIMARY KEY(installation,conversation)
 ) STRICT;
 -- Where the line over what this device will ever see of a group belongs. line is its msg_id.
--- lamport NULL: nowhere. from_install is the giver while its take goes on, and 32 zero bytes in the
+-- lamport NULL: nowhere. from_install is the giver until its hand-over is done, and 32 zero bytes in the
 -- row that counts.
 CREATE TABLE history_start (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),

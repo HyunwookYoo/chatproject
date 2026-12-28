@@ -259,6 +259,120 @@ async fn two_givers_agree_on_the_start_line() {
         has_all_texts(&net, OLD, NEW, group).await;
     }
 }
+
+/// The person left the group, missed a text, and came back: the line over that gap is in the middle.
+async fn with_return(net: &GroupNet, group: GroupId, by: usize) {
+    net.core(OLD).account.groups().leave(group).await.unwrap();
+    net.pass_until(async || net.phase(OLD, group).await == Some(GroupPhase::Left)).await;
+    net.settle_after(500).await;
+    net.text(by, group, 60, "while away").await;
+    net.settle_after(500).await;
+    net.comes(group, by, OLD).await;
+    net.text(by, group, 61, "back again").await;
+    net.settle_after(500).await;
+}
+
+/// A new device starts every group at the top, so its line of a return is there until the old one tells.
+#[tokio::test]
+async fn the_line_of_a_return_stays_over_the_gap() {
+    for founded in [true, false] {
+        for comes in [None, Some(Before), Some(Between), Some(After)] {
+            let (net, group) = GroupNet::with_past(founded).await;
+            with_return(&net, group, MINA).await;
+            let places = net.starts(OLD, group).await;
+            assert_eq!(places.len(), 2 - usize::from(founded));
+            let gap = *places.iter().max().unwrap();
+            assert!(gap > 5);
+            if let Some(comes) = comes {
+                net.moves(group, comes).await;
+            } else {
+                // The new device gives its few texts first.
+                net.links_new().await;
+                net.all_in(group, &[NEW]).await;
+                net.text(MINA, group, 62, "all are here").await;
+                net.settle_after(500).await;
+                net.hands_over(NEW, OLD).await;
+                assert_eq!(net.starts(OLD, group).await, places);
+                net.hands_over(OLD, NEW).await;
+            }
+            assert_eq!(net.starts(NEW, group).await, [gap], "{founded} {comes:?}");
+            net.hands_over(NEW, OLD).await;
+            assert_eq!(net.starts(OLD, group).await, places, "{founded} {comes:?}");
+        }
+    }
+}
+
+/// The new device comes into the group after a hand-over that ended early, and then gives.
+#[tokio::test]
+async fn a_line_after_a_stop_moves_none_on_the_old_device() {
+    for returned in [false, true] {
+        let (net, group) = GroupNet::with_past(false).await;
+        if returned {
+            with_return(&net, group, MINA).await;
+        }
+        let places = net.starts(OLD, group).await;
+        net.door(false).await;
+        net.links_new().await;
+        let held = net.pause(HistoryPoint::AfterHeads).await;
+        give(net.core(OLD), net.core(NEW)).await;
+        let at = net.reached(held).await;
+        let old = installation(net.core(OLD)).await;
+        net.core(NEW).account.history().stop(old).await.unwrap();
+        drop(at);
+        net.is_over(OLD, NEW, HistoryState::Partial).await;
+        net.door(true).await;
+        net.all_in(group, &[NEW]).await;
+        net.text(MINA, group, 62, "all are here").await;
+        net.settle_after(500).await;
+        net.hands_over(NEW, OLD).await;
+        assert_eq!(net.starts(OLD, group).await, places, "{returned}");
+        net.hands_over(OLD, NEW).await;
+        assert_eq!(net.starts(NEW, group).await.first(), places.first(), "{returned}");
+    }
+}
+
+/// The third device of the person came into the group after the return.
+#[tokio::test]
+async fn two_givers_agree_on_the_line_of_a_return() {
+    const LATER: usize = 2;
+    for old_first in [true, false] {
+        let net = GroupNet::new(&[&[OLD, NEW, LATER], &[3]]).await;
+        for n in [OLD, LATER, 3] {
+            net.cut(NEW, n).await;
+        }
+        net.cut(OLD, LATER).await;
+        net.meet(OLD, 3).await;
+        let group = net.create(OLD, &[]).await;
+        net.comes(group, OLD, 3).await;
+        for id in 1..=6 {
+            net.text(3, group, id, "past").await;
+            net.settle_after(500).await;
+        }
+        with_return(&net, group, 3).await;
+        let gap = net.starts(OLD, group).await;
+        net.link(OLD, LATER).await;
+        net.all_in(group, &[LATER]).await;
+        net.text(3, group, 62, "all are here").await;
+        net.settle_after(500).await;
+        for n in [OLD, LATER] {
+            net.link(n, NEW).await;
+        }
+        for n in [OLD, NEW, LATER] {
+            net.core(n).account.mailbox_sync_now().await.unwrap();
+        }
+        net.all_in(group, &[NEW]).await;
+        let givers = if old_first { [OLD, LATER] } else { [LATER, OLD] };
+        for giver in givers {
+            net.hands_over(giver, NEW).await;
+        }
+        assert_eq!(net.starts(NEW, group).await, gap, "{old_first}");
+        net.hands_over(NEW, OLD).await;
+        net.hands_over(NEW, LATER).await;
+        for n in [OLD, LATER] {
+            assert_eq!(net.starts(n, group).await, gap, "{old_first} {n}");
+        }
+    }
+}
 async fn has_all_texts(net: &GroupNet, of: usize, n: usize, group: GroupId) {
     assert_eq!(net.texts(n, group).await, net.texts(of, group).await);
 }
@@ -488,6 +602,46 @@ async fn what_was_read_on_the_giver_comes_in_read() {
         net.settle_after(500).await;
         assert_eq!(look(NEW).await.unread, look(OLD).await.unread, "{comes:?}");
         assert_eq!(net.alerts(NEW, group), before, "{comes:?}");
+    }
+}
+
+/// Jun starts at the top of the group. What the person read on the old device before says nothing of it.
+#[tokio::test]
+async fn the_first_text_of_a_newcomer_alerts() {
+    for is_over in [true, false] {
+        let (net, group) = GroupNet::with_past(true).await;
+        net.share_read(OLD).await;
+        net.door(false).await;
+        net.links_new().await;
+        let held = net.pause(HistoryPoint::AfterHeads).await;
+        give(net.core(OLD), net.core(NEW)).await;
+        let mut at = Some(net.reached(held).await);
+        net.door(true).await;
+        net.all_in(group, &[NEW]).await;
+        net.settle_after(500).await;
+        let shown = page(net.core(OLD), group).await.into_iter();
+        let last = shown.map(|m| m.lamport).max().unwrap();
+        let groups = net.core(OLD).account.groups();
+        groups.mark_read(group, last).await.unwrap();
+        net.go_on(12).await;
+        if is_over {
+            at.take();
+            net.is_over(OLD, NEW, HistoryState::Done).await;
+        }
+        let before = [OLD, NEW].map(|n| net.alerts(n, group));
+        net.comes(group, OLD, JUN).await;
+        let key = net.text(JUN, group, 60, "hello").await;
+        net.pass_until(async || net.shows(OLD, key).await).await;
+        assert!(message(net.core(OLD), key).await.unwrap().lamport < last);
+        at.take();
+        net.is_over(OLD, NEW, HistoryState::Done).await;
+        net.pass_until(async || net.shows(NEW, key).await).await;
+        net.settle_after(500).await;
+        for (n, before) in [OLD, NEW].into_iter().zip(before) {
+            let unread = net.store(n).group_look(group).await.unwrap().unread;
+            let alerts = net.alerts(n, group) - before;
+            assert_eq!((unread, alerts), (1, 1), "{is_over} {n}");
+        }
     }
 }
 

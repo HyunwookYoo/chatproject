@@ -831,8 +831,8 @@ fn lines(g: &Group<'_>, before: &Roster, fact: &Fact, wall: u64) -> R<()> {
     Ok(())
 }
 /// The line over everything this device will ever see of the group. It comes from the stay, so
-/// there is one for each time the person is in the group. After a hand-over it goes where the history
-/// says, which may be nowhere.
+/// there is one for each time the person is in the group. It goes where the history says, which may be
+/// nowhere. That holds too for what a giver said before its hand-over is over, or was stopped.
 pub(super) fn start(g: &Group<'_>, wall: u64) -> R<()> {
     // Nobody, if the Welcome came after the person was removed again.
     let me = g.now.people.get(&g.me.peer);
@@ -842,15 +842,29 @@ pub(super) fn start(g: &Group<'_>, wall: u64) -> R<()> {
     let id = &stay.0[..16];
     let said = one(
         g.tx,
-        "SELECT lamport FROM history_start WHERE conversation=?1 AND line=?2 AND from_install=zeroblob(32)",
+        "SELECT lamport,from_install=zeroblob(32) FROM history_start WHERE conversation=?1 AND line=?2 ORDER BY 2 DESC,1 DESC LIMIT 1",
         params![g.id.0.as_slice(), id],
-        |r| r.get::<_, Option<i64>>(0),
+        |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, bool>(1)?)),
     )?;
+    let put = |at| put_start(g.tx, g.id, (g.me.peer, &me.name), id, at, wall);
     match said {
-        Some(Some(at)) => put_start(g.tx, g.id, (g.me.peer, &me.name), id, at, wall),
-        Some(None) => Ok(()),
+        Some((Some(at), _)) => put(at),
+        Some((None, true)) => Ok(()),
+        // The head has raised `lamport_max` to the last text. Above it is the place of the next one: with
+        // the line there, a text that was read on another device before it came here would be unread.
+        Some((None, false)) => put(i64::MAX),
         None => line(g, START_LINE, g.me.peer, ChangeId(stay.0), &me.name, wall),
     }
+}
+/// Whether the person was in the group before the stay with this line, as far as this device knows.
+pub(in crate::message) fn is_return(
+    tx: &Transaction<'_>,
+    group: GroupId,
+    me: PeerId,
+    line: MessageId,
+) -> R<bool> {
+    let first = super::facts(tx, group)?.first_stay(me);
+    Ok(first.is_some_and(|stay| stay.0[..16] != line.0))
 }
 /// Writes that line at a place in the history, if it is not here.
 pub(in crate::message) fn put_start(

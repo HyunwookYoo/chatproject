@@ -447,14 +447,6 @@ pub(super) fn take_read(g: &Group<'_>, maker: DeviceId, lamport: u64) -> R<bool>
         "UPDATE group_chat SET read_in=NULL,read_to=?2 WHERE conversation=?1 AND read_to<=?2",
         params![g.id.0.as_slice(), integer(lamport)?],
     )?;
-    // The head of a hand-over raises `lamport_max` before the texts come, and a line goes above it.
-    let newest = one(
-        g.tx,
-        "SELECT lamport FROM message WHERE conversation=?1 AND kind=1 ORDER BY lamport DESC LIMIT 1",
-        params![g.id.0.as_slice()],
-        |r| uint(r, 0),
-    )?;
-    let here = newest.unwrap_or(0);
     if lamport > here {
         write(
             g.tx,

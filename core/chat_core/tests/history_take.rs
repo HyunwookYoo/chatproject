@@ -1178,14 +1178,13 @@ async fn an_end_is_said_until_it_is_heard() {
         (row.state, row.told, row.ended_at_ms),
         (3, false, Some(NOW + 5))
     );
-    // What the first one said of the line stays. The second one says nothing.
+    // What the first one said of the line counts. A line that is written later goes by the second one if nothing counts.
     assert_eq!(taker.count("history_head").await, 0);
-    let none = [
-        Value::Blob(vec![0; 32]),
-        Value::Blob(vec![1; 16]),
-        Value::Null,
-    ];
-    assert_eq!(taker.rows(STARTS).await, [none]);
+    let none = |from: [u8; 32]| {
+        let line = Value::Blob(vec![1; 16]);
+        [Value::Blob(from.to_vec()), line, Value::Null]
+    };
+    assert_eq!(taker.rows(STARTS).await, [none([0; 32]), none(GIVER.0)]);
 
     let much = HistoryDbOp::Offered {
         from: OTHER,

@@ -7,7 +7,7 @@ use super::super::store::{
     ANSWER_KIND, INVITE_KIND, TEXT_KIND, bump, bytes, conversation_id, ensure_conversation, find,
     integer, invalid, uint,
 };
-use super::super::types::{ConversationId, MessageKey};
+use super::super::types::{ConversationId, MessageId, MessageKey};
 use super::{Here, HistoryDbReply, R, TakeRow};
 use crate::account::{InstallationId, PeerId};
 use crate::history::wire::{put_at, take_at};
@@ -138,12 +138,7 @@ pub(super) fn take(
         ],
     )?;
     if over {
-        // It is nowhere if one giver says so, and else above all that came: min() with a NULL is NULL.
-        write(
-            here.tx,
-            "INSERT INTO history_start SELECT conversation,line,zeroblob(32),lamport FROM history_start WHERE from_install=?1 ON CONFLICT DO UPDATE SET lamport=min(lamport,excluded.lamport)",
-            params![from.0.as_slice()],
-        )?;
+        join_starts(here, from)?;
         changed.extend(move_starts(here)?);
         forget(here, from)?;
     }
@@ -177,7 +172,12 @@ pub(super) fn end(
         return Ok(HistoryDbReply::Gone);
     }
     if state == STOPPED {
-        forget(here, from)?;
+        // `entries::start` still goes by what it said of the lines.
+        write(
+            here.tx,
+            "DELETE FROM history_head WHERE installation=?1",
+            params![from.0.as_slice()],
+        )?;
     }
     Ok(HistoryDbReply::Done)
 }
@@ -261,13 +261,47 @@ fn is_after(next: &HistoryAt, at: &HistoryAt) -> bool {
             (Texts { .. } | Last { .. }, _) => false,
         }
 }
-/// What `from` said that counts only until its hand-over ends.
+/// What `from` said until its hand-over was done.
 fn forget(here: &Here<'_>, from: InstallationId) -> R<()> {
     for sql in [
         "DELETE FROM history_head WHERE installation=?1",
         "DELETE FROM history_start WHERE from_install=?1",
     ] {
         write(here.tx, sql, params![from.0.as_slice()])?;
+    }
+    Ok(())
+}
+/// What `from` said of its lines counts from now on, together with what counted before and the line that
+/// is here. A line is nowhere if one says so: min() with a NULL is NULL. The line of the first stay goes
+/// above all that came. A device that came in later has the line of a return at the top too, so there
+/// the place furthest down is the one over the gap.
+fn join_starts(here: &Here<'_>, from: InstallationId) -> R<()> {
+    let me = here.me.peer;
+    let said = rows_of(
+        here.tx,
+        "SELECT conversation,line,min(giver,before,own),max(giver,before,own) FROM (
+             SELECT s.conversation,s.line,s.lamport giver,iif(c.line IS NULL,s.lamport,c.lamport) before,coalesce(m.lamport,s.lamport) own
+             FROM history_start s
+             LEFT JOIN history_start c ON c.conversation=s.conversation AND c.line=s.line AND c.from_install=zeroblob(32)
+             LEFT JOIN message m ON m.conversation=s.conversation AND m.sender_peer=?2 AND m.sender_install=zeroblob(32) AND m.msg_id=s.line AND m.kind=?3
+             WHERE s.from_install=?1)",
+        params![from.0.as_slice(), me.0.as_slice(), START_KIND],
+        |r| {
+            let places: [Option<i64>; 2] = [r.get(2)?, r.get(3)?];
+            Ok((ConversationId(bytes(r, 0)?), MessageId(bytes(r, 1)?), places))
+        },
+    )?;
+    for (group, line, [top, bottom]) in said {
+        let lower = top != bottom && entries::is_return(here.tx, group, me, line)?;
+        write(
+            here.tx,
+            "INSERT OR REPLACE INTO history_start VALUES(?1,?2,zeroblob(32),?3)",
+            params![
+                group.0.as_slice(),
+                line.0.as_slice(),
+                if lower { bottom } else { top }
+            ],
+        )?;
     }
     Ok(())
 }

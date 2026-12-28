@@ -99,8 +99,11 @@ async fn same_history(x: &Fixture, y: &Fixture) {
     }
 }
 async fn has_all(of: &Fixture, f: &Fixture) {
+    has_these(history(of).await, f).await;
+}
+async fn has_these(texts: Vec<(chat_core::ConversationView, Vec<MessageView>)>, f: &Fixture) {
     let here = history(f).await;
-    for (talk, texts) in history(of).await {
+    for (talk, texts) in texts {
         let (_, here) = here.iter().find(|(t, _)| t.id == talk.id).unwrap();
         assert!(texts.iter().all(|text| here.contains(text)), "a text lacks");
     }

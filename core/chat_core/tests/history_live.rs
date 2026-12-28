@@ -266,8 +266,10 @@ async fn history_that_the_giver_is_still_taking_comes_too() {
                 rows[0][0] != rusqlite::types::Value::Integer(400)
             });
         }
+        let had = history(a1).await;
         drop(of_a1);
         over(a1, a2, &[a3]).await;
+        has_these(had, a2).await;
         if a2_waits {
             same_history(a1, a2).await;
         }
