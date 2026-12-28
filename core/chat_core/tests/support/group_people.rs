@@ -133,6 +133,23 @@ impl GroupNet {
         let view = self.view(n, group).await;
         view.is_some_and(|view| view.phase == GroupPhase::Member && !view.connecting)
     }
+    /// These people accept an invite of `by`, whose group is as old as they know, and ask for a leaf.
+    /// Whoever `by` is linked to hears of it.
+    async fn come(&self, group: GroupId, by: usize, guests: &[usize]) {
+        let mut asked = Vec::new();
+        for n in guests {
+            let (person, founder) = (self.person(*n), StayId(group.0));
+            let accept = person.accept(group, &self.name(*n), &self.person(by), founder, &[]);
+            let record = person.published(&self.records[&self.cores[*n].account]);
+            let join = self.store(*n).group_ask(group, WALL).await.unwrap();
+            for entry in [&accept.entry, &record.entry, &join] {
+                asked.push(self.change(by, group, entry).await);
+            }
+        }
+        self.spread(by, group, &asked).await;
+        self.reread(group, guests).await;
+        self.settle().await;
+    }
     async fn all_in(&self, group: GroupId, cores: &[usize]) {
         self.pass_until(async || {
             let mut all = true;

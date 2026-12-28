@@ -1061,23 +1061,6 @@ async fn a_text_sealed_far_behind_reaches_a_phone_that_replaced_another() {
 // Somebody is in, and has no leaf yet
 
 impl GroupNet {
-    /// These people accept an invite of `by`, whose group is as old as they know, and ask for a leaf.
-    /// Whoever `by` is linked to hears of it.
-    async fn come(&self, group: GroupId, by: usize, guests: &[usize]) {
-        let mut asked = Vec::new();
-        for n in guests {
-            let (person, founder) = (self.person(*n), StayId(group.0));
-            let accept = person.accept(group, &self.name(*n), &self.person(by), founder, &[]);
-            let record = person.published(&self.records[&self.cores[*n].account]);
-            let join = self.store(*n).group_ask(group, WALL).await.unwrap();
-            for entry in [&accept.entry, &record.entry, &join] {
-                asked.push(self.change(by, group, entry).await);
-            }
-        }
-        self.spread(by, group, &asked).await;
-        self.reread(group, guests).await;
-        self.settle().await;
-    }
     /// The founders are linked, and `guests` are in as far as they know. None of them commits.
     async fn at_the_door(&self, founders: &[usize], guests: &[usize]) -> GroupId {
         let group = self.found(founders).await;
