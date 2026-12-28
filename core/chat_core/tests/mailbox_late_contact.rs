@@ -196,6 +196,29 @@ async fn a_deleted_contact_holds_nothing_up_and_does_not_come_back() {
     assert_eq!(shown(&late.phone, late.conv).await, [four]);
 }
 
+/// B is deleted on the phone while the computer's answer with a text of B is on its way.
+#[tokio::test]
+async fn a_contact_deleted_meanwhile_leaves_no_key() {
+    let late = Late::new().await;
+    let account = &late.phone.account;
+    let page = account.mailbox_test_pause_page().await.unwrap();
+    delivered(&late.b1, &late.computer, &[&late.phone], 1).await;
+    settle!(late.all(), !page.is_empty());
+    let page = page.await.unwrap();
+    let text = account.mailbox_test_pause_page().await.unwrap();
+    drop(page);
+    settle!(late.all(), !text.is_empty());
+    let text = text.await.unwrap();
+    befriend(&late.phone, &late.b1).await;
+    account.delete_contact(late.b1.peer).await.unwrap();
+    drop(text);
+    late.passed_over().await;
+    assert_eq!(waiting(&late.phone).await, 0);
+    befriend(&late.phone, &late.b1).await;
+    quiet(&late.all()).await;
+    assert!(shown(&late.phone, late.conv).await.is_empty());
+}
+
 /// A read that the computer shares comes along. One that it keeps to itself does not.
 #[tokio::test]
 async fn a_text_read_on_the_computer_does_not_alert() {

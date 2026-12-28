@@ -666,7 +666,8 @@ impl AccountHandle {
             .await
             .map(|_| ())
     }
-    /// Hold the next page answer before the actor sees it, until the returned sender is dropped.
+    /// Hold the next page answer, or the plaintext answers for a page, before the actor sees it,
+    /// until the returned sender is dropped.
     pub async fn mailbox_test_pause_page(
         &self,
     ) -> Result<oneshot::Receiver<oneshot::Sender<()>>, CoreError> {
@@ -2205,7 +2206,10 @@ impl Manager {
     async fn ask_for_texts(&mut self, holder: InstallationId, conn: usize, request: Request) {
         let asked = match self.mailbox_db(MailboxDbOp::Met(holder), request).await {
             Ok(MailboxDbReply::Met(keys)) => keys,
-            _ => Vec::new(),
+            _ => {
+                self.pull_failed(holder, "storage", request).await;
+                return;
+            }
         };
         let session = self
             .own_sessions()
@@ -2465,6 +2469,8 @@ impl Manager {
         };
         let mailbox = self.auth.send.clone();
         let ticket = request.ticket;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        let pause = self.messages.mailbox.pause_page.take();
         tokio::spawn(async move {
             let mut answers = Vec::new();
             for entry in &page.unopened {
@@ -2475,6 +2481,12 @@ impl Manager {
                 if !resolved {
                     break;
                 }
+            }
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            if let Some(entered) = pause {
+                let (release, wait) = oneshot::channel();
+                let _ = entered.send(release);
+                let _ = wait.await;
             }
             let _ = mailbox
                 .send(Input::Mailbox(MailboxEvent {
@@ -2552,7 +2564,8 @@ impl Manager {
     /// Stores one handed-over plaintext record, of the text whose ciphertext hashes to `ct_hash`,
     /// in the conversation it belongs to here, under the rules its ciphertext would have been
     /// taken by (`receive_app`). A text from the other account stored just now is notified with
-    /// the rest of the pull. Without the contact only its key is kept.
+    /// the rest of the pull. Without the contact only its key is kept, and nothing of a contact
+    /// deleted here.
     async fn store_plain(
         &mut self,
         holder: InstallationId,
@@ -2567,6 +2580,10 @@ impl Manager {
             .conversation_peer(record.conversation, record.sender_peer)
             .filter(|peer| own || *peer == record.sender_peer)
         else {
+            // Deleted while the answer was on its way.
+            if self.deleted_contact(key.conversation, key.sender) {
+                return Ok(());
+            }
             let op = MailboxDbOp::Wait { key, holder };
             return self.mailbox_db(op, request).await.map(|_| ());
         };
