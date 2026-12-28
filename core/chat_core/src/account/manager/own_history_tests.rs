@@ -296,6 +296,127 @@ async fn of_two_changes_at_once_the_lower_seq_shows_the_conflict_and_keeps_its_r
     assert!(records.tombstones.iter().any(|t| t.target_installation == device(41).installation_id));
 }
 
+/// The clock was wrong once: a lookup then found my renewal, which looked like one from the future
+/// and only raised the highest seq seen. The accepted record, or one before it, is no conflict
+/// after that. The renewal goes on.
+#[tokio::test]
+async fn a_higher_seq_without_its_record_does_not_lock_the_account() {
+    for list in ["accepted", "same", "before_the_link"] {
+        for saved in [false, true] {
+            let case = format!("{list} saved={saved}");
+            let mut local = linked_fixture();
+            wait_for(&mut local, "renewal");
+            let renewal = local.records.pending[0].signed.clone();
+            let accepted = local.records.accepted.clone().unwrap();
+            let found = if list == "accepted" { accepted } else { history(&local, list) };
+            let mut h = Harness::new(local, Some(renewal.packet.clone())).await;
+            h.clock.set_unix_seconds(NOW - 400);
+            assert_eq!(refresh(&mut h).await, Err(ErrorCode::AccountRestricted), "{case}");
+            assert_eq!(h.manager.local().unwrap().records.observed_seq, renewal.seq, "{case}");
+            h.clock.set_unix_seconds(NOW);
+            if saved {
+                // As earlier versions left it.
+                let mut records = h.manager.local().unwrap().records.clone();
+                records.conflict = Some(found.clone());
+                records.state = PublicationState::Conflict;
+                records.pending[0].status = PacketStatus::Held;
+                let request = h.manager.ready().unwrap();
+                h.manager.commit_records(records, request).await.unwrap();
+            }
+            finds(&h, &found);
+            assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+            assert!(h.manager.local().unwrap().records.conflict.is_none(), "{case}");
+            assert!(!h.manager.local_authorized(), "{case}");
+            assert!(last_sent(&h).hash == renewal.hash, "{case}");
+            finds(&h, &renewal);
+            assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+            assert!(h.manager.local_authorized(), "{case}");
+        }
+    }
+}
+
+/// An add that expired before it was observed is signed again only on a list that the lookup
+/// found. Without one it is dropped and the accepted list goes on. A revoke still goes out.
+#[tokio::test]
+async fn an_expired_add_is_not_signed_again_without_a_confirmed_list() {
+    for found in ["accepted", "same", "before_the_link", "nothing"] {
+        for change in ["add", "revoke"] {
+            let case = format!("{change}, found {found}");
+            let mut local = linked_fixture();
+            wait_for(&mut local, change);
+            let accepted = local.records.accepted.clone().unwrap();
+            let changed = local.records.pending[0].signed.record.devices.clone();
+            let answer = match found {
+                "nothing" => None,
+                "accepted" => Some(accepted.clone()),
+                list => Some(history(&local, list)),
+            };
+            let mut h = Harness::new(local, answer.map(|a| a.packet)).await;
+            h.clock.set_unix_seconds(2001);
+            assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+            let dropped = change == "add" && found != "accepted";
+            let wanted = if dropped { &accepted.record.devices } else { &changed };
+            let sent = last_sent(&h);
+            assert_eq!(&sent.record.devices, wanted, "{case}");
+            finds(&h, &sent);
+            assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+            assert!(h.manager.local_authorized(), "{case}");
+            assert!(h.manager.local().unwrap().records.pending.is_empty(), "{case}");
+        }
+    }
+}
+
+/// A recovery that knew no list to replace, off for a week: its first packet, found after it was
+/// signed again, is not the list it replaces. The person can confirm the second one.
+#[tokio::test]
+async fn a_recovery_never_revokes_its_own_device() {
+    let (local, _) = recovery_fixture();
+    let mut h = Harness::new(local, None).await;
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    let first = last_sent(&h);
+    h.clock.set_unix_seconds(NOW + crate::account::RECORD_LIFETIME_SECONDS + 1);
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    let second = last_sent(&h);
+    assert!(second.seq > first.seq);
+    for found in [&first, &second] {
+        finds(&h, found);
+        assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict));
+        assert!(h.manager.local().unwrap().records.tombstones.is_empty());
+    }
+    h.manager.publication(Action::Confirm(second.hash)).await.unwrap();
+    let resolved = last_sent(&h);
+    finds(&h, &resolved);
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    assert!(h.manager.local_authorized());
+    assert!(h.manager.local().unwrap().records.tombstones.is_empty());
+}
+
+/// Mine was never observed. Another device recovered the account three days later, and mine comes
+/// back after a week, finds nothing and signs again. The other one is no list that I replaced.
+#[tokio::test]
+async fn an_old_unfinished_recovery_shows_a_newer_one_as_a_conflict() {
+    let (local, _) = recovery_fixture();
+    let mut h = Harness::new(local, None).await;
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    let day_3 = NOW + 3 * 86_400;
+    let newer = IdentityRecord {
+        generation: Generation([8; 16]),
+        issued_at: day_3,
+        expires_at: day_3 + crate::account::RECORD_LIFETIME_SECONDS,
+        devices: vec![device(60)],
+    };
+    let newer = signed(&h.manager.local().unwrap().keys, &newer, day_3 * 1_000_000);
+    h.clock.set_unix_seconds(NOW + crate::account::RECORD_LIFETIME_SECONDS + 1);
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    assert!(last_sent(&h).seq > newer.seq);
+    let sent = h.backend.published.load(Ordering::SeqCst);
+    finds(&h, &newer);
+    assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict));
+    assert_eq!(h.manager.view().publication.conflict_hash, Some(newer.hash));
+    assert!(h.manager.local().unwrap().records.tombstones.is_empty());
+    assert_eq!(h.backend.published.load(Ordering::SeqCst), sent);
+}
+
 /// The account of `linked_fixture` recovered by phrase on a new device, and records of the list
 /// it replaces: (first, renewed by an old device with one more device, before the first).
 fn recovery_fixture() -> (LocalAccount, [SignedRecord; 3]) {
