@@ -848,6 +848,44 @@ async fn a_text_that_the_first_guest_took_is_sent() {
     assert_eq!(net.sealed(0, group).await.0, 1);
 }
 
+/// 1 took the text of 0, and the session ended before 0 had all that 1 gives. 0 cannot tell then whether 1
+/// could open it. It counts as sent, and is sealed again only once the group is more than 10 epochs further.
+/// Then 2, who came in after that, gets it too.
+#[tokio::test]
+async fn a_text_that_went_out_as_the_session_ended_is_sealed_again_only_far_behind() {
+    for (commits, copies, late) in [(5, 1, &[][..]), (11, 2, &["for 1"])] {
+        let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+        let group = net.found(&[0, 1]).await;
+        for n in 0..3 {
+            net.never_commit(n, true).await;
+        }
+        let key = net.text(0, group, 1, "for 1").await;
+        net.pass(12_000, 1_000).await;
+        net.endless(1, true).await;
+        net.link(0, 1).await;
+        net.until(async || net.state_of(0, key).await == DeliveryState::SentDirect)
+            .await;
+        let status = net.store(0).group_status(group).await.unwrap();
+        assert!(status.waiting.unsure, "{commits}");
+        net.cut(0, 1).await;
+        net.endless(1, false).await;
+        net.admit(group, 0, &[2]).await;
+        net.commits(group, 0, &[1, 2], commits).await;
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            net.link(a, b).await;
+            net.settle().await;
+        }
+        net.pass(12_000, 1_000).await;
+        net.together(group, 0, &[1, 2]).await;
+        net.all_show(group, &[0, 1], &["for 1"]).await;
+        net.all_show(group, &[2], late).await;
+        assert_eq!(net.alerts(1, group), 1, "{commits}");
+        assert_eq!(net.alerts(2, group), late.len() as u32, "{commits}");
+        assert_eq!(net.sealed(0, group).await.0, copies, "{commits}");
+        assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+    }
+}
+
 /// Nobody had the text of 0 when 2 came in and the group went on, so it has not gone out yet: 1, who was
 /// in when it was written, and 2 both get it.
 #[tokio::test]
