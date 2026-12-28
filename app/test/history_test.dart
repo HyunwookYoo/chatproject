@@ -743,7 +743,14 @@ void main() {
     (take, HistoryState.done, 0, '대화 기록을 모두 받았어요 · 12월 28일', null, null),
     (give, HistoryState.done, 3, '넘겼어요. 글 3개는 넘기지 못했어요', null, null),
     (take, HistoryState.done, 3, '받았어요. 글 3개는 받지 못했어요', null, null),
-    (give, HistoryState.full, 0, '상대 기기의 저장 공간이 부족해요', '다시 시도', 'retry'),
+    (
+      give,
+      HistoryState.full,
+      0,
+      '저장 공간이 부족해서 멈췄어요. 두 기기의 저장 공간을 확인해 주세요',
+      '다시 시도',
+      'retry',
+    ),
     (take, HistoryState.full, 0, '저장 공간이 부족해서 멈췄어요', '다시 시도', 'retry'),
     (
       give,

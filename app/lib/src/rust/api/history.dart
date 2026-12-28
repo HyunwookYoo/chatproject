@@ -45,7 +45,7 @@ enum HistoryState {
   partial,
   done,
 
-  /// The device that takes has no room left.
+  /// The device that takes has no room left or, with `Give`, one of the two.
   full,
 
   /// The other device does not know hand-overs yet. Only with `Give`.

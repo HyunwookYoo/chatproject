@@ -24,7 +24,8 @@ String historyLine(HistoryView view) => switch ((view.role, view.state)) {
   (HistoryRole.give, HistoryState.partial) => '일부만 넘겼어요 · ${_progress(view)}',
   (HistoryRole.give, HistoryState.done) when view.lost > 0 => _lost(view),
   (HistoryRole.give, HistoryState.done) => '모두 넘겼어요 · ${_day(view)}',
-  (HistoryRole.give, HistoryState.full) => '상대 기기의 저장 공간이 부족해요',
+  // It may be either device that is full.
+  (HistoryRole.give, HistoryState.full) => '저장 공간이 부족해서 멈췄어요. 두 기기의 저장 공간을 확인해 주세요',
   (HistoryRole.take, HistoryState.running) => '받는 중 · ${_progress(view)}',
   (HistoryRole.take, HistoryState.partial) => '일부만 받았어요 · ${_progress(view)}',
   (HistoryRole.take, HistoryState.done) when view.lost > 0 => _lost(view),

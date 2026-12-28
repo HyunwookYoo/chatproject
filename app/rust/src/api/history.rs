@@ -29,7 +29,7 @@ pub enum HistoryState {
     /// It ended before everything was there.
     Partial,
     Done,
-    /// The device that takes has no room left.
+    /// The device that takes has no room left or, with `Give`, one of the two.
     Full,
     /// The other device does not know hand-overs yet. Only with `Give`.
     Outdated,
