@@ -439,7 +439,8 @@ async fn handle_that_nobody_can_open_is_given_up() {
 
 /// A1 hands its new handle to its mailbox A2, and then its group loses to that of B1. A1 seals the
 /// handle again in B1's group and brings it to B1 itself. Nobody can open what A2 has, so after a while
-/// A2 sends it once an hour only, but a text, which A1 may still replace, as often as before.
+/// A2 sends it once an hour only, but a text, which A1 may still replace, as often as before. That stays
+/// so when B1 is away.
 #[tokio::test]
 async fn mailbox_seldom_tries_a_handle_of_a_lost_group() {
     let (a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
@@ -484,20 +485,26 @@ async fn mailbox_seldom_tries_a_handle_of_a_lost_group() {
         let (text, handle): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.msg_id == text.id);
         (text[0].attempts, handle[0].attempts)
     };
-    let hours = async |hours: u32| {
+    let hours = async |on: &[&Fixture], hours: u32| {
         let before = tries().await;
         for _ in 0..hours * 120 {
-            step(&[&a2, &b1], 30_000).await;
+            step(on, 30_000).await;
         }
         let after = tries().await;
         (after.0 - before.0, after.1 - before.1)
     };
-    let (_, handle) = hours(2).await;
+    let (_, handle) = hours(&[&a2, &b1], 2).await;
     assert!(handle > 100, "{handle} tries of the handle");
-    hours(3).await;
-    let (text, handle) = hours(4).await;
+    hours(&[&a2, &b1], 3).await;
+    let (text, handle) = hours(&[&a2, &b1], 4).await;
     assert!(text > 200, "{text} tries of the text");
     assert!((3..=5).contains(&handle), "{handle} tries of the handle");
+    let b1_id = installation(&b1).await;
+    let _b1 = stop(b1);
+    a2.account.mls_test_close_session(b1_id).await.unwrap();
+    let (text, handle) = hours(&[&a2], 4).await;
+    assert!(text > 200, "{text} tries of the text with B1 away");
+    assert!((3..=5).contains(&handle), "{handle} tries of the handle with B1 away");
 }
 
 /// B1 deleted A1, and has refused A1's handle for an hour. Then B1 goes off.

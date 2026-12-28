@@ -1782,12 +1782,16 @@ impl Manager {
                 self.dial_peer(entry.peer, now, request);
                 // M8 spec 8.2: no device of the peer reached, so into their queues.
                 self.queue_handed_off(key, entry.peer, &[], request).await;
+                // One that was refused many times keeps its slow pace while the peer is away.
+                let refused = self.messages.mailbox.refused.get(&key).is_some_and(|(hash, tries)| {
+                    *hash == ct_hash && *tries >= super::push::REFUSED_TRIES
+                });
                 let op = MailboxDbOp::HandoffResult {
                     origin,
                     conversation: entry.conversation,
                     msg_id: entry.msg_id,
                     ct_hash,
-                    outcome: HandoffOutcome::Retry,
+                    outcome: if refused { HandoffOutcome::Refused } else { HandoffOutcome::Retry },
                     now,
                     wall: self.services.clock.wall_ms(),
                 };
