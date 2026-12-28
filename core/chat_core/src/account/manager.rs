@@ -172,6 +172,7 @@ enum Command {
     ContactTestAdd(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Contacts(oneshot::Sender<Result<Vec<super::ContactView>, CoreError>>),
     ConfirmSafety(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
+    DismissNewDevice(PeerId, oneshot::Sender<Result<(), CoreError>>),
     DeleteContact(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Connect(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Prepare(oneshot::Sender<Result<CandidateInfo, CoreError>>),
@@ -294,6 +295,7 @@ impl Command {
             | Self::Resolve(_, reply)
             | Self::RepublishAccepted(_, reply)
             | Self::ConfirmSafety(_, _, reply)
+            | Self::DismissNewDevice(_, reply)
             | Self::DeleteContact(_, reply) => {
                 let _ = reply.send(Err(error));
             }
@@ -535,6 +537,10 @@ impl AccountHandle {
     pub async fn confirm_safety(&self, peer: PeerId, digest: [u8; 32]) -> Result<(), CoreError> {
         self.send(|reply| Command::ConfirmSafety(peer, digest, reply))
             .await
+    }
+    /// The user saw that `peer` has a new device: `ContactView::new_device` ends until the next one.
+    pub async fn dismiss_new_device(&self, peer: PeerId) -> Result<(), CoreError> {
+        self.send(|reply| Command::DismissNewDevice(peer, reply)).await
     }
     /// Deletes `peer` as a contact on this device (invite consent spec 13); not a contact: done.
     pub async fn delete_contact(&self, peer: PeerId) -> Result<(), CoreError> {
@@ -1493,6 +1499,7 @@ impl Manager {
                         Command::ContactTestAdd(peer,reply) => {let result=self.contact_test_add(peer).await;let _=reply.send(result);}
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
+                        Command::DismissNewDevice(peer,reply) => {let result=self.dismiss_new_device(peer).await;let _=reply.send(result);}
                         Command::DeleteContact(peer,reply) => {let result=self.delete_contact(peer).await;let _=reply.send(result);}
                         Command::Connect(peer,reply) => {self.auth.connects.push_back(super::connection::Connecting::new(peer,queued.ticket,reply));}
                         Command::Prepare(reply) => { let result = self.prepare().await; let _ = reply.send(result); }
@@ -3436,6 +3443,16 @@ impl Manager {
         let AccountState::Active(local) = &mut state else {
             unreachable!()
         };
+        for contact in &mut local.contacts {
+            let accepted = |records: &[super::connection::RemoteRecord]| {
+                let at = records.binary_search_by_key(&contact.peer, |r| r.peer);
+                at.ok().map(|at| records[at].accepted.record.clone())
+            };
+            // The first list of a contact is all news, so it shows nothing.
+            if let (Some(before), Some(after)) = (accepted(&local.remote), accepted(&remote)) {
+                contact.list_changed(&before, &after);
+            }
+        }
         local.remote = remote;
         local.revision = revision;
         let result = self.persist(&state, request).await;
@@ -3494,14 +3511,15 @@ impl Manager {
             return Ok(());
         }
         let now = self.services.clock.unix_seconds();
+        let revoked = self.revoked_of(peer);
         let mut remote = self.local()?.remote.clone();
         let stranger = self.auth.strangers.iter().position(|r| r.peer == peer);
         let mut left = None;
         let result = if let Some(existing) = remote.iter_mut().find(|r| r.peer == peer) {
-            existing.observe(signed, now)
+            existing.observe(signed, now, &revoked)
         } else if !durable {
             let result = match stranger {
-                Some(at) => self.auth.strangers[at].observe(signed, now),
+                Some(at) => self.auth.strangers[at].observe(signed, now, &revoked),
                 None => {
                     self.prune_strangers();
                     let first = super::connection::RemoteRecord::first(peer, signed, now);
@@ -3516,7 +3534,7 @@ impl Manager {
             let (entry, result) = match stranger {
                 Some(at) => {
                     let mut entry = self.auth.strangers[at].clone();
-                    let result = entry.observe(signed, now);
+                    let result = entry.observe(signed, now, &revoked);
                     (entry, result)
                 }
                 None => (super::connection::RemoteRecord::first(peer, signed, now), Ok(())),
@@ -3551,6 +3569,10 @@ impl Manager {
         let mut remote = self.local()?.remote.clone();
         let entry = remote.iter_mut().find(|r| r.peer == peer)
             .ok_or_else(|| unavailable(ErrorCode::RecordUnavailable))?;
+        if entry.conflict.is_none() && entry.accepted.hash == hash {
+            // Taken without a question while the user looked at it.
+            return Ok(());
+        }
         let now = self.services.clock.unix_seconds();
         if !reviewed || signed.hash != hash || signed.seq < entry.floor
             || !signed.current(now) || signed.record.is_expired(now) {
@@ -3641,25 +3663,22 @@ impl Manager {
         self.start_remote_lookup(ticket, backend, peer, super::connection::LookupFor::Alongside);
         Some(record)
     }
-    /// Drops a conflict held for `peer` that is only an older copy of its accepted record, as
-    /// earlier versions saved it. That gives no authority to an expired record.
-    async fn drop_older_remote_conflict(
+    /// Drops a conflict held for `peer` that is only an old record, as earlier versions saved it.
+    /// That gives no authority to an expired record.
+    async fn drop_old_remote_conflict(
         &mut self,
         peer: PeerId,
         request: Request,
     ) -> Result<(), CoreError> {
-        let now = self.services.clock.unix_seconds();
+        let revoked = self.revoked_of(peer);
         for held in self.auth.strangers.iter_mut().filter(|r| r.peer == peer) {
-            if held.holds_older_copy(now) {
-                held.conflict = None;
-            }
+            held.drop_old(&revoked);
         }
         let mut remote = self.local()?.remote.clone();
-        match remote.iter_mut().find(|r| r.peer == peer && r.holds_older_copy(now)) {
-            Some(held) => held.conflict = None,
-            None => return Ok(()),
+        if remote.iter_mut().any(|r| r.peer == peer && r.drop_old(&revoked)) {
+            self.commit_remote(remote, request).await?;
         }
-        self.commit_remote(remote, request).await
+        Ok(())
     }
     /// Takes the lookup of `peer`'s record, as `observe_remote` with `durable`.
     async fn finish_remote_record(
@@ -3668,24 +3687,20 @@ impl Manager {
     ) -> Result<super::publication::SignedRecord, CoreError> {
         self.ensure_ready(request)?;
         self.auth.cached_lookups.remove(&peer);
-        self.drop_older_remote_conflict(peer, request).await?;
+        self.drop_old_remote_conflict(peer, request).await?;
         let cached;
         match lookup {
             Ok(super::Lookup::Found(packet)) => {
                 let signed = super::publication::SignedRecord::new(packet, peer)?;
-                let now = self.services.clock.unix_seconds();
-                // An older copy is nothing new, as if the lookup had found nothing (M3 5.1).
-                cached = self
-                    .remote_entry(peer)
-                    .is_some_and(|r| r.conflict.is_none() && r.is_older_copy(&signed, now));
-                if !cached {
-                    let observed = self.observe_remote(peer, signed, request, durable).await;
-                    if let Err(error) = &observed && error.code == ErrorCode::RecordConflict {
-                        use std::io::Write;
-                        let _ = writeln!(std::io::stderr().lock(), "record_conflict remote_observation source=lookup");
-                    }
-                    observed?;
+                let hash = signed.hash;
+                let observed = self.observe_remote(peer, signed, request, durable).await;
+                if let Err(error) = &observed && error.code == ErrorCode::RecordConflict {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr().lock(), "record_conflict remote_observation source=lookup");
                 }
+                observed?;
+                // An old record is nothing new, as if the lookup had found nothing (M3 5.1).
+                cached = self.remote_entry(peer).is_some_and(|r| r.accepted.hash != hash);
             }
             Ok(super::Lookup::CompletedAbsent) | Err(_) => {
                 cached = true;
@@ -3899,18 +3914,6 @@ impl Manager {
         }
         if self.grants_groups_only(&grant) {
             return self.install_session(conn, grant, true);
-        }
-        if !self.grant_authorized(&grant) {
-            conn.close(0u32.into(), b"account restricted");
-            return Err(unavailable(ErrorCode::AccountRestricted));
-        }
-        if let Err(error) = self.observe_contact_device(grant.peer, grant.installation).await {
-            conn.close(0u32.into(), b"contact persistence failed");
-            return Err(error);
-        }
-        if let Err(error) = self.check_message_proof(proof_owner) {
-            conn.close(0u32.into(), b"stale message proof");
-            return Err(error);
         }
         if !self.grant_authorized(&grant) {
             conn.close(0u32.into(), b"account restricted");
@@ -4279,7 +4282,7 @@ impl Manager {
             if request.ticket != handshake.ticket {
                 return Err(unavailable(ErrorCode::StorageLocked));
             }
-            if let Some(signed) = evidence.filter(|signed| !self.is_outdated(peer, signed)) {
+            if let Some(signed) = evidence {
                 let local = self.local()?;
                 if local.keys.peer_id() == peer && local.records.is_stale_renewal(&signed) {
                     stale_own = Some(request);
@@ -4745,23 +4748,13 @@ impl Manager {
         contact.verified_digest = Some(digest);
         self.commit_contacts(contacts, request).await
     }
-    async fn observe_contact_device(
-        &mut self,
-        peer: PeerId,
-        installation: InstallationId,
-    ) -> Result<(), CoreError> {
+    async fn dismiss_new_device(&mut self, peer: PeerId) -> Result<(), CoreError> {
         let request = self.ready()?;
         let mut contacts = self.local()?.contacts.clone();
-        let Some(c) = contacts.iter_mut().find(|c| c.peer == peer) else {
+        let Some(contact) = contacts.iter_mut().find(|c| c.peer == peer && c.new_device) else {
             return Ok(());
         };
-        if c.known_installation == Some(installation) {
-            return Ok(());
-        }
-        // Invite baseline is only a comparison hint. This path requires a fresh
-        // authorized B3 proof, and the notice remains sticky across later proofs.
-        c.new_device |= c.known_installation.is_some();
-        c.known_installation = Some(installation);
+        contact.new_device = false;
         self.commit_contacts(contacts, request).await
     }
 }

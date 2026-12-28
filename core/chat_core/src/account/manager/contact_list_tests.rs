@@ -1,6 +1,7 @@
 //! A contact's changed device list (spec 2026-12-28): the newest list of a generation is taken
 //! without a question, and an added device is only shown.
 use super::*;
+use std::collections::BTreeSet;
 
 /// This account and the contact whose record it holds: `contact_fixture` with the contact itself.
 fn fixture() -> (LocalAccount, LocalAccount, SignedRecord) {
@@ -121,7 +122,8 @@ async fn an_older_list_of_a_contact_is_no_news_whatever_it_lists() {
     }
 }
 
-/// People who are blocked by an earlier version are freed at the next lookup, whatever it says.
+/// People who are blocked by an earlier version are freed at the next lookup. Without an answer a
+/// newer list that was held back gets no authority yet.
 #[tokio::test]
 async fn a_saved_conflict_over_a_list_ends_at_the_next_lookup() {
     for case in ["newer", "older"] {
@@ -143,9 +145,14 @@ async fn a_saved_conflict_over_a_list_ends_at_the_next_lookup() {
             h.backend.unavailable.store(answer == "none", Ordering::SeqCst);
             let counts = if newer { &held } else { &accepted };
             let found = h.remote_record(peer).await.map(|r| r.hash).map_err(|e| e.code);
-            assert_eq!(found, Ok(counts.hash), "{case} {answer}");
             h.reload().await;
             let local = h.manager.local().unwrap();
+            if newer && matches!(answer, "nothing" | "none") {
+                assert_eq!(found, Err(ErrorCode::AccountRestricted), "{answer}");
+                assert_eq!(local.remote[0].conflict.as_ref().unwrap().hash, held.hash);
+                continue;
+            }
+            assert_eq!(found, Ok(counts.hash), "{case} {answer}");
             assert!(local.remote[0].conflict.is_none(), "{case} {answer}");
             assert_eq!(local.remote[0].accepted.hash, counts.hash, "{case} {answer}");
             assert_eq!(local.contacts[0].new_device, newer, "{case} {answer}");
@@ -236,4 +243,61 @@ async fn the_first_list_of_a_contact_shows_no_new_device() {
     let mut h = Harness::new(local, Some(accepted.packet.clone())).await;
     assert_eq!(h.remote_record(peer).await.unwrap().hash, accepted.hash);
     assert!(!h.manager.local().unwrap().contacts[0].new_device);
+}
+
+/// Putting the notice away is for good, and for that contact. The next new device shows again.
+#[tokio::test]
+async fn the_notice_is_put_away_until_the_next_new_device() {
+    for invited_by in [None, Some(device(50).installation_id)] {
+        let (mut local, contact, accepted) = fixture();
+        local.contacts[0].known_installation = invited_by;
+        let peer = contact.keys.peer_id();
+        let mut devices = accepted.record.devices.clone();
+        let mut h = Harness::new(local, None).await;
+        for step in 1..=2 {
+            devices.push(device(50 + step));
+            let next = with(&contact, &accepted, devices.clone(), ACCEPTED_SEQ + u64::from(step));
+            *h.backend.lookup.lock().unwrap() = Some(next.packet.clone());
+            h.remote_record(peer).await.unwrap();
+            h.reload().await;
+            assert!(h.manager.local().unwrap().contacts[0].new_device, "{step}");
+
+            h.manager.dismiss_new_device(PeerId([7; 32])).await.unwrap();
+            assert!(h.manager.local().unwrap().contacts[0].new_device, "that is nobody's");
+            for _ in 0..2 {
+                h.manager.dismiss_new_device(peer).await.unwrap();
+            }
+            h.reload().await;
+            // The same list again is not news.
+            h.remote_record(peer).await.unwrap();
+            let shown = &h.manager.local().unwrap().contacts[0];
+            assert!(!shown.new_device, "{step}");
+            assert!(shown.verified_digest.is_some());
+        }
+    }
+}
+
+/// No list brings back a device that its account revoked, however new it is, and it asks nothing. A
+/// conflict held over such a list ends.
+#[test]
+fn a_list_with_a_revoked_device_is_no_news() {
+    let (local, contact, accepted) = fixture();
+    let mut held = local.remote[0].clone();
+    let revoked = BTreeSet::from([device(50).installation_id]);
+    let both = vec![accepted.record.devices[0].clone(), device(50)];
+    let same = with(&contact, &accepted, both, ACCEPTED_SEQ + 1);
+    let mut other = same.record.clone();
+    other.generation = Generation([9; 16]);
+    let other = signed(&contact.keys, &other, ACCEPTED_SEQ + 2);
+    for list in [&same, &other] {
+        held.observe(list.clone(), NOW, &revoked).unwrap();
+        assert_eq!(held.accepted.hash, accepted.hash);
+        assert_eq!(held.floor, ACCEPTED_SEQ, "it takes the authority of the good list away");
+        assert!(held.conflict.is_none());
+    }
+    held.conflict = Some(other);
+    assert!(held.drop_old(&revoked) && held.conflict.is_none());
+    // Unless it is known, the newer list counts.
+    held.observe(same.clone(), NOW, &BTreeSet::new()).unwrap();
+    assert_eq!(held.accepted.hash, same.hash);
 }

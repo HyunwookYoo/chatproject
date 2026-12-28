@@ -3,7 +3,7 @@ use super::{
     InstallationId, PeerId, RecordFuture, RevocationNotifier, RevokeIntent,
     auth::{self, AuthGrant},
     clock::Clock,
-    publication::{Recipient, SignedRecord, older_copy},
+    publication::{Recipient, SignedRecord},
     wire,
 };
 use crate::group::roster::rank;
@@ -45,6 +45,15 @@ struct RemoteRecordComparison {
     devices_equal: bool,
     time_valid: bool,
 }
+/// What another record of an account means beside the accepted one (spec 2026-12-28, 2).
+enum News {
+    /// It is the accepted one or an old one (`RemoteRecord::is_old`).
+    Nothing,
+    /// The newer list of the same generation, which counts whatever devices it names.
+    Newer,
+    /// For the user to look at: another generation, an equal seq, or a time that has not come yet.
+    Question,
+}
 impl RemoteRecord {
     /// The entry of an account first seen with `found`, held back as a conflict unless current.
     pub(crate) fn first(peer: PeerId, found: SignedRecord, now: u64) -> Self {
@@ -55,15 +64,70 @@ impl RemoteRecord {
             accepted: found,
         }
     }
-    /// `found` is an older copy of the accepted record (`older_copy`): nothing new.
-    pub(crate) fn is_older_copy(&self, found: &SignedRecord, now: u64) -> bool {
-        self.accepted.seq >= self.floor && older_copy(found, &self.accepted, now)
+    /// `found` says nothing new: its seq is lower than the accepted one, or it names a device that is
+    /// among `revoked`, which the groups know this account revoked. No list brings that back.
+    fn is_old(&self, found: &SignedRecord, revoked: &BTreeSet<InstallationId>) -> bool {
+        let mut devices = found.record.devices.iter();
+        found.hash != self.accepted.hash
+            && (found.seq < self.accepted.seq
+                || devices.any(|d| revoked.contains(&d.installation_id)))
     }
-    /// Whether the conflict held is only an older copy (`is_older_copy`), which is none.
-    pub(crate) fn holds_older_copy(&self, now: u64) -> bool {
-        self.conflict.as_ref().is_some_and(|c| self.is_older_copy(c, now))
+    fn weigh(&self, found: &SignedRecord, now: u64, revoked: &BTreeSet<InstallationId>) -> News {
+        if found.hash == self.accepted.hash || self.is_old(found, revoked) {
+            News::Nothing
+        } else if found.seq > self.accepted.seq
+            && found.record.generation == self.accepted.record.generation
+            && found.current(now)
+        {
+            News::Newer
+        } else {
+            News::Question
+        }
     }
-    pub(crate) fn observe(&mut self, found: SignedRecord, now: u64) -> Result<(), CoreError> {
+    /// Whether `observe` takes `found` as the accepted record. A question that is newer stays.
+    pub(crate) fn takes(
+        &self,
+        found: &SignedRecord,
+        now: u64,
+        revoked: &BTreeSet<InstallationId>,
+    ) -> bool {
+        matches!(self.weigh(found, now, revoked), News::Newer)
+            && self.conflict.as_ref().is_none_or(|held| found.seq > held.seq)
+    }
+    fn accept(&mut self, found: SignedRecord) {
+        self.floor = self.floor.max(found.seq);
+        self.accepted = found;
+        self.conflict = None;
+    }
+    /// Drops a conflict over an old record (`is_old`), as earlier versions held it. Whether it did.
+    pub(crate) fn drop_old(&mut self, revoked: &BTreeSet<InstallationId>) -> bool {
+        let old = self.conflict.as_ref().is_some_and(|held| self.is_old(held, revoked));
+        if old {
+            self.conflict = None;
+        }
+        old
+    }
+    /// Ends a conflict that needs nobody: one over a list, as earlier versions held it, or one
+    /// over a record whose time has come. Only beside an answer about the account (`observe`): what
+    /// was held back does not count by the clock alone.
+    fn settle(&mut self, now: u64, revoked: &BTreeSet<InstallationId>) {
+        let Some(held) = self.conflict.take_if(|held| held.current(now)) else {
+            return;
+        };
+        match self.weigh(&held, now, revoked) {
+            News::Nothing => {}
+            News::Newer => self.accept(held),
+            News::Question => self.conflict = Some(held),
+        }
+    }
+    /// Takes a record of the account that a lookup found or one of its devices showed. An error as
+    /// long as a question is held.
+    pub(crate) fn observe(
+        &mut self,
+        found: SignedRecord,
+        now: u64,
+        revoked: &BTreeSet<InstallationId>,
+    ) -> Result<(), CoreError> {
         let comparison = RemoteRecordComparison {
             retained_before: self.conflict.is_some(),
             hash_equal: found.hash == self.accepted.hash,
@@ -73,31 +137,19 @@ impl RemoteRecord {
             devices_equal: found.record.devices == self.accepted.record.devices,
             time_valid: found.current(now),
         };
-        self.floor = self.floor.max(found.seq);
-        if found.hash == self.accepted.hash {
-            return if self.conflict.is_none() {
-                Ok(())
-            } else {
-                self.conflict = Some(found);
-                Err(conflict(comparison))
-            };
-        }
-        if self.conflict.is_none()
-            && found.current(now)
-            && found.seq >= self.floor
-            && found.seq > self.accepted.seq
-            && found.record.generation == self.accepted.record.generation
-            && found.record.devices == self.accepted.record.devices
+        self.settle(now, revoked);
+        if self.takes(&found, now, revoked) {
+            self.accept(found);
+        } else if matches!(self.weigh(&found, now, revoked), News::Question)
+            && self.conflict.as_ref().is_none_or(|held| found.seq >= held.seq)
         {
-            self.accepted = found;
-            Ok(())
-        } else {
-            // An older copy must not take the place of a real conflict: it would then be dropped.
-            if self.conflict.is_none() || !self.is_older_copy(&found, now) {
-                self.conflict = Some(found);
-            }
-            Err(conflict(comparison))
+            self.floor = self.floor.max(found.seq);
+            self.conflict = Some(found);
         }
+        if self.conflict.is_some() {
+            return Err(conflict(comparison));
+        }
+        Ok(())
     }
     /// The record of a group member this account does not have as a contact, as the group keeps it.
     pub(crate) fn kept(peer: PeerId, found: SignedRecord) -> Self {
@@ -769,8 +821,10 @@ mod tests {
                 // Parent closes the pipe reader before releasing observation.
                 std::io::stdin().read_exact(&mut [0]).unwrap();
             }
-            let result = remote.observe(found.clone(), NOW);
-            let succeeds = !retained && matches!(case.as_str(), "exact" | "renewal");
+            let result = remote.observe(found.clone(), NOW, &BTreeSet::new());
+            let taken = matches!(case.as_str(), "renewal" | "devices" | "prior_floor");
+            let old = matches!(case.as_str(), "exact" | "lower");
+            let succeeds = taken || old && !retained;
             if succeeds {
                 result.unwrap();
                 assert!(remote.conflict.is_none());
@@ -778,11 +832,11 @@ mod tests {
                 let error = result.unwrap_err();
                 assert_eq!(error.code, ErrorCode::RecordConflict);
                 assert_eq!(error.detail, "Account record conflict");
-                // An older copy does not take the place of the conflict that is held.
-                let kept = if retained && case == "lower" { signed(SEQ, 2, 7, NOW, NOW + 600) } else { found.clone() };
+                // What says nothing new does not take the place of the conflict that is held.
+                let kept = if old { signed(SEQ, 2, 7, NOW, NOW + 600) } else { found.clone() };
                 assert_eq!(remote.conflict.as_ref().unwrap().packet.as_bytes(), kept.packet.as_bytes());
             }
-            let expected_accepted = if succeeds && case == "renewal" { &found } else { &accepted };
+            let expected_accepted = if taken { &found } else { &accepted };
             assert_eq!(remote.accepted.packet.as_bytes(), expected_accepted.packet.as_bytes());
             let expected_floor = match case.as_str() {
                 "prior_floor" => SEQ + 2,
@@ -817,7 +871,8 @@ mod tests {
                     .env("CHAT_CORE_RECORD_CONFLICT_RETAINED", retained.to_string()));
                 assert!(output.status.success(), "child {case}/{retained} failed: {}", String::from_utf8_lossy(&output.stderr));
                 let stderr = String::from_utf8(output.stderr).unwrap().replace("\r\n", "\n");
-                let expected = if !retained && matches!(case, "exact" | "renewal") {
+                let taken = matches!(case, "renewal" | "devices" | "prior_floor");
+                let expected = if taken || !retained && matches!(case, "exact" | "lower") {
                     String::new()
                 } else {
                     format!("record_conflict remote_observation RemoteRecordComparison {{ retained_before: {retained}, hash_equal: {hash}, seq_vs_accepted: {seq}, below_prior_floor: {below}, generation_equal: {generation}, devices_equal: {devices}, time_valid: {time} }}\n")
@@ -838,7 +893,7 @@ mod tests {
         let _spawning = child::spawning();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "account::connection::tests::remote_record_failure_diagnostic_preserves_observation_policy", "--nocapture"])
-            .env(CHILD, "lower")
+            .env(CHILD, "equal")
             .env("CHAT_CORE_RECORD_CONFLICT_RETAINED", "false")
             .env("CHAT_CORE_RECORD_CONFLICT_CLOSED_STDERR", "true")
             .stdin(Stdio::piped())

@@ -2020,6 +2020,7 @@ impl Manager {
                 .await
                 .is_ok()
                 && found
+                && !self.auth.cached_lookups.contains(&peer)
         };
         self.reprocess(peer, fresh, request).await;
     }
@@ -2285,12 +2286,12 @@ impl Manager {
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));
                 }
-                // A device presenting another record than this one fails the handshake. The
+                // A device presenting a newer record than this one fails the handshake. The
                 // record it showed is not observed here: record changes belong to the lookup
-                // and record-review flows (a lagging device must not raise a conflict). One
-                // exception (Ruling R35): my other device's renewal of my record, which the
-                // grant was made on; the actor takes it only as a renewal (`dialed`). A
-                // connect observes what it showed, as it always did (`connect_dialed`).
+                // and record-review flows. One exception (Ruling R35): my other device's
+                // renewal of my record, which the grant was made on; the actor takes it only
+                // as a renewal (`dialed`). A connect observes what it showed, as it always did
+                // (`connect_dialed`).
                 let grant = auth::authenticate(
                     connected.clone(),
                     peer,

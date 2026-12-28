@@ -350,25 +350,17 @@ async fn stale_lookup_remote_uses_cached_provenance_without_installing_grant() {
     h.no_effects();
     h.reload().await;
     assert_eq!(h.bytes(), before);
-    // The shared observer used by authenticated control still rejects this packet.
+    // The shared observer used by authenticated control finds nothing new in this packet either.
     let request = h.manager.ready().unwrap();
-    assert_eq!(
-        h.manager
-            .observe_remote(peer, old, request, true)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::RecordConflict
-    );
-    let saved = &h.manager.local().unwrap().remote[0];
-    assert_eq!(saved.floor, ACCEPTED_SEQ);
-    assert!(saved.conflict.is_some());
+    h.manager.observe_remote(peer, old, request, true).await.unwrap();
+    assert_eq!(h.bytes(), before);
 }
 
 #[tokio::test]
 async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
-    // Every row must retain evidence rather than use the accepted cache, but for an expired older
-    // copy, which is no evidence.
+    // Every row of my own record must retain evidence rather than use the accepted cache, but for an
+    // expired older copy, which is no evidence. Of a contact's record an equal seq must; a lower one
+    // is no evidence, whatever it lists.
     for case in [
         "equal",
         "generation",
@@ -440,6 +432,7 @@ async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
             _ => {}
         }
         let candidate = signed(&remote.keys, &record, seq);
+        let before = accepted.hash;
         let peer = remote.keys.peer_id();
         let mut local = local_fixture(1);
         let floor = if case == "above_accepted_below_floor" {
@@ -456,9 +449,18 @@ async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
         let mut h = Harness::new(local, Some(candidate.packet)).await;
         let result = h.remote_record(peer).await;
         let entry = &h.manager.local().unwrap().remote[0];
-        if case == "expired" {
-            assert_eq!(result.unwrap().hash, entry.accepted.hash);
+        if case == "above_accepted_below_floor" {
+            // Newer, but something newer still was seen: no authority until that is found again.
+            assert_eq!(result.err().unwrap().code, ErrorCode::AccountRestricted);
+            assert_eq!(entry.accepted.hash, candidate.hash);
             assert!(entry.conflict.is_none());
+            assert_eq!(entry.floor, floor);
+            continue;
+        }
+        if case != "equal" {
+            assert_eq!(result.unwrap().hash, before, "{case}");
+            assert_eq!(entry.accepted.hash, before, "{case}");
+            assert!(entry.conflict.is_none(), "{case}");
             assert_eq!(entry.floor, floor);
             assert!(h.manager.auth.cached_lookups.contains(&peer));
             h.no_effects();
@@ -592,7 +594,6 @@ async fn stale_lookup_ineligible_remote_authority_keeps_strict_path() {
         assert_eq!(
             result,
             match case {
-                "higher_floor" => Err(ErrorCode::RecordConflict),
                 // The held older copy is dropped, and the accepted record is still good.
                 "retained" => Ok(accepted),
                 // Nothing new, but no authority from a record that is not valid now.
@@ -600,11 +601,7 @@ async fn stale_lookup_ineligible_remote_authority_keeps_strict_path() {
             },
             "{case}"
         );
-        assert_eq!(
-            h.manager.local().unwrap().remote[0].conflict.is_some(),
-            case == "higher_floor",
-            "{case}"
-        );
+        assert!(h.manager.local().unwrap().remote[0].conflict.is_none(), "{case}");
         assert_eq!(h.manager.auth.cached_lookups.contains(&peer), case == "retained", "{case}");
         h.no_effects();
     }

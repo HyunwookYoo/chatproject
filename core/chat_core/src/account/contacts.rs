@@ -1,6 +1,6 @@
 //! Canonical durable local contacts. Invite hints do not authorize devices.
 use super::{
-    ContactView, InstallationId, PeerId, intro::PendingIntro, invite::validate_name,
+    ContactView, IdentityRecord, InstallationId, PeerId, intro::PendingIntro, invite::validate_name,
     safety_digest, wire,
 };
 use crate::CoreError;
@@ -34,6 +34,18 @@ impl Drop for Contact {
     }
 }
 impl Contact {
+    /// Shows that there is a new device if `after`, the list that is accepted now, names one that
+    /// `before` did not.
+    pub(crate) fn list_changed(&mut self, before: &IdentityRecord, after: &IdentityRecord) {
+        let known = |id| before.devices.iter().any(|d| d.installation_id == id);
+        let Some(added) = after.devices.iter().find(|d| !known(d.installation_id)) else {
+            return;
+        };
+        self.new_device = true;
+        // Stored together (`decode`).
+        let known = before.devices.first().unwrap_or(added);
+        self.known_installation.get_or_insert(known.installation_id);
+    }
     pub(crate) fn view(&self, device_verified: bool) -> ContactView {
         ContactView {
             peer_id: self.peer,
