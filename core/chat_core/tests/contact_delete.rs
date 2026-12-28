@@ -544,3 +544,234 @@ async fn delete_keeps_a_group_the_contact_joined() {
     assert_eq!(state(&b1, conv).await.group_epoch, Some(1));
     assert_eq!(records(&b1).await, vec![a1.peer]);
 }
+
+/// Waits (real time, no clock moving) until `$cond`: no back-off passes meanwhile.
+macro_rules! until {
+    ($cond:expr) => {{
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !$cond {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "never: {}",
+                stringify!($cond)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }};
+}
+
+async fn connected(a: &Fixture, b: &Fixture) -> bool {
+    let id = installation(b).await;
+    let (_, sessions) = a.account.mls_test_sessions().await.unwrap();
+    sessions.iter().any(|(i, _)| *i == id)
+}
+
+/// `a` dials `b`'s device.
+async fn dial(a: &Fixture, b: &Fixture) {
+    let id = installation(b).await;
+    a.account.mls_test_dial(b.peer, id).await.unwrap();
+    until!(connected(a, b).await);
+}
+
+/// A1, B1 and B2 in one group, contacts of each other. A1 has a session with both; B1's is the
+/// older one, so a text goes to B1 first.
+async fn two_devices() -> (Fixture, Fixture, Fixture, ConversationId) {
+    let (a1, b1, net, conv) = setup(&[B1, B2]).await;
+    grouped(&a1, &b1, conv).await;
+    let b2 = device(B, B2, &record(B, &[B1, B2], 0), &net).await;
+    link(&a1, &b2).await;
+    befriend(&b2, &a1).await;
+    dial(&a1, &b2).await;
+    settle!(
+        [&a1, &b1, &b2],
+        agreed(&a1, &b1, conv).await
+            && agreed(&a1, &b2, conv).await
+            && state(&a1, conv).await.deliveries.is_empty()
+            && !introducing(&a1, b1.peer).await
+            && !introducing(&b1, a1.peer).await
+            && !introducing(&b2, a1.peer).await
+    );
+    (a1, b1, b2, conv)
+}
+
+/// `f`'s network stops and `other` sees it gone.
+async fn gone(f: &Fixture, other: &Fixture) {
+    offline(f).await;
+    settle!([other], !connected(other, f).await);
+}
+
+/// B1 removed A and B2 is off. A1's text was refused by B1 and could not reach B2 three times
+/// since; that took A1 a minute, and it waits. Returns it and how many frames it had cost.
+async fn waiting(a1: &Fixture, b1: &Fixture, b2: &Fixture) -> (MessageKey, usize) {
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    gone(b2, a1).await;
+    let before = app_ciphertexts(a1).await.len();
+    let key = send(a1, b1, 1, "1").await.key;
+    until!(app_ciphertexts(a1).await.len() > before);
+    for _ in 0..3 {
+        let attempts = outbox(a1, key).await.attempts;
+        a1.clock.advance_monotonic_ms(20_000);
+        until!({
+            assert!(!held(a1, key).await);
+            outbox(a1, key).await.attempts > attempts
+        });
+    }
+    assert_eq!(delivery(a1, key).await, DeliveryState::Queued);
+    (key, app_ciphertexts(a1).await.len() - before)
+}
+
+async fn held(f: &Fixture, key: MessageKey) -> bool {
+    let view = message(f, key).await.unwrap();
+    view.state == DeliveryState::Blocked && view.block == Some(BlockReason::ContactRequired)
+}
+
+/// Spec 13.6: B1 removed A, B2 has it. A's texts are delivered by B2, at once and in their order.
+/// B1 is asked to take the first one only; after that it gets the copies that go to every device.
+#[tokio::test]
+async fn text_goes_to_the_device_that_still_has_me() {
+    let (a1, b1, b2, _conv) = two_devices().await;
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    let before = app_ciphertexts(&a1).await.len();
+    let mut keys = Vec::new();
+    for n in 1..=3 {
+        keys.push(send(&a1, &b1, n, &n.to_string()).await.key);
+    }
+    until!({
+        let mut done = Vec::new();
+        for key in &keys {
+            assert!(!held(&a1, *key).await);
+            done.push(delivery(&a1, *key).await == DeliveryState::Delivered);
+        }
+        assert!(done.is_sorted_by(|a, b| a >= b), "out of order: {done:?}");
+        done.iter().all(|d| *d)
+    });
+    assert_eq!(bodies(&b2, a1.peer).await.len(), 3);
+    assert!(bodies(&b1, a1.peer).await.is_empty());
+    // B1, B2 and the copy for B1; then twice B2 and the copy.
+    assert_eq!(app_ciphertexts(&a1).await.len() - before, 7);
+}
+
+/// Spec 13.6: both devices of B removed A. Each is asked once, then the text is held; the user's
+/// retry asks each once more.
+#[tokio::test]
+async fn text_no_device_takes_is_held_and_not_asked_again() {
+    let (a1, b1, b2, _conv) = two_devices().await;
+    for b in [&b1, &b2] {
+        b.account.delete_contact(a1.peer).await.unwrap();
+    }
+    let before = app_ciphertexts(&a1).await.len();
+    let key = send(&a1, &b1, 1, "1").await.key;
+    until!(held(&a1, key).await);
+    assert_eq!(app_ciphertexts(&a1).await.len() - before, 2);
+    idle(&[&a1, &b1, &b2], 60).await;
+    assert!(held(&a1, key).await);
+    assert_eq!(app_ciphertexts(&a1).await.len() - before, 2);
+
+    a1.account.messages().retry_send(key).await.unwrap();
+    until!(held(&a1, key).await && app_ciphertexts(&a1).await.len() - before == 4);
+}
+
+/// Spec 13.6: B1 removed A and B2 is off. The text waits as for anyone who is off, and B1 is not
+/// asked again meanwhile. It goes to B2 once that is there.
+#[tokio::test]
+async fn text_waits_for_the_other_device_that_is_off() {
+    let (a1, b1, b2, _conv) = two_devices().await;
+    let (key, asked) = waiting(&a1, &b1, &b2).await;
+    assert_eq!(asked, 1);
+
+    back_online(&b2, &[&a1]).await;
+    settle!([&a1, &b1, &b2], {
+        assert!(!held(&a1, key).await);
+        delivery(&a1, key).await == DeliveryState::Delivered
+    });
+    assert_eq!(bodies(&b2, a1.peer).await, ["1"]);
+    assert!(bodies(&b1, a1.peer).await.is_empty());
+}
+
+/// Spec 13.6: the text waits for B2, which is off, when B1 adds A back. It goes to B1 at once.
+#[tokio::test]
+async fn device_that_adds_me_back_gets_the_waiting_text() {
+    let (a1, b1, b2, _conv) = two_devices().await;
+    let (key, _) = waiting(&a1, &b1, &b2).await;
+    befriend(&b1, &a1).await;
+    until!(delivery(&a1, key).await == DeliveryState::Delivered);
+    assert!(bodies(&b1, a1.peer).await.contains(&"1".to_string()));
+}
+
+/// As above, but nothing tells A1 that B1 added A back (it told another device of A). A1 asks B1
+/// again five minutes after it refused.
+#[tokio::test]
+async fn device_that_adds_me_back_unnoticed_gets_the_waiting_text_later() {
+    let (a1, b1, b2, _conv) = two_devices().await;
+    let (key, _) = waiting(&a1, &b1, &b2).await;
+    b1.account.intro_test_hold(true).await.unwrap();
+    befriend(&b1, &a1).await;
+    a1.clock.advance_monotonic_ms(300_000);
+    until!(delivery(&a1, key).await == DeliveryState::Delivered);
+    assert!(bodies(&b1, a1.peer).await.contains(&"1".to_string()));
+}
+
+/// Spec 13.6: B1 removed A, and B2, which has A, is in no group with it yet. The text waits until
+/// B2 is there, joins and takes it.
+#[tokio::test]
+async fn text_goes_to_a_device_that_joins_the_group_later() {
+    let (a1, b1, net, conv) = setup(&[B1, B2]).await;
+    grouped(&a1, &b1, conv).await;
+    settle!([&a1, &b1], !introducing(&a1, b1.peer).await);
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    let key = send(&a1, &b1, 1, "1").await.key;
+    for _ in 0..20 {
+        idle(&[&a1, &b1], 1).await;
+        assert_eq!(delivery(&a1, key).await, DeliveryState::Queued);
+    }
+    let b2 = device(B, B2, &record(B, &[B1, B2], 0), &net).await;
+    befriend(&b2, &a1).await;
+    link(&a1, &b2).await;
+    settle!([&a1, &b1, &b2], {
+        assert!(!held(&a1, key).await);
+        delivery(&a1, key).await == DeliveryState::Delivered
+    });
+    assert_eq!(bodies(&b2, a1.peer).await, ["1"]);
+}
+
+/// A1 has B as a contact and a session with B1 only. No introduction goes, there is no group yet,
+/// and B1 does not have A. B2 can be dialed.
+async fn no_group_yet() -> (Fixture, Fixture, Fixture) {
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1, B2], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    let b2 = device(B, B2, &rb, &net).await;
+    for d in [&a1, &b1, &b2] {
+        d.account.intro_test_hold(true).await.unwrap();
+    }
+    link(&a1, &b1).await;
+    link(&a1, &b2).await;
+    befriend(&a1, &b1).await;
+    b1.account.connect_account(a1.peer).await.unwrap();
+    until!(connected(&a1, &b1).await);
+    (a1, b1, b2)
+}
+
+/// Spec 13.6: the first text to B, before there is a group. B1 gives no KeyPackage because it does
+/// not have A. B2 is dialed, and it takes the text.
+#[tokio::test]
+async fn first_text_goes_to_the_device_that_has_me() {
+    let (a1, b1, b2) = no_group_yet().await;
+    befriend(&b2, &a1).await;
+    let key = send(&a1, &b1, 1, "1").await.key;
+    settle!([&a1, &b1, &b2], {
+        assert!(!held(&a1, key).await);
+        delivery(&a1, key).await == DeliveryState::Delivered
+    });
+    assert_eq!(bodies(&b2, a1.peer).await, ["1"]);
+}
+
+/// Spec 13.6: as above, but B2 does not have A either: the text is held.
+#[tokio::test]
+async fn first_text_no_device_takes_is_held() {
+    let (a1, b1, b2) = no_group_yet().await;
+    let key = send(&a1, &b1, 1, "1").await.key;
+    settle!([&a1, &b1, &b2], held(&a1, key).await);
+    assert!(connected(&a1, &b2).await, "B2 was not asked");
+}

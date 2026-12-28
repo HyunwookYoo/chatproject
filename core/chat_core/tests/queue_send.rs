@@ -557,6 +557,49 @@ async fn push_and_queue_both_for_same_unreached_device() {
     assert_eq!(alerts(&a1, conv).len(), 1);
 }
 
+/// Invite consent spec 13.6: A1 removed B and refuses its text, and A2, which has B, is off. The
+/// push and the queue entry go to A2 only.
+#[tokio::test]
+async fn device_that_removed_me_gets_no_push_and_no_queue_entry() {
+    let (mut a, b1, net, conv) = queue_accounts(&[A1, A2]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let server = queue_server(&net);
+    let proxy = proxy(&net);
+    for f in [&a1, &a2, &b1] {
+        configure(f, QUEUE_URL);
+    }
+    android(&a1, "token-a1").await;
+    android(&a2, "token-a2").await;
+    let (ia1, ia2) = (installation(&a1).await, installation(&a2).await);
+    settle!(
+        [&a1, &a2, &b1],
+        peer_queue(&b1, conv, &a1).await.flatten().is_some()
+            && peer_queue(&b1, conv, &a2).await.flatten().is_some()
+            && peer_handle(&b1, conv, ia1).await.flatten().is_some()
+            && peer_handle(&b1, conv, ia2).await.flatten().is_some()
+            && announced_by(&b1).await
+    );
+    b1.account.push_configure(config(None)).unwrap();
+    let handle = peer_handle(&b1, conv, ia2).await.flatten().unwrap();
+    let (q1, q2) = (active(&a1).await.remove(0), active(&a2).await.remove(0));
+    a1.account.delete_contact(b1.peer).await.unwrap();
+    off(&a2, &[&a1, &b1]).await;
+
+    let key = send(&b1, &a1, 1, "for A2").await.key;
+    settle!(
+        [&a1, &b1],
+        server.held(q2.queue_id) == 1 && !proxy.push_requests().is_empty()
+    );
+    settle!([&a1, &b1], outbox(&b1, key).await.attempts >= 4);
+    quiet(&[&a1, &b1]).await;
+    assert_eq!(server.held(q1.queue_id), 0);
+    let pushes = proxy.push_requests();
+    let items: Vec<_> = pushes.iter().flat_map(|r| &r.items).collect();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].handle, data_encoding::BASE64URL_NOPAD.encode(&handle));
+    assert_eq!(delivery(&b1, key).await, DeliveryState::Queued);
+}
+
 /// B1's own Commit adding its device B2 (in B's record, never running): the new epoch.
 async fn adds_b2(b1: &Fixture, a1: &Fixture, conv: ConversationId) -> u64 {
     b1.account
