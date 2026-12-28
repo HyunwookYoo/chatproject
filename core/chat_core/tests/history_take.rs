@@ -560,6 +560,43 @@ async fn nothing_goes_out_of_a_take() {
     }
 }
 
+/// Design 8.4: the sender never tried this device with a text from before MLS, and refuses its
+/// receipt. What is read here still counts as read here.
+#[tokio::test]
+async fn a_text_from_before_mls_is_read_without_a_receipt() {
+    let taker = Taker::offered().await;
+    let (them, id) = (peer(1), taker.direct(peer(1)));
+    let unread = |n, over_mls| HistoryText {
+        seen: false,
+        over_mls,
+        ..taker.text(them, them, n)
+    };
+    let (old, new) = (unread(1, false), unread(2, true));
+    let keys = [old.key, new.key];
+    let head = taker.direct_head(them, 9, 2);
+    let took = [vec![head], items([old, new])].concat();
+    taker.take(took, None).await;
+    let messages = taker.messages().await.unwrap();
+    messages.set_share_read(true).await.unwrap();
+    assert_eq!(taker.unread(id).await, 2);
+
+    messages.mark_read(id, vec![keys[0]], NOW).await.unwrap();
+    assert_eq!(taker.unread(id).await, 1);
+    let seen = "SELECT lamport FROM message WHERE seen_local=1";
+    assert_eq!(taker.rows(seen).await, [[Value::from(1)]]);
+    assert_eq!(taker.count("receipt_job").await, 0);
+
+    messages.mark_read(id, vec![keys[1]], NOW).await.unwrap();
+    assert_eq!(taker.unread(id).await, 0);
+    let jobs = "SELECT hex(msg_id),kind FROM receipt_job";
+    let second = Value::from("02".repeat(16));
+    assert_eq!(taker.rows(jobs).await, [[second, 2.into()]]);
+
+    // Nor does reading it again make one.
+    messages.mark_read(id, keys.to_vec(), NOW).await.unwrap();
+    assert_eq!(taker.count("receipt_job").await, 1);
+}
+
 #[tokio::test]
 async fn a_late_text_is_marked_once() {
     let taker = Taker::offered().await;

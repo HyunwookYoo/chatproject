@@ -2853,6 +2853,19 @@ mod due_tests {
     }
 }
 
+/// Whether received message `key` came to this device itself, or over MLS: such a message has a
+/// `processed_ct` row (codec 1 or 2), and none is ever deleted. A text from before MLS that
+/// another own device handed over has none (M9b spec 8.4): its sender never tried this device and
+/// refuses its receipts.
+fn came_here(c: &Connection, key: MessageKey) -> R<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message m JOIN processed_ct p ON p.codec IN (1,2) AND p.sender_peer=m.sender_peer AND p.sender_install=m.sender_install AND p.hash=m.payload_hash WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=?4)",
+        params![key.conversation.0.as_slice(), key.sender.0.as_slice(), key.installation.0.as_slice(), key.id.0.as_slice()],
+        |r| r.get(0),
+    )
+    .map_err(sql_error)
+}
+
 fn mark_read(
     c: &mut Connection,
     identity: Identity,
@@ -2891,7 +2904,7 @@ fn mark_read(
             continue;
         }
         changed += count;
-        if !share_read {
+        if !share_read || !came_here(&tx, k)? {
             continue;
         }
         // Read subsumes Delivered. Repeating mark_read never resets an existing obligation's backoff.
