@@ -49,6 +49,9 @@ pub use group::GroupId;
 pub use group::service::{
     FormerMember, GroupHandle, GroupMember, GroupView, InviteCard, InviteState,
 };
+pub use history::service::{
+    HistoryHandle, HistoryRole, HistoryState, HistorySummary, HistoryView,
+};
 pub use message::{
     BlockReason, ConversationCursor, ConversationId, ConversationPage, ConversationView,
     DeliveryState, GroupPhase, GroupSummary, MessageCursor, MessageHandle, MessageId, MessageKey,

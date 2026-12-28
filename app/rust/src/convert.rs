@@ -146,6 +146,9 @@ impl From<chat_core::CoreEvent> for ChatEvent {
                 conversation: conversation.0.to_vec(),
                 alias,
             },
+            chat_core::CoreEvent::HistoryChanged { .. } => {
+                unreachable!("FrbSink keeps it back until ChatEvent has it")
+            }
         }
     }
 }
@@ -169,6 +172,9 @@ pub(crate) struct FrbSink(pub(crate) StreamSink<ChatEvent>);
 
 impl chat_core::EventSink for FrbSink {
     fn send(&self, event: chat_core::CoreEvent) -> bool {
+        if matches!(event, chat_core::CoreEvent::HistoryChanged { .. }) {
+            return true;
+        }
         self.0.add(event.into()).is_ok()
     }
 }

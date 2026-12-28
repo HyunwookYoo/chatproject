@@ -835,6 +835,7 @@ impl Manager {
         // local() requires this owning actor to be Active; Candidate and PendingImport cannot enqueue.
         let op = match operation {
             Q::Group(asked) => return self.group_asked(asked, request).await.map(A::Group),
+            Q::History(asked) => return self.history_asked(asked, request).await.map(A::History),
             Q::Open(peer) => MessageDbOp::Open(local.keys.peer_id(), peer),
             Q::Conversations(before, limit) => MessageDbOp::Conversations(before, limit),
             Q::Messages(id, before, limit) => MessageDbOp::Messages(id, before, limit),

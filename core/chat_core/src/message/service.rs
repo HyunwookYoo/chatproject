@@ -14,6 +14,7 @@ pub(crate) enum MessageRequest {
     Retry(MessageKey),
     Read(ConversationId, Vec<MessageKey>),
     Group(crate::group::service::GroupRequest),
+    History(crate::history::service::HistoryRequest),
 }
 pub(crate) enum MessageReply {
     Conversation(ConversationView),
@@ -21,6 +22,7 @@ pub(crate) enum MessageReply {
     Messages(MessagePage),
     Message(MessageView),
     Group(crate::group::service::GroupResponse),
+    History(crate::history::service::HistoryResponse),
     Done,
 }
 impl AccountHandle {
