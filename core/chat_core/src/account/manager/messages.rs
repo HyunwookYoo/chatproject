@@ -752,10 +752,10 @@ impl Manager {
         self.refused_by(peer, &again);
         true
     }
-    /// The user sends a text to `peer`, all of whose devices refused, or (`retry`) tries one
-    /// again: those that are here are asked now, and for a retry the others are dialed.
+    /// The user sends a text to `peer`: if all its devices refused, those that are here are asked
+    /// now. Or (`retry`) the user tries one again: every device is asked, or dialed.
     fn ask_again(&mut self, peer: PeerId, retry: bool) {
-        if !self.all_refused(peer) {
+        if !retry && !self.all_refused(peer) {
             return;
         }
         for device in self.current_installations(peer) {
