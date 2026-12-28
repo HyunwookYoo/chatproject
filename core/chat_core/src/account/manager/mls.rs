@@ -3331,7 +3331,9 @@ impl Manager {
         }
         match result {
             Ok(MessageDbReply::Opened(reply)) => {
-                let outside = matches!(reply, MlsReply::DecryptFailed { class: CLASS_NO_GROUP, .. });
+                // With another group (epoch 1 or later) the smaller first Commit decides who joins.
+                let outside =
+                    matches!(reply, MlsReply::DecryptFailed { class: CLASS_NO_GROUP, epoch: 0 });
                 // A log may be older than this device, and may bring the `Welcome` further on.
                 if outside && matches!(via, Via::Direct(_)) {
                     let ask_at = self.schedule_now().saturating_add(WELCOME_WAIT_MS);

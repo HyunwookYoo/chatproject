@@ -62,7 +62,7 @@ pub enum NseError {
     /// The snapshot is malformed or a stored value is unusable.
     #[error("bad state: {0}")]
     BadState(&'static str),
-    /// The snapshot holds no group with the snapshot's group id.
+    /// The snapshot holds no group with the snapshot's group id, or the message is of another one.
     #[error("group not in state")]
     GroupNotFound,
     /// The bytes are not an MLS private message.

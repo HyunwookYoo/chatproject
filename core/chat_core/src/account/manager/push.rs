@@ -2032,14 +2032,14 @@ impl Drop for NetworkUse {
 
 /// What a routing frame's (`PushHandle`, `QueueRef`) delivery attempt's answer means for its
 /// queued row: a Commit's (`delivery_outcome`), except that a recipient without the group yet is
-/// tried again. Unlike a text, the frame goes with no `Welcome` ahead of it, and the group's own
-/// delivery may not have brought one yet (E2E m8: a slow phone); dropped, it would be lost until
-/// the next frame, a queue's 7 days on.
+/// tried again (epoch 0: one with another group may never open it). Unlike a text, the frame goes
+/// with no `Welcome` ahead of it, and the group's own delivery may not have brought one yet (E2E
+/// m8: a slow phone); dropped, it would be lost until the next frame, a queue's 7 days on.
 fn routing_outcome(result: &Result<MlsReply, ErrorCode>) -> Delivery {
     match result {
         Ok(MlsReply::DecryptFailed {
             class: CLASS_NO_GROUP,
-            ..
+            epoch: 0,
         }) => Delivery::Retry,
         result => super::mls::delivery_outcome(result),
     }

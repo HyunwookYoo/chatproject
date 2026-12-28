@@ -1734,8 +1734,9 @@ impl Manager {
 
     /// The recipient could not open a sent text (spec 6); `epoch` is the recipient's.
     ///
-    /// * A recipient without the group (class 4) cannot open any ciphertext until its Welcome
-    ///   arrives: the message keeps its back-off and the re-encryption budget (3) is not spent.
+    /// * A recipient without the group (class 4), or with another one, cannot open any ciphertext
+    ///   until a Welcome brings the two together: the message keeps its back-off and the
+    ///   re-encryption budget (3) is not spent.
     /// * Class 2 from a recipient behind this device: it lacks a Commit of this device's group
     ///   state, which the next attempt carries ahead of the message over the same session; then
     ///   this very ciphertext opens. Nothing is re-encrypted (M2). A repeat at the same
