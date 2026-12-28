@@ -930,7 +930,9 @@ impl Manager {
     ) -> Result<GroupReply, CoreError> {
         let gives = matches!(
             op,
-            GroupOp::ApplyCommit { .. }
+            GroupOp::Create { .. }
+                | GroupOp::Join { .. }
+                | GroupOp::ApplyCommit { .. }
                 | GroupOp::JoinRequest { .. }
                 | GroupOp::Commit { .. }
                 | GroupOp::Reprocess { .. }
@@ -1691,6 +1693,7 @@ impl Manager {
             members: key_packages,
             rejoin,
             now,
+            giving: self.giving(),
         };
         match self.group_db(conversation, op, request).await {
             Ok(_) => self.after_group(conversation, peer, request).await,
@@ -1713,6 +1716,10 @@ impl Manager {
         mls.sync.insert(conversation, (peer, 0));
         // A conversation with a group gets its queue at the next poll (spec 6.3).
         self.queue_changed();
+        self.push_seal_soon();
+        // The last check of the push handles found no group here, and the next one is up to an hour
+        // away. It asks only for a handle that is missing or old.
+        self.push_renew_soon();
         // Rows that backed off while waiting for the group become due at this time.
         let now = self.schedule_now();
         let _ = self
@@ -1998,8 +2005,8 @@ impl Manager {
 
     /// A lookup for holds came back. A fresh list (found and accepted unchanged or newer; for
     /// this account, found and equal to the accepted record) settles the holds: what is still
-    /// unknown is dropped. A failed lookup, an absent record, a conflict, or a newer own record
-    /// not accepted yet keeps them for the next try or record change.
+    /// unknown is dropped. A failed lookup, an absent record, an older copy, a conflict, or a
+    /// newer own record not accepted yet keeps them for the next try or record change.
     async fn looked_up(
         &mut self,
         peer: PeerId,
@@ -3148,7 +3155,7 @@ impl Manager {
                     rejoin: self.messages.mls.rejoins.get(&conversation).copied(),
                     joined_with: self.messages.mls.joined_with.get(&conversation).copied(),
                     now,
-                    wall: self.services.clock.wall_ms(),
+                    giving: self.giving(),
                 };
                 let GroupReply::Outcome(outcome) = self.group_db(conversation, op, request).await?
                 else {
@@ -3338,7 +3345,9 @@ impl Manager {
         }
         match result {
             Ok(MessageDbReply::Opened(reply)) => {
-                let outside = matches!(reply, MlsReply::DecryptFailed { class: CLASS_NO_GROUP, .. });
+                // With another group (epoch 1 or later) the smaller first Commit decides who joins.
+                let outside =
+                    matches!(reply, MlsReply::DecryptFailed { class: CLASS_NO_GROUP, epoch: 0 });
                 // A log may be older than this device, and may bring the `Welcome` further on.
                 if outside && matches!(via, Via::Direct(_)) {
                     let ask_at = self.schedule_now().saturating_add(WELCOME_WAIT_MS);

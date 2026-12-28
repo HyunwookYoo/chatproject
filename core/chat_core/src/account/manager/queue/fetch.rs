@@ -916,11 +916,12 @@ impl Manager {
                 )
                 .await
                 .map(|received| match received.reply {
-                    // Of an epoch or a group a Commit or Welcome still has to bring.
-                    Some(MlsReply::DecryptFailed {
-                        class: CLASS_FUTURE_EPOCH | CLASS_NO_GROUP,
-                        ..
-                    }) => Took::Held,
+                    // Of an epoch or a group a Commit or Welcome still has to bring. This device
+                    // has no group then (epoch 0): with one, the other group may never come.
+                    Some(
+                        MlsReply::DecryptFailed { class: CLASS_FUTURE_EPOCH, .. }
+                        | MlsReply::DecryptFailed { class: CLASS_NO_GROUP, epoch: 0 },
+                    ) => Took::Held,
                     _ => Took::Taken,
                 }),
             frame @ MlsFrame::Commit { .. } => self

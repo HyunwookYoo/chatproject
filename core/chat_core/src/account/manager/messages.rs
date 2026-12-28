@@ -17,12 +17,14 @@ use crate::mls::{
     wire::{MlsFrame, MlsReply},
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::message::scheduler::Dispatch;
 /// A device that answered a text with `ContactRequired` is asked to take one again after this
 /// long: nothing tells this device when another device of this account was added back there.
 const REFUSED_MS: u64 = 300_000;
+/// A contact whose record is over is looked up after 1 s, and then each time after twice as long, up to this.
+const MAX_LOOKUP_REST_MS: u64 = 3_600_000;
 #[derive(Clone)]
 pub(crate) struct SessionLease {
     pub session: Session,
@@ -155,6 +157,11 @@ pub(super) struct Runtime {
     /// are held. Until the given scheduler time the device is left alone (`refuses_texts`): no
     /// text, no dial, no push, no queue entry (`drops_texts`).
     refused: BTreeMap<InstallationId, (PeerId, u64)>,
+    /// The lookups of a contact whose record is over, while they bring no good one. The contact rests
+    /// after each one, with all its texts and receipts.
+    lookups: BTreeMap<PeerId, super::group::Try>,
+    /// The contacts that a text or receipt dialed. What else waits for them goes once one is taken.
+    dialed: BTreeSet<PeerId>,
     /// The text the `Ack` about to be written stores (keys the response checkpoint).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) ack_key: Option<MessageKey>,
@@ -755,6 +762,7 @@ impl Manager {
     /// The user sends a text to `peer`: if all its devices refused, those that are here are asked
     /// now. Or (`retry`) the user tries one again: every device is asked, or dialed.
     fn ask_again(&mut self, peer: PeerId, retry: bool) {
+        self.messages.lookups.remove(&peer);
         if !retry && !self.all_refused(peer) {
             return;
         }
@@ -765,6 +773,12 @@ impl Manager {
                 *until = 0;
             }
         }
+    }
+    /// The person is back. Contacts without a good record are looked up again, but for those whose
+    /// last lookup is less than `gap` ago: a desktop comes back at each window focus.
+    pub(super) fn end_lookup_rests(&mut self, gap: Duration) {
+        let (now, gap) = (self.schedule_now(), gap.as_millis() as u64);
+        self.messages.lookups.retain(|_, tried| tried.rests(now, gap, gap));
     }
     pub(super) fn refuses_texts(&self, device: InstallationId) -> bool {
         let refused = self.messages.refused.get(&device);
@@ -783,12 +797,15 @@ impl Manager {
             .iter()
             .any(|s| s.grant.peer == peer && !self.refuses_texts(s.grant.installation))
     }
-    /// `peer` may have added this account, on `device` or (`None`) on any of its devices: the
-    /// texts it refused may go again.
+    /// `peer` may have added this account, on `device`, which is here now, or (`None`) on any of its
+    /// devices: the texts it refused may go again. With a device here nothing waits for its next try.
+    /// But if a text dialed it (`for_text`), it takes that one first: with a device that ends the
+    /// connection at each text, they would dial by turns without a pause.
     pub(super) async fn release_message_peer(
         &mut self,
         peer: PeerId,
         device: Option<InstallationId>,
+        for_text: bool,
     ) -> Result<(), CoreError> {
         // Normal M3 supports sessions without contacts and self-device proofs.
         // Those have no releasable M4 text jobs and retain their M3 behavior.
@@ -796,7 +813,11 @@ impl Manager {
             return Ok(());
         }
         let request = self.ready()?;
-        let waits = self.messages.refused.values().any(|(of, _)| *of == peer);
+        let waits = device.is_some() && !for_text
+            || self.messages.refused.values().any(|(of, _)| *of == peer);
+        if for_text {
+            self.messages.dialed.insert(peer);
+        }
         self.messages
             .refused
             .retain(|i, (of, _)| *of != peer || device.is_some_and(|device| device != *i));
@@ -807,10 +828,13 @@ impl Manager {
         .await?;
         // What one device refused and waits for another is not held, it backs off.
         if waits {
-            let now = self.schedule_now();
-            self.message_db(MessageDbOp::Wake(peer, now), request).await?;
+            self.wake_peer(peer, request).await?;
         }
         Ok(())
+    }
+    async fn wake_peer(&mut self, peer: PeerId, request: Request) -> Result<(), CoreError> {
+        let now = self.schedule_now();
+        self.message_db(MessageDbOp::Wake(peer, now), request).await.map(drop)
     }
     pub(super) async fn message_request(
         &mut self,
@@ -1532,7 +1556,7 @@ impl Manager {
                         None
                     } else {
                         reach = None;
-                        Some(BlockReason::Account)
+                        (!self.record_over(pending.peer)).then_some(BlockReason::Account)
                     };
                     self.attempt_db(
                         MessageDbOp::AttemptOutcome(
@@ -1690,6 +1714,12 @@ impl Manager {
                 )
                 .await;
         }
+        if outcome.is_ok()
+            && self.messages.dialed.remove(&pending.peer)
+            && let Ok(request) = self.ready()
+        {
+            let _ = self.wake_peer(pending.peer, request).await;
+        }
         if let Some(reply) = pending.reply.take() {
             let _ = reply.send(outcome);
         }
@@ -1736,8 +1766,9 @@ impl Manager {
 
     /// The recipient could not open a sent text (spec 6); `epoch` is the recipient's.
     ///
-    /// * A recipient without the group (class 4) cannot open any ciphertext until its Welcome
-    ///   arrives: the message keeps its back-off and the re-encryption budget (3) is not spent.
+    /// * A recipient without the group (class 4), or with another one, cannot open any ciphertext
+    ///   until a Welcome brings the two together: the message keeps its back-off and the
+    ///   re-encryption budget (3) is not spent.
     /// * Class 2 from a recipient behind this device: it lacks a Commit of this device's group
     ///   state, which the next attempt carries ahead of the message over the same session; then
     ///   this very ciphertext opens. Nothing is re-encrypted (M2). A repeat at the same
@@ -2133,6 +2164,9 @@ impl Manager {
         if !self.current(request) {
             return Err(unavailable(ErrorCode::StorageLocked));
         }
+        // The person may look at the app now: on iOS each return to it is a resume. Android and a
+        // desktop call `nudge`.
+        self.messages.lookups.clear();
         let repo = self.message_repo()?;
         if !self.messages.recovered {
             repo.operation(MessageDbOp::RecoverScheduler(self.services.clock.wall_ms()))
@@ -2229,6 +2263,10 @@ impl Manager {
                 return;
             }
         }
+        // Nothing can go to anybody yet. What is due stays due.
+        if self.own_record_over() {
+            return;
+        }
         if self.messages.pending.len()
             + self.messages.unlaunched.len()
             + self.messages.acquiring.len()
@@ -2239,10 +2277,15 @@ impl Manager {
         let mut excluded: Vec<_> = self.messages.pending.values().map(|p| p.peer).collect();
         excluded.extend(self.messages.unlaunched.values().map(|(_, _, peer)| *peer));
         excluded.extend(self.messages.acquiring.values().map(|p| p.peer));
+        let now = self.schedule_now();
+        let mut lookups = std::mem::take(&mut self.messages.lookups);
+        lookups.retain(|peer, _| self.record_over(*peer));
+        let rest = lookups.iter().filter(|(_, tried)| tried.rests(now, 1_000, MAX_LOOKUP_REST_MS));
+        excluded.extend(rest.map(|(peer, _)| *peer));
+        self.messages.lookups = lookups;
         let scheduler = self.messages.scheduler.as_mut().unwrap();
         scheduler.ticket = request.ticket;
         scheduler.excluded = excluded;
-        let now = scheduler.now_ms();
         let jobs = match scheduler.poll_due(now).await {
             Ok(jobs) => jobs,
             Err(e) => {
@@ -2457,7 +2500,9 @@ impl Manager {
             };
             self.messages.attempts.insert(key, name);
         }
-        if !receipt && block.is_some() {
+        // A record that is only over is a wait. The text goes on once there is a new one.
+        let waits = block == Some(BlockReason::Account) && self.record_over(peer);
+        if !receipt && block.is_some() && !waits {
             self.message_db(
                 MessageDbOp::AttemptOutcome(key, block, None, false),
                 request,
@@ -2466,7 +2511,7 @@ impl Manager {
         } else {
             let now = self.messages.scheduler.as_ref().unwrap().now_ms();
             // A text no device of the peer was reached for decides its push (M7 spec 6.1) and
-            // its queues (M8 spec 8.1) now; a receipt its queue, unless it may not go.
+            // its queues (M8 spec 8.1) now; a receipt its queue. Neither does if it may not go yet.
             let reach = if block.is_some() {
                 None
             } else {
@@ -2530,6 +2575,10 @@ impl Manager {
             }
             return;
         }
+        if self.record_over(peer) {
+            let now = self.schedule_now();
+            self.messages.lookups.entry(peer).or_default().again(now);
+        }
         let shared = self.shared.clone();
         let mailbox = self.auth.send.clone();
         tokio::spawn(async move {
@@ -2565,6 +2614,12 @@ impl Manager {
             return;
         }
         let peer = a.peer;
+        // Without an answer nobody knows more than before. The rest stays below 5 minutes.
+        if result.is_err()
+            && let Some(tried) = self.messages.lookups.get_mut(&peer)
+        {
+            tried.misses = tried.misses.min(9);
+        }
         let result = async {
             let request = self.ready()?;
             if request.ticket != ticket {

@@ -490,6 +490,8 @@ struct Raw {
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
     noise: snow::TransportState,
+    hash: Vec<u8>,
+    installation: ed25519_dalek::SigningKey,
     _endpoint: iroh::Endpoint,
 }
 async fn write_raw(s: &mut iroh::endpoint::SendStream, b: &[u8]) -> Option<()> {
@@ -696,6 +698,8 @@ async fn raw_new(e: &Fixture, qr: &str, mutation: Mutation) -> Option<Raw> {
         send,
         recv,
         noise,
+        hash,
+        installation: SigningKey::from_bytes(&installation),
         _endpoint: endpoint,
     })
 }
@@ -755,6 +759,68 @@ async fn aead_corruption_and_remote_approval_message_close_channel() {
         wait_closed(&e).await;
         let _ = raw.conn.closed().await;
     }
+}
+/// The transfer is over, and the channel still ends at a frame that fails its check. The list is
+/// published without it.
+#[tokio::test]
+async fn aead_corruption_after_the_transfer_closes_the_channel_and_the_link_goes_on() {
+    use ed25519_dalek::Signer;
+    let e = Fixture::new(true, Arc::new(Backend::default())).await;
+    let d = e.a.pair_begin(PairDirection::ExistingDisplays, None).await.unwrap();
+    let mut raw = raw_new(&e, &d.qr, Mutation::None).await.unwrap();
+    let mut out = vec![0; 65535];
+    let len = raw.noise.write_message(&[0x82, 1, 0], &mut out).unwrap();
+    write_raw(&mut raw.send, &out[..len]).await.unwrap();
+    e.a.pair_confirm_code(d.flow, true).await.unwrap();
+    // Its own confirmation comes first.
+    raw.noise.read_message(&read_raw(&mut raw.recv).await.unwrap(), &mut out).unwrap();
+    approve(&e, d.flow).await;
+    let len = raw.noise.read_message(&read_raw(&mut raw.recv).await.unwrap(), &mut out).unwrap();
+    let mut envelope = minicbor::Decoder::new(&out[..len]);
+    assert_eq!((envelope.array().unwrap(), envelope.u8().unwrap()), (Some(4), 1));
+    let tx = envelope.bytes().unwrap();
+    envelope.u64().unwrap();
+    let payload_hash = envelope.bytes().unwrap();
+    let receipt = |fields: u64| {
+        let mut enc = minicbor::Encoder::new(Vec::new());
+        enc.array(fields).unwrap().u8(1).unwrap();
+        let installation = raw.installation.verifying_key();
+        for field in [tx, payload_hash, installation.as_bytes(), &d.flow.0, &raw.hash] {
+            enc.bytes(field).unwrap();
+        }
+        enc.into_writer()
+    };
+    let message = [b"ChatProject/pair-receipt/v1\x01".as_slice(), &receipt(6)].concat();
+    let mut signed = receipt(7);
+    minicbor::Encoder::new(&mut signed)
+        .bytes(&raw.installation.sign(&message).to_bytes())
+        .unwrap();
+    let mut out = vec![0; 1024];
+    let len = raw.noise.write_message(&signed, &mut out).unwrap();
+    write_raw(&mut raw.send, &out[..len]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            e.a.pair_view().await.unwrap().unwrap().phase,
+            PairPhase::ReceiptVerified | PairPhase::PublishPending | PairPhase::Observed
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let len = raw.noise.write_message(&signed, &mut out).unwrap();
+    out[len - 1] ^= 1;
+    write_raw(&mut raw.send, &out[..len]).await.unwrap();
+    wait_closed(&e).await;
+    let _ = raw.conn.closed().await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !e.a.snapshot().await.unwrap().pending_pair_transactions.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the link goes on without the channel");
+    assert_eq!(e.a.snapshot().await.unwrap().devices.len(), 2);
 }
 #[tokio::test]
 async fn oversized_frame_prefix_closes_without_payload_allocation() {

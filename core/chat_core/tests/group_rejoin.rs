@@ -1850,9 +1850,10 @@ async fn a_phone_that_is_the_only_device_keeps_its_groups_after_8_days() {
         let account = &net.core(n).account;
         account.refresh_record(net.id(n).peer).await.unwrap();
     }
+    // The phone can dial only once the answer is here.
     for (a, b) in [(0, 1), (1, 0)] {
         let account = &net.core(a).account;
-        account.group_test_look_up(net.id(b).peer).await.unwrap();
+        account.refresh_record(net.id(b).peer).await.unwrap();
     }
     net.link(1, 0).await;
     for (from, to) in [(0, 1), (1, 0)] {
@@ -1861,5 +1862,46 @@ async fn a_phone_that_is_the_only_device_keeps_its_groups_after_8_days() {
         net.settle().await;
         assert!(net.texts(to, group).await.contains(&body));
     }
+    net.in_one_state(group, 0, &[1]).await;
+}
+
+/// The same, and the phone dials by itself. The lookup of the other person takes its time.
+#[tokio::test]
+async fn a_phone_back_after_8_days_dials_when_the_lookup_answers() {
+    let mut net = GroupNet::lasting(&[&[0], &[1]], 0, 6 * A_DAY).await;
+    let group = net.found(&[0, 1]).await;
+    net.link_all().await;
+    net.settle().await;
+    net.stop(1).await;
+    let late = NOW + 8 * A_DAY;
+    net.core(0).clock.set_unix_seconds(late);
+    net.backend.packets.lock().unwrap().clear();
+    net.start_at(1, late).await;
+    for n in [0, 1] {
+        let account = &net.core(n).account;
+        account.refresh_record(net.id(n).peer).await.unwrap();
+    }
+    let (person, hold) = (net.id(0).peer, Arc::new(tokio::sync::Notify::new()));
+    let holds = &net.backend.lookup_holds;
+    holds.lock().unwrap().insert(person, hold.clone());
+    link(net.core(1), net.core(0)).await;
+    let account = &net.core(1).account;
+    account.group_test_dials(true).await.unwrap();
+    let asked = || net.backend.lookup_starts.lock().unwrap().contains(&person);
+    net.until(async || asked()).await;
+    net.pass(120_000, 60_000).await;
+    assert!(!net.is_dialing(1, 0).await && !net.sees(1, 0).await);
+
+    // The clock stands still: the answer is what makes the phone dial.
+    holds.lock().unwrap().clear();
+    hold.notify_one();
+    net.until(async || {
+        net.turn(0).await;
+        net.linked(0, 1).await
+    })
+    .await;
+    net.say(0, group, "welcome back").await;
+    net.settle().await;
+    assert!(net.texts(1, group).await.contains(&"welcome back".into()));
     net.in_one_state(group, 0, &[1]).await;
 }

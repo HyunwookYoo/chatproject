@@ -102,21 +102,21 @@ pub fn targets(
 
 /// The last try of something, and how often it failed since it went well last.
 #[derive(Clone, Copy, Default)]
-struct Try {
+pub struct Try {
     at: u64,
-    misses: u32,
+    pub misses: u32,
     /// The other device or this one had no place for a session since then.
     left: bool,
 }
 impl Try {
     /// Tries again. Nobody knows yet whether that is a miss, so it counts as one.
-    fn again(&mut self, now: u64) {
+    pub fn again(&mut self, now: u64) {
         self.at = now;
         self.misses = self.misses.saturating_add(1);
         self.left = false;
     }
     /// Whether the next one waits. The time doubles with each miss after the first one.
-    fn rests(&self, now: u64, first: u64, most: u64) -> bool {
+    pub fn rests(&self, now: u64, first: u64, most: u64) -> bool {
         let times = 1u64.checked_shl(self.misses.saturating_sub(1));
         let rest = first.saturating_mul(times.unwrap_or(u64::MAX)).min(most);
         now < self.at.saturating_add(rest)
@@ -223,6 +223,11 @@ impl Manager {
     pub(super) async fn choose(&mut self, request: Request) -> Result<(), CoreError> {
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         if !self.messages.group.dials.0 {
+            return Ok(());
+        }
+        // Without a good record of its own this device can dial nobody, and perhaps no server answers. That
+        // is no try of anybody.
+        if !self.local_authorized() {
             return Ok(());
         }
         let Some(epoch) = self.shared.network.online_epoch() else {

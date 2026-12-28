@@ -77,7 +77,7 @@ impl Messages {
     ) -> Result<MlsCreated, CoreError> {
         let op = MessageDbOp::MlsGroupOp(
             conversation,
-            GroupOp::Create { peer, members, rejoin: None, now },
+            GroupOp::Create { peer, members, rejoin: None, now, giving: Giving { wall: now, ..Giving::default() } },
         );
         match self.mls(op).await? {
             MessageDbReply::Group(GroupReply::Created { group_id, first_commit_hash, commit, welcome }) => {
@@ -119,7 +119,7 @@ impl Messages {
                 rejoin: None,
                 joined_with: None,
                 now,
-                wall: now,
+                giving: Giving { wall: now, ..Giving::default() },
             },
         );
         match self.mls(op).await? {
@@ -423,6 +423,10 @@ impl Messages {
             MessageDbReply::Done => Ok(()),
             _ => unreachable!(),
         }
+    }
+    /// The text is held for `reason`.
+    pub async fn hold(&self, key: MessageKey, reason: crate::message::types::BlockReason) -> Result<(), CoreError> {
+        self.mls(MessageDbOp::AttemptOutcome(key, Some(reason), None, false)).await.map(drop)
     }
     /// An M4 `Delivered` receipt from `recipient` for the canonical M4 text hash.
     pub async fn apply_delivered_receipt(

@@ -114,7 +114,7 @@ M8 뒤에 마일스톤 밖에서 합친 일은 다음과 같다.
 | 초대 동의 | [결과 문서](../results/2026-11-29-invite-consent.md)의 기기 확인 5개 |
 | 첫 게시 | 게시 중 전경 복귀, Wi-Fi에서 LTE로 전환, 소개까지 걸리는 시간, 계정 정보 중계 경로 |
 | 12월 재평가 | [배터리와 푸시 지연 측정](../../research/2026-12-21-architecture-review.md) |
-| 배포 | 수출 규정 답(`ITSAppUsesNonExemptEncryption`), ARMv7 기기 실행 |
+| 배포 | 수출 규정 답 다시 확인(TestFlight용은 2026-12-28에 `ITSAppUsesNonExemptEncryption`=NO로 넣음: 표준 알고리즘만, 프랑스 배포 없음. 출시 전에 배포할 나라, 프랑스 신고서, 미국 수출 규정의 신고 의무를 확인), ARMv7 기기 실행 |
 
 ## 4. 마일스톤별 범위와 완료 기준
 

@@ -40,8 +40,10 @@
 //! devices recorded as mailboxes). A mailbox retries each as it is (kind 17 `App` to the peer,
 //! back-off capped at `MAILBOX_MAX_DELAY_MS`) and logs how it ended as a note for the origin:
 //! `Delivered`, or `HandoffStop` when the peer could not open it, which the origin takes as its
-//! own decrypt failure (only the origin re-encrypts). The origin keeps retrying too; the peer
-//! drops the duplicate.
+//! own decrypt failure (only the origin re-encrypts). A peer without the group or
+//! this contact is tried again. After `REFUSED_TRIES` refusals what is no message here (a push
+//! handle, a queue address, or a text that this device only has the ciphertext of) goes once an
+//! hour. The origin keeps retrying too; the peer drops the duplicate.
 //!
 //! The mailbox role (spec 8.4): a device set as a mailbox (`set_mailbox`) tells my other devices
 //! with `Announce`, when it changes and on every session with one that becomes ready, again
@@ -76,6 +78,7 @@ use crate::message::{
     store::{MessageDbOp, MessageDbReply, conversation_id},
     types::{ConversationId, MessageId, MessageKey},
 };
+use crate::mls::group::CLASS_NO_GROUP;
 use crate::mls::wire::{MlsFrame, MlsReply};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,6 +155,9 @@ pub(crate) struct Runtime {
     handoff_due: bool,
     /// Handed-off ciphertexts being tried now.
     sending: BTreeSet<HandoffKey>,
+    /// Handed-off ciphertexts (SHA-256) a peer without their group, or without this contact, refused,
+    /// and how often since the start.
+    refused: BTreeMap<HandoffKey, ([u8; 32], u64)>,
     /// Scheduler time handed-off ciphertexts are next due (`None`: read the table to know;
     /// `u64::MAX`: none is).
     handoff_at: Option<u64>,
@@ -1681,6 +1687,9 @@ impl Manager {
     /// that it is up. Then the verdict (M8 spec 5.1): my devices seen over a new session are
     /// recorded as seen now, and the verdict is worked out when it is due.
     async fn mailbox_role(&mut self, request: Request) -> Result<(), CoreError> {
+        // Read before the wall clock: a clock that moves in between makes the next record early,
+        // and never puts it off with the old time recorded.
+        let now = self.schedule_now();
         let wall = self.services.clock.wall_ms();
         if self.messages.mailbox.enabled.is_none() {
             let MailboxDbReply::Local { enabled, .. } = self
@@ -1699,7 +1708,6 @@ impl Manager {
             };
             self.messages.mailbox.mailboxes = Some(mailboxes.into_iter().collect());
         }
-        let now = self.schedule_now();
         let mailbox = &self.messages.mailbox;
         if mailbox.enabled == Some(true) && now >= mailbox.uptime_at {
             self.mailbox_db(MailboxDbOp::Uptime { now: wall }, request)
@@ -1776,12 +1784,16 @@ impl Manager {
                 self.dial_peer(entry.peer, now, request);
                 // M8 spec 8.2: no device of the peer reached, so into their queues.
                 self.queue_handed_off(key, entry.peer, &[], request).await;
+                // One that was refused many times keeps its slow pace while the peer is away.
+                let refused = self.messages.mailbox.refused.get(&key).is_some_and(|(hash, tries)| {
+                    *hash == ct_hash && *tries >= super::push::REFUSED_TRIES
+                });
                 let op = MailboxDbOp::HandoffResult {
                     origin,
                     conversation: entry.conversation,
                     msg_id: entry.msg_id,
                     ct_hash,
-                    outcome: HandoffOutcome::Retry,
+                    outcome: if refused { HandoffOutcome::Refused } else { HandoffOutcome::Retry },
                     now,
                     wall: self.services.clock.wall_ms(),
                 };
@@ -1929,7 +1941,7 @@ impl Manager {
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
             return;
         };
-        let mut next = false;
+        let (mut next, mut no_group) = (false, false);
         let outcome = match answer {
             Ok(MlsReply::Ack { ct_hash: acked })
                 if acked == ct_hash && self.grant_authorized(grant) =>
@@ -1939,6 +1951,14 @@ impl Manager {
                     receiver: grant.installation,
                 }
             }
+            // The group's `Welcome` may still come, and the ciphertext opens then.
+            Ok(MlsReply::DecryptFailed {
+                class: CLASS_NO_GROUP,
+                ..
+            }) if self.grant_authorized(grant) => {
+                no_group = true;
+                self.handoff_refused((origin, conversation, msg_id), ct_hash)
+            }
             Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(grant) => {
                 HandoffOutcome::Stop { class, epoch }
             }
@@ -1946,7 +1966,7 @@ impl Manager {
                 if self.grant_authorized(grant) && !self.intro_pending(grant.peer) =>
             {
                 next = self.refused_by(grant.peer, &[grant.installation]);
-                HandoffOutcome::Retry
+                self.handoff_refused((origin, conversation, msg_id), ct_hash)
             }
             _ => HandoffOutcome::Retry,
         };
@@ -1956,9 +1976,16 @@ impl Manager {
             HandoffOutcome::Acked { receiver } => Some(vec![receiver]),
             // The next device is asked first.
             HandoffOutcome::Retry if next => None,
+            // A device with another group would take it from its queue and drop it, and the same
+            // frame is not put in twice.
+            HandoffOutcome::Retry if no_group => None,
             HandoffOutcome::Retry => Some(Vec::new()),
-            HandoffOutcome::Stop { .. } => None,
+            HandoffOutcome::Stop { .. } | HandoffOutcome::Refused => None,
         };
+        if matches!(outcome, HandoffOutcome::Acked { .. } | HandoffOutcome::Stop { .. }) {
+            let key = (origin, conversation, msg_id);
+            self.messages.mailbox.refused.remove(&key);
+        }
         if let Some(reached) = reached {
             let key = (origin, conversation, msg_id);
             self.queue_handed_off(key, grant.peer, &reached, request)
@@ -1979,6 +2006,20 @@ impl Manager {
             self.mailbox_wake(session.grant.peer);
         }
         self.passes_over(&session);
+    }
+
+    /// The peer refused a handed-off ciphertext, for want of its group or of this contact: counts it.
+    fn handoff_refused(&mut self, key: HandoffKey, ct_hash: [u8; 32]) -> HandoffOutcome {
+        let refused = self.messages.mailbox.refused.entry(key).or_insert((ct_hash, 0));
+        if refused.0 != ct_hash {
+            *refused = (ct_hash, 0);
+        }
+        refused.1 += 1;
+        if refused.1 < super::push::REFUSED_TRIES {
+            HandoffOutcome::Retry
+        } else {
+            HandoffOutcome::Refused
+        }
     }
 
     /// What was handed over for `peer` is due, and its devices may be dialed at once.

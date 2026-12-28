@@ -13,6 +13,7 @@
 //! | its branch lost (`states::lost_texts`), or they cannot open it (`settle`) | `outcome` 0 | `hash` NULL, `sealed` 1 |
 //! | was written `alone`, and somebody came before it was sealed (again) | `outcome` 0 | `hash` NULL, `sealed` 2 |
 //! | will not go any more (`cancel`) | `cancel_requested` 1 | no row |
+//! | lost its branch before the app was updated to this table: it waits to be sealed again | `outcome` 1 | `hash` NULL |
 //!
 //! A text is for whoever is in when it goes out. As long as the others cannot open what was sealed, it has
 //! not gone out, and is sealed again for everybody who is in by then. But what was written while nobody
@@ -66,6 +67,9 @@ pub(super) fn alone(g: &Group<'_>, maker: InstallationId, id: MessageId) -> R<bo
 fn keys_from(state: &State) -> u64 {
     state.epoch.saturating_sub(MAX_PAST_EPOCHS as u64 + KEEP_BACK)
 }
+
+/// The own texts (`t`, `m`) that wait to be sealed.
+const TO_SEAL: &str = "group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NULL AND (t.sealed<2 OR m.outcome=1)";
 
 /// What this device seals next in a group.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,6 +182,9 @@ pub(super) fn seal(
                 break text;
             }
             set_sealed(g, first.msg_id, 2)?;
+            if set_sent(g, first.msg_id, false)? {
+                g.changed()?;
+            }
         },
         Due::Read => next_read(g, wall)?,
     };
@@ -210,14 +217,15 @@ pub(super) fn seal(
         _ => {
             queue::add(g, &[hash], &queue::with_queue(g)?, wall)?;
             entries::carries(g, hash, g.me, message.msg_id)?;
-            // The devices that a push told of the text need no other one when it is sealed again.
             let first = write(
                 g.tx,
                 "UPDATE group_text SET sealed=1 WHERE conversation=?1 AND msg_id=?2 AND sealed=0",
                 params![g.id.0.as_slice(), message.msg_id.0.as_slice()],
             )?;
-            if first > 0 && push {
+            if push && first > 0 {
                 super::push::wait_for(g, message.msg_id, wall)?;
+            } else if push {
+                super::push::wait_for_newcomers(g, message.msg_id, hash, &leaves, wall)?;
             }
             write(
                 g.tx,
@@ -229,6 +237,10 @@ pub(super) fn seal(
                     sealed_in
                 ],
             )?;
+            // Nobody has this entry yet, whatever a version before said of the last one.
+            if set_sent(g, message.msg_id, false)? {
+                g.changed()?;
+            }
         }
     }
     let more = due == Due::Text && next_text(g)?.is_some();
@@ -408,7 +420,9 @@ pub(super) fn seal_app(
 fn next_text(g: &Group<'_>) -> R<Option<ChatMessage>> {
     one(
         g.tx,
-        "SELECT m.msg_id,m.lamport,m.sent_at_ms,m.body FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NULL AND t.sealed<2 ORDER BY m.lamport LIMIT 1",
+        &format!(
+            "SELECT m.msg_id,m.lamport,m.sent_at_ms,m.body FROM {TO_SEAL} ORDER BY m.lamport LIMIT 1"
+        ),
         params![
             g.id.0.as_slice(),
             g.me.peer.0.as_slice(),
@@ -471,8 +485,12 @@ pub(super) fn waiting(g: &Group<'_>, leaves: &[Leaf]) -> R<Waiting> {
     let id = params![g.id.0.as_slice()];
     let since = one(
         g.tx,
-        "SELECT min(written_at_ms) FROM group_text WHERE conversation=?1 AND hash IS NULL AND sealed<2",
-        id,
+        &format!("SELECT min(t.written_at_ms) FROM {TO_SEAL}"),
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice()
+        ],
         |r| Ok(r.get::<_, Option<i64>>(0)?.map(i64::unsigned_abs)),
     )?;
     let newest = one(

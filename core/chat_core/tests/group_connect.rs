@@ -8,7 +8,7 @@ include!("support/local_relay.rs");
 
 use chat_core::storage_fixture::MlsFrame;
 
-use chat_core::account::{GroupWant, InstallationId, group_targets};
+use chat_core::account::{AccountPhase, GroupWant, InstallationId, group_targets};
 
 fn numbered(n: u16) -> DeviceId {
     let mut id = [7; 32];
@@ -1145,8 +1145,8 @@ async fn a_text_passes_over_a_device_that_waits_for_confirmation() {
     }
 }
 
-/// The text waits for the next one of its tries, which are minutes apart by now. That one goes to the
-/// PC, which came back first, and the phone gets it right after that.
+/// The tries of the text are minutes apart by now. It goes to the PC as soon as that is back, which is
+/// first, and the phone gets it right after that.
 #[tokio::test]
 async fn a_refusal_costs_an_old_text_no_further_wait() {
     let mut net = confirmed_on_the_phone(&[0], true).await;
@@ -1159,16 +1159,13 @@ async fn a_refusal_costs_an_old_text_no_further_wait() {
     let messages = net.core(0).account.messages();
     let text = messages.send_text(person, MessageId([1; 16]), "hi".into());
     let key = text.await.unwrap().key;
-    let retry = async |net: &GroupNet| {
-        let due = net.core(0).account.message_test_outbox(key).await.unwrap();
-        let row = net.store(0).message_facts(key).await.unwrap().retry;
-        (due.now_ms, row.unwrap())
-    };
     net.until(async || {
         net.advance(5_000);
-        retry(&net).await.1.1 >= 256_000
+        let row = net.store(0).message_facts(key).await.unwrap().retry;
+        row.unwrap().1 >= 256_000
     })
     .await;
+    let before = net.passed.get();
     for n in [2, 1] {
         net.start(n).await;
     }
@@ -1177,16 +1174,10 @@ async fn a_refusal_costs_an_old_text_no_further_wait() {
     account.group_test_dials(true).await.unwrap();
     net.until(async || net.with(2).await.contains(&0)).await;
     net.link(0, 1).await;
-    let (now, (attempts, _, due)) = retry(&net).await;
-    assert!(due > now + 60_000, "it is due soon anyway");
-    let before = net.passed.get();
     net.pass_until(async || arrived(delivery(net.core(0), key).await))
         .await;
     let took = net.passed.get() - before;
-    assert!(
-        took <= due - now + 5_000,
-        "{took} ms after {attempts} tries"
-    );
+    assert!(took <= 20_000, "{took} ms");
 }
 
 /// A receipt is for the device that wrote the text, which is the PC. The phone takes it for that one.
@@ -1772,4 +1763,109 @@ async fn a_revoke_counts_at_the_start_whichever_group_has_it() {
         net.go_on(5).await;
         assert_eq!(accepted(&net, 0, 1).await, good, "{first}");
     }
+}
+
+const DAYS_8: u64 = 8 * 86_400;
+impl GroupNet {
+    /// Whether the record servers answer.
+    fn servers(&self, answer: bool) {
+        self.backend.offline.store(!answer, Ordering::SeqCst);
+        let error = (!answer).then_some(ErrorCode::RecordUnavailable);
+        *self.backend.publish_error.lock().unwrap() = error;
+    }
+    /// The servers answer, and `n` gets a good account record of its own.
+    async fn gets_its_record(&self, n: usize) {
+        self.servers(true);
+        self.until(async || {
+            let account = &self.core(n).account;
+            account.refresh_record(self.id(n).peer).await.unwrap();
+            self.core(n).view().await.phase == AccountPhase::Active
+        })
+        .await;
+    }
+    /// It is this late for `n`, whose account record from before is over, and it gets a new one.
+    async fn days_later(&self, n: usize, late: u64) {
+        self.core(n).clock.set_unix_seconds(late);
+        self.gets_its_record(n).await;
+    }
+    /// The phone (1) shares a group with 0 and starts after 8 days. It dials by itself.
+    async fn after_a_holiday(servers: bool) -> Self {
+        let mut net = Self::new(&[&[0], &[1]]).await;
+        net.found(&[0, 1]).await;
+        net.link(1, 0).await;
+        net.settle().await;
+        net.stop(1).await;
+        net.backend.packets.lock().unwrap().clear();
+        net.days_later(0, NOW + DAYS_8).await;
+        net.servers(servers);
+        net.start_at(1, NOW + DAYS_8).await;
+        let account = &net.core(1).account;
+        account.group_test_dials(true).await.unwrap();
+        net
+    }
+    async fn links_soon(&self) {
+        let from = self.passed.get();
+        self.until(async || {
+            self.turn(10).await;
+            assert!(self.passed.get() - from < 5_000, "no session");
+            self.linked(0, 1).await
+        })
+        .await;
+    }
+}
+
+/// Nobody lets the phone in before its own account record is good again. The time until then is not
+/// the others' fault.
+#[tokio::test]
+async fn a_phone_dials_as_soon_as_its_own_record_is_good() {
+    for seconds in [0, 20, 100] {
+        let net = GroupNet::after_a_holiday(seconds == 0).await;
+        net.core(1).route(net.core(0)).await;
+        net.leap(seconds.max(1), 1).await;
+        assert!(!net.sees(1, 0).await);
+        net.gets_its_record(1).await;
+        net.links_soon().await;
+    }
+}
+
+/// No server answers for an hour. After that nobody is where the phone dials.
+#[tokio::test]
+async fn a_phone_without_a_good_record_asks_for_nobody() {
+    let net = GroupNet::after_a_holiday(false).await;
+    let asked = || (net.dials(1, 100), net.lookups(&net.backend, 0));
+    let before = asked();
+    net.leap(3_600, 10).await;
+    assert_eq!(asked(), before);
+
+    net.gets_its_record(1).await;
+    // After 0, 30 and 90 seconds, and then after 210, 450 and 930.
+    net.leap(120, 2).await;
+    assert_eq!(net.dials(1, 100), 3);
+    net.leap(900, 10).await;
+    assert_eq!(net.dials(1, 100), 6);
+}
+
+/// The phone is on, and for more than a week no server has an answer about its own record.
+#[tokio::test]
+async fn a_phone_dials_at_once_when_its_record_is_good_again() {
+    let net = GroupNet::after_a_holiday(true).await;
+    net.core(1).route(net.core(0)).await;
+    net.gets_its_record(1).await;
+    net.pass_until(async || net.linked(0, 1).await).await;
+    net.pass(40).await;
+
+    let (late, hold) = (NOW + 2 * DAYS_8, Arc::new(tokio::sync::Notify::new()));
+    let holds = &net.backend.lookup_holds;
+    holds.lock().unwrap().insert(net.id(1).peer, hold.clone());
+    // The phone's clock goes first. If the other one closed the session, the phone would dial in vain.
+    net.core(1).clock.set_unix_seconds(late);
+    net.until(async || !net.sees(1, 0).await).await;
+    net.days_later(0, late).await;
+    net.pass(10).await;
+    assert!(!net.sees(1, 0).await);
+
+    holds.lock().unwrap().clear();
+    hold.notify_waiters();
+    net.gets_its_record(1).await;
+    net.links_soon().await;
 }

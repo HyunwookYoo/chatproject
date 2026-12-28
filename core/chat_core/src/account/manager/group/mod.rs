@@ -37,6 +37,7 @@ mod refusal;
 mod send;
 pub(super) mod sync;
 use commit::Plan;
+pub(super) use connect::Try;
 use connect::{Dialing, QUIET_MS};
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub use connect::{GroupWant, targets as group_targets};
@@ -305,6 +306,7 @@ impl Known {
     /// makes it whole again. An own device may have been away as long as this one.
     #[must_use]
     fn took_all(&mut self, device: DeviceId, ahead: bool, wall: u64) -> bool {
+        let had_met = self.has_met_others();
         let stand = self.stands.entry(device).or_default();
         let first = !stand.gave;
         self.stale |= stand.ahead != ahead;
@@ -316,6 +318,7 @@ impl Known {
         if met {
             self.queue_met = Some(wall);
         }
+        self.has_met_since(had_met);
         met && first && self.queue_read && self.queue_whole.is_none()
     }
 }
@@ -1265,6 +1268,39 @@ mod tests {
             (known.queue_read, known.queue_whole) = (true, Some((0, 0)));
             assert_eq!(known.has_met_others(), !lost);
         }
+    }
+
+    /// What others took before that is final now, or has to be sealed again. Only the store knows.
+    #[test]
+    fn a_group_is_read_again_once_this_device_is_where_the_others_are() {
+        let status = GroupStatus {
+            lost: false,
+            ..member_status()
+        };
+        let group = crate::message::ConversationId([3; 32]);
+        let mut known = Known::new(group, &status, device(1));
+        let mut reads = |step: &dyn Fn(&mut Known)| {
+            known.stale = false;
+            step(&mut known);
+            known.stale
+        };
+        let gives = |known: &mut Known, from| {
+            let _ = known.took_all(device(from), false, 7);
+        };
+        // It is in no group with this one.
+        assert!(!reads(&|known| gives(known, 4)));
+        assert!(reads(&|known| gives(known, 2)));
+        assert!(!reads(&|known| gives(known, 2)));
+        assert!(!reads(&|known| known.queue_ended(Some((0, 0)))));
+        // The session ended, and the queue was started again.
+        let alone = |known: &mut Known| {
+            known.stands.clear();
+            known.queue_read = false;
+        };
+        assert!(!reads(&alone));
+        assert!(!reads(&|known| known.queue_ended(None)));
+        assert!(reads(&|known| known.queue_ended(Some((0, 0)))));
+        assert!(!reads(&|known| gives(known, 2)));
     }
 
     #[test]
