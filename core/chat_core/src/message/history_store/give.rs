@@ -181,6 +181,7 @@ fn skip_groups(here: &Here<'_>, to: InstallationId) -> R<()> {
     Ok(())
 }
 
+/// Reads a page if the permission holds at this moment.
 pub(super) fn page(
     here: &Here<'_>,
     to: InstallationId,
