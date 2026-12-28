@@ -2092,10 +2092,10 @@ mod tests {
         assert!(!stops(ErrorCode::StorageCorrupt, ""));
     }
 
-    /// Only a device without any group is worth another try: one with another group may never
-    /// have this one.
+    /// A device without a group, or with another one, is worth another try: it may still join this
+    /// one.
     #[test]
-    fn routing_frame_waits_only_for_a_device_without_a_group() {
+    fn routing_frame_waits_for_a_device_to_join_the_group() {
         let refused = |epoch| {
             routing_outcome(&Ok(MlsReply::DecryptFailed {
                 class: CLASS_NO_GROUP,
@@ -2103,6 +2103,6 @@ mod tests {
             }))
         };
         assert_eq!(refused(0), Delivery::Retry);
-        assert_eq!(refused(1), Delivery::Settled);
+        assert_eq!(refused(1), Delivery::Retry);
     }
 }
