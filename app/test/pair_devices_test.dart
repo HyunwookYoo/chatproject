@@ -14,7 +14,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:chat_app/push/push_model.dart';
 import 'account_onboarding_test.dart' show ScreenClient;
+import 'support/fake_push.dart';
 
 class PairClient extends ScreenClient {
   final pairReply = Completer<a.PairDisplay>();
@@ -1288,6 +1290,216 @@ void expandedTests() {
         findsWidgets,
       );
       expect(c.canceled, isEmpty);
+    });
+  }
+  testWidgets(
+    'a linked new device lands on the notification question by itself',
+    (t) async {
+      final c = UiPairClient()..role = a.PairRole.new_;
+      final model = AccountModel(c);
+      await model.open();
+      final push = PushModel(FakePushClient(), FakePushHost());
+      await t.pumpWidget(
+        MaterialApp(
+          home: AccountRoutes(
+            model: model,
+            push: push,
+            child: const SizedBox(),
+          ),
+        ),
+      );
+      addTearDown(() async {
+        await t.pumpWidget(const SizedBox());
+        await t.pumpAndSettle();
+        push.dispose();
+        model.dispose();
+        await c.controller.close();
+      });
+      await hit(t, '다른 기기로 연결');
+      await hit(t, 'QR 표시');
+      c.phase = a.AccountPhase.active;
+      c.paired(a.PairPhase.active, c.beganDirection!);
+      await t.pumpAndSettle();
+      expect(find.byType(PairScreen), findsNothing);
+      expect(find.text('새 메시지를 알림으로 알려 드릴까요?'), findsOneWidget);
+      expect(c.canceled, isEmpty);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+  for (final resumed in [false, true]) {
+    for (final asking in [false, true]) {
+      testWidgets(
+        'a linked new device closes once resumed=$resumed dialog=$asking',
+        (t) async {
+          final c = UiPairClient()..role = a.PairRole.new_;
+          final model = await mountPair(
+            t,
+            c,
+            pushed: true,
+            resume: resumed
+                ? a.PairResumeView(
+                    transaction: Uint8List.fromList(List.filled(16, 8)),
+                    role: a.PairRole.new_,
+                  )
+                : null,
+          );
+          await hit(t, 'QR 표시');
+          if (asking) {
+            await t.tap(find.byTooltip('취소'));
+            await t.pumpAndSettle();
+            expect(find.byType(AlertDialog), findsOneWidget);
+          }
+          c.phase = a.AccountPhase.active;
+          c.paired(a.PairPhase.active, c.beganDirection!);
+          await t.pump();
+          c.emit();
+          await t.pumpAndSettle();
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(find.byType(PairScreen), findsNothing);
+          expect(find.text('OPEN PAIR'), findsOneWidget);
+          expect(model.pairDisplay, isNull);
+          expect(c.canceled, isEmpty);
+        },
+      );
+    }
+  }
+  for (final leave in ['완료', 'arrow', 'back']) {
+    testWidgets('a linked existing device says so and closes by $leave', (
+      t,
+    ) async {
+      final c = UiPairClient()..phase = a.AccountPhase.active;
+      await mountPair(t, c, pushed: true);
+      await hit(t, 'QR 표시');
+      c.paired(a.PairPhase.observed, c.beganDirection!);
+      await t.pumpAndSettle();
+      expect(find.text('기기를 연결했어요.'), findsOneWidget);
+      expect(find.byType(FilledButton), findsOneWidget);
+      expect(find.text('ABCD-EFGH'), findsNothing);
+      expect(find.text('PUBLIC_INVALID_PAIR_FIXTURE'), findsNothing);
+      c.pairing = null; // The core's session ends after the link is done.
+      c.emit();
+      await t.pumpAndSettle();
+      expect(find.text('기기를 연결했어요.'), findsOneWidget);
+      switch (leave) {
+        case 'arrow':
+          await t.tap(find.byIcon(Icons.arrow_back));
+        case 'back':
+          await t.binding.handlePopRoute();
+        default:
+          await t.tap(find.text(leave));
+      }
+      await t.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.byType(PairScreen), findsNothing);
+      expect(find.text('OPEN PAIR'), findsOneWidget);
+      expect(c.canceled, isEmpty);
+    });
+  }
+  testWidgets('a link that completes under the close dialog drops the dialog', (
+    t,
+  ) async {
+    final c = UiPairClient()..phase = a.AccountPhase.active;
+    await mountPair(t, c, pushed: true);
+    await hit(t, 'QR 표시');
+    await t.tap(find.byTooltip('취소'));
+    await t.pumpAndSettle();
+    c.paired(a.PairPhase.observed, c.beganDirection!);
+    await t.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.text('기기를 연결했어요.'), findsOneWidget);
+    await hit(t, '완료');
+    expect(find.text('OPEN PAIR'), findsOneWidget);
+    expect(c.canceled, isEmpty);
+  });
+  testWidgets('pause and disposal after completion cancel nothing', (t) async {
+    final c = UiPairClient()..phase = a.AccountPhase.active;
+    await mountPair(t, c);
+    await hit(t, 'QR 표시');
+    c.paired(a.PairPhase.observed, c.beganDirection!);
+    await t.pumpAndSettle();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(find.text('기기를 연결했어요.'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+    await t.pumpAndSettle();
+    expect(c.canceled, isEmpty);
+  });
+  testWidgets(
+    'an existing device whose list is published after its session ended is done',
+    (t) async {
+      final tx = Uint8List.fromList(List.filled(16, 8));
+      final c = UiPairClient()
+        ..phase = a.AccountPhase.active
+        ..scanTransaction = tx;
+      await mountPair(t, c, pushed: true);
+      await hit(t, 'QR 표시');
+      c
+        ..disclosed = true
+        ..resumes = [
+          a.PairResumeView(transaction: tx, role: a.PairRole.existing),
+        ];
+      c.paired(a.PairPhase.publishPending, c.beganDirection!);
+      await t.pumpAndSettle();
+      c.pairing = null;
+      c.emit();
+      await t.pumpAndSettle();
+      expect(find.text('기기를 연결했어요.'), findsNothing);
+      // A locked account lists no transactions; that is not a published list.
+      final held = c.resumes;
+      c
+        ..phase = a.AccountPhase.locked
+        ..resumes = [];
+      c.emit();
+      await t.pumpAndSettle();
+      expect(find.text('기기를 연결했어요.'), findsNothing);
+      c
+        ..phase = a.AccountPhase.active
+        ..resumes = held;
+      c.emit();
+      await t.pumpAndSettle();
+      expect(find.text('기기를 연결했어요.'), findsNothing);
+      c.resumes = [];
+      c.emit();
+      await t.pumpAndSettle();
+      expect(find.text('기기를 연결했어요.'), findsOneWidget);
+      await hit(t, '완료');
+      expect(find.text('OPEN PAIR'), findsOneWidget);
+      expect(c.canceled, isEmpty);
+    },
+  );
+  for (final (role, phase) in [
+    (a.PairRole.new_, a.PairPhase.receiptReady),
+    (a.PairRole.new_, a.PairPhase.publishPending),
+    (a.PairRole.existing, a.PairPhase.disclosurePossible),
+    (a.PairRole.existing, a.PairPhase.receiptVerified),
+    (a.PairRole.existing, a.PairPhase.publishPending),
+  ]) {
+    testWidgets('${role.name} at ${phase.name} still asks and cancels', (
+      t,
+    ) async {
+      final tx = Uint8List.fromList(List.filled(16, 8));
+      final c = UiPairClient()
+        ..role = role
+        ..scanTransaction = tx
+        ..phase = role == a.PairRole.new_
+            ? a.AccountPhase.candidate
+            : a.AccountPhase.active;
+      await mountPair(t, c, pushed: true);
+      await hit(t, 'QR 표시');
+      if (role == a.PairRole.new_) c.phase = a.AccountPhase.pendingImport;
+      c
+        ..disclosed = true
+        ..resumes = [a.PairResumeView(transaction: tx, role: role)];
+      c.paired(phase, c.beganDirection!);
+      await t.pumpAndSettle();
+      expect(find.text('기기를 연결했어요.'), findsNothing);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.text('연결 화면을 닫을까요?'), findsOneWidget);
+      await hit(t, '연결 취소');
+      expect(c.canceled, [c.flow]);
+      expect(find.text('OPEN PAIR'), findsOneWidget);
     });
   }
   testWidgets('expired display cleared and exact flow canceled', (t) async {
