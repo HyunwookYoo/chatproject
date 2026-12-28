@@ -83,7 +83,7 @@ ChatProject/
 | M6 | 합침, 확인 남음 | `ed0baec` | [M6 결과](../results/2026-11-08-m6-mailbox.md) |
 | M7 | 합침, 확인 남음 | `af91158` | [M7 결과](../results/2026-11-15-m7-push.md) |
 | M8 | 합침, 확인 남음 | `049b3ad` | [M8 결과](../results/2026-11-26-m8-queue.md) |
-| M9 | **구현 끝, 합치지 않음**. CI, Network E2E의 `m9`, 기기 확인이 남음 | 없음 (브랜치 `HyunwookYoo/m9-design`) | [M9 결과](../results/2026-12-27-m9-groups.md) |
+| M9 | **구현 끝, 합치지 않음**. CI와 Network E2E 통과. 기기 확인이 남음 | 없음 (브랜치 `HyunwookYoo/m9-design`) | [M9 결과](../results/2026-12-27-m9-groups.md) |
 | M9b, M10, M11 | 시작 전 | | |
 
 M8 뒤에 마일스톤 밖에서 합친 일은 다음과 같다.
