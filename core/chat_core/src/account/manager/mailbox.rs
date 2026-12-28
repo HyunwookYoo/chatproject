@@ -1953,6 +1953,8 @@ impl Manager {
         // is stored (an acknowledged text's row goes with it).
         let reached = match outcome {
             HandoffOutcome::Acked { receiver } => Some(vec![receiver]),
+            // The next device is asked first.
+            HandoffOutcome::Retry if next => None,
             HandoffOutcome::Retry => Some(Vec::new()),
             HandoffOutcome::Stop { .. } => None,
         };

@@ -3324,7 +3324,10 @@ impl Manager {
             && let Some(carrier) = carrier
         {
             self.speaks_mls(carrier);
-            self.has_me(carrier);
+            // What another own device logged may be older than the refusal.
+            if matches!(via, Via::Direct(_)) {
+                self.has_me(carrier);
+            }
         }
         match result {
             Ok(MessageDbReply::Opened(reply)) => {
