@@ -26,6 +26,12 @@ enum _Step { asking, giving, given }
 class _HistoryOfferScreenState extends State<HistoryOfferScreen> {
   _Step _step = _Step.asking;
 
+  @override
+  void initState() {
+    super.initState();
+    widget.model.questions.answered(widget.to);
+  }
+
   Future<void> _give() async {
     if (_step != _Step.asking) return;
     _step = _Step.giving;
@@ -72,7 +78,7 @@ class _HistoryOfferScreenState extends State<HistoryOfferScreen> {
       if (view == null)
         const Text(historyWaiting)
       else if (view.role == HistoryRole.give && view.state == HistoryState.done)
-        HistoryLine(view, givenText(view))
+        HistoryLine(view, givenText(view), unsent: view.unsent)
       else
         HistoryTile(model: widget.model, installation: widget.to),
       const SizedBox(height: 24),

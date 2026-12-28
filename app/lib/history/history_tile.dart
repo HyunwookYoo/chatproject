@@ -59,7 +59,11 @@ class HistoryTile extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          HistoryLine(view, historyLine(view)),
+          HistoryLine(
+            view,
+            historyLine(view),
+            unsent: model.unsentAfterGiving(installation),
+          ),
           if (action case (final label, final spoken, final call))
             TextButton(
               onPressed: model.busy

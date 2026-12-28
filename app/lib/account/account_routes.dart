@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, listEquals;
 import '../group/on_top.dart';
-import '../history/history_client.dart' show HistorySummary;
 import '../history/history_model.dart';
 import '../history/history_offer_screen.dart';
 import '../mailbox/first_link_screen.dart';
@@ -39,14 +38,6 @@ enum _Page {
   contact,
   safety,
   notifications,
-}
-
-class _Linked {
-  _Linked(this.to, this.summary);
-  final List<int> to;
-
-  /// Null after it could not be read, until it is read again.
-  Future<HistorySummary?>? summary;
 }
 
 /// One application model; only short-lived display state belongs to this route.
@@ -92,8 +83,6 @@ class _AccountRoutesState extends State<AccountRoutes>
   /// The notification question was shown in this run.
   bool _pushAsked = false;
 
-  /// The device that was just linked, until the question whether to hand over the history.
-  _Linked? _linked;
   Route<void>? _devicesRoute;
   AccountModel get model => widget.model;
   @override
@@ -436,56 +425,42 @@ class _AccountRoutesState extends State<AccountRoutes>
     });
   }
 
-  Future<void> _pair([a.PairResumeView? resume]) async {
-    final history = widget.history;
-    _Linked? linked;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => PairScreen(
-          model: model,
-          resume: resume,
-          onLinkedAsNew: history?.linkedAsNew,
-          // Read ahead, so that the question comes as the screen closes.
-          onLinkedTo: history == null
-              ? null
-              : (device) => linked = _Linked(device, history.summary()),
-        ),
+  void _pair([a.PairResumeView? resume]) => Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => PairScreen(
+        model: model,
+        resume: resume,
+        onLinkedAsNew: widget.history?.linkedAsNew,
+        // The page below asks when this one has closed.
+        onLinkedTo: widget.history?.questions.linked,
       ),
-    );
-    if (!mounted || linked == null) return;
-    _linked = linked;
-    await _askHistory();
-  }
+    ),
+  );
 
   /// The question about the history belongs to "내 기기" and to this home, and covers nothing else.
-  /// On Windows [FirstLinkScreen] goes first. The notification question is a page of this route, so
-  /// it comes to light after this one.
-  bool get _mayAskHistory =>
+  /// On Windows [FirstLinkScreen] goes first. The notification question is a page of this route: a
+  /// question from "내 기기" comes before it, and else this one waits for it.
+  bool _mayAskHistory() =>
+      mounted &&
       widget.mailbox?.firstLinkDone != false &&
       (_devicesRoute?.isCurrent == true ||
-          isOnTop(context) &&
-              const [_Page.home, _Page.notifications].contains(_page));
+          isOnTop(context) && _page == _Page.home);
 
-  /// Asks once whether to hand the history to the device that was just linked. Whatever may have
-  /// been in the way calls this again when it changes.
-  Future<void> _askHistory() async {
+  void _askHistory() {
     final history = widget.history;
-    final linked = _linked;
-    if (history == null || linked == null || !_mayAskHistory) return;
-    final reading = linked.summary ??= history.summary();
-    final summary = await reading;
-    if (!mounted || _linked != linked) return;
-    if (summary == null) {
-      if (linked.summary == reading) linked.summary = null;
-      return;
-    }
-    if (!_mayAskHistory) return;
-    _linked = null;
-    if (summary.texts == BigInt.zero) return;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) =>
-            HistoryOfferScreen(model: history, to: linked.to, summary: summary),
+    if (history == null) return;
+    unawaited(
+      history.questions.ask(
+        mayAsk: _mayAskHistory,
+        open: (device, summary) => Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => HistoryOfferScreen(
+              model: history,
+              to: device,
+              summary: summary,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -648,7 +623,8 @@ class _AccountRoutesState extends State<AccountRoutes>
   @override
   Widget build(BuildContext context) {
     // This home may be what a waiting question waits for.
-    if (ModalRoute.isCurrentOf(context) == true && _linked != null) {
+    if (ModalRoute.isCurrentOf(context) == true &&
+        widget.history?.questions.isEmpty == false) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _askHistory());
     }
     final view = model.snapshot;

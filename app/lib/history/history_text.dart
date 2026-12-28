@@ -56,9 +56,12 @@ String givenText(HistoryView view) =>
 /// [line] of a hand-over, for a screen reader as a sentence, and the warning that belongs to it. A
 /// screen reader is told of every change but the numbers.
 class HistoryLine extends StatelessWidget {
-  const HistoryLine(this.view, this.line, {super.key});
+  const HistoryLine(this.view, this.line, {super.key, this.unsent = 0});
   final HistoryView view;
   final String line;
+
+  /// [HistoryModel.unsentAfterGiving]
+  final int unsent;
 
   @override
   Widget build(BuildContext context) => MergeSemantics(
@@ -75,13 +78,11 @@ class HistoryLine extends StatelessWidget {
             ),
           ),
           // Whoever clears the device away after giving loses the texts it still sends.
-          if (view.role == HistoryRole.give &&
-              view.state == HistoryState.done &&
-              view.unsent > 0)
+          if (unsent > 0)
             Padding(
               padding: const EdgeInsets.only(top: 8),
               child: Text(
-                '아직 전달되지 않은 글이 ${grouped(view.unsent)}개 있어요. '
+                '아직 전달되지 않은 글이 ${grouped(unsent)}개 있어요. '
                 '이 기기를 정리하면 그 글은 전달되지 않을 수 있어요.',
                 style: const TextStyle(color: AppColors.warning),
               ),

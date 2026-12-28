@@ -173,12 +173,12 @@ class UiPairClient extends ScreenClient {
     );
   }
 
-  void paired(a.PairPhase phase, a.PairDirection direction) {
+  void paired(a.PairPhase phase, a.PairDirection direction, {int device = 7}) {
     pairing = a.PairView(
       flow: flow,
       direction: direction,
       localRole: role,
-      remoteInstallation: Uint8List.fromList(List.filled(32, 7)),
+      remoteInstallation: Uint8List.fromList(List.filled(32, device)),
       remoteKind: a.DeviceKind.mobile,
       transaction: beganResume ?? scanTransaction,
       phase: phase,

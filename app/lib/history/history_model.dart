@@ -35,6 +35,9 @@ class HistoryModel extends ChangeNotifier {
   bool busy = false;
   bool _new = false;
 
+  /// Whom to ask about the history after linking.
+  late final questions = HistoryQuestions(this);
+
   /// What ended before this is old news in [taking].
   int _seenUntil;
 
@@ -65,6 +68,20 @@ class HistoryModel extends ChangeNotifier {
     }
     return last;
   }
+
+  /// How many own texts only this device still sends, if it gave its history to that one. This holds
+  /// too when a later receive is what [of] shows.
+  int unsentAfterGiving(List<int> installation) =>
+      views
+          .where(
+            (view) =>
+                view.role == HistoryRole.give &&
+                view.state == HistoryState.done &&
+                listEquals(view.installation, installation),
+          )
+          .firstOrNull
+          ?.unsent ??
+      0;
 
   /// The account is open: reads what there is, once.
   Future<void> start() => _starting ??= refresh();
@@ -152,6 +169,56 @@ class HistoryModel extends ChangeNotifier {
     _closed = true;
     unawaited(_subscription.cancel());
     super.dispose();
+  }
+}
+
+/// The devices that this one just linked and that the person was not asked about yet, each once, in
+/// the order of linking (M9b spec 5.1). Whatever may have been in the way calls [ask] again.
+class HistoryQuestions {
+  HistoryQuestions(this._model);
+  final HistoryModel _model;
+  final _waiting = <List<int>>[];
+
+  /// What there is to give, for the next question. Null until it is read, and after a failure.
+  Future<HistorySummary?>? _summary;
+
+  bool get isEmpty => _waiting.isEmpty;
+
+  /// Reads ahead, so that the question comes as the linking screen closes.
+  void linked(List<int> device) {
+    answered(device);
+    _waiting.add(device);
+    _summary = _model.summary();
+  }
+
+  /// The person saw the question for this device, wherever it was opened.
+  void answered(List<int> device) =>
+      _waiting.removeWhere((waiting) => listEquals(waiting, device));
+
+  /// The one place that decides: opens the next question if [mayAsk] says that its place is on top.
+  /// A device with a hand-over needs none.
+  Future<void> ask({
+    required bool Function() mayAsk,
+    required void Function(List<int> device, HistorySummary summary) open,
+  }) async {
+    List<int>? next() {
+      _waiting.removeWhere((device) => _model.of(device) != null);
+      return mayAsk() ? _waiting.firstOrNull : null;
+    }
+
+    if (next() == null) return;
+    final summary = await (_summary ??= _model.summary());
+    if (summary == null) {
+      _summary = null;
+      return;
+    }
+    // Of two calls that waited the second finds the place taken by the question of the first.
+    final device = next();
+    if (device == null) return;
+    _summary = null;
+    if (summary.texts == BigInt.zero) return _waiting.clear();
+    answered(device);
+    open(device, summary);
   }
 }
 
