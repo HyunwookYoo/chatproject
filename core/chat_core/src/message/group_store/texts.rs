@@ -505,6 +505,28 @@ pub(super) fn take_read(g: &Group<'_>, maker: DeviceId, lamport: u64) -> R<bool>
     }
     see(g, lamport)
 }
+/// Whether the person read texts on another device that are not known to have come here.
+pub(super) fn is_read_ahead(tx: &Transaction<'_>, group: GroupId) -> R<bool> {
+    let ahead = one(
+        tx,
+        "SELECT ahead_from<ahead_to FROM group_chat WHERE conversation=?1",
+        params![group.0.as_slice()],
+        |r| r.get(0),
+    )?;
+    Ok(ahead.unwrap_or(false))
+}
+/// A device gave everything it has. What was read elsewhere is here now, or never comes: it is from before
+/// this device's time. A text that comes later was not read, whatever lamport it has.
+pub(super) fn end_read_ahead(tx: &Transaction<'_>, group: GroupId) -> R<()> {
+    if is_read_ahead(tx, group)? {
+        write(
+            tx,
+            "UPDATE group_chat SET ahead_from=ahead_to WHERE conversation=?1",
+            params![group.0.as_slice()],
+        )?;
+    }
+    Ok(())
+}
 /// Whether the person read a text on another device before it came here. A text that is older than what
 /// was here then is new to that device too, if it was not there yet: somebody wrote it offline.
 pub(super) fn read_elsewhere(g: &Group<'_>, lamport: i64) -> R<bool> {

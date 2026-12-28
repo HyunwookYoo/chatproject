@@ -206,6 +206,8 @@ pub(crate) enum GroupDbOp {
         by: DeviceId,
         met: bool,
     },
+    /// A device gave everything it has.
+    GaveAll,
     Status,
     Facts {
         to: DeviceId,
@@ -479,7 +481,7 @@ pub struct Taken {
     pub parent: Option<CommitHash>,
     /// The entry waits for these changes.
     pub changes: Vec<ChangeId>,
-    /// A text waits for the state it was sealed in.
+    /// A text waits for the state it was sealed in, or this person read texts that are not here.
     pub ahead: bool,
     pub moved: bool,
     /// Own texts that only a branch this device left has. They wait to be sealed again.
@@ -832,6 +834,10 @@ pub(super) fn group_op(
         GroupDbOp::Read { lamport } => GroupDbReply::Read(texts::read(&load()?, lamport)?),
         GroupDbOp::Handed { hashes, by, met } => {
             GroupDbReply::Handed(entries::handed(&load()?, &hashes, by, met)?)
+        }
+        GroupDbOp::GaveAll => {
+            texts::end_read_ahead(&tx, group)?;
+            GroupDbReply::Done
         }
         GroupDbOp::Status => GroupDbReply::Status(Box::new(serve::status(&load()?)?)),
         GroupDbOp::Facts { to, skip, epoch } => serve::facts(&load()?, to, skip, epoch)?,

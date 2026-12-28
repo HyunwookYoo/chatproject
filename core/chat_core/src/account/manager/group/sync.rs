@@ -1509,7 +1509,8 @@ impl Manager {
                 // came.
                 if heads.is_empty() || Some(next) <= *after {
                     known.end_pull(false);
-                    return Ok(());
+                    let op = GroupDbOp::GaveAll;
+                    return self.groups_db(group, op, request).await.map(|_| ());
                 }
                 let heads = heads.into_iter().map(|(seq, hash)| (Some(seq), hash));
                 let then = Some(Ask::Heads { after: Some(next) });

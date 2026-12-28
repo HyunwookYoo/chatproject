@@ -1617,6 +1617,56 @@ async fn what_was_read_on_another_device_comes_in_read() {
     let look = net.store(2).group_look(group).await.unwrap();
     assert_eq!((look.unread, net.alerts(2, group)), (1, before + 1));
 }
+/// 2 is a new device of the person of 1, who reads on 1 what was written before 2 was linked. 3, who came
+/// before that or after it, has seen none of those texts, so its first one has a lower lamport than they.
+/// 2 meets the others after the read, or before it and has no new session after that.
+#[tokio::test]
+async fn a_first_text_after_a_read_on_another_device_is_new() {
+    for (before, met) in [(true, false), (false, false), (true, true)] {
+        let net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
+        let group = net.found(&[0, 1]).await;
+        net.share_read(1, true).await;
+        net.link(0, 1).await;
+        net.settle().await;
+        for id in 1..=5 {
+            net.text(0, group, id, "past").await;
+            net.settle().await;
+        }
+        net.admit(group, 0, if before { &[2, 3] } else { &[2] })
+            .await;
+        net.reread(group, &[0, 1, 2, 3][..if before { 4 } else { 3 }])
+            .await;
+        net.link(1, 2).await;
+        if met {
+            net.link(0, 2).await;
+            net.link(0, 3).await;
+        }
+        net.settle().await;
+        net.read(1, group, net.newest_lamport(1, group).await).await;
+        net.settle().await;
+        net.newest_read(1, group).await;
+        if !met {
+            net.cut(1, 2).await;
+        }
+        if !before {
+            net.admit(group, 0, &[3]).await;
+            net.reread(group, &[0, 3]).await;
+        }
+        if !met {
+            net.link(0, 2).await;
+            net.link(0, 3).await;
+        }
+        net.settle().await;
+        let first = net.text(3, group, 1, "hello").await;
+        net.settle().await;
+        net.pass(12_000, 1_000).await;
+        assert!(net.lamport(2, first).await < 6, "{before} {met}");
+        assert_eq!(net.texts(2, group).await, ["hello"], "{before} {met}");
+        let look = net.store(2).group_look(group).await.unwrap();
+        let new = (look.unread, net.alerts(2, group));
+        assert_eq!(new, (1, 1), "{before} {met}");
+    }
+}
 impl GroupNet {
     async fn newest_lamport(&self, n: usize, group: GroupId) -> u64 {
         let shown = page(self.core(n), group).await.into_iter();

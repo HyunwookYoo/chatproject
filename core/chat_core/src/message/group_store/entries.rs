@@ -1376,6 +1376,8 @@ fn take_app(
                 }
                 Content::GroupRead { lamport } => {
                     pass.taken.read |= texts::take_read(g, maker, *lamport)?;
+                    pass.taken.ahead |=
+                        maker.peer == g.me.peer && texts::is_read_ahead(g.tx, g.id)?;
                     true
                 }
                 content => !matches!(content, Content::Custom { .. }),
