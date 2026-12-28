@@ -108,10 +108,10 @@ enum Phase {
         waiting: BTreeSet<InstallationId>,
         key_packages: Vec<Vec<u8>>,
         /// The peer account's installations asked; whether one of them sent a KeyPackage, and
-        /// whether one answered `ContactRequired` (it has not added this account).
+        /// which answered `ContactRequired` (they have not added this account).
         peer_devices: BTreeSet<InstallationId>,
         peer_answered: bool,
-        peer_refused: bool,
+        peer_refused: Vec<InstallationId>,
         /// An introduction to the peer was pending when the requests went out.
         introducing: bool,
     },
@@ -1585,7 +1585,7 @@ impl Manager {
                     .map(|s| s.grant.installation)
                     .collect(),
                 peer_answered: false,
-                peer_refused: false,
+                peer_refused: Vec::new(),
                 introducing,
             },
         );
@@ -1633,7 +1633,7 @@ impl Manager {
                 key_packages.push(bytes);
                 *peer_answered |= of_peer;
             }
-            Ok(MlsReply::ContactRequired) => *peer_refused |= of_peer,
+            Ok(MlsReply::ContactRequired) if of_peer => peer_refused.push(installation),
             _ => {}
         }
         if !waiting.is_empty() {
@@ -1650,7 +1650,7 @@ impl Manager {
         else {
             return Ok(());
         };
-        if peer_refused && !peer_answered {
+        if !peer_refused.is_empty() && !peer_answered {
             // Not added yet while this account's introduction is on its way (invite consent spec
             // 9.3): the texts wait for it. One answered while these requests were out may have
             // reached the peer after them: the setup asks again soon.
@@ -1660,6 +1660,12 @@ impl Manager {
             }
             if introducing {
                 self.idle(conversation);
+                return Ok(());
+            }
+            // Another device of the peer may have added it: the setup goes on once a text's next
+            // attempt has reached that one.
+            if self.refused_by(peer, &peer_refused) {
+                self.messages.mls.wanted.remove(&conversation);
                 return Ok(());
             }
             // The peer has not added this account: M4's contact hold (spec 3, 4.4a). Nothing is

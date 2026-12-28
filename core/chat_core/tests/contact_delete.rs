@@ -600,6 +600,26 @@ async fn gone(f: &Fixture, other: &Fixture) {
     settle!([other], !connected(other, f).await);
 }
 
+/// B1 removed A and B2 is off. A1's text was refused by B1 and could not reach B2 three times
+/// since; that took A1 a minute, and it waits. Returns it and how many frames it had cost.
+async fn waiting(a1: &Fixture, b1: &Fixture, b2: &Fixture) -> (MessageKey, usize) {
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    gone(b2, a1).await;
+    let before = app_ciphertexts(a1).await.len();
+    let key = send(a1, b1, 1, "1").await.key;
+    until!(app_ciphertexts(a1).await.len() > before);
+    for _ in 0..3 {
+        let attempts = outbox(a1, key).await.attempts;
+        a1.clock.advance_monotonic_ms(20_000);
+        until!({
+            assert!(!held(a1, key).await);
+            outbox(a1, key).await.attempts > attempts
+        });
+    }
+    assert_eq!(delivery(a1, key).await, DeliveryState::Queued);
+    (key, app_ciphertexts(a1).await.len() - before)
+}
+
 async fn held(f: &Fixture, key: MessageKey) -> bool {
     let view = message(f, key).await.unwrap();
     view.state == DeliveryState::Blocked && view.block == Some(BlockReason::ContactRequired)
@@ -656,17 +676,8 @@ async fn text_no_device_takes_is_held_and_not_asked_again() {
 #[tokio::test]
 async fn text_waits_for_the_other_device_that_is_off() {
     let (a1, b1, b2, _conv) = two_devices().await;
-    b1.account.delete_contact(a1.peer).await.unwrap();
-    gone(&b2, &a1).await;
-    let before = app_ciphertexts(&a1).await.len();
-    let key = send(&a1, &b1, 1, "1").await.key;
-    until!(app_ciphertexts(&a1).await.len() > before);
-    let attempts = outbox(&a1, key).await.attempts;
-    settle!([&a1, &b1], {
-        assert_eq!(delivery(&a1, key).await, DeliveryState::Queued);
-        outbox(&a1, key).await.attempts >= attempts + 3
-    });
-    assert_eq!(app_ciphertexts(&a1).await.len() - before, 1);
+    let (key, asked) = waiting(&a1, &b1, &b2).await;
+    assert_eq!(asked, 1);
 
     back_online(&b2, &[&a1]).await;
     settle!([&a1, &b1, &b2], {
@@ -681,16 +692,21 @@ async fn text_waits_for_the_other_device_that_is_off() {
 #[tokio::test]
 async fn device_that_adds_me_back_gets_the_waiting_text() {
     let (a1, b1, b2, _conv) = two_devices().await;
-    b1.account.delete_contact(a1.peer).await.unwrap();
-    gone(&b2, &a1).await;
-    let before = app_ciphertexts(&a1).await.len();
-    let key = send(&a1, &b1, 1, "1").await.key;
-    until!(app_ciphertexts(&a1).await.len() > before);
-    let attempts = outbox(&a1, key).await.attempts;
-    settle!([&a1, &b1], outbox(&a1, key).await.attempts >= attempts + 3);
-    assert_eq!(delivery(&a1, key).await, DeliveryState::Queued);
-
+    let (key, _) = waiting(&a1, &b1, &b2).await;
     befriend(&b1, &a1).await;
+    until!(delivery(&a1, key).await == DeliveryState::Delivered);
+    assert!(bodies(&b1, a1.peer).await.contains(&"1".to_string()));
+}
+
+/// As above, but nothing tells A1 that B1 added A back (it told another device of A). A1 asks B1
+/// again five minutes after it refused.
+#[tokio::test]
+async fn device_that_adds_me_back_unnoticed_gets_the_waiting_text_later() {
+    let (a1, b1, b2, _conv) = two_devices().await;
+    let (key, _) = waiting(&a1, &b1, &b2).await;
+    b1.account.intro_test_hold(true).await.unwrap();
+    befriend(&b1, &a1).await;
+    a1.clock.advance_monotonic_ms(300_000);
     until!(delivery(&a1, key).await == DeliveryState::Delivered);
     assert!(bodies(&b1, a1.peer).await.contains(&"1".to_string()));
 }
