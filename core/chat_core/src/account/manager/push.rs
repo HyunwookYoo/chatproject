@@ -736,12 +736,18 @@ impl Manager {
     /// A device did not answer to a copy. It gets another one over a session that came up since.
     /// Without one it was not reached, so it is pushed to and the text goes into its queue.
     async fn copy_missed(&mut self, copy: Copying, request: Request) {
-        if !self.shared.network.online() {
-            // Nothing can be sent now. The row stays.
-            self.messages.push.copies_at = Some(self.schedule_now());
+        let CopyLeft { key, peer, to } = copy.to;
+        // Nothing can be sent now, or nobody knows yet whether the contact still has the device: a
+        // changed record waits for the user. The row stays.
+        if !self.shared.network.online()
+            || self
+                .remote_entry(peer)
+                .is_some_and(|record| record.conflict.is_some())
+        {
+            let again = self.schedule_now().saturating_add(LINK_MS);
+            self.messages.push.copies_at = Some(again);
             return;
         }
-        let CopyLeft { key, peer, to } = copy.to;
         let session = (!copy.again)
             .then(|| self.mls_session_for(to))
             .flatten()
@@ -758,12 +764,14 @@ impl Manager {
             let answer = async move { super::mls::exchange(&session, &frame).await };
             return self.await_copy(copy, answer, request.ticket);
         }
-        let push = if self.has_device(peer, to) {
+        let theirs = self.current_installations(peer).contains(&to);
+        let own = self.local().map(|local| local.keys.peer_id());
+        let mine = own.is_ok_and(|own| self.current_installations(own).contains(&to));
+        let mut push = Vec::new();
+        if self.message_contact(peer).is_ok() && (theirs || mine) {
             self.queue_put_late(key, vec![to], request).await;
-            Vec::from_iter(self.push_on().then_some(to))
-        } else {
-            Vec::new()
-        };
+            push.extend((theirs && self.push_on()).then_some(to));
+        }
         self.end_copy(key, to, push, request).await;
     }
 
@@ -782,17 +790,6 @@ impl Manager {
         if let Ok(PushDbReply::Batch(Some(batch))) = self.push_db(op, request).await {
             self.push_send(batch, request.ticket);
         }
-    }
-
-    /// Whether `installation` is a current device of contact `peer` or of this account. Nothing goes
-    /// to anybody for an account that is no contact any more.
-    fn has_device(&self, peer: PeerId, installation: InstallationId) -> bool {
-        self.local().is_ok_and(|local| {
-            local.contacts.iter().any(|c| c.peer == peer)
-                && [peer, local.keys.peer_id()]
-                    .iter()
-                    .any(|p| self.current_installations(*p).contains(&installation))
-        })
     }
 
     pub(super) fn cancel_read_clear(&mut self) {

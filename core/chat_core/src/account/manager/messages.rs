@@ -851,7 +851,7 @@ impl Manager {
         }
         Ok(session)
     }
-    fn message_contact(&self, peer: PeerId) -> Result<(), CoreError> {
+    pub(super) fn message_contact(&self, peer: PeerId) -> Result<(), CoreError> {
         if !self.local()?.contacts.iter().any(|c| c.peer == peer) {
             return Err(unavailable(ErrorCode::ContactRequired));
         }
@@ -2316,7 +2316,7 @@ impl Manager {
         for SentCopy { session, answer } in reach.copied {
             let to = CopyLeft {
                 key: reach.key,
-                peer: session.grant.peer,
+                peer: reach.peer,
                 to: session.grant.installation,
             };
             if open.contains(&to.to) {
