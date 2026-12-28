@@ -49,8 +49,8 @@ pub enum HistoryDbOp {
         to: InstallationId,
         now: u64,
     },
-    /// Ends the permissions that nobody has used for `GIVE_DAYS_MS`. A take that heard nothing for
-    /// as long is ended with `EndTake`.
+    /// Ends the permissions that nobody has used for `GIVE_DAYS_MS`, and the takes that heard nothing for
+    /// as long. A time ahead of `now` becomes `now`, or they would last longer.
     Expire {
         now: u64,
     },
@@ -78,10 +78,12 @@ pub enum HistoryDbOp {
         id: HistoryId,
     },
     Rows,
+    /// `GiveRow::unsent`
+    Unsent,
 }
 impl HistoryDbOp {
     pub(crate) fn writes(&self) -> bool {
-        !matches!(self, Self::Summary { .. } | Self::Rows)
+        !matches!(self, Self::Summary { .. } | Self::Rows | Self::Unsent)
     }
 }
 
@@ -103,6 +105,7 @@ pub enum HistoryDbReply {
         gives: Vec<GiveRow>,
         takes: Vec<TakeRow>,
     },
+    Unsent(u32),
     Done,
 }
 
@@ -172,7 +175,11 @@ pub(super) fn history_op(
             now,
         } => give::ended(&here, to, id, end, (got, skipped), now)?,
         HistoryDbOp::StopGive { to, now } => give::stop(&here, to, now)?,
-        HistoryDbOp::Expire { now } => give::expire(&here, now)?,
+        HistoryDbOp::Expire { now } => {
+            give::expire(&here, now)?;
+            take::expire(&here, now)?;
+            HistoryDbReply::Done
+        }
         HistoryDbOp::Offered {
             from,
             id,
@@ -191,6 +198,7 @@ pub(super) fn history_op(
             gives: give::rows(&here)?,
             takes: take::rows(&here)?,
         },
+        HistoryDbOp::Unsent => HistoryDbReply::Unsent(give::unsent(&here)?),
     };
     finish(tx, fault)?;
     Ok(MessageDbReply::History(reply))

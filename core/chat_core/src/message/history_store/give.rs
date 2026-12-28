@@ -589,13 +589,18 @@ pub(super) fn stop(here: &Here<'_>, to: InstallationId, now: u64) -> R<HistoryDb
     Ok(HistoryDbReply::Done)
 }
 
-pub(super) fn expire(here: &Here<'_>, now: u64) -> R<HistoryDbReply> {
+pub(super) fn expire(here: &Here<'_>, now: u64) -> R<()> {
+    write(
+        here.tx,
+        "UPDATE history_give SET asked_at_ms=?1 WHERE state IN (0,1,4) AND asked_at_ms>?1",
+        params![integer(now)?],
+    )?;
     write(
         here.tx,
         "UPDATE history_give SET state=3,ended_at_ms=?1 WHERE state IN (0,1,4) AND asked_at_ms<?1-?2",
         params![integer(now)?, integer(GIVE_DAYS_MS)?],
     )?;
-    Ok(HistoryDbReply::Done)
+    Ok(())
 }
 
 pub(super) fn rows(here: &Here<'_>) -> R<Vec<GiveRow>> {
@@ -628,7 +633,7 @@ pub(super) fn rows(here: &Here<'_>) -> R<Vec<GiveRow>> {
 
 /// Own texts that no other device sends: those in the outbox, also if they show as sent, and those of
 /// groups that nobody has yet. An answer to an invite (kind 9) is no text that a person can see.
-fn unsent(here: &Here<'_>) -> R<u32> {
+pub(super) fn unsent(here: &Here<'_>) -> R<u32> {
     here.tx
         .query_row(
             "SELECT (SELECT count(*) FROM outbox JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE m.kind<>9)+(SELECT count(*) FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?1 AND m.sender_install=?2 AND m.msg_id=t.msg_id WHERE m.outcome=0 AND m.cancel_requested=0)",

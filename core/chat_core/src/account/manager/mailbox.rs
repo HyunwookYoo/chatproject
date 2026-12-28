@@ -81,7 +81,7 @@ use crate::mls::wire::{MlsFrame, MlsReply};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Another own device is told about new log entries at most this often. A `Notify` it did not
 /// take (no answer, `Busy`, `Refused`) is sent again after this long, doubling with each such
 /// answer in a row up to `PULL_RETRY_MAX_MS`.
@@ -410,30 +410,34 @@ enum Entry {
 }
 
 /// One kind 18 request/response exchange on an authenticated session.
-pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MailboxReply, ErrorCode> {
-    let work = async {
-        if session.conn.close_reason().is_some() {
-            return Err(ErrorCode::TransportFailed);
-        }
-        let (mut send, mut recv) = session
-            .conn
-            .open_bi()
-            .await
-            .map_err(|_| ErrorCode::TransportFailed)?;
-        auth::write_frame(&mut send, body)
-            .await
-            .map_err(|_| ErrorCode::TransportFailed)?;
-        send.finish().map_err(|_| ErrorCode::TransportFailed)?;
-        let reply = auth::read_frame(&mut recv, 61_440)
-            .await
-            .map_err(|_| ErrorCode::PeerNotConnected)?;
-        let inner =
-            auth::payload(&reply, crate::mailbox::KIND).map_err(|_| ErrorCode::InvalidMessage)?;
-        MailboxReply::decode(&inner).map_err(|_| ErrorCode::InvalidMessage)
-    };
-    tokio::time::timeout(REQUEST_TIMEOUT, work)
+async fn exchange(session: &Session, body: &[u8]) -> Result<MailboxReply, ErrorCode> {
+    tokio::time::timeout(REQUEST_TIMEOUT, exchange_open(session, body))
         .await
         .unwrap_or(Err(ErrorCode::NetworkTimeout))
+}
+/// The same without a limit of time.
+pub(super) async fn exchange_open(
+    session: &Session,
+    body: &[u8],
+) -> Result<MailboxReply, ErrorCode> {
+    if session.conn.close_reason().is_some() {
+        return Err(ErrorCode::TransportFailed);
+    }
+    let (mut send, mut recv) = session
+        .conn
+        .open_bi()
+        .await
+        .map_err(|_| ErrorCode::TransportFailed)?;
+    auth::write_frame(&mut send, body)
+        .await
+        .map_err(|_| ErrorCode::TransportFailed)?;
+    send.finish().map_err(|_| ErrorCode::TransportFailed)?;
+    let reply = auth::read_frame(&mut recv, 61_440)
+        .await
+        .map_err(|_| ErrorCode::PeerNotConnected)?;
+    let inner =
+        auth::payload(&reply, crate::mailbox::KIND).map_err(|_| ErrorCode::InvalidMessage)?;
+    MailboxReply::decode(&inner).map_err(|_| ErrorCode::InvalidMessage)
 }
 
 /// A `SyncResp` keeps the page rules: entries in strictly ascending `seq`, none below the

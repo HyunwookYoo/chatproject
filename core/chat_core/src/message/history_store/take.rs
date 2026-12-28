@@ -12,7 +12,8 @@ use super::{Here, HistoryDbReply, R, TakeRow};
 use crate::account::{InstallationId, PeerId};
 use crate::history::wire::{put_at, take_at};
 use crate::history::{
-    HeadOf, HistoryAt, HistoryEnd, HistoryHead, HistoryId, HistoryItem, HistoryPage, HistoryText,
+    GIVE_DAYS_MS, HeadOf, HistoryAt, HistoryEnd, HistoryHead, HistoryId, HistoryItem, HistoryPage,
+    HistoryText,
 };
 use minicbor::{Decoder, Encoder};
 use rusqlite::params;
@@ -178,6 +179,21 @@ pub(super) fn end(
         forget(here, from)?;
     }
     Ok(HistoryDbReply::Done)
+}
+
+pub(super) fn expire(here: &Here<'_>, now: u64) -> R<()> {
+    write(
+        here.tx,
+        "UPDATE history_take SET heard_at_ms=?1 WHERE state IN (0,1,4) AND heard_at_ms>?1",
+        params![integer(now)?],
+    )?;
+    for row in rows(here)? {
+        if row.heard_at_ms.saturating_add(GIVE_DAYS_MS) < now {
+            // Nothing happens to one that is over.
+            end(here, row.from, HistoryEnd::Stopped, now)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn told(here: &Here<'_>, from: InstallationId, id: HistoryId) -> R<HistoryDbReply> {

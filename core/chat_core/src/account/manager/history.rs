@@ -6,7 +6,7 @@
 //!
 //! The requests run in spawned tasks and come back as `Input::Mailbox`, as those of `manager/mailbox.rs`.
 //! `poll_history` sends whatever is due. It runs with each poll, and whenever something was said.
-use super::mailbox::{MailboxEvent, exchange, fatal, other_devices};
+use super::mailbox::{MailboxEvent, REQUEST_TIMEOUT, exchange_open, fatal, other_devices};
 use super::*;
 use crate::account::connection::{Input, Session};
 use crate::group::DeviceId;
@@ -15,8 +15,8 @@ use crate::history::service::{
 };
 use crate::history::wire::{HistoryFrame, HistoryReply};
 use crate::history::{
-    GIVE_DAYS_MS, HistoryAt, HistoryEnd, HistoryId, HistoryPage, OLD_AFTER, OLD_MAX_MS,
-    PROGRESS_GAP_MS, RETRY_MAX_MS, RETRY_MIN_MS, SYNC_WAIT_MS,
+    GIVE_DAYS_MS, HistoryAt, HistoryEnd, HistoryId, HistoryPage, OLD_AFTER, OLD_MAX_MS, PAGE_LIMIT,
+    PROGRESS_GAP_MS, RETRY_MAX_MS, RETRY_MIN_MS, SYNC_WAIT_MS, UNSENT_GAP_MS,
 };
 use crate::mailbox::wire::{MailboxFrame, MailboxReply};
 use crate::message::ConversationId;
@@ -54,30 +54,28 @@ impl Ask {
 /// A session with another own device.
 struct Link {
     conn: usize,
-    since: u64,
-    /// When it last knew of all groups of this device. At first as `since`.
-    told_at: u64,
+    /// Since when it does not know of all groups of this device.
+    untold_since: Option<u64>,
+    /// Since when it has something of a group that this device lacks.
+    lacking_since: Option<u64>,
     /// The usual pull over this session got to its end.
     pulled: bool,
-    /// Its groups are here too, so a page can be asked for.
-    synced: bool,
     /// What this device gives, and what it takes.
     give: Ask,
     take: Ask,
-    /// It asked for a page.
+    /// It got a page of what this device gives.
     asks: bool,
-    /// Its last answer was a page.
+    /// Its last answer was a page of what this device takes.
     answers: bool,
     unreadable: u32,
 }
 impl Link {
-    fn new(conn: usize, since: u64) -> Self {
+    fn new(conn: usize, now: u64) -> Self {
         Self {
             conn,
-            since,
-            told_at: since,
+            untold_since: Some(now),
+            lacking_since: Some(now),
             pulled: false,
-            synced: false,
             give: Ask::default(),
             take: Ask::default(),
             asks: false,
@@ -87,10 +85,40 @@ impl Link {
     }
 }
 
+/// Whether something of a group still holds up a hand-over that waits `since` then.
+fn holds_up(since: Option<u64>, now: u64) -> bool {
+    since.is_some_and(|since| now < since.saturating_add(SYNC_WAIT_MS))
+}
+
 #[derive(Clone, Default)]
 struct Rows {
     gives: Vec<GiveRow>,
     takes: Vec<TakeRow>,
+    /// The store is still to be told what `end_quiet` did.
+    unwritten: bool,
+}
+impl Rows {
+    /// Ends those that nobody spoke of for `GIVE_DAYS_MS`, whether or not the disk has room for that. A
+    /// time ahead of now comes from a clock that was wrong, and would make them last longer.
+    fn end_quiet(&mut self, now: u64) {
+        let gives = self.gives.iter_mut();
+        let gives = gives.map(|g| (&mut g.state, &mut g.asked_at_ms, &mut g.ended_at_ms));
+        let takes = self.takes.iter_mut();
+        let takes = takes.map(|t| (&mut t.state, &mut t.heard_at_ms, &mut t.ended_at_ms));
+        for (state, at_ms, ended_at_ms) in gives.chain(takes) {
+            if !is_open(*state) {
+                continue;
+            }
+            if *at_ms > now {
+                *at_ms = now;
+                self.unwritten = true;
+            }
+            if at_ms.saturating_add(GIVE_DAYS_MS) < now {
+                (*state, *ended_at_ms) = (STOPPED, Some(now));
+                self.unwritten = true;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -108,6 +136,13 @@ pub(super) struct Runtime {
     again: BTreeSet<InstallationId>,
     /// The disk is so full that this cannot be stored of the take from these devices.
     full: BTreeSet<InstallationId>,
+    /// The disk of this device, which gives, is too full to answer these devices.
+    no_room: BTreeSet<InstallationId>,
+    /// When the store is told next what `Rows::end_quiet` did.
+    quiet: Ask,
+    /// Texts changed since `GiveRow::unsent` was counted.
+    pub(super) recount: bool,
+    counted_at: Option<Instant>,
     /// The app is in the background.
     pub(super) back: bool,
     shown: Vec<HistoryView>,
@@ -119,10 +154,19 @@ pub(super) struct Runtime {
     pauses: BTreeMap<HistoryPoint, oneshot::Sender<oneshot::Sender<()>>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     fail_store: std::collections::VecDeque<ErrorCode>,
+    /// How often an end could not be written, while that is so.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    no_end: Option<u32>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     garble: u32,
+    /// The last request of another device.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    last: Option<(iroh::endpoint::Connection, InstallationId, HistoryFrame)>,
 }
 
+fn is_due(last: Option<Instant>, gap_ms: u64) -> bool {
+    last.is_none_or(|last| last.elapsed() >= Duration::from_millis(gap_ms))
+}
 fn is_open(state: u8) -> bool {
     matches!(state, OFFERED | RUNNING | FULL)
 }
@@ -157,6 +201,7 @@ impl Runtime {
             state: match give.state {
                 DONE => HistoryState::Done,
                 STOPPED => HistoryState::Partial,
+                _ if self.no_room.contains(&give.to) => HistoryState::Full,
                 RUNNING if self.links.get(&give.to).is_some_and(|link| link.asks) => {
                     HistoryState::Running
                 }
@@ -230,7 +275,20 @@ impl Manager {
                 match test {
                     HistoryTest::Pause(point, entered) => drop(history.pauses.insert(point, entered)),
                     HistoryTest::FailStore(code) => history.fail_store.push_back(code),
+                    HistoryTest::NoEnd(on, answer) => {
+                        let tries = history.no_end.unwrap_or_default();
+                        history.no_end = on.then_some(tries);
+                        let _ = answer.send(tries);
+                    }
                     HistoryTest::Garble(pages) => history.garble = pages,
+                    HistoryTest::Again(answer) => {
+                        let (conn, _, frame) = history.last.clone().expect("a request");
+                        let body = MailboxFrame::History(frame).encode();
+                        let inner = crate::account::auth::payload(&body, crate::mailbox::KIND)?;
+                        let reply = self.receive_mailbox(&conn, &inner, request).await?;
+                        let reply = crate::account::auth::payload(&reply, crate::mailbox::KIND)?;
+                        let _ = answer.send(MailboxReply::decode(&reply)?);
+                    }
                 }
                 return Ok(HistoryResponse::Done);
             }
@@ -251,8 +309,10 @@ impl Manager {
         let history = &mut self.messages.history;
         history.busy.remove(&to);
         history.again.remove(&to);
+        history.no_room.remove(&to);
         if let Some(link) = history.links.get_mut(&to) {
             link.give.hurry();
+            link.asks = false;
         }
         Ok(())
     }
@@ -288,6 +348,8 @@ impl Manager {
         request: Request,
     ) -> Result<(), CoreError> {
         let rows = self.load_history(request).await?.clone();
+        // The other device asks again by itself.
+        self.messages.history.no_room.remove(&other);
         let gives = |give: &GiveRow| give.to == other && give.state == FULL;
         if rows.gives.iter().any(gives) {
             let history = &mut self.messages.history;
@@ -311,21 +373,18 @@ impl Manager {
         let history = &mut self.messages.history;
         let Some(rows) = &history.rows else { return };
         let views = history.views(rows);
-        let is_due = |last: Option<Instant>| {
-            last.is_none_or(|last| now - last >= Duration::from_millis(PROGRESS_GAP_MS))
-        };
         let states = |views: &[HistoryView]| -> Vec<_> {
             let states = views.iter().map(|v| (v.installation, v.role, v.state));
             states.collect()
         };
         if views != history.shown
-            && (is_due(history.shown_at) || states(&views) != states(&history.shown))
+            && (is_due(history.shown_at, PROGRESS_GAP_MS) || states(&views) != states(&history.shown))
         {
             history.shown = views.clone();
             history.shown_at = Some(now);
             self.bus.publish(crate::CoreEvent::HistoryChanged { views });
         }
-        if !history.changed.is_empty() && is_due(history.changed_at) {
+        if !history.changed.is_empty() && is_due(history.changed_at, PROGRESS_GAP_MS) {
             history.changed_at = Some(now);
             for (conversation, revision) in std::mem::take(&mut history.changed) {
                 self.bus.publish(crate::CoreEvent::MessagesChanged {
@@ -352,10 +411,21 @@ impl Manager {
             history.rows = None;
         }
         #[cfg(all(feature = "test-hooks", debug_assertions))]
-        if matches!(op, HistoryDbOp::Take { .. } | HistoryDbOp::EndTake { .. })
-            && let Some(code) = history.fail_store.pop_front()
+        if matches!(
+            op,
+            HistoryDbOp::Take { .. }
+                | HistoryDbOp::EndTake { .. }
+                | HistoryDbOp::Page { .. }
+        ) && let Some(code) = history.fail_store.pop_front()
         {
             return Err(unavailable(code));
+        }
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if matches!(op, HistoryDbOp::Expire { .. } | HistoryDbOp::EndTake { .. })
+            && let Some(tries) = &mut history.no_end
+        {
+            *tries += 1;
+            return Err(unavailable(ErrorCode::StorageFull));
         }
         let (reply, events) = self
             .observed_db(MessageDbOp::History(op), request)
@@ -375,6 +445,7 @@ impl Manager {
         }
     }
 
+    /// The rows, without those that are over by now.
     async fn load_history(&mut self, request: Request) -> Result<&Rows, CoreError> {
         if self.messages.history.rows.is_none() {
             let HistoryDbReply::Rows { gives, takes } =
@@ -382,9 +453,17 @@ impl Manager {
             else {
                 return Err(unavailable(ErrorCode::InvalidMessage));
             };
-            self.messages.history.rows = Some(Rows { gives, takes });
+            let unwritten = false;
+            self.messages.history.rows = Some(Rows {
+                gives,
+                takes,
+                unwritten,
+            });
         }
-        Ok(self.messages.history.rows.get_or_insert_default())
+        let now = self.services.clock.wall_ms();
+        let rows = self.messages.history.rows.get_or_insert_default();
+        rows.end_quiet(now);
+        Ok(rows)
     }
 
     async fn offered(
@@ -402,6 +481,9 @@ impl Manager {
         };
         self.history_db(op, request).await?;
         self.take_changed(from);
+        if let Some(link) = self.messages.history.links.get_mut(&from) {
+            link.answers = false;
+        }
         Ok(())
     }
     async fn end_take(
@@ -445,23 +527,24 @@ impl Manager {
         }
         history.meet(&sessions, now);
         for session in &sessions {
-            self.tells_groups(session.grant.installation, now);
+            self.look_at_groups(session.grant.installation, now);
         }
-        let Ok(rows) = self.quiet_ended(request).await else {
+        let Ok(rows) = self.write_quiet(now, request).await else {
             return;
         };
         for give in &rows.gives {
-            if self.tells_groups(give.to, now) {
-                self.offer_history(give, &sessions, now, request).await;
-            }
+            self.offer_history(give, &sessions, now, request).await;
         }
-        // One take after the other, the one that began first before the others. One that cannot go on
-        // now does not hold them up.
-        let mut links = self.messages.history.links.values();
-        let mut asks = links.any(|link| link.take.out);
+        // One take after the other: the one that gets pages, or else the one that began first of those
+        // that can go on now.
+        let history = &self.messages.history;
+        let mut asks = history.links.values().any(|link| link.take.out);
+        let gets = |from| history.links.get(from).is_some_and(|link| link.answers);
+        let mut takes = rows.takes.iter();
+        let runs = takes.find(|take| history.takes(take) && gets(&take.from));
         for take in &rows.takes {
-            self.sync_for(take, now);
-            asks |= self.go_on(take, asks, &sessions, now, request).await;
+            let waits = asks || runs.is_some_and(|runs| runs.from != take.from);
+            asks |= self.go_on(take, waits, &sessions, now, request).await;
         }
         let history = &mut self.messages.history;
         if !history.back {
@@ -474,27 +557,45 @@ impl Manager {
                 }
             }
         }
+        self.count_unsent(request).await;
         self.show_history();
     }
 
-    /// The rows, once those that nobody spoke of for `GIVE_DAYS_MS` are ended.
-    async fn quiet_ended(&mut self, request: Request) -> Result<Rows, CoreError> {
-        let now = self.services.clock.wall_ms();
-        let is_quiet = |state, at_ms: u64| {
-            is_open(state) && at_ms.saturating_add(GIVE_DAYS_MS) < now
-        };
-        let rows = self.load_history(request).await?.clone();
-        let mut gives = rows.gives.iter();
-        if gives.any(|give| is_quiet(give.state, give.asked_at_ms)) {
-            self.history_db(HistoryDbOp::Expire { now }, request).await?;
-        }
-        for take in rows.takes {
-            if is_quiet(take.state, take.heard_at_ms) {
-                self.end_take(take.from, HistoryEnd::Stopped, request)
-                    .await?;
+    /// The rows. If what is over cannot be written, the others go on all the same.
+    async fn write_quiet(&mut self, now: u64, request: Request) -> Result<Rows, CoreError> {
+        let unwritten = self.load_history(request).await?.unwritten;
+        if unwritten && self.messages.history.quiet.is_due(now) {
+            let op = HistoryDbOp::Expire {
+                now: self.services.clock.wall_ms(),
+            };
+            let written = self.history_db(op, request).await;
+            let quiet = &mut self.messages.history.quiet;
+            match written {
+                Ok(_) => quiet.hurry(),
+                Err(_) => quiet.back_off(now, RETRY_MAX_MS),
             }
         }
         Ok(self.load_history(request).await?.clone())
+    }
+
+    /// The person may clear this device by `GiveRow::unsent`, so it follows what they write and what
+    /// arrives, also when the hand-over is over.
+    async fn count_unsent(&mut self, request: Request) {
+        let history = &self.messages.history;
+        let gives = history.rows.as_ref().is_some_and(|rows| !rows.gives.is_empty());
+        if !gives || !history.recount || !is_due(history.counted_at, UNSENT_GAP_MS) {
+            return;
+        }
+        let Ok(HistoryDbReply::Unsent(unsent)) =
+            self.history_db(HistoryDbOp::Unsent, request).await
+        else {
+            return;
+        };
+        let history = &mut self.messages.history;
+        (history.recount, history.counted_at) = (false, Some(Instant::now()));
+        for give in history.rows.iter_mut().flat_map(|rows| &mut rows.gives) {
+            give.unsent = unsent;
+        }
     }
 
     async fn offer_history(
@@ -506,7 +607,7 @@ impl Manager {
     ) {
         let (to, id) = (give.to, give.id);
         let history = &self.messages.history;
-        let is_due = |link: &Link| link.give.is_due(now);
+        let is_due = |link: &Link| link.give.is_due(now) && !holds_up(link.untold_since, now);
         if !history.offers(give) || !history.links.get(&to).is_some_and(is_due) {
             return;
         }
@@ -537,48 +638,30 @@ impl Manager {
         }
     }
 
-    fn own_device(&self, installation: InstallationId) -> Option<DeviceId> {
-        let peer = self.local().ok()?.keys.peer_id();
-        Some(DeviceId { installation, peer })
-    }
-    /// Whether `to` can have a page. A group that it hears of from a page first counts as one that the
-    /// person is out of, so it is told the groups before.
-    fn tells_groups(&mut self, to: InstallationId, now: u64) -> bool {
-        let device = self.own_device(to);
-        let told = device.is_some_and(|device| self.told_groups(&device));
-        let Some(link) = self.messages.history.links.get_mut(&to) else {
-            return told;
-        };
-        if told {
-            link.told_at = now;
-        }
-        told || now >= link.told_at.saturating_add(SYNC_WAIT_MS)
-    }
-
-    /// A page is asked for only after the usual sync, or that would bring the groups and the new texts
-    /// too late. The offer came after the list of the groups.
-    fn sync_for(&mut self, take: &TakeRow, now: u64) {
-        let history = &self.messages.history;
-        let Some(link) = history.links.get(&take.from) else {
+    /// A group that a device hears of from a page first counts as one that the person is out of, so it is
+    /// told the groups before it gets a page, and has what the other one knows of them before it asks.
+    fn look_at_groups(&mut self, with: InstallationId, now: u64) {
+        let Ok(peer) = self.local().map(|local| local.keys.peer_id()) else {
             return;
         };
-        if !history.takes(take) || !link.pulled || link.synced {
-            return;
-        }
-        let is_old = now >= link.since.saturating_add(SYNC_WAIT_MS);
-        let device = self.own_device(take.from);
-        let synced = is_old || device.is_some_and(|device| self.has_groups_of(&device));
-        if let Some(link) = self.messages.history.links.get_mut(&take.from) {
-            link.synced = synced;
+        let device = DeviceId {
+            installation: with,
+            peer,
+        };
+        let (told, has) = (self.told_groups(&device), self.has_groups_of(&device));
+        if let Some(link) = self.messages.history.links.get_mut(&with) {
+            let since = |before: Option<u64>| before.or(Some(now));
+            link.untold_since = since(link.untold_since).filter(|_| !told);
+            link.lacking_since = since(link.lacking_since).filter(|_| !has);
         }
     }
 
-    /// Asks for the next page, unless another device is asked (`asks`), or says how it ended. Returns
+    /// Asks for the next page, unless this one waits for another device, or says how it ended. Returns
     /// whether it asked.
     async fn go_on(
         &mut self,
         take: &TakeRow,
-        asks: bool,
+        waits: bool,
         sessions: &[Session],
         now: u64,
         request: Request,
@@ -591,7 +674,7 @@ impl Manager {
         let goes_on = history.takes(take);
         let frame = match take.at {
             Some(at) if goes_on => {
-                if asks || !link.synced {
+                if waits || !link.pulled || holds_up(link.lacking_since, now) {
                     return false;
                 }
                 HistoryFrame::Req { id, at, got }
@@ -640,7 +723,7 @@ impl Manager {
         let send = self.auth.send.clone();
         let body = MailboxFrame::History(frame.clone()).encode();
         #[cfg(all(feature = "test-hooks", debug_assertions))]
-        let (stored, came, garbled) = {
+        let (stored, sent, came, garbled) = {
             let history = &mut self.messages.history;
             let asks = matches!(frame, HistoryFrame::Req { .. });
             let stored = match &frame {
@@ -654,15 +737,26 @@ impl Manager {
                 HistoryFrame::Done { .. } => history.pauses.remove(&HistoryPoint::AfterStore),
                 _ => None,
             };
+            let sent = asks.then(|| history.pauses.remove(&HistoryPoint::BeforeAnswer));
             let came = asks.then(|| history.pauses.remove(&HistoryPoint::BeforeStore));
             let garbled = asks && history.garble > 0;
             history.garble -= u32::from(garbled);
-            (stored, came.flatten(), garbled)
+            (stored, sent.flatten(), came.flatten(), garbled)
         };
         tokio::spawn(async move {
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             held(stored).await;
-            let answer = exchange(&session, &body).await;
+            let limit = match frame {
+                HistoryFrame::Req { .. } => PAGE_LIMIT,
+                _ => REQUEST_TIMEOUT,
+            };
+            let work = async {
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                held(sent).await;
+                exchange_open(&session, &body).await
+            };
+            let answer = tokio::time::timeout(limit, work).await;
+            let answer = answer.unwrap_or(Err(ErrorCode::NetworkTimeout));
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             held(came).await;
             #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -695,6 +789,10 @@ impl Manager {
         frame: HistoryFrame,
         request: Request,
     ) -> Result<MailboxReply, CoreError> {
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        {
+            self.messages.history.last = Some((conn.clone(), from, frame.clone()));
+        }
         let reply = match self.history_reply(conn, from, frame, request).await {
             Err(error) if fatal(&error) => return Err(error),
             Err(_) => MailboxReply::History(HistoryReply::Later),
@@ -731,11 +829,14 @@ impl Manager {
                     got,
                     now,
                 };
-                let HistoryDbReply::Page(page) = self.history_db(op, request).await? else {
+                let reply = self.history_db(op, request).await;
+                if reply.as_ref().is_err_and(|e| e.code == ErrorCode::StorageFull) {
+                    self.messages.history.no_room.insert(to);
+                }
+                let HistoryDbReply::Page(page) = reply? else {
                     return gone;
                 };
-                let at_ms = self.schedule_now();
-                let tells = self.tells_groups(to, at_ms);
+                let (at_ms, id) = (self.schedule_now(), conn.stable_id());
                 let history = &mut self.messages.history;
                 // As the store has it now, so that not each page reads the rows again.
                 history.rows = rows;
@@ -746,13 +847,15 @@ impl Manager {
                 }
                 history.again.remove(&to);
                 history.busy.remove(&to);
-                if let Some(link) = history.link(to, conn.stable_id(), at_ms) {
-                    link.asks = true;
-                }
-                return Ok(MailboxReply::History(match tells {
-                    true => HistoryReply::Page(page),
-                    false => HistoryReply::Later,
-                }));
+                history.no_room.remove(&to);
+                history.link(to, id, at_ms);
+                self.look_at_groups(to, at_ms);
+                let link = self.messages.history.link(to, id, at_ms);
+                let Some(link) = link.filter(|link| !holds_up(link.untold_since, at_ms)) else {
+                    return Ok(MailboxReply::History(HistoryReply::Later));
+                };
+                link.asks = true;
+                return Ok(MailboxReply::History(HistoryReply::Page(page)));
             }
             HistoryFrame::Done {
                 id,
@@ -979,6 +1082,8 @@ async fn held(at: Option<oneshot::Sender<oneshot::Sender<()>>>) {
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HistoryPoint {
+    /// It asked for a page, and the answer takes long.
+    BeforeAnswer,
     /// A page came.
     BeforeStore,
     /// A page is stored, and what follows is not sent yet.
@@ -990,7 +1095,9 @@ pub enum HistoryPoint {
 pub(crate) enum HistoryTest {
     Pause(HistoryPoint, oneshot::Sender<oneshot::Sender<()>>),
     FailStore(ErrorCode),
+    NoEnd(bool, oneshot::Sender<u32>),
     Garble(u32),
+    Again(oneshot::Sender<MailboxReply>),
 }
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 impl AccountHandle {
@@ -1010,10 +1117,22 @@ impl AccountHandle {
             .await?;
         Ok(waiting)
     }
-    /// The next page is not stored and fails so, or the next end of what this core takes. Each call
-    /// is for one more.
+    /// The next write about a page or an end fails so. Each call is for one more.
     pub async fn history_test_fail_store(&self, code: ErrorCode) -> Result<(), CoreError> {
         self.history_test(HistoryTest::FailStore(code)).await
+    }
+    /// What this core answers if the last request of another device comes once more, over the same
+    /// connection.
+    pub async fn history_test_again(&self) -> Result<MailboxReply, CoreError> {
+        let (answer, reply) = oneshot::channel();
+        self.history_test(HistoryTest::Again(answer)).await?;
+        Ok(reply.await.expect("a reply"))
+    }
+    /// While `on`, the disk has no room for the end of a hand-over. Returns how often it was tried.
+    pub async fn history_test_no_end(&self, on: bool) -> Result<u32, CoreError> {
+        let (answer, tries) = oneshot::channel();
+        self.history_test(HistoryTest::NoEnd(on, answer)).await?;
+        Ok(tries.await.expect("a number"))
     }
     /// The next answers that bring pages cannot be read.
     pub async fn history_test_garble(&self, pages: u32) -> Result<(), CoreError> {

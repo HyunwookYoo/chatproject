@@ -93,14 +93,6 @@ async fn some_texts(f: &Fixture) -> i64 {
     assert!(texts > 0);
     texts
 }
-fn changes(f: &Fixture) -> Vec<Vec<HistoryView>> {
-    let events = f.events.0.lock().unwrap();
-    let views = events.iter().filter_map(|event| match event {
-        CoreEvent::HistoryChanged { views } => Some(views.clone()),
-        _ => None,
-    });
-    views.collect()
-}
 fn ask(id: HistoryId, at: HistoryAt) -> MailboxFrame {
     MailboxFrame::History(HistoryFrame::Req { id, at, got: 0 })
 }
@@ -169,7 +161,7 @@ async fn the_giver_restarts_and_goes_on() {
     past(&a1, 21..23, 400).await;
     let at = give_pages(&a1, &a2, 2).await;
     let a1 = on(stop(a1), &net, &[&a2]).await;
-    assert!(is(&a1, HistoryRole::Give, &a2, HistoryState::Waiting).await);
+    at_once(async || is(&a1, HistoryRole::Give, &a2, HistoryState::Waiting).await).await;
     drop(at);
     settle!([&a1, &a2], both(&a1, &a2, HistoryState::Done).await);
     all_is_there(&a1, &a2).await;
@@ -257,15 +249,18 @@ async fn a_revoked_device_gets_no_more() {
     let at = give_pages(&a1, &a2, 2).await;
     let some = some_texts(&a2).await;
     let id = id_of(&a1).await;
+    // The permission is there until the next tick, so only the device is refused.
+    a1.account.message_test_hold_tick(true).await.unwrap();
     a1.account
         .revoke_device(installation(&a2).await)
         .await
         .unwrap();
+    assert_eq!(number(&a1, "SELECT state FROM history_give").await, 1);
+    let again = a1.account.history_test_again().await.unwrap();
+    assert!(again == MailboxReply::Refused);
+    a1.account.message_test_hold_tick(false).await.unwrap();
     drop(at);
-    settle!(
-        [&a1, &a2],
-        a1.account.history().views().await.unwrap().is_empty()
-    );
+    settle!([&a1, &a2], changes(&a1).last().unwrap().is_empty());
     let from = installation(&a1).await;
     let reply = a2.account.mailbox_test_exchange(from, ask(id, START)).await;
     assert!(reply.is_err() || reply.unwrap() == MailboxReply::Refused);
@@ -637,6 +632,163 @@ async fn a_new_text_that_comes_so_is_notified_once() {
     let items = notify_events(a2).split_off(notified);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].new_messages, 1);
+}
+
+/// The disk of A2 takes everything but that the take is over.
+#[tokio::test]
+async fn a_quiet_take_that_cannot_be_ended_holds_up_nothing() {
+    const WEEK: u64 = 604_800_000;
+    let (a1, a2, _net) = two().await;
+    past(&a1, 21..23, 400).await;
+    past(&a2, 31..32, 20).await;
+    let at = give_pages(&a1, &a2, 2).await;
+    let tries = async |on| a2.account.history_test_no_end(on).await.unwrap();
+    tries(true).await;
+    let quiet = format!("UPDATE history_take SET heard_at_ms={}", NOW * 1000 - WEEK - 1);
+    a2.account.storage_test_fixture().sql(&quiet).await.unwrap();
+    a2.account.history().views().await.unwrap();
+    give(&a2, &a1).await;
+    settle!([&a1, &a2], both(&a2, &a1, HistoryState::Done).await);
+    // Ten ticks, while the device's clock stands still.
+    let before = tries(true).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(tries(true).await <= before + 1);
+    drop(at);
+    settle!([&a1, &a2], both(&a1, &a2, HistoryState::Partial).await);
+    assert_eq!(number(&a2, "SELECT state FROM history_take").await, 1);
+    tries(false).await;
+    settle!(
+        [&a1, &a2],
+        number(&a2, "SELECT state*10+told FROM history_take").await == 31
+    );
+}
+
+/// A time from a clock that was a month ahead.
+#[tokio::test]
+async fn a_clock_set_back_does_not_make_it_last_longer() {
+    const MONTH: u64 = 30 * 86_400_000;
+    let (a1, a2, net) = two().await;
+    past(&a1, 21..23, 400).await;
+    let at = give_pages(&a1, &a2, 2).await;
+    for (f, sql) in [(&a1, "give SET asked"), (&a2, "take SET heard")] {
+        let sql = format!("UPDATE history_{sql}_at_ms={}", NOW * 1000 + MONTH);
+        f.account.storage_test_fixture().sql(&sql).await.unwrap();
+    }
+    let (one, two) = (stop(a1), stop(a2));
+    drop(at);
+    for (dir, sql) in [(one, "asked_at_ms FROM history_give"), (two, "heard_at_ms FROM history_take")] {
+        let f = start(dir, net.clone()).await;
+        let sql = format!("SELECT {sql}");
+        settle!([&f], number(&f, &sql).await <= (NOW * 1000) as i64);
+    }
+}
+
+/// A1 gave first and was away. It comes back while A3 takes from A2.
+#[tokio::test]
+async fn the_take_that_runs_goes_on() {
+    let (mut a, net) = own(&[A1, A2, A3]).await;
+    let (a3, a2, a1) = (a.pop().unwrap(), a.pop().unwrap(), a.pop().unwrap());
+    past(&a1, 21..23, 400).await;
+    past(&a2, 23..25, 400).await;
+    let at = give_pages(&a1, &a3, 2).await;
+    let first = "UPDATE history_take SET started_at_ms=started_at_ms-1000";
+    a3.account.storage_test_fixture().sql(first).await.unwrap();
+    let off = stop(a1);
+    drop(at);
+    let at = give_pages(&a2, &a3, 2).await;
+    let a1 = on(off, &net, &[&a3]).await;
+    settle!([&a1, &a2, &a3], own_session(&a3, &a1).await && own_session(&a1, &a3).await);
+    quiet(&[&a1, &a2, &a3]).await;
+    let before = changes(&a3).len();
+    drop(at);
+    settle!(
+        [&a1, &a2, &a3],
+        both(&a1, &a3, HistoryState::Done).await && both(&a2, &a3, HistoryState::Done).await
+    );
+    has_all(&a1, &a3).await;
+    has_all(&a2, &a3).await;
+    let one = installation(&a1).await;
+    for views in changes(&a3).split_off(before) {
+        let state = |first: bool| {
+            let view = views.iter().find(|view| (view.installation == one) == first);
+            view.unwrap().state
+        };
+        if state(false) != HistoryState::Done {
+            assert_eq!(state(true), HistoryState::Waiting);
+        }
+    }
+}
+
+/// The warning not to clear the old phone yet follows what is so, also when the hand-over is over.
+#[tokio::test]
+async fn unsent_texts_are_counted_after_the_end() {
+    let (mut a, b1, net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a2, a1) = (a.pop().unwrap(), a.pop().unwrap());
+    let to = b1.peer;
+    let send = async |n: u8| {
+        let messages = a1.account.messages();
+        messages.send_text(to, MessageId([n; 16]), "text".into()).await.unwrap();
+    };
+    let unsent = async || handover(&a1, HistoryRole::Give, &a2).await.unwrap().unsent;
+    let off = stop(b1);
+    send(1).await;
+    give(&a1, &a2).await;
+    settle!([&a1, &a2], both(&a1, &a2, HistoryState::Done).await);
+    assert_eq!(unsent().await, 1);
+    let b1 = start_as(B, off, net.clone()).await;
+    link(&b1, &a1).await;
+    link(&b1, &a2).await;
+    settle!([&a1, &a2, &b1], unsent().await == 0);
+    let _off = stop(b1);
+    send(2).await;
+    settle!([&a1, &a2], unsent().await == 1);
+}
+
+/// It runs once its first page is here, not because an earlier one did.
+#[tokio::test]
+async fn a_new_one_waits_for_its_first_page() {
+    let (a1, a2, _net) = two().await;
+    past(&a1, 21..23, 400).await;
+    let at = give_pages(&a1, &a2, 2).await;
+    let to = installation(&a2).await;
+    a1.account.history().stop(to).await.unwrap();
+    drop(at);
+    settle!([&a1, &a2], both(&a1, &a2, HistoryState::Partial).await);
+    let held = pause(&a2, HistoryPoint::BeforeStore).await;
+    give(&a1, &a2).await;
+    let at = reached(held, &[&a1, &a2]).await;
+    assert!(is(&a2, HistoryRole::Take, &a1, HistoryState::Waiting).await);
+    drop(at);
+    settle!([&a1, &a2], both(&a1, &a2, HistoryState::Done).await);
+}
+
+/// A page takes 6 s on a slow link. The devices' clocks stand still, so a second try would not come.
+#[tokio::test]
+async fn a_slow_page_is_waited_for() {
+    let (a1, a2, _net) = two().await;
+    past(&a1, 21..22, 20).await;
+    let held = pause(&a2, HistoryPoint::BeforeAnswer).await;
+    give(&a1, &a2).await;
+    let at = reached(held, &[&a1, &a2]).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let other = MailboxFrame::Notify { head_seq: 0 };
+    let reply = a2.account.mailbox_test_exchange(installation(&a1).await, other).await;
+    assert!(reply.unwrap() == MailboxReply::Ok);
+    drop(at);
+    at_once(async || both(&a1, &a2, HistoryState::Done).await).await;
+}
+
+/// It cannot note that it was asked.
+#[tokio::test]
+async fn a_full_giver_shows_it() {
+    let (a1, a2, _net) = two().await;
+    past(&a1, 21..22, 20).await;
+    let full = ErrorCode::StorageFull;
+    a1.account.history_test_fail_store(full).await.unwrap();
+    give(&a1, &a2).await;
+    at_once(async || is(&a1, HistoryRole::Give, &a2, HistoryState::Full).await).await;
+    assert!(is(&a2, HistoryRole::Take, &a1, HistoryState::Waiting).await);
+    settle!([&a1, &a2], both(&a1, &a2, HistoryState::Done).await);
 }
 
 /// How many rows each table has. What goes out to anybody is written into one first.

@@ -6,6 +6,7 @@ pub(crate) mod service;
 pub(crate) mod wire;
 
 use std::fmt;
+use std::time::Duration;
 
 use crate::account::PeerId;
 use crate::message::types::{ConversationId, MessageId, MessageKey};
@@ -23,6 +24,10 @@ pub(crate) const OLD_AFTER: u32 = 3;
 pub(crate) const OLD_MAX_MS: u64 = 300_000;
 /// A device that does not get on with the groups for so long does not hold up a hand-over.
 pub(crate) const SYNC_WAIT_MS: u64 = 30_000;
+/// How long a page may be on its way. It has up to 61 KB, and a link can be slow.
+pub(crate) const PAGE_LIMIT: Duration = Duration::from_secs(30);
+/// Least time between two counts of the texts that only the device that gives still sends.
+pub(crate) const UNSENT_GAP_MS: u64 = 1_000;
 /// Least time between two reports of the progress to the app.
 pub(crate) const PROGRESS_GAP_MS: u64 = 250;
 

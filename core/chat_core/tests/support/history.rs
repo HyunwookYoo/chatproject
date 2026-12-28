@@ -94,11 +94,11 @@ async fn has_all(of: &Fixture, f: &Fixture) {
     }
 }
 
+/// As the app was told last. To ask for it would make the core read it again.
 async fn handover(f: &Fixture, role: HistoryRole, other: &Fixture) -> Option<HistoryView> {
     let other = installation(other).await;
-    let views = f.account.history().views().await.unwrap();
-    views
-        .into_iter()
+    let last = changes(f).pop().unwrap_or_default();
+    last.into_iter()
         .find(|view| view.role == role && view.installation == other)
 }
 async fn is(f: &Fixture, role: HistoryRole, other: &Fixture, state: HistoryState) -> bool {
@@ -108,6 +108,14 @@ async fn is(f: &Fixture, role: HistoryRole, other: &Fixture, state: HistoryState
 /// Whether the hand-over stands so on both devices.
 async fn both(from: &Fixture, to: &Fixture, state: HistoryState) -> bool {
     is(from, HistoryRole::Give, to, state).await && is(to, HistoryRole::Take, from, state).await
+}
+fn changes(f: &Fixture) -> Vec<Vec<HistoryView>> {
+    let events = f.events.0.lock().unwrap();
+    let views = events.iter().filter_map(|event| match event {
+        CoreEvent::HistoryChanged { views } => Some(views.clone()),
+        _ => None,
+    });
+    views.collect()
 }
 async fn give(from: &Fixture, to: &Fixture) {
     let to = installation(to).await;

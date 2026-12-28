@@ -991,6 +991,7 @@ impl Manager {
         request: Request,
     ) -> Result<MessageDbReply, CoreError> {
         let (reply, events) = self.observed_db(op, request).await?;
+        self.messages.history.recount |= !events.is_empty();
         for event in events { self.bus.publish(event); }
         Ok(reply)
     }
