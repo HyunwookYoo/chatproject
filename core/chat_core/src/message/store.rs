@@ -107,6 +107,8 @@ pub(crate) enum MessageDbOp {
     Push(super::push_store::PushDbOp),
     /// This device's queues and the ones other devices announced (M8).
     Queue(super::queue_store::QueueDbOp),
+    /// Past conversations that go to or come from another own device (M9b).
+    History(super::history_store::HistoryDbOp),
     /// The outcome of a text's first attempt (`MlsAcked`, `AttemptOutcome`, or `Defer` of a
     /// text no device was reached for) with its push decision in the same transaction (M7 spec
     /// 6.1). Replies `Push(First)`.
@@ -180,6 +182,7 @@ impl MessageDbOp {
             Self::Mailbox(..) => "Mailbox",
             Self::Push(..) => "Push",
             Self::Queue(..) => "Queue",
+            Self::History(..) => "History",
             Self::NotifyItems(..) => "NotifyItems",
             Self::Messages(..) => "Messages",
             Self::Conversations(..) => "Conversations",
@@ -751,6 +754,7 @@ pub(crate) fn execute(
         MessageDbOp::Mailbox(op) => super::mailbox_store::mailbox_op(c, identity, &local.contacts, op, mls_fault!(fault)),
         MessageDbOp::Push(op) => super::push_store::push_op(c, identity, local, op, mls_fault!(fault)),
         MessageDbOp::Queue(op) => super::queue_store::queue_op(c, identity, local, op, mls_fault!(fault)),
+        MessageDbOp::History(op) => super::history_store::history_op(c, identity, local, op, mls_fault!(fault)),
         MessageDbOp::Group(id, op) => super::group_store::group_op(c, identity, local, id, op, mls_fault!(fault)),
         MessageDbOp::Relays => super::relay_store::load(c).map(MessageDbReply::Relays),
         MessageDbOp::RelaySeen(transport, relay) => {
@@ -1088,6 +1092,8 @@ pub(crate) enum FixtureOp {
     /// Deletes one message row and the jobs that refer to it (as deleting its conversation
     /// would).
     DropMessage(MessageKey, tokio::sync::oneshot::Sender<R<()>>),
+    /// Runs one statement and answers with its rows.
+    Sql(String, tokio::sync::oneshot::Sender<R<Vec<Vec<rusqlite::types::Value>>>>),
     /// The `push_peer` rows and the number of `mailbox_notify` marks.
     PushPeerState(tokio::sync::oneshot::Sender<R<super::push_store::PushPeerState>>),
     /// This device's push rows (`push_local`, `push_tag`, `push_own`, `push_delivery`).
@@ -1291,6 +1297,16 @@ pub(crate) fn fixture(c: &mut Connection, op: FixtureOp) {
             };
             let _ = reply.send(c.execute_batch(sql).map_err(sql_error));
         }
+        FixtureOp::Sql(sql, reply) => {
+            let run = || -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+                let mut statement = c.prepare(&sql)?;
+                let columns = statement.column_count();
+                statement
+                    .query_map([], |row| (0..columns).map(|n| row.get(n)).collect())?
+                    .collect()
+            };
+            let _ = reply.send(run().map_err(|e| CoreError::new(ErrorCode::InvalidMessage, e.to_string())));
+        }
         FixtureOp::DropMessage(k, reply) => {
             let result = ["receipt_job", "mls_receipt", "outbox", "message"].iter().try_for_each(|table| {
                 c.execute(&format!("DELETE FROM {table} WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4"), params![k.conversation.0.as_slice(), k.sender.0.as_slice(), k.installation.0.as_slice(), k.id.0.as_slice()]).map(|_| ()).map_err(sql_error)
@@ -1455,6 +1471,7 @@ pub(crate) enum MessageDbReply {
     Mailbox(super::mailbox_store::MailboxDbReply),
     Push(super::push_store::PushDbReply),
     Queue(super::queue_store::QueueDbReply),
+    History(super::history_store::HistoryDbReply),
     Notify(Vec<crate::event::NotifyItem>),
     /// `MarkRead`: how many messages were read just now, and the conversation's notification
     /// item when the read changed what it shows (none otherwise; Ruling R21).
@@ -1570,6 +1587,7 @@ impl MessageDbOp {
             Self::Mailbox(op) => op.writes(),
             Self::Push(op) => op.writes(),
             Self::Queue(op) => op.writes(),
+            Self::History(op) => op.writes(),
             Self::FirstAttempt(op, _) => return op.faultable(identity),
             _ => self.key(identity)?.is_some(),
         })

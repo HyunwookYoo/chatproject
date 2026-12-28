@@ -6,6 +6,7 @@
 //! until they land.
 #![allow(dead_code)]
 
+pub(crate) mod service;
 pub(crate) mod wire;
 
 use std::fmt;

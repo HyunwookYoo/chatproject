@@ -103,7 +103,7 @@ pub(in crate::message) fn writers(
 }
 
 /// What everybody goes by who is in the group by these facts, or whose messages may still be here.
-fn names(
+pub(in crate::message) fn names(
     c: &Connection,
     group: ConversationId,
     mut facts: ChangeSet,

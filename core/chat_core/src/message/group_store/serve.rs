@@ -482,7 +482,7 @@ impl<'a> Shelf<'a> {
 }
 
 /// For each device the entries it may have, as `bodies` would give them.
-pub(super) fn shown(
+pub(in crate::message) fn shown(
     g: &Group<'_>,
     hashes: &[EntryHash],
     to: &[DeviceId],

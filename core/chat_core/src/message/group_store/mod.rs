@@ -18,7 +18,7 @@ mod missed;
 pub(crate) mod offer;
 pub(crate) mod push;
 pub(crate) mod queue;
-mod serve;
+pub(super) mod serve;
 mod states;
 pub(crate) mod texts;
 pub(super) mod view;
@@ -543,20 +543,20 @@ pub struct GroupStatus {
 }
 
 /// One group in one transaction.
-struct Group<'a> {
+pub(super) struct Group<'a> {
     tx: &'a Transaction<'a>,
     id: GroupId,
     local: &'a LocalAccount,
-    me: DeviceId,
+    pub(super) me: DeviceId,
     phase: GroupPhase,
     /// The newest `join_at` this device asked with.
     join_at: u64,
     /// The facts that count, and those that this person's devices keep (`ChangeSet::kept_by`).
-    facts: ChangeSet,
-    now: Roster,
+    pub(super) facts: ChangeSet,
+    pub(super) now: Roster,
 }
 impl<'a> Group<'a> {
-    fn load(
+    pub(super) fn load(
         tx: &'a Transaction<'a>,
         id: GroupId,
         local: &'a LocalAccount,
@@ -684,13 +684,13 @@ fn count_write() -> R<()> {
     fixture::count_write()?;
     Ok(())
 }
-fn write(tx: &Transaction<'_>, sql: &str, values: impl Params) -> R<usize> {
+pub(super) fn write(tx: &Transaction<'_>, sql: &str, values: impl Params) -> R<usize> {
     count_write()?;
     tx.prepare_cached(sql)
         .and_then(|mut statement| statement.execute(values))
         .map_err(sql_error)
 }
-fn rows<T>(
+pub(super) fn rows<T>(
     c: &Connection,
     sql: &str,
     values: impl Params,
@@ -700,7 +700,7 @@ fn rows<T>(
     let rows = statement.query_map(values, row).map_err(sql_error)?;
     rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
 }
-fn one<T>(
+pub(super) fn one<T>(
     c: &Connection,
     sql: &str,
     values: impl Params,

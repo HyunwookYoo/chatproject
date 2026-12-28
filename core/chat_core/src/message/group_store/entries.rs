@@ -1409,7 +1409,7 @@ fn had_before(g: &Group<'_>, seq: u64, tag: [u8; 16]) -> R<bool> {
 /// Where a text goes in the list. Its sender may say any lamport, and a device that comes in later
 /// starts at 0, so a text is never refused for it. Another person's text with the same installation
 /// id and message id may have the place; then it is the next free one.
-fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
+pub(in crate::message) fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
     let most = newest_lamport(g)?
         .saturating_add(LAMPORT_LEAD)
         .min(i64::MAX as u64);

@@ -9,6 +9,11 @@ pub use crate::message::group_store::{
         devices_by, pushed_form, reflected_entry, with_commits, with_ids, with_join_at, with_parent,
     },
 };
+pub use crate::history::{
+    HeadOf, HistoryAt, HistoryEnd, HistoryHead, HistoryId, HistoryInvite, HistoryItem, HistoryPage,
+    HistoryText, StartLine, service::HistorySummary,
+};
+pub use crate::message::history_store::{GiveRow, HistoryDbOp, HistoryDbReply, TakeRow};
 pub use crate::message::mailbox_store::{HandoffRow, MailboxPage, MailboxRow, MailboxState};
 use crate::message::mailbox_store::{MailboxDbOp, MailboxDbReply};
 pub use crate::message::mls_store::{MlsOutbox, MlsState};
@@ -1379,6 +1384,19 @@ impl Fixture {
     }
     pub(crate) async fn message_op(&self, op: MessageDbOp) -> Result<MessageDbReply, CoreError> {
         self.messages().await?.mls(op).await
+    }
+    pub async fn history_op(&self, op: HistoryDbOp) -> Result<HistoryDbReply, CoreError> {
+        match self.message_op(MessageDbOp::History(op)).await? {
+            MessageDbReply::History(reply) => Ok(reply),
+            _ => unreachable!(),
+        }
+    }
+    /// Runs one SQL statement and answers with its rows, for a state that no operation makes. The
+    /// error says what SQLite said.
+    pub async fn sql(&self, sql: &str) -> Result<Vec<Vec<rusqlite::types::Value>>, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.0.test(TestOp::Message(FixtureOp::Sql(sql.into(), tx))).await;
+        rx.await.unwrap()
     }
     pub async fn messages(&self) -> Result<Messages, CoreError> {
         use crate::account::storage::schema::AccountState;
