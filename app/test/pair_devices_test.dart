@@ -1425,28 +1425,54 @@ void expandedTests() {
     await t.pumpAndSettle();
     expect(c.canceled, isEmpty);
   });
-  testWidgets(
-    'an existing device whose list is published after its session ended is done',
-    (t) async {
-      final tx = Uint8List.fromList(List.filled(16, 8));
-      final c = UiPairClient()
-        ..phase = a.AccountPhase.active
-        ..scanTransaction = tx;
-      await mountPair(t, c, pushed: true);
-      await hit(t, 'QR 표시');
-      c
-        ..disclosed = true
-        ..resumes = [
-          a.PairResumeView(transaction: tx, role: a.PairRole.existing),
-        ];
-      c.paired(a.PairPhase.publishPending, c.beganDirection!);
-      await t.pumpAndSettle();
+  const publishing = '새 기기가 들어간 목록을 게시하고 있어요';
+  const awaiting = '공개 목록에 이 기기가 올라오면 연결이 끝나요';
+  final tx = Uint8List.fromList(List.filled(16, 8));
+
+  /// The key transfer of [role] is over at [phase]; the public list is not.
+  Future<UiPairClient> transferred(
+    WidgetTester t,
+    a.PairRole role,
+    a.PairPhase phase,
+  ) async {
+    final c = UiPairClient()
+      ..role = role
+      ..scanTransaction = tx
+      ..phase = role == a.PairRole.new_
+          ? a.AccountPhase.candidate
+          : a.AccountPhase.active;
+    await mountPair(t, c, pushed: true);
+    await hit(t, 'QR 표시');
+    if (role == a.PairRole.new_) c.phase = a.AccountPhase.pendingImport;
+    c
+      ..disclosed = true
+      ..resumes = [a.PairResumeView(transaction: tx, role: role)];
+    c.paired(phase, c.beganDirection!);
+    await t.pumpAndSettle();
+    return c;
+  }
+
+  for (final (role, phase) in [
+    (a.PairRole.new_, a.PairPhase.receiptReady),
+    (a.PairRole.new_, a.PairPhase.publishPending),
+    (a.PairRole.existing, a.PairPhase.receiptVerified),
+    (a.PairRole.existing, a.PairPhase.publishPending),
+  ]) {
+    final waiting = role == a.PairRole.new_ ? awaiting : publishing;
+    testWidgets('${role.name} at ${phase.name} waits, offers no cancel and '
+        'finishes without the session', (t) async {
+      final c = await transferred(t, role, phase);
+      expect(find.textContaining(waiting), findsOneWidget);
+      expect(find.text('새 QR로 다시 시작'), findsNothing);
+      expect(find.text('ABCD-EFGH'), findsNothing);
       c.pairing = null;
       c.emit();
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await t.pumpAndSettle();
-      expect(find.text('기기를 연결했어요.'), findsNothing);
+      expect(find.textContaining(waiting), findsOneWidget);
       // A locked account lists no transactions; that is not a published list.
-      final held = c.resumes;
+      final held = (c.phase, c.resumes);
       c
         ..phase = a.AccountPhase.locked
         ..resumes = [];
@@ -1454,46 +1480,116 @@ void expandedTests() {
       await t.pumpAndSettle();
       expect(find.text('기기를 연결했어요.'), findsNothing);
       c
+        ..phase = held.$1
+        ..resumes = held.$2;
+      c.emit();
+      await t.pumpAndSettle();
+      expect(find.textContaining(waiting), findsOneWidget);
+      c
         ..phase = a.AccountPhase.active
-        ..resumes = held;
+        ..resumes = [];
       c.emit();
       await t.pumpAndSettle();
-      expect(find.text('기기를 연결했어요.'), findsNothing);
-      c.resumes = [];
-      c.emit();
+      if (role == a.PairRole.existing) {
+        expect(find.textContaining(waiting), findsNothing);
+        expect(find.text('기기를 연결했어요.'), findsOneWidget);
+        await hit(t, '완료');
+      }
+      expect(find.text('OPEN PAIR'), findsOneWidget);
+      expect(find.byType(PairScreen), findsNothing);
+      expect(c.canceled, isEmpty);
+    });
+    testWidgets('${role.name} at ${phase.name} closes with no dialog', (
+      t,
+    ) async {
+      final c = await transferred(t, role, phase);
+      await t.binding.handlePopRoute();
       await t.pumpAndSettle();
-      expect(find.text('기기를 연결했어요.'), findsOneWidget);
-      await hit(t, '완료');
+      expect(find.byType(AlertDialog), findsNothing);
       expect(find.text('OPEN PAIR'), findsOneWidget);
       expect(c.canceled, isEmpty);
+    });
+  }
+  testWidgets('a link that completes while the screen closes pops it once', (
+    t,
+  ) async {
+    final c = await transferred(t, a.PairRole.new_, a.PairPhase.receiptReady);
+    await t.tap(find.text('닫기'));
+    await t.pump();
+    c
+      ..phase = a.AccountPhase.active
+      ..resumes = [];
+    c.emit();
+    await t.pumpAndSettle();
+    expect(find.text('OPEN PAIR'), findsOneWidget);
+  });
+  testWidgets('a new device whose existing device was revoked is told so', (
+    t,
+  ) async {
+    final c = await transferred(t, a.PairRole.new_, a.PairPhase.publishPending);
+    // The accepted list no longer has the device this one was linked with.
+    c.publication = retainedPublication();
+    c.publication = a.PublicationView(
+      canRepublishAccepted: false,
+      state: a.PublicationState.localBlocked,
+      observedSeq: BigInt.one,
+      allocatedSeq: BigInt.zero,
+      accepted: c.publication!.accepted,
+      tombstones: [],
+      pendingCount: 0,
+      pendingNotifications: [],
+    );
+    c.emit();
+    await t.pumpAndSettle();
+    expect(find.textContaining(awaiting), findsNothing);
+    expect(find.textContaining('이 연결은 끝낼 수 없어요'), findsOneWidget);
+  });
+  testWidgets('a list conflict replaces the publishing line', (t) async {
+    final c = await transferred(
+      t,
+      a.PairRole.existing,
+      a.PairPhase.publishPending,
+    );
+    c
+      ..phase = a.AccountPhase.conflict
+      ..publication = retainedPublication();
+    c.emit();
+    await t.pumpAndSettle();
+    expect(find.textContaining(publishing), findsNothing);
+    expect(find.textContaining('다른 기기에서 목록이 바뀌었어요'), findsOneWidget);
+    expect(find.text('기기를 연결했어요.'), findsNothing);
+    expect(c.canceled, isEmpty);
+  });
+  testWidgets(
+    'a resumed app nudges a pending import',
+    (t) async {
+      final c = UiPairClient()..phase = a.AccountPhase.pendingImport;
+      final model = AccountModel(c);
+      await model.open();
+      await t.pumpWidget(
+        MaterialApp(
+          home: AccountRoutes(model: model, child: const SizedBox()),
+        ),
+      );
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      expect(c.nudged, 1);
+      await t.pumpWidget(const SizedBox());
+      await t.pumpAndSettle();
+      model.dispose();
+      await c.controller.close();
     },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
   for (final (role, phase) in [
-    (a.PairRole.new_, a.PairPhase.receiptReady),
-    (a.PairRole.new_, a.PairPhase.publishPending),
+    (a.PairRole.new_, a.PairPhase.comparing),
     (a.PairRole.existing, a.PairPhase.disclosurePossible),
-    (a.PairRole.existing, a.PairPhase.receiptVerified),
-    (a.PairRole.existing, a.PairPhase.publishPending),
   ]) {
     testWidgets('${role.name} at ${phase.name} still asks and cancels', (
       t,
     ) async {
-      final tx = Uint8List.fromList(List.filled(16, 8));
-      final c = UiPairClient()
-        ..role = role
-        ..scanTransaction = tx
-        ..phase = role == a.PairRole.new_
-            ? a.AccountPhase.candidate
-            : a.AccountPhase.active;
-      await mountPair(t, c, pushed: true);
-      await hit(t, 'QR 표시');
-      if (role == a.PairRole.new_) c.phase = a.AccountPhase.pendingImport;
-      c
-        ..disclosed = true
-        ..resumes = [a.PairResumeView(transaction: tx, role: role)];
-      c.paired(phase, c.beganDirection!);
-      await t.pumpAndSettle();
-      expect(find.text('기기를 연결했어요.'), findsNothing);
+      final c = await transferred(t, role, phase);
       await t.binding.handlePopRoute();
       await t.pumpAndSettle();
       expect(find.text('연결 화면을 닫을까요?'), findsOneWidget);

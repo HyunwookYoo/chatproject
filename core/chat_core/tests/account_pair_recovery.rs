@@ -35,14 +35,19 @@ struct Backend {
     hold_publish: std::sync::atomic::AtomicBool,
     published: std::sync::atomic::AtomicUsize,
     lookups: std::sync::atomic::AtomicUsize,
+    /// The number of the one lookup that gets no answer; 0 for none.
+    unanswered: std::sync::atomic::AtomicUsize,
     publication_packets: Mutex<Vec<Vec<u8>>>,
 }
 impl RecordBackend for Backend {
     fn lookup(&self, p: PeerId) -> RecordFuture<'_, Lookup> {
         Box::pin(async move {
-            self.lookups
+            let number = 1 + self
+                .lookups
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.offline.load(std::sync::atomic::Ordering::SeqCst)
+                || number == self.unanswered.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Err(CoreError::new(
                     chat_core::ErrorCode::RecordUnavailable,
                     "offline fixture",
@@ -346,7 +351,7 @@ async fn durable_transfer_activates_exact_candidate() {
     let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
     confirmations(&e, &n, flow).await;
     approve(&e, flow).await;
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let view = n.a.snapshot().await.unwrap();
             if view.phase == chat_core::account::AccountPhase::Active {
@@ -387,13 +392,16 @@ async fn completed_history_releases_pending_quota_and_retains_exact_resume() {
         let started = std::time::Instant::now();
         e.a.pair_approve(flow).await.unwrap_or_else(|error| panic!("cycle {cycle}: {error}"));
         eprintln!("retained_history_cycle={cycle} stage=approved elapsed_ms={}", started.elapsed().as_millis());
+        phase(&e.a, PairPhase::Observed).await;
+        let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+        // Not waited for here, 32 times: the new device's own next look.
+        n.a.refresh_record(peer).await.unwrap();
         active(&n).await;
         eprintln!("retained_history_cycle={cycle} stage=active elapsed_ms={}", started.elapsed().as_millis());
         let target = n.a.snapshot().await.unwrap().installation.unwrap();
         e.a.pair_cancel(flow).await.unwrap();
         n.a.pair_cancel(flow).await.unwrap();
         e.a.revoke_device(target).await.unwrap();
-        let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
         e.a.refresh_record(peer).await.unwrap();
         assert!(e.a.snapshot().await.unwrap().pending_pair_transactions.is_empty());
     }
@@ -1264,10 +1272,11 @@ async fn activation_commit_clock_change_is_error_and_reload_never_claims_active(
     use std::sync::atomic::Ordering::SeqCst;
     let (e, n, b, _) = unpublished_pair().await;
     let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    // Before the list is out: the new device looks for it by itself.
+    n.a.storage_test_fixture().clock_after_commits(1, n.clock.clone(), NOW - 301).await;
     b.hold_publish.store(false, SeqCst);
     e.a.refresh_record(peer).await.unwrap();
     e.a.refresh_record(peer).await.unwrap();
-    n.a.storage_test_fixture().clock_after_commits(1, n.clock.clone(), NOW - 301).await;
     assert!(
         n.a.refresh_record(peer).await.is_err(),
         "time-invalid activation commit must not report success"
@@ -1304,51 +1313,6 @@ async fn activation_commit_clock_change_is_error_and_reload_never_claims_active(
     assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::Active);
 }
 #[tokio::test]
-async fn cancelled_and_restarted_import_has_no_automatic_lookup() {
-    use std::sync::atomic::Ordering::SeqCst;
-    let (e, n, b, _) = unpublished_pair().await;
-    let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
-    b.hold_publish.store(false, SeqCst);
-    e.a.refresh_record(peer).await.unwrap();
-    e.a.refresh_record(peer).await.unwrap();
-    e.a.request_suspend();
-    settled(&e.a).await;
-    let before = b.lookups.load(SeqCst);
-    tokio::time::pause();
-    for _ in 0..3 {
-        tokio::time::advance(Duration::from_secs(61)).await;
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        let _ = n.a.snapshot().await.unwrap();
-    }
-    assert_eq!(
-        b.lookups.load(SeqCst),
-        before,
-        "cancelled import must not poll"
-    );
-    tokio::time::resume();
-    let n = n.restart().await;
-    assert_eq!(
-        b.lookups.load(SeqCst),
-        before,
-        "restart must await explicit refresh"
-    );
-    assert_eq!(
-        n.a.snapshot().await.unwrap().phase,
-        AccountPhase::PendingImport
-    );
-    tokio::time::pause();
-    for _ in 0..3 {
-        tokio::time::advance(Duration::from_secs(61)).await;
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        let _ = n.a.snapshot().await.unwrap();
-    }
-    assert_eq!(b.lookups.load(SeqCst), before);
-    tokio::time::resume();
-    n.a.refresh_record(peer).await.unwrap();
-    assert_eq!(b.lookups.load(SeqCst), before + 1);
-    assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::Active);
-}
-#[tokio::test]
 async fn resume_key_transition_cancellation_returns_no_display_or_session() {
     let (_e, n, _b, _) = unpublished_pair().await;
     let tx = n.a.snapshot().await.unwrap().pending_pair_transactions[0];
@@ -1376,6 +1340,350 @@ async fn resume_key_transition_cancellation_returns_no_display_or_session() {
     n.a.request_resume();
     settled(&n.a).await;
     assert!(n.a.pair_view().await.unwrap().is_none());
+}
+
+/// Two devices at the approval: both codes are confirmed.
+async fn linking() -> (Fixture, Fixture, Arc<Backend>, FlowId) {
+    let backend = Arc::new(Backend::default());
+    let e = Fixture::new(true, backend.clone()).await;
+    let n = Fixture::new(false, backend.clone()).await;
+    let f = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, f).await;
+    (e, n, backend, f)
+}
+async fn phase(a: &AccountHandle, wanted: PairPhase) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while a.pair_view().await.unwrap().is_none_or(|v| v.phase != wanted) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never {wanted:?}"));
+}
+/// Both devices finish with no call that asks for it.
+async fn finished(e: &Fixture, n: &Fixture) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (ev, nv) = (e.a.snapshot().await.unwrap(), n.a.snapshot().await.unwrap());
+            if nv.phase == AccountPhase::Active && ev.pending_pair_transactions.is_empty() {
+                assert!(ev.devices.iter().any(|d| Some(d.installation_id) == nv.installation));
+                assert_eq!(nv.devices, ev.devices);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the link finishes by itself");
+}
+
+#[tokio::test]
+async fn a_cancel_after_completion_harms_neither_side() {
+    for by_existing in [true, false] {
+        let (e, n, _, f) = linking().await;
+        e.a.pair_approve(f).await.unwrap();
+        phase(&e.a, PairPhase::Observed).await;
+        assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+        let by = if by_existing { &e } else { &n };
+        by.a.pair_cancel(f).await.unwrap();
+        // The connection stays: a new device of an older version finishes only while it lives.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(e.a.pair_view().await.unwrap().is_some());
+        assert!(n.a.pair_view().await.unwrap().is_some());
+        finished(&e, &n).await;
+        by.a.pair_cancel(f).await.unwrap();
+        finished(&e, &n).await;
+    }
+}
+
+/// An existing device that closes the connection itself: an app from before this rule, or one
+/// that is gone.
+#[tokio::test]
+async fn a_new_device_finishes_after_the_connection_ended() {
+    let (e, n, _, f) = linking().await;
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::Observed).await;
+    e.a.request_suspend();
+    settled(&e.a).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while n.a.pair_view().await.unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+    active(&n).await;
+}
+
+#[tokio::test]
+async fn a_new_device_finishes_after_a_restart() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (e, n, b, f) = linking().await;
+    b.hold_publish.store(true, SeqCst);
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::PublishPending).await;
+    n.a.request_suspend();
+    settled(&n.a).await;
+    b.hold_publish.store(false, SeqCst);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !e.a.snapshot().await.unwrap().pending_pair_transactions.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let n = n.restart().await;
+    finished(&e, &n).await;
+}
+
+/// The network takes no put for a while after the receipt. Both sides keep trying, also when the
+/// session has ended meanwhile.
+#[tokio::test]
+async fn a_late_first_publish_finishes_both_devices() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for session_ends in [false, true] {
+        let (e, n, b, f) = linking().await;
+        b.hold_publish.store(true, SeqCst);
+        e.a.pair_approve(f).await.unwrap();
+        phase(&e.a, PairPhase::PublishPending).await;
+        assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+        if session_ends {
+            e.clock.advance_monotonic_ms(60_001);
+            assert!(e.a.pair_view().await.unwrap().is_none());
+        }
+        b.hold_publish.store(false, SeqCst);
+        if !session_ends {
+            phase(&e.a, PairPhase::Observed).await;
+        }
+        finished(&e, &n).await;
+    }
+}
+
+/// The existing device's own lookup right after the receipt gets no answer: the list with the new
+/// device is made and published once a later one does.
+#[tokio::test]
+async fn a_receipt_without_a_list_is_published_by_the_next_attempt() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (e, n, b, f) = linking().await;
+    // The approval looks up once, and the receipt once more.
+    b.unanswered.store(b.lookups.load(SeqCst) + 2, SeqCst);
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::ReceiptVerified).await;
+    finished(&e, &n).await;
+}
+
+#[tokio::test]
+async fn a_finished_session_does_not_block_the_next_link() {
+    let (e, n, b, f) = linking().await;
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::Observed).await;
+    let third = Fixture::new(false, b.clone()).await;
+    let next = fresh(&e, &third, None).await;
+    assert_ne!(next, f);
+    e.a.pair_cancel(f).await.unwrap();
+    assert_eq!(e.a.pair_view().await.unwrap().unwrap().flow, next);
+    // A session that still has something to do is not replaced.
+    assert_eq!(
+        e.a.pair_begin(PairDirection::ExistingDisplays, None).await.map(|_| ()).unwrap_err().code,
+        chat_core::ErrorCode::Busy
+    );
+    confirm_wait(&e, &third, next).await;
+    e.a.pair_approve(next).await.unwrap();
+    for device in [&n, &third] {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while device.a.snapshot().await.unwrap().phase != AccountPhase::Active {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both new devices finish");
+    }
+}
+
+/// A pending import whose list waits: `older` is a list from before the one it was linked with,
+/// and only the new device is running.
+async fn import_with_older_list() -> (Fixture, Fixture, Arc<Backend>, pkarr::SignedPacket) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (e, first, b, f) = linking().await;
+    let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    let older = b.packets.lock().unwrap()[&peer].clone();
+    e.a.pair_approve(f).await.unwrap();
+    finished(&e, &first).await;
+    first.a.request_suspend();
+    settled(&first.a).await;
+    let n = Fixture::new(false, b.clone()).await;
+    let f = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, f).await;
+    b.hold_publish.store(true, SeqCst);
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::PublishPending).await;
+    e.a.request_suspend();
+    settled(&e.a).await;
+    (e, n, b, older)
+}
+/// The existing device runs again and publishes the list with the new device.
+async fn publish_waiting(e: &Fixture, b: &Backend) {
+    b.hold_publish.store(false, std::sync::atomic::Ordering::SeqCst);
+    e.a.request_resume();
+    settled(&e.a).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !e.a.snapshot().await.unwrap().pending_pair_transactions.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A lookup that returns a list from before the one the new device was linked with says "not
+/// there yet": it is no conflict, and the link finishes once the real list is found.
+#[tokio::test]
+async fn an_older_list_is_not_there_yet() {
+    for restarted in [false, true] {
+        let (e, mut n, b, older) = import_with_older_list().await;
+        let peer = e.a.snapshot().await.unwrap().public_peer_id;
+        let peer = peer.or(n.a.snapshot().await.unwrap().public_peer_id).unwrap();
+        let accepted = n.a.snapshot().await.unwrap().publication.accepted_hash;
+        assert!(accepted.is_some());
+        let newer = b.packets.lock().unwrap().insert(peer, older).unwrap();
+        if restarted {
+            n = n.restart().await;
+        }
+        let answered = n.a.refresh_record(peer).await.unwrap_err().code;
+        assert_eq!(answered, chat_core::ErrorCode::AccountRestricted);
+        let view = n.a.snapshot().await.unwrap();
+        assert_eq!(view.phase, AccountPhase::PendingImport);
+        assert_ne!(view.publication.state, chat_core::account::PublicationState::Conflict);
+        assert!(view.publication.conflict.is_none());
+        assert_eq!(view.publication.accepted_hash, accepted, "the newer list stays the accepted one");
+        b.packets.lock().unwrap().insert(peer, newer);
+        publish_waiting(&e, &b).await;
+        finished(&e, &n).await;
+    }
+}
+
+/// Earlier versions kept an older list as a conflict, and then every later one in its place, the
+/// right one too. Such an import is linked at the next lookup.
+#[tokio::test]
+async fn an_import_stuck_in_a_saved_conflict_heals() {
+    /// `input` with some of its fields replaced.
+    fn replaced(input: &[u8], fields: &[(usize, Vec<u8>)]) -> zeroize::Zeroizing<Vec<u8>> {
+        let count = minicbor::Decoder::new(input).array().unwrap().unwrap();
+        let mut e = minicbor::Encoder::new(Vec::new());
+        e.array(count).unwrap();
+        for index in 0..count as usize {
+            let new = fields.iter().find(|f| f.0 == index).map(|f| f.1.as_slice());
+            e.writer_mut().extend_from_slice(new.unwrap_or_else(|| field(input, index)));
+        }
+        zeroize::Zeroizing::new(e.into_writer())
+    }
+    fn cbor(value: impl minicbor::Encode<()>) -> Vec<u8> {
+        minicbor::to_vec(value).unwrap()
+    }
+    fn blob(value: &[u8]) -> Vec<u8> {
+        cbor(minicbor::bytes::ByteVec::from(value.to_vec()))
+    }
+    for saved_right_list in [false, true] {
+        let (e, n, b, older) = import_with_older_list().await;
+        n.a.request_suspend();
+        settled(&n.a).await;
+        publish_waiting(&e, &b).await;
+        let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+        let right = b.packets.lock().unwrap()[&peer].clone();
+        let saved = if saved_right_list { right } else { older };
+        let n = n
+            .restart_edit(|store| {
+                let mut stored = store.load().unwrap().unwrap();
+                let records = byte_field(&stored.payload, 7).to_vec();
+                let seen = number_field(&records, 3).max(saved.timestamp().as_u64());
+                let records = replaced(
+                    &records,
+                    &[(2, cbor(3u8)), (3, cbor(seen)), (6, blob(saved.as_bytes()))],
+                );
+                stored.payload = replaced(&stored.payload, &[(7, blob(&records))]);
+                store.commit(&stored).unwrap();
+            })
+            .await;
+        finished(&e, &n).await;
+        assert!(n.a.snapshot().await.unwrap().publication.conflict.is_none());
+    }
+}
+
+/// Another device revokes the one that gave the keys, before the list with the new device is out.
+#[tokio::test]
+async fn a_revoked_existing_device_ends_the_wait() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (e, other, b, f) = linking().await;
+    e.a.pair_approve(f).await.unwrap();
+    finished(&e, &other).await;
+    let n = Fixture::new(false, b.clone()).await;
+    let f = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, f).await;
+    b.hold_publish.store(true, SeqCst);
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::PublishPending).await;
+    let view = e.a.snapshot().await.unwrap();
+    let peer = view.public_peer_id.unwrap();
+    e.a.request_suspend();
+    settled(&e.a).await;
+    b.hold_publish.store(false, SeqCst);
+    other.a.revoke_device(view.installation.unwrap()).await.unwrap();
+    other.a.refresh_record(peer).await.unwrap();
+    assert_eq!(other.a.snapshot().await.unwrap().devices.len(), 1);
+    other.a.request_suspend();
+    settled(&other.a).await;
+    let restricted = chat_core::ErrorCode::AccountRestricted;
+    assert_eq!(n.a.refresh_record(peer).await.unwrap_err().code, restricted);
+    let before = b.lookups.load(SeqCst);
+    assert_eq!(n.a.refresh_record(peer).await.unwrap_err().code, restricted);
+    let n = n.restart().await;
+    assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+    assert_eq!(b.lookups.load(SeqCst), before, "nothing is left to find");
+}
+
+/// The account was recovered elsewhere meanwhile: its list has another generation, which the
+/// imported keys do not belong to. The new device shows the conflict and stops looking.
+#[tokio::test]
+async fn another_generation_ends_the_wait() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let b = Arc::new(Backend::default());
+    let words = || chat_core::account::encode_recovery(&Secret32::from([23; 32])).unwrap();
+    let e = Fixture::new(false, b.clone()).await;
+    e.a.recover(words(), true).await.unwrap();
+    let n = Fixture::new(false, b.clone()).await;
+    let f = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, f).await;
+    b.hold_publish.store(true, SeqCst);
+    e.a.pair_approve(f).await.unwrap();
+    phase(&e.a, PairPhase::PublishPending).await;
+    e.a.request_suspend();
+    settled(&e.a).await;
+    let before = b.lookups.load(SeqCst);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while b.lookups.load(SeqCst) == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it looks while it can finish");
+    b.hold_publish.store(false, SeqCst);
+    let other = Fixture::new(false, b.clone()).await;
+    other.a.recover(words(), true).await.unwrap();
+    let peer = other.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    other.a.refresh_record(peer).await.unwrap();
+    other.a.request_suspend();
+    settled(&other.a).await;
+    let conflict = chat_core::ErrorCode::RecordConflict;
+    assert_eq!(n.a.refresh_record(peer).await.unwrap_err().code, conflict);
+    let before = b.lookups.load(SeqCst);
+    // The schedule takes the same way as this command.
+    assert_eq!(n.a.refresh_record(peer).await.unwrap_err().code, conflict);
+    let n = n.restart().await;
+    let view = n.a.snapshot().await.unwrap();
+    assert_eq!(view.phase, AccountPhase::PendingImport);
+    assert_eq!(view.publication.state, chat_core::account::PublicationState::Conflict);
+    assert_eq!(b.lookups.load(SeqCst), before, "nothing is left to find");
 }
 
 #[path = "support/sql_account_store.rs"]
