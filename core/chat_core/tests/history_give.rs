@@ -841,6 +841,49 @@ async fn a_text_that_may_not_go_at_the_end_does_not() {
     assert!(pages.iter().all(|page| page.items.is_empty()));
 }
 
+/// It may go at the start, not when its place passes, and again from then on.
+#[tokio::test]
+async fn a_text_that_is_cancelled_and_yet_delivered_goes_last() {
+    // Three of these fill a page, so each of its places has its turn.
+    for n in 1..=6 {
+        let store = store().await;
+        let talk = store.direct(1).await;
+        let put: Vec<_> = (1..=6)
+            .map(|n| Text {
+                body: "a".repeat(16_384),
+                ..Text::sent(store.me, talk, n, 1)
+            })
+            .collect();
+        store.put(&put).await;
+        store.give().await;
+        let id = hex(&put[n - 1].key.id.0);
+        let cancel = format!("UPDATE message SET cancel_requested=1 WHERE msg_id={id}");
+        store.run(&cancel).await;
+
+        let mut got = Vec::new();
+        let mut at = HistoryAt::Texts { before: None };
+        while at != (HistoryAt::Last { after: 0 }) {
+            let HistoryDbReply::Page(page) = store.page(ID, at, NOW).await else {
+                panic!("no page")
+            };
+            let next = page.next.unwrap();
+            if !matches!(next, HistoryAt::Texts { before: Some((sent_at, _)) } if sent_at > n as u64)
+            {
+                let found = format!("UPDATE message SET delivered_at_ms=9 WHERE msg_id={id}");
+                store.run(&found).await;
+            }
+            let again = store.page(ID, at, NOW).await;
+            assert_eq!(again, HistoryDbReply::Page(page.clone()), "text {n}");
+            got.extend(texts(page.items));
+            at = next;
+        }
+        assert_eq!(got.len(), 5, "text {n}");
+        let last = store.last(NOW).await;
+        let seen: Vec<_> = last.iter().map(|text| (text.key, text.late)).collect();
+        assert_eq!(seen, [(put[n - 1].key, false)], "text {n}");
+    }
+}
+
 /// An invite that can be answered goes with the usual sync, and in the end as what came of it.
 #[tokio::test]
 async fn an_invite_that_is_answered_or_expires_goes_without_an_alert() {
@@ -1117,6 +1160,10 @@ async fn a_conversation_that_began_after_the_heads_comes_with_its_head() {
         .run(&format!("INSERT INTO group_name VALUES{}", names.join(",")))
         .await;
 
+    let nowhere = StartLine {
+        id: MessageId(*StayId(group.0).0.first_chunk().unwrap()),
+        lamport: None,
+    };
     let pages = store.pages(HistoryAt::Last { after: 0 }).await;
     assert!(pages.len() > 1);
     let mut got = Vec::new();
@@ -1133,8 +1180,15 @@ async fn a_conversation_that_began_after_the_heads_comes_with_its_head() {
                         assert_eq!((head.conversation, peer), (talk, friend(1).peer));
                         named.insert((talk, store.me.peer));
                     }
-                    HeadOf::Group { title, names, .. } => {
+                    HeadOf::Group {
+                        title,
+                        members,
+                        left,
+                        names,
+                        starts,
+                    } => {
                         assert_eq!((head.conversation, &*title), (group, "hike"));
+                        assert_eq!((members, left, starts), (1, false, vec![nowhere]));
                         named.extend(names.into_iter().map(|(peer, _)| (group, peer)));
                     }
                 },

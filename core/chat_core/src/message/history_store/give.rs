@@ -51,6 +51,13 @@ fn texts_sql() -> String {
     )
 }
 
+/// Puts off the texts between two places that may not go now: they may again before the end.
+fn passed_sql() -> String {
+    format!(
+        "INSERT OR IGNORE INTO history_skip SELECT :to,m.rowid,0 FROM message m WHERE (m.sent_at_ms,m.rowid)<(:sent_at,:row) AND (m.sent_at_ms,m.rowid)>(:next_at,:next_row) AND m.rowid<=:max AND m.kind BETWEEN 1 AND 7 AND NOT ({GIVEN})"
+    )
+}
+
 /// The texts that came since the start. `text` reads of each whether the other device still gets it from
 /// the device log. An invite goes only when it is answered or has expired, so nobody hears of it.
 fn since_sql() -> String {
@@ -371,7 +378,25 @@ fn texts(
             HistoryAt::Texts { before },
         ))
     });
-    page_of(items, Some(HistoryAt::Last { after: 0 }))
+    let page = page_of(items, Some(HistoryAt::Last { after: 0 }))?;
+    let (next_at, next_row) = match page.next {
+        Some(HistoryAt::Texts { before }) => before.unwrap_or_default(),
+        _ => (0, 0),
+    };
+    write(
+        here.tx,
+        &passed_sql(),
+        named_params! {
+            ":sent_at": integer(sent_at)?,
+            ":row": integer(row)?,
+            ":next_at": integer(next_at)?,
+            ":next_row": integer(next_row)?,
+            ":max": max,
+            ":to": to.0.as_slice(),
+            ":now": integer(now)?
+        },
+    )?;
+    Ok(page)
 }
 
 /// What was put off, and then what came since the start: a rowid only grows.
@@ -648,6 +673,25 @@ mod tests {
             group[0].contains("USING INDEX group_entry_tag"),
             "{group:?}"
         );
+    }
+
+    #[test]
+    fn what_a_page_passed_is_found_by_its_place() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../../storage/schema.sql"))
+            .unwrap();
+        let places = named_params! {
+            ":sent_at": 9,
+            ":row": 9,
+            ":next_at": 1,
+            ":next_row": 1,
+            ":max": 9,
+            ":to": [1u8; 32].as_slice(),
+            ":now": 0
+        };
+        let plan = plan(&c, &passed_sql(), places);
+        let step = "SEARCH m USING INDEX message_sent (sent_at_ms>? AND sent_at_ms<?)";
+        assert_eq!(plan[0], step, "{plan:?}");
     }
 
     #[test]
