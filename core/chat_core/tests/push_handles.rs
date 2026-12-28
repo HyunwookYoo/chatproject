@@ -496,6 +496,10 @@ async fn both_devices_of_a_contact_get_the_handle_after_the_join() {
     let _proxy = proxy(&net);
     let b1_id = installation(&b1).await;
     let all = [&a1, &a2, &b1];
+    // Each has to get it from B1: they do not read each other's log.
+    for f in [&a1, &a2] {
+        f.account.mailbox_test_halt_after(0).await.unwrap();
+    }
     groups_apart(&a1, &b1, &all, conv, Some(&a2), a1.peer).await;
     android(&b1, "token-b1").await;
     settle!(all, {
