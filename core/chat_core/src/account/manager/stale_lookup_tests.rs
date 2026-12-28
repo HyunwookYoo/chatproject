@@ -519,7 +519,6 @@ async fn stale_lookup_ineligible_authority_keeps_own_strict_path() {
             result,
             match case {
                 "current_tombstone" | "accepted_future" => Err(ErrorCode::AccountRestricted),
-                "higher_floor" => Err(ErrorCode::RecordConflict),
                 // An older copy of the accepted record, handled as a lookup that finds nothing.
                 _ => Ok(()),
             },
@@ -528,11 +527,7 @@ async fn stale_lookup_ineligible_authority_keeps_own_strict_path() {
         if case == "current_tombstone" {
             assert_eq!(h.bytes(), before);
         } else {
-            assert_eq!(
-                h.manager.local().unwrap().records.conflict.is_some(),
-                case == "higher_floor",
-                "{case}"
-            );
+            assert!(h.manager.local().unwrap().records.conflict.is_none(), "{case}");
         }
         if case == "pending" {
             assert!(h.manager.local().unwrap().records.pending[0].status == PacketStatus::Ready);

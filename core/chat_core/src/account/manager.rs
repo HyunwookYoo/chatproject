@@ -4350,7 +4350,6 @@ impl Manager {
             .ok_or_else(|| unavailable(ErrorCode::AccountRestricted))?;
         let result = if records.conflict.is_none()
             && (signed.hash == previous.hash || records.is_history(signed))
-            || records.is_stale_renewal(signed)
             || records.accept_own(signed, self.services.clock.unix_seconds())
             || records.lists_revoked(&signed.record)
         {

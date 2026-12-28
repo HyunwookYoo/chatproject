@@ -1495,6 +1495,38 @@ async fn a_staged_add_goes_on_when_the_lookup_finds_nothing() {
     assert_eq!(packets(&seen.net).len(), 3, "the add is signed once");
 }
 
+/// The add never reached the network and expired. It is dropped, the list goes on without the new
+/// device, and the person links it again.
+#[tokio::test]
+async fn a_device_whose_add_expired_is_linked_again() {
+    let (e, n, seen, _) = renewed().await;
+    let hold = &seen.net.hold_publish;
+    let flow = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, flow).await;
+    hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.a.pair_test_stop(PairTestStop::EBeforePublish).await.unwrap();
+    e.a.pair_approve(flow).await.unwrap();
+    reached(&e.a, PairTestStop::EBeforePublish).await;
+    seen.after(0, None);
+    for f in [&e, &n] {
+        f.clock.set_unix_seconds(NOW + 10 * 24 * 3600);
+    }
+    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    let peer = e.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    e.a.refresh_record(peer).await.unwrap();
+    *seen.then.lock().unwrap() = None;
+    e.a.refresh_record(peer).await.unwrap();
+    let list = e.a.snapshot().await.unwrap().publication;
+    assert_eq!((list.pending_count, list.accepted.unwrap().devices.len()), (0, 1));
+
+    n.a.discard_pending_import().await.unwrap();
+    let flow = fresh(&e, &n, None).await;
+    confirm_wait(&e, &n, flow).await;
+    e.a.pair_approve(flow).await.unwrap();
+    active(&n).await;
+    assert_eq!(n.a.snapshot().await.unwrap().publication.accepted.unwrap().devices.len(), 2);
+}
+
 /// The list has the device already: a second receipt changes nothing, so it needs no lookup.
 #[tokio::test]
 async fn a_device_in_the_list_is_observed_when_the_lookup_finds_nothing() {

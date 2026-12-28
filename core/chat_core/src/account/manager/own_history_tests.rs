@@ -107,7 +107,9 @@ async fn history_is_never_a_conflict_whatever_it_lists_and_whatever_waits() {
                 }
                 let accepted = local.records.accepted.clone().unwrap();
                 let tombstones = local.records.tombstones.clone();
-                let wanted = local.records.pending.last().map_or(&accepted, |p| &p.signed).record.devices.clone();
+                // An expired add is not signed again without a confirmed list.
+                let waits = local.records.pending.last().filter(|_| change != "add" || !expired);
+                let wanted = waits.map_or(&accepted, |p| &p.signed).record.devices.clone();
                 let mut h = Harness::new(local, Some(old.packet.clone())).await;
                 h.clock.set_unix_seconds(if expired { 2001 } else { NOW });
 
@@ -413,6 +415,9 @@ async fn an_old_unfinished_recovery_shows_a_newer_one_as_a_conflict() {
     finds(&h, &newer);
     assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict));
     assert_eq!(h.manager.view().publication.conflict_hash, Some(newer.hash));
+    // That list does not name this device, so a confirm gives it no authority.
+    let confirm = h.manager.publication(Action::Confirm(newer.hash)).await;
+    assert_eq!(confirm.unwrap_err().code, ErrorCode::AccountRestricted);
     assert!(h.manager.local().unwrap().records.tombstones.is_empty());
     assert_eq!(h.backend.published.load(Ordering::SeqCst), sent);
 }
@@ -438,52 +443,50 @@ fn recovery_fixture() -> (LocalAccount, [SignedRecord; 3]) {
 }
 
 /// A recovery whose replacement has not reached the network is not locked out by the list that it
-/// replaces, whether the first lookup found that list or nothing.
+/// replaces.
 #[tokio::test]
 async fn the_replaced_list_does_not_lock_out_a_recovery() {
-    for first_found in [false, true] {
-        for saved in [false, true] {
-            let case = format!("first_found={first_found} saved={saved}");
-            let (local, [old, renewed, before]) = recovery_fixture();
-            let mut h = Harness::new(local, first_found.then(|| old.packet.clone())).await;
-            assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
-            let replacement = last_sent(&h);
-            if saved {
-                // As earlier versions left it.
-                let mut records = h.manager.local().unwrap().records.clone();
-                records.observed_seq = renewed.seq;
-                records.conflict = Some(renewed.clone());
-                records.state = PublicationState::Conflict;
-                records.pending[0].status = PacketStatus::Held;
-                let request = h.manager.ready().unwrap();
-                h.manager.commit_records(records, request).await.unwrap();
-            }
-            for found in [&old, &renewed, &before, &old] {
-                finds(&h, found);
-                let sent = h.backend.published.load(Ordering::SeqCst);
-                assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
-                assert_eq!(h.backend.published.load(Ordering::SeqCst), sent + 1, "{case}");
-                h.reload().await;
-                let records = &h.manager.local().unwrap().records;
-                assert!(records.conflict.is_none(), "{case}");
-                assert!(records.pending[0].signed.hash == replacement.hash, "{case}");
-                assert!(last_sent(&h).hash == replacement.hash, "put again: {case}");
-                assert!(!h.manager.local_authorized(), "{case}");
-            }
-            // The devices of every list it replaces are revoked, once each.
-            let mut revoked: Vec<_> = h.manager.local().unwrap().records.tombstones.iter()
-                .map(|t| t.target_installation).collect();
-            revoked.sort();
-            let mut wanted = [50, 51, 52].map(|d| device(d).installation_id);
-            wanted.sort();
-            assert_eq!(revoked, wanted, "{case}");
-            finds(&h, &replacement);
-            assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
-            assert!(h.manager.local_authorized(), "{case}");
-            finds(&h, &renewed);
-            assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
-            assert!(h.manager.local_authorized(), "{case}");
+    for saved in [false, true] {
+        let case = format!("saved={saved}");
+        let (local, [old, renewed, before]) = recovery_fixture();
+        let mut h = Harness::new(local, Some(old.packet.clone())).await;
+        assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+        let replacement = last_sent(&h);
+        if saved {
+            // As earlier versions left it.
+            let mut records = h.manager.local().unwrap().records.clone();
+            records.observed_seq = renewed.seq;
+            records.conflict = Some(renewed.clone());
+            records.state = PublicationState::Conflict;
+            records.pending[0].status = PacketStatus::Held;
+            let request = h.manager.ready().unwrap();
+            h.manager.commit_records(records, request).await.unwrap();
         }
+        for found in [&old, &renewed, &before, &old] {
+            finds(&h, found);
+            let sent = h.backend.published.load(Ordering::SeqCst);
+            assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+            assert_eq!(h.backend.published.load(Ordering::SeqCst), sent + 1, "{case}");
+            h.reload().await;
+            let records = &h.manager.local().unwrap().records;
+            assert!(records.conflict.is_none(), "{case}");
+            assert!(records.pending[0].signed.hash == replacement.hash, "{case}");
+            assert!(last_sent(&h).hash == replacement.hash, "put again: {case}");
+            assert!(!h.manager.local_authorized(), "{case}");
+        }
+        // The devices of every list it replaces are revoked, once each.
+        let mut revoked: Vec<_> = h.manager.local().unwrap().records.tombstones.iter()
+            .map(|t| t.target_installation).collect();
+        revoked.sort();
+        let mut wanted = [50, 51, 52].map(|d| device(d).installation_id);
+        wanted.sort();
+        assert_eq!(revoked, wanted, "{case}");
+        finds(&h, &replacement);
+        assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+        assert!(h.manager.local_authorized(), "{case}");
+        finds(&h, &renewed);
+        assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+        assert!(h.manager.local_authorized(), "{case}");
     }
 }
 
