@@ -7,7 +7,8 @@
 //!   `RENEW_AFTER_MS` ago, gets a new one from `/handle`. So does the own-device handle of an
 //!   Android device with another own device (it rides the kind 18 `Announce`). Checked right
 //!   after `push_configure` and `push_set_token`, when a conversation gets a group, on
-//!   `push_renew_due`, and every `RENEW_CHECK_MS` while the core runs.
+//!   `push_renew_due`, and every `RENEW_CHECK_MS` while the core runs. When the proxy could not be
+//!   reached, the next check comes sooner: 1 s later, doubling up to `RENEW_CHECK_MS`.
 //! * The `/handle` requests run in a spawned task, one after another, and stop at the first
 //!   failure; nothing waits on them inside a transaction or an actor turn. Their result is
 //!   stored by one short transaction, and only if push did not go off and the token did not
@@ -179,6 +180,8 @@ pub(crate) struct Runtime {
     waiters: Vec<oneshot::Sender<Result<RenewSummary, CoreError>>>,
     /// Scheduler time of the next renewal check.
     check_at: u64,
+    /// The renewals in a row that did not reach the proxy.
+    misses: u64,
     /// Some conversation may have a state not sealed yet.
     seal_due: bool,
     /// `push_local` was read (`own_handle` is what it holds).
@@ -236,6 +239,8 @@ pub(crate) enum PushEvent {
         ticket: u64,
         generation: u64,
         issued: Box<Issued>,
+        /// The proxy could not be reached (`is_down`), so something is still due.
+        down: bool,
     },
     Delivered {
         ticket: u64,
@@ -557,6 +562,16 @@ async fn issue(
     BASE64URL_NOPAD
         .decode(response.handle.as_bytes())
         .map_err(|_| PushError::Malformed)
+}
+
+/// Whether the proxy, or the server in front of it, could not take the request. Any other answer is a
+/// refusal, which would come again.
+fn is_down(error: &PushError) -> bool {
+    match error {
+        PushError::Network | PushError::Timeout => true,
+        PushError::Status(status) => *status >= 500,
+        PushError::Malformed => false,
+    }
 }
 
 #[cfg(feature = "push-http")]
@@ -1259,7 +1274,7 @@ impl Manager {
             } = plan;
             let live = || current.load(Ordering::SeqCst) == generation;
             let mut handles = Vec::new();
-            let mut failed = false;
+            let (mut failed, mut down) = (false, false);
             for (conversation, tag) in due {
                 if !live() {
                     failed = true;
@@ -1268,8 +1283,9 @@ impl Manager {
                 match issue(&*proxy, platform, &token, tag).await {
                     Ok(handle) => handles.push((conversation, tag, handle)),
                     // The rest stays due for the next check.
-                    Err(_) => {
+                    Err(error) => {
                         failed = true;
+                        down = is_down(&error);
                         break;
                     }
                 }
@@ -1278,9 +1294,11 @@ impl Manager {
             if let Some(tag) = own
                 && !failed
                 && live()
-                && let Ok(handle) = issue(&*proxy, platform, &token, tag).await
             {
-                own_handle = Some((tag, handle));
+                match issue(&*proxy, platform, &token, tag).await {
+                    Ok(handle) => own_handle = Some((tag, handle)),
+                    Err(error) => down = is_down(&error),
+                }
             }
             let issued = Box::new(Issued {
                 platform,
@@ -1294,6 +1312,7 @@ impl Manager {
                     ticket,
                     generation,
                     issued,
+                    down,
                 }))
                 .await;
         });
@@ -1316,7 +1335,11 @@ impl Manager {
                 ticket,
                 generation,
                 issued,
-            } => self.push_issued(ticket, generation, issued).await,
+                down,
+            } => {
+                self.push_missed(down);
+                self.push_issued(ticket, generation, issued).await;
+            }
             PushEvent::Delivered {
                 ticket,
                 conversation,
@@ -1387,6 +1410,18 @@ impl Manager {
                     self.push_full_sync(request).await;
                 }
             }
+        }
+    }
+
+    /// A renewal ended. One that did not reach the proxy is followed by another one soon, but later each
+    /// time, so that a proxy in trouble is not asked too often.
+    fn push_missed(&mut self, down: bool) {
+        let now = self.schedule_now();
+        let push = &mut self.messages.push;
+        push.misses = if down { push.misses.saturating_add(1) } else { 0 };
+        if down {
+            let wait = crate::message::scheduler::retry_delay_capped(push.misses, RENEW_CHECK_MS);
+            push.check_at = push.check_at.min(now.saturating_add(wait));
         }
     }
 

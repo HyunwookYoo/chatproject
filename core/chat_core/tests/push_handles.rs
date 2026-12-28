@@ -151,6 +151,43 @@ async fn new_contact_gets_a_handle_when_the_group_is_made() {
     assert_ne!(with_c, with_b);
 }
 
+/// The proxy cannot be reached when it is to issue a handle. It is asked again soon, but less and less
+/// often, and the contact gets the handle soon after the proxy is back. A refusal waits for the hourly
+/// check.
+#[tokio::test]
+async fn proxy_that_is_down_is_asked_again_soon() {
+    for (error, asked) in [
+        (PushError::Network, 6..=12),
+        (PushError::Status(502), 6..=12),
+        (PushError::Status(400), 1..=1),
+    ] {
+        let (a1, b1, net, conv) = setup(&[B1]).await;
+        let all = [&a1, &b1];
+        grouped(&a1, &b1, conv).await;
+        let proxy = proxy(&net);
+        proxy.fail(Some(error));
+        android(&a1, "token-a1").await;
+        for _ in 0..200 {
+            step(&all, 3_000).await;
+        }
+        let tries = proxy.handle_requests().len();
+        assert!(asked.contains(&tries), "{tries} requests in 10 min after {error:?}");
+        if tries == 1 {
+            continue;
+        }
+        proxy.fail(None);
+        let a1_id = installation(&a1).await;
+        let mut rounds = 0;
+        while peer_handle(&b1, conv, a1_id).await.flatten().is_none() {
+            rounds += 1;
+            assert!(rounds < 300, "no handle 15 min after the proxy came back");
+            step(&all, 3_000).await;
+        }
+        quiet(&all).await;
+        assert_eq!(proxy.handle_requests().len(), tries + 1);
+    }
+}
+
 /// Review Focus 3: a new token issues every conversation's handle again, and each peer gets
 /// the new one.
 #[tokio::test]
