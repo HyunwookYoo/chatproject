@@ -505,12 +505,17 @@ async fn read_transaction_rollback_and_uncertain_commit_recover_from_db() {
         b.bus.subscribe(sink.clone());
         enable_read_sharing(&b).await;
         let fixture = b.account.storage_test_fixture();
+        // Keyed: B's push prune, due when its device lists changed, may come first and would take
+        // an unkeyed fault.
         fixture
-            .message_fault(if committed {
-                CommitFault::AfterCommit
-            } else {
-                CommitFault::BeforeCommit
-            })
+            .message_key_fault(
+                m.key,
+                if committed {
+                    CommitFault::AfterCommit
+                } else {
+                    CommitFault::BeforeCommit
+                },
+            )
             .await;
         assert_eq!(
             b.account
