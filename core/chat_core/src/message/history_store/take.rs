@@ -1,6 +1,6 @@
 //! The taking side. The wire format has checked how long things are. What is wrong beyond that is left
 //! out and counted, because a page that fails would be asked for again and again.
-use super::super::group_store::{Group, entries, invite, join, one, rows as rows_of, write};
+use super::super::group_store::{entries, invite, join, one, rows as rows_of, write};
 use super::super::mailbox_store::{mark_notify, stop_waiting};
 use super::super::mls_store::TEXT_LIMIT;
 use super::super::store::{
@@ -16,8 +16,6 @@ use crate::history::{
 };
 use minicbor::{Decoder, Encoder};
 use rusqlite::params;
-use std::collections::BTreeMap;
-use std::collections::btree_map;
 
 /// `history_take.state`.
 const OFFERED: u8 = 0;
@@ -76,6 +74,8 @@ pub(super) fn offered(
     Ok(HistoryDbReply::Done)
 }
 
+/// A page whose `next` is not after the place it is for is `InvalidMessage`, and nothing of it is kept:
+/// it would be asked for without an end.
 pub(super) fn take(
     here: &Here<'_>,
     from: InstallationId,
@@ -88,11 +88,15 @@ pub(super) fn take(
     let Some(row) = rows(here)?.into_iter().find(goes_on) else {
         return Ok(HistoryDbReply::Gone);
     };
+    if let (Some(at), Some(next)) = (&row.at, &page.next)
+        && !is_after(next, at)
+    {
+        return Err(invalid());
+    }
     let mut taking = Taking {
         here,
         from,
         now,
-        groups: BTreeMap::new(),
         changed: Vec::new(),
         alerts: false,
     };
@@ -218,6 +222,28 @@ fn encoded(at: &HistoryAt) -> Vec<u8> {
     put_at(&mut e, at);
     e.into_writer()
 }
+/// Whether a hand-over can go on from `at` to `next`, in the order of `HistoryAt`: the heads rise, the
+/// texts fall and the rowids of the last step rise. The database can hold no place above `i64::MAX`.
+fn is_after(next: &HistoryAt, at: &HistoryAt) -> bool {
+    use HistoryAt::{Heads, Last, Texts};
+    let holds = match next {
+        Heads { .. } | Texts { before: None } => true,
+        Texts {
+            before: Some((sent_at, row)),
+        } => integer(*sent_at).is_ok() && integer(*row).is_ok(),
+        Last { after } => integer(*after).is_ok(),
+    };
+    holds
+        && match (at, next) {
+            (Heads { after: at }, Heads { after: next }) => next > at,
+            (Texts { before: at }, Texts { before: next }) => {
+                next.is_some_and(|next| at.is_none_or(|at| next < at))
+            }
+            (Last { after: at }, Last { after: next }) => next > at,
+            (Heads { .. }, _) | (Texts { .. }, Last { .. }) => true,
+            (Texts { .. } | Last { .. }, _) => false,
+        }
+}
 /// What `from` said that counts only until its hand-over ends.
 fn forget(here: &Here<'_>, from: InstallationId) -> R<()> {
     for sql in [
@@ -266,7 +292,6 @@ struct Taking<'a> {
     here: &'a Here<'a>,
     from: InstallationId,
     now: u64,
-    groups: BTreeMap<ConversationId, Group<'a>>,
     changed: Vec<ConversationId>,
     alerts: bool,
 }
@@ -288,13 +313,28 @@ impl Taking<'_> {
         Ok(peer)
     }
 
+    /// The furthest place that a head or a text of a 1:1 conversation may name, as for a text that
+    /// comes from its sender. Above the last place there is, nobody could write any more.
+    fn most(&self, id: ConversationId) -> R<u64> {
+        let newest = one(
+            self.here.tx,
+            "SELECT lamport_max FROM conversation WHERE id=?1",
+            params![id.0.as_slice()],
+            |r| uint(r, 0),
+        )?;
+        let most = newest.unwrap_or(0).saturating_add(entries::LAMPORT_LEAD);
+        Ok(most.min(i64::MAX as u64))
+    }
+
+    /// A head that names a place too far away counts as wrong, but only that number is left out:
+    /// without the head all texts of a group would be lost.
     fn head(&mut self, head: &HistoryHead) -> R<bool> {
         let (tx, id) = (self.here.tx, head.conversation);
-        let (Ok(lamport_max), Ok(last_at_ms)) =
-            (integer(head.lamport_max), integer(head.last_at_ms))
-        else {
+        let Ok(last_at_ms) = integer(head.last_at_ms) else {
             return Ok(false);
         };
+        let far = head.lamport_max > self.most(id)?;
+        let lamport_max = if far { 0 } else { integer(head.lamport_max)? };
         let shows = match &head.of {
             HeadOf::Direct { peer } => {
                 if !self.is_direct(id, *peer) {
@@ -364,7 +404,7 @@ impl Taking<'_> {
         if shows {
             self.changed.push(id);
         }
-        Ok(true)
+        Ok(!far)
     }
 
     /// Nothing is made of a text but its rows: no receipt, no log entry and no delivery. One that is
@@ -419,24 +459,13 @@ impl Taking<'_> {
                     };
                     card = Some((invite, signed));
                 }
-                if self.is_taken(key, lamport)? {
+                if text.lamport > self.most(key.conversation)? || self.is_taken(key, lamport)? {
                     return Ok(false);
                 }
                 ensure_conversation(tx, key.conversation, peer)?;
                 lamport
             }
-            With::Group => {
-                let group = match self.groups.entry(key.conversation) {
-                    btree_map::Entry::Occupied(group) => group.into_mut(),
-                    btree_map::Entry::Vacant(group) => group.insert(Group::load(
-                        tx,
-                        key.conversation,
-                        here.local,
-                        here.me.into(),
-                    )?),
-                };
-                entries::place(group, key, text.lamport)?
-            }
+            With::Group => entries::place(tx, key, text.lamport)?,
         };
 
         let said = matches!(text.kind, TEXT_KIND | INVITE_KIND);

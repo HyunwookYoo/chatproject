@@ -59,7 +59,7 @@ const MAX_GROUNDLESS: usize = 16;
 /// name anything there, and whoever gives what the entry still waits for gives them again.
 const NAMED_MS: u64 = 86_400_000;
 /// A text that says it is further ahead of the last known lamport than this is only this far ahead.
-pub(super) const LAMPORT_LEAD: u64 = 1_000_000;
+pub(in crate::message) const LAMPORT_LEAD: u64 = 1_000_000;
 
 /// The detail of the error of an entry that is not its giver's to give.
 pub(crate) const REFUSED: &str = "group_entry_refused";
@@ -1409,17 +1409,17 @@ fn had_before(g: &Group<'_>, seq: u64, tag: [u8; 16]) -> R<bool> {
 /// Where a text goes in the list. Its sender may say any lamport, and a device that comes in later
 /// starts at 0, so a text is never refused for it. Another person's text with the same installation
 /// id and message id may have the place; then it is the next free one.
-pub(in crate::message) fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
-    let most = newest_lamport(g)?
+pub(in crate::message) fn place(tx: &Transaction<'_>, key: MessageKey, said: u64) -> R<i64> {
+    let most = newest_lamport(tx, key.conversation)?
         .saturating_add(LAMPORT_LEAD)
         .min(i64::MAX as u64);
     let lamport = integer(said.min(most))?;
     for free in (lamport..=i64::MAX).chain((0..lamport).rev()) {
         let taken = one(
-            g.tx,
+            tx,
             "SELECT 1 FROM message WHERE conversation=?1 AND lamport=?2 AND sender_install=?3 AND msg_id=?4",
             params![
-                g.id.0.as_slice(),
+                key.conversation.0.as_slice(),
                 free,
                 key.installation.0.as_slice(),
                 key.id.0.as_slice()
@@ -1433,11 +1433,11 @@ pub(in crate::message) fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<
     Err(corrupt())
 }
 
-pub(super) fn newest_lamport(g: &Group<'_>) -> R<u64> {
+pub(super) fn newest_lamport(tx: &Transaction<'_>, id: ConversationId) -> R<u64> {
     let newest = one(
-        g.tx,
+        tx,
         "SELECT lamport_max FROM conversation WHERE id=?1",
-        params![g.id.0.as_slice()],
+        params![id.0.as_slice()],
         |r| uint(r, 0),
     )?;
     newest.ok_or_else(corrupt)
@@ -1470,7 +1470,7 @@ pub(super) fn store_text(
     if !can_keep(message, body) {
         return Ok(None);
     }
-    let lamport = place(g, key, message.lamport)?;
+    let lamport = place(g.tx, key, message.lamport)?;
     // Another device of this account: sent already, and nothing to read.
     let own = maker.peer == g.me.peer;
     let seen = own || texts::read_elsewhere(g, lamport)?;

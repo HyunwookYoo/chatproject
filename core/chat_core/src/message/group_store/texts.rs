@@ -433,7 +433,7 @@ pub(super) fn take_read(g: &Group<'_>, maker: DeviceId, lamport: u64) -> R<bool>
     if g.phase != GroupPhase::Member || !g.now.allows(maker) {
         return Ok(false);
     }
-    let here = entries::newest_lamport(g)?;
+    let here = entries::newest_lamport(g.tx, g.id)?;
     let most = here.saturating_add(LAMPORT_LEAD).min(i64::MAX as u64);
     let lamport = lamport.min(most);
     if raise(g, maker.peer, lamport)? {

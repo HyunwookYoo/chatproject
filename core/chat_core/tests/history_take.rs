@@ -24,6 +24,11 @@ const OTHER: InstallationId = InstallationId([0x92; 32]);
 const FAR: InstallationId = InstallationId([0x93; 32]);
 const GROUP: ConversationId = ConversationId([0xEE; 32]);
 const TEXTS: Option<HistoryAt> = Some(HistoryAt::Texts { before: None });
+/// The place after the texts from `at_ms` on.
+fn before(at_ms: u64) -> Option<HistoryAt> {
+    let before = Some((at_ms, 1));
+    Some(HistoryAt::Texts { before })
+}
 
 struct Taker {
     store: Option<Fixture>,
@@ -413,14 +418,14 @@ async fn the_same_page_twice_changes_nothing() {
         rows.extend(taker.rows("SELECT * FROM mailbox_notify").await);
         rows
     };
-    let (before, order) = (look().await, taker.order().await);
+    let (rows, order) = (look().await, taker.order().await);
     assert_eq!(order.len(), 3);
     let nothing = Took {
         changed: Vec::new(),
         alerts: false,
     };
-    assert_eq!(taker.take(page(&taker), TEXTS).await, nothing);
-    assert_eq!(look().await, before);
+    assert_eq!(taker.take(page(&taker), before(5)).await, nothing);
+    assert_eq!(look().await, rows);
     assert_eq!(taker.order().await, order);
 }
 
@@ -441,8 +446,8 @@ async fn pages_in_any_order_end_the_same() {
             };
             items([unread, text(GROUP, peer(2), 20 + n)])
         };
-        for n in order {
-            taker.take(page(n), TEXTS).await;
+        for (n, at_ms) in order.into_iter().zip([12, 11, 10]) {
+            taker.take(page(n), before(at_ms)).await;
         }
         taker.take(Vec::new(), None).await;
         let mut end = taker.rows(MESSAGES).await;
@@ -469,7 +474,7 @@ async fn what_is_here_already_stays_as_it_is() {
     let head = taker.direct_head(them, 9, 5);
     let first = [vec![head], items([unread.clone(), sent.clone()])].concat();
     taker.take(first, TEXTS).await;
-    let before = taker.rows(MESSAGES).await;
+    let rows = taker.rows(MESSAGES).await;
 
     let read = HistoryText {
         seen: true,
@@ -482,9 +487,9 @@ async fn what_is_here_already_stays_as_it_is() {
         body: "another".into(),
         ..sent
     };
-    let took = taker.take(items([read, delivered]), TEXTS).await;
+    let took = taker.take(items([read, delivered]), before(1)).await;
     assert_eq!((took.changed, took.alerts), (vec![], false));
-    assert_eq!(taker.rows(MESSAGES).await, before);
+    assert_eq!(taker.rows(MESSAGES).await, rows);
     assert_eq!(taker.unread(id).await, 1);
     // They count as taken all the same.
     let row = taker.row(GIVER).await;
@@ -665,13 +670,13 @@ async fn a_late_text_is_marked_once() {
     let own = late(taker.text(peer(1), taker.me, 3));
     let texts = || items([late(unread.clone()), read.clone(), own.clone()]);
     let head = taker.direct_head(peer(1), 9, 9);
-    let last = Some(HistoryAt::Last { after: 3 });
-    let took = taker.take([vec![head], texts()].concat(), last).await;
+    let last = |after| Some(HistoryAt::Last { after });
+    let took = taker.take([vec![head], texts()].concat(), last(3)).await;
     assert!(took.alerts);
     let marked = "SELECT msg_id,holder FROM mailbox_notify";
     let one = [[Value::Blob(vec![1; 16]), Value::Blob(GIVER.0.to_vec())]];
     assert_eq!(taker.rows(marked).await, one);
-    assert!(!taker.take(texts(), last).await.alerts);
+    assert!(!taker.take(texts(), last(4)).await.alerts);
     assert_eq!(taker.rows(marked).await, one);
 }
 
@@ -740,7 +745,8 @@ async fn what_the_database_cannot_hold_is_counted() {
     };
     taker.op(op).await;
     assert_eq!(taker.count("message").await, 0);
-    assert_eq!(taker.order().await, [taker.direct(them)]);
+    let shown = [peer(2), them].map(|peer| taker.direct(peer));
+    assert_eq!(taker.order().await, shown);
     assert_eq!(taker.row(GIVER).await.lost, 4 + 7 + 3);
 
     let op = HistoryDbOp::Take {
@@ -748,13 +754,99 @@ async fn what_the_database_cannot_hold_is_counted() {
         id: ID,
         page: Box::new(HistoryPage {
             items: Vec::new(),
-            next: TEXTS,
+            next: before(1),
             failed: u32::MAX,
         }),
         now: NOW,
     };
     taker.op(op).await;
     assert_eq!(taker.row(GIVER).await.lost, u32::MAX);
+}
+
+/// A device refuses what is 1,000,000 places further than what it has, and nobody can write above the
+/// last place there is.
+#[tokio::test]
+async fn a_wrong_place_does_not_keep_the_person_from_writing() {
+    const LEAD: u64 = 1_000_000;
+    let taker = Taker::offered().await;
+    let (them, most) = (peer(1), i64::MAX as u64);
+    let far = |n, lamport| HistoryText {
+        lamport,
+        ..taker.text(them, them, n)
+    };
+    let texts = items([far(1, most), far(2, LEAD + 1), far(5, 5)]);
+    let heads = vec![
+        taker.direct_head(them, most, 9),
+        group_head_at(GROUP, LEAD + 1, 9, "hiking", &[], Vec::new()),
+    ];
+    taker.take([heads, texts].concat(), TEXTS).await;
+    let row = taker.row(GIVER).await;
+    assert_eq!((row.at, row.got, row.lost), (TEXTS, 3, 2 + 2));
+    assert_eq!(taker.bodies(taker.direct(them)).await, ["text 5"]);
+    let messages = taker.messages().await.unwrap();
+    let mine = messages.enqueue(them, MessageId([9; 16]), "mine".into(), NOW);
+    assert_eq!(mine.await.unwrap().lamport, 6);
+    let place = format!(
+        "SELECT lamport_max FROM conversation WHERE id={}",
+        blob(&GROUP.0)
+    );
+    assert_eq!(taker.rows(&place).await, [[Value::from(0)]]);
+
+    // The head makes room for the texts of a long conversation.
+    let them = peer(2);
+    let far = |n, lamport| HistoryText {
+        lamport,
+        ..taker.text(them, them, n)
+    };
+    let texts = items([far(2, LEAD), far(1, 1)]);
+    let head = taker.direct_head(them, LEAD, 9);
+    taker.take([vec![head], texts].concat(), None).await;
+    assert_eq!(taker.row(GIVER).await.lost, 2 + 2);
+    let bodies = taker.bodies(taker.direct(them)).await;
+    assert_eq!(bodies, ["text 2", "text 1"]);
+}
+
+#[tokio::test]
+async fn the_next_place_is_after_the_last_one() {
+    let taker = Taker::offered().await;
+    let head = |id, part| HistoryAt::Heads {
+        after: Some((ConversationId([id; 32]), part)),
+    };
+    let texts = |at_ms, row| HistoryAt::Texts {
+        before: Some((at_ms, row)),
+    };
+    let last = |after| HistoryAt::Last { after };
+    let places = [
+        HistoryAt::Heads { after: None },
+        head(1, 0),
+        head(1, 1),
+        head(2, 0),
+        HistoryAt::Texts { before: None },
+        texts(50, 9),
+        texts(50, 8),
+        texts(40, 900),
+        last(0),
+        last(3),
+        last(900),
+    ];
+    let big = i64::MAX as u64 + 1;
+    let never = [texts(big, 1), texts(1, big), last(big)];
+    let text = taker.text(peer(1), peer(1), 5);
+    for (n, at) in places.into_iter().enumerate() {
+        if n > 0 {
+            taker.take(Vec::new(), Some(at)).await;
+        }
+        for wrong in places[..=n].iter().chain(&never) {
+            let page = take(GIVER, ID, items([text.clone()]), Some(*wrong));
+            let refused = taker.history_op(page).await.unwrap_err();
+            assert_eq!(refused.code, ErrorCode::InvalidMessage);
+            let row = taker.row(GIVER).await;
+            assert_eq!((row.at, row.got), (Some(at), 0));
+        }
+    }
+    assert_eq!(taker.count("message").await, 0);
+    taker.take(items([text]), None).await;
+    assert_eq!(taker.row(GIVER).await.state, 2);
 }
 
 #[tokio::test]
@@ -827,7 +919,8 @@ async fn the_list_follows_the_last_text() {
         sent_at(taker.text(peer(1), peer(1), 8), 90),
     ];
     for text in texts {
-        taker.take(items([text]), TEXTS).await;
+        let at = before(text.sent_at_ms);
+        taker.take(items([text]), at).await;
         assert_eq!(taker.order().await, order);
     }
     // One that came to the giver after the start is the newest of all.
@@ -898,7 +991,7 @@ async fn a_known_group_keeps_title_and_members() {
         let names = [(peer(1), "other"), (peer(2), "Jun")];
         group_head_at(known, 9, 9, "theirs", &names, Vec::new())
     };
-    taker.take(vec![head()], TEXTS).await;
+    taker.take(vec![head()], before(3)).await;
     let summary = async || taker.list().await[0].group.clone().unwrap();
     let is = async |phase, title: &str, members| {
         let summary = summary().await;
@@ -919,7 +1012,7 @@ async fn a_known_group_keeps_title_and_members() {
         taker.rows(&sql).await;
     };
     left("before").await;
-    taker.take(vec![head()], TEXTS).await;
+    taker.take(vec![head()], before(2)).await;
     let title = "SELECT title FROM group_chat";
     assert_eq!(
         taker.rows(title).await,
@@ -928,7 +1021,7 @@ async fn a_known_group_keeps_title_and_members() {
     // As the list of the own groups makes it: without a title, and not in the list yet.
     left("").await;
     assert!(taker.list().await.is_empty());
-    assert_eq!(taker.take(vec![head()], TEXTS).await.changed, [known]);
+    assert_eq!(taker.take(vec![head()], before(1)).await.changed, [known]);
     is(GroupPhase::Left, "theirs", 0).await;
 }
 
