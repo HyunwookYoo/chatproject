@@ -32,6 +32,7 @@ fn contact(peer: PeerId) -> Contact {
         known_installation: None,
         new_device: false,
         intro: None,
+        left: Vec::new(),
     }
 }
 

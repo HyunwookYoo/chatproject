@@ -73,9 +73,15 @@ Future<void> confirmSafety({
   digest: digest,
 );
 
-/// Puts away the notice that the contact has a new device, until the next one.
-Future<void> dismissNewDevice({required List<int> peer}) =>
-    RustLib.instance.api.crateApiAccountDismissNewDevice(peer: peer);
+/// Puts away the notice that the contact has a new device, until the next one. `shown` is the
+/// `accepted_hash` it was shown with: with another list by now the notice stays.
+Future<void> dismissNewDevice({
+  required List<int> peer,
+  required List<int> shown,
+}) => RustLib.instance.api.crateApiAccountDismissNewDevice(
+  peer: peer,
+  shown: shown,
+);
 
 /// Deletes the contact on this device; history stays (invite consent spec 13).
 Future<void> deleteContact({required List<int> peer}) =>
@@ -654,6 +660,7 @@ class RecoveryDisplay {
 class RemoteRecordView {
   final Uint8List peer;
   final Uint8List acceptedGeneration;
+  final Uint8List acceptedHash;
   final Uint8List? conflictHash;
   final RecordView? conflict;
   final bool cached;
@@ -661,6 +668,7 @@ class RemoteRecordView {
   const RemoteRecordView({
     required this.peer,
     required this.acceptedGeneration,
+    required this.acceptedHash,
     this.conflictHash,
     this.conflict,
     required this.cached,
@@ -670,6 +678,7 @@ class RemoteRecordView {
   int get hashCode =>
       peer.hashCode ^
       acceptedGeneration.hashCode ^
+      acceptedHash.hashCode ^
       conflictHash.hashCode ^
       conflict.hashCode ^
       cached.hashCode;
@@ -681,6 +690,7 @@ class RemoteRecordView {
           runtimeType == other.runtimeType &&
           peer == other.peer &&
           acceptedGeneration == other.acceptedGeneration &&
+          acceptedHash == other.acceptedHash &&
           conflictHash == other.conflictHash &&
           conflict == other.conflict &&
           cached == other.cached;

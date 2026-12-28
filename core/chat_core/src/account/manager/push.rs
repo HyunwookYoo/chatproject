@@ -1462,7 +1462,8 @@ impl Manager {
         }
     }
 
-    /// Hash of this account's device list (without revoked devices) and the peers' records.
+    /// Hash of this account's device list (without revoked devices), the peers' records and what the
+    /// groups know as revoked.
     fn push_fingerprint(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         if let Ok(local) = self.local() {
@@ -1476,6 +1477,9 @@ impl Manager {
                 hash.update(remote.peer.0);
                 hash.update(remote.accepted.hash);
             }
+        }
+        for device in self.all_revoked() {
+            hash.update(device.installation.0);
         }
         hash.finalize().into()
     }

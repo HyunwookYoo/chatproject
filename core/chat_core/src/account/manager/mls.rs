@@ -1317,6 +1317,7 @@ impl Manager {
                 known_installation: None,
                 new_device: false,
                 intro: None,
+                left: Vec::new(),
             };
             self.add_contact(contact, None, request).await?;
         }
@@ -2455,7 +2456,8 @@ impl Manager {
     }
 
     /// The account to dial `recipient` under: this one if its record lists the device (none if
-    /// this account revoked it), else the conversation's `peer` if its record lists it.
+    /// this account revoked it), else the conversation's `peer` if its record lists it (none if a
+    /// contact revoked it).
     pub(super) fn recipient_account(
         &self,
         peer: PeerId,
@@ -2481,13 +2483,13 @@ impl Manager {
             .remote
             .iter()
             .find(|r| r.peer == peer)
-            .filter(|r| lists(&r.accepted))
+            .filter(|r| lists(&r.accepted) && !self.is_removed(peer, recipient))
             .map(|_| peer)
     }
 
     /// The current devices of `peer` as this device holds its record: those its accepted
-    /// record lists, and for this account without the ones it revoked (by installation or
-    /// transport key, as the group's leaf vetting drops them).
+    /// record lists, without the ones a contact revoked, and for this account without the ones it
+    /// revoked (by installation or transport key, as the group's leaf vetting drops them).
     pub(super) fn current_installations(&self, peer: PeerId) -> Vec<InstallationId> {
         let Ok(local) = self.local() else {
             return Vec::new();
@@ -2516,6 +2518,7 @@ impl Manager {
                 })
             })
             .map(|d| d.installation_id)
+            .filter(|installation| !self.is_removed(peer, *installation))
             .collect()
     }
 
@@ -2532,6 +2535,9 @@ impl Manager {
                 hash.update(remote.peer.0);
                 hash.update(remote.accepted.hash);
             }
+        }
+        for device in self.all_revoked() {
+            hash.update(device.installation.0);
         }
         let mut sessions: Vec<([u8; 32], [u8; 32])> = self
             .mls_sessions()

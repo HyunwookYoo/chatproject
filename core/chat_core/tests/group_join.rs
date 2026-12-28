@@ -727,10 +727,12 @@ async fn a_device_dropped_by_mistake_comes_back() {
     for n in [1, 2] {
         net.core(n).account.refresh_record(person).await.unwrap();
     }
-    net.core(0).account.refresh_record(person).await.unwrap();
+    // The contact's user is asked about a device that comes back. The group does not wait for that, and
+    // has a session of its own.
+    assert!(net.core(0).account.refresh_record(person).await.is_err());
     net.settle().await;
     net.link(1, 2).await;
-    net.link(2, 0).await;
+    net.mend(0, 2).await;
     let all = BTreeSet::from([net.id(0), net.id(1), net.id(2)]);
     net.pass_until(async || net.leaves(0, group).await == all && net.leaves(2, group).await == all)
         .await;

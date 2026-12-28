@@ -132,6 +132,7 @@ impl Payload {
                 known_installation: None,
                 new_device: false,
                 intro: None,
+                left: Vec::new(),
             });
         }
         wire::canonical(
@@ -365,6 +366,7 @@ mod tests {
             known_installation: None,
             new_device: false,
             intro: None,
+            left: Vec::new(),
         }];
         (
             device,
@@ -446,6 +448,7 @@ mod tests {
                             known_installation: None,
                             new_device: false,
                             intro: None,
+                            left: Vec::new(),
                         }
                     })
                     .collect();

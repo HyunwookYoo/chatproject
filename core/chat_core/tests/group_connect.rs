@@ -1580,3 +1580,85 @@ async fn whoever_lost_its_keys_comes_back_by_its_own_dials() {
     net.pass_until(async || net.texts(2, group).await == ["again"])
         .await;
 }
+
+/// The hash of the record that `n` goes by for the person of `other`.
+async fn accepted(net: &GroupNet, n: usize, other: usize) -> [u8; 32] {
+    let records = net.core(n).view().await.remote_records.into_iter();
+    let mut of = records.filter(|record| record.peer == net.id(other).peer);
+    of.next().unwrap().accepted_hash
+}
+
+/// The lost phone (2) signed its old list again before the contact (0) heard that it is revoked, so the
+/// shorter list is the older one of the two. The 1:1 texts go to the PC (1) only.
+#[tokio::test]
+async fn a_contacts_revoked_phone_gets_no_text_under_a_newer_old_list() {
+    let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    net.meet(0, 1).await;
+    let group = net.found(&[0, 1, 2]).await;
+    net.direct(0, 1).await;
+    let person = net.id(1).peer;
+    let old = record(2, &[101, 102], 5);
+    publish(&net.backend, 2, &old);
+    net.core(0).account.refresh_record(person).await.unwrap();
+    net.link(0, 2).await;
+    net.settle().await;
+    net.stop(1).await;
+    assert!(net.sees(0, 2).await);
+
+    let shorter = record(2, &[101], 1);
+    publish(&net.backend, 2, &shorter);
+    let known = [net.person(1).revoke(102, NOW), net.person(1).published(&shorter)];
+    for known in &known {
+        net.change(0, group, &known.entry).await;
+    }
+    net.reread(group, &[0]).await;
+    net.until(async || !net.sees(0, 2).await).await;
+    net.core(0).account.refresh_record(person).await.unwrap();
+    assert_eq!(accepted(&net, 0, 1).await, chat_core::account::record_hash(&old));
+    // Both are devices of the same person.
+    let key = send(net.core(0), net.core(2), 1, "secret after the revoke").await.key;
+    for (from, to) in [(0, 2), (2, 0)] {
+        let to = net.id(to);
+        let _ = net.core(from).account.mls_test_dial(to.peer, to.installation).await.unwrap();
+        net.go_on(10).await;
+        assert!(!net.sees(0, 2).await);
+    }
+    assert!(message(net.core(2), key).await.is_none());
+    let state = delivery(net.core(0), key).await;
+    assert!(!matches!(state, DeliveryState::Delivered | DeliveryState::Blocked));
+
+    // For the PC the list with both is only a renewal.
+    publish(&net.backend, 2, &old);
+    net.stop(2).await;
+    net.start(1).await;
+    net.link(0, 1).await;
+    net.pass_until(async || message(net.core(1), key).await.is_some()).await;
+}
+
+/// One group knows that the contact (1) revoked the phone (2), and another one only has the list that the
+/// phone signed later, without the PC. Whichever is read first at a start, that list does not count.
+#[tokio::test]
+async fn a_revoke_counts_at_the_start_whichever_group_has_it() {
+    for first in [true, false] {
+        let mut net = GroupNet::new(&[&[0], &[1, 2]]).await;
+        net.meet(0, 1).await;
+        let good = accepted(&net, 0, 1).await;
+        let mut groups = [net.found(&[0, 1, 2]).await, net.found(&[0, 1, 2]).await];
+        groups.sort_by_key(|group| group.0);
+        if !first {
+            groups.reverse();
+        }
+        net.settle().await;
+        for n in [1, 2] {
+            net.stop(n).await;
+        }
+        let (person, signed) = (net.person(1), record(2, &[102], 5));
+        let revoke = person.revoke(102, NOW);
+        net.change(0, groups[0], &revoke.entry).await;
+        net.change(0, groups[1], &person.published(&signed).entry).await;
+        net.stop(0).await;
+        net.start(0).await;
+        net.go_on(5).await;
+        assert_eq!(accepted(&net, 0, 1).await, good, "{first}");
+    }
+}

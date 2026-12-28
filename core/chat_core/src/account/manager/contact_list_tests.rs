@@ -1,6 +1,7 @@
 //! A contact's changed device list (spec 2026-12-28): the newest list of a generation is taken
 //! without a question, and an added device is only shown.
 use super::*;
+use crate::account::connection::Out;
 use std::collections::BTreeSet;
 
 /// This account and the contact whose record it holds: `contact_fixture` with the contact itself.
@@ -16,6 +17,7 @@ fn fixture() -> (LocalAccount, LocalAccount, SignedRecord) {
         known_installation: None,
         new_device: false,
         intro: None,
+        left: Vec::new(),
     });
     (local, contact, accepted)
 }
@@ -25,6 +27,12 @@ fn device(seed: u8) -> RecordDevice {
         installation_id: device.installation_id(),
         transport_public_key: device.transport_public_key(),
         kind: DeviceKind::Mobile,
+    }
+}
+fn revoked(seed: u8) -> Out {
+    Out {
+        revoked: BTreeSet::from([device(seed).installation_id]),
+        ..Default::default()
     }
 }
 fn listing(mut devices: Vec<RecordDevice>) -> Vec<RecordDevice> {
@@ -191,29 +199,82 @@ async fn another_generation_or_an_equal_seq_still_asks() {
     }
 }
 
-/// What is newer than the question ends it, so it does not matter in which order the two come. What
-/// is only newer than the accepted record does not.
+/// Only the person ends a question about a recovered account. The old phone may be the lost one, and it
+/// goes on signing newer lists of the old generation, with new devices, without or with one that is out.
 #[tokio::test]
-async fn a_newer_list_ends_a_question_that_is_older_than_it() {
-    let (local, contact, accepted) = fixture();
+async fn a_question_about_a_recovered_account_waits_for_the_person() {
+    let (mut local, contact, accepted) = fixture();
+    local.contacts[0].left = vec![device(52).installation_id];
     let peer = contact.keys.peer_id();
     let question = recovered(&contact, &accepted, ACCEPTED_SEQ + 5);
-    let between = with(&contact, &accepted, vec![device(50)], ACCEPTED_SEQ + 2);
-    let newest = with(&contact, &accepted, vec![device(51)], ACCEPTED_SEQ + 9);
-    let mut h = Harness::new(local, Some(question.packet.clone())).await;
-    for found in [&question, &between] {
+    let old = |device, seq| with(&contact, &accepted, vec![device], ACCEPTED_SEQ + seq);
+    let mut h = Harness::new(local, None).await;
+    for found in [&question, &old(device(50), 2), &old(device(51), 9), &old(device(52), 10)] {
         *h.backend.lookup.lock().unwrap() = Some(found.packet.clone());
-        assert!(h.remote_record(peer).await.is_err());
-        let held = &h.manager.local().unwrap().remote[0];
-        assert_eq!(held.conflict.as_ref().unwrap().hash, question.hash);
-        assert_eq!(held.accepted.hash, accepted.hash);
+        let refused = h.remote_record(peer).await.err().unwrap().code;
+        assert_eq!(refused, ErrorCode::RecordConflict);
+        h.reload().await;
+        let local = h.manager.local().unwrap();
+        assert_eq!(local.remote[0].conflict.as_ref().unwrap().hash, question.hash);
+        assert_eq!(local.remote[0].accepted.hash, accepted.hash);
+        assert!(!local.contacts[0].new_device);
     }
-    *h.backend.lookup.lock().unwrap() = Some(newest.packet.clone());
-    assert_eq!(h.remote_record(peer).await.unwrap().hash, newest.hash);
-    // The other order: it is older than what is accepted by now.
     *h.backend.lookup.lock().unwrap() = Some(question.packet.clone());
-    assert_eq!(h.remote_record(peer).await.unwrap().hash, newest.hash);
-    assert!(h.manager.local().unwrap().remote[0].conflict.is_none());
+    h.manager.confirm_remote(peer, question.hash).await.unwrap();
+    assert_eq!(h.remote_record(peer).await.unwrap().hash, question.hash);
+}
+
+/// A device that was in the accepted list and is out of it comes back only if the person says so, also
+/// after a restart. It is no new device then. Others are taken as before.
+#[tokio::test]
+async fn a_device_that_left_the_list_asks_when_it_comes_back() {
+    let (mut local, contact, first) = fixture();
+    let peer = contact.keys.peer_id();
+    let mine = first.record.devices[0].clone();
+    let listing = |others: &[u8], step| {
+        let mut devices = vec![mine.clone()];
+        devices.extend(others.iter().map(|seed| device(*seed)));
+        with(&contact, &first, devices, ACCEPTED_SEQ + step)
+    };
+    local.remote[0].accepted = listing(&[50], 0);
+    let mut h = Harness::new(local, None).await;
+    let lists = [listing(&[], 1), listing(&[51], 2), listing(&[], 3)];
+    for list in &lists {
+        *h.backend.lookup.lock().unwrap() = Some(list.packet.clone());
+        assert_eq!(h.remote_record(peer).await.unwrap().hash, list.hash);
+        h.reload().await;
+    }
+    h.manager.dismiss_new_device(peer, lists[2].hash).await.unwrap();
+    for (step, back) in [(4, 50), (5, 51)] {
+        let back = listing(&[back], step);
+        for packet in [&back, &lists[2], &back] {
+            *h.backend.lookup.lock().unwrap() = Some(packet.packet.clone());
+            let refused = h.remote_record(peer).await.err().unwrap().code;
+            assert_eq!(refused, ErrorCode::RecordConflict, "{step}");
+            h.reload().await;
+            let held = &h.manager.local().unwrap().remote[0];
+            assert_eq!(held.accepted.hash, lists[2].hash, "{step}");
+            assert_eq!(held.conflict.as_ref().unwrap().hash, back.hash, "{step}");
+        }
+    }
+    // The newest list needs nobody any more, so the question is over.
+    let new = listing(&[52], 6);
+    *h.backend.lookup.lock().unwrap() = Some(new.packet.clone());
+    assert_eq!(h.remote_record(peer).await.unwrap().hash, new.hash);
+    assert!(h.manager.local().unwrap().contacts[0].new_device);
+    h.manager.dismiss_new_device(peer, new.hash).await.unwrap();
+
+    let back = listing(&[50, 52], 7);
+    *h.backend.lookup.lock().unwrap() = Some(back.packet.clone());
+    assert!(h.remote_record(peer).await.is_err());
+    h.manager.confirm_remote(peer, back.hash).await.unwrap();
+    let local = h.manager.local().unwrap();
+    assert_eq!(local.remote[0].accepted.hash, back.hash);
+    assert!(!local.contacts[0].new_device);
+    // The person said so once, and its renewals go on.
+    let renewed = listing(&[50, 52], 8);
+    *h.backend.lookup.lock().unwrap() = Some(renewed.packet.clone());
+    assert_eq!(h.remote_record(peer).await.unwrap().hash, renewed.hash);
 }
 
 /// A record from the future gives nothing until its time has come. Then it needs nobody.
@@ -262,10 +323,13 @@ async fn the_notice_is_put_away_until_the_next_new_device() {
             h.reload().await;
             assert!(h.manager.local().unwrap().contacts[0].new_device, "{step}");
 
-            h.manager.dismiss_new_device(PeerId([7; 32])).await.unwrap();
-            assert!(h.manager.local().unwrap().contacts[0].new_device, "that is nobody's");
+            // Nobody has that one, and the other list has no device that this one added.
+            for (peer, shown) in [(PeerId([7; 32]), next.hash), (peer, accepted.hash)] {
+                h.manager.dismiss_new_device(peer, shown).await.unwrap();
+                assert!(h.manager.local().unwrap().contacts[0].new_device, "{step}");
+            }
             for _ in 0..2 {
-                h.manager.dismiss_new_device(peer).await.unwrap();
+                h.manager.dismiss_new_device(peer, next.hash).await.unwrap();
             }
             h.reload().await;
             // The same list again is not news.
@@ -283,7 +347,7 @@ async fn the_notice_is_put_away_until_the_next_new_device() {
 fn a_list_with_a_revoked_device_is_no_news() {
     let (local, contact, accepted) = fixture();
     let mut held = local.remote[0].clone();
-    let revoked = BTreeSet::from([device(50).installation_id]);
+    let revoked = revoked(50);
     let both = vec![accepted.record.devices[0].clone(), device(50)];
     let same = with(&contact, &accepted, both, ACCEPTED_SEQ + 1);
     let mut other = same.record.clone();
@@ -298,6 +362,27 @@ fn a_list_with_a_revoked_device_is_no_news() {
     held.conflict = Some(other);
     assert!(held.drop_old(&revoked) && held.conflict.is_none());
     // Unless it is known, the newer list counts.
-    held.observe(same.clone(), NOW, &BTreeSet::new()).unwrap();
+    held.observe(same.clone(), NOW, &Out::default()).unwrap();
     assert_eq!(held.accepted.hash, same.hash);
+}
+
+/// A question that ends because its device is revoked takes the floor it raised with it. Above the
+/// accepted list, the floor would block the contact with nothing for the person to press.
+#[test]
+fn a_question_that_is_dropped_leaves_the_accepted_list_good() {
+    for by_lookup in [true, false] {
+        let (local, contact, accepted) = fixture();
+        let mut held = local.remote[0].clone();
+        let question = recovered(&contact, &accepted, ACCEPTED_SEQ + 5);
+        assert!(held.observe(question.clone(), NOW, &Out::default()).is_err());
+        assert_eq!(held.floor, question.seq);
+        let revoked = revoked(60);
+        if by_lookup {
+            held.observe(accepted.clone(), NOW, &revoked).unwrap();
+        } else {
+            assert!(held.drop_old(&revoked));
+        }
+        assert!(held.conflict.is_none());
+        assert_eq!(held.floor, accepted.seq, "{by_lookup}");
+    }
 }

@@ -142,7 +142,10 @@ abstract class RustLibApi extends BaseApi {
 
   Future<void> crateApiChatDisconnectPeer({required String peerId});
 
-  Future<void> crateApiAccountDismissNewDevice({required List<int> peer});
+  Future<void> crateApiAccountDismissNewDevice({
+    required List<int> peer,
+    required List<int> shown,
+  });
 
   Stream<ChatEvent> crateApiChatEvents();
 
@@ -934,12 +937,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "disconnect_peer", argNames: ["peerId"]);
 
   @override
-  Future<void> crateApiAccountDismissNewDevice({required List<int> peer}) {
+  Future<void> crateApiAccountDismissNewDevice({
+    required List<int> peer,
+    required List<int> shown,
+  }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_list_prim_u_8_loose(peer, serializer);
+          sse_encode_list_prim_u_8_loose(shown, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -952,14 +959,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_core_error,
         ),
         constMeta: kCrateApiAccountDismissNewDeviceConstMeta,
-        argValues: [peer],
+        argValues: [peer, shown],
         apiImpl: this,
       ),
     );
   }
 
   TaskConstMeta get kCrateApiAccountDismissNewDeviceConstMeta =>
-      const TaskConstMeta(debugName: "dismiss_new_device", argNames: ["peer"]);
+      const TaskConstMeta(
+        debugName: "dismiss_new_device",
+        argNames: ["peer", "shown"],
+      );
 
   @override
   Stream<ChatEvent> crateApiChatEvents() {
@@ -3654,14 +3664,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   RemoteRecordView dco_decode_remote_record_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return RemoteRecordView(
       peer: dco_decode_list_prim_u_8_strict(arr[0]),
       acceptedGeneration: dco_decode_list_prim_u_8_strict(arr[1]),
-      conflictHash: dco_decode_opt_list_prim_u_8_strict(arr[2]),
-      conflict: dco_decode_opt_box_autoadd_record_view(arr[3]),
-      cached: dco_decode_bool(arr[4]),
+      acceptedHash: dco_decode_list_prim_u_8_strict(arr[2]),
+      conflictHash: dco_decode_opt_list_prim_u_8_strict(arr[3]),
+      conflict: dco_decode_opt_box_autoadd_record_view(arr[4]),
+      cached: dco_decode_bool(arr[5]),
     );
   }
 
@@ -5021,12 +5032,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_peer = sse_decode_list_prim_u_8_strict(deserializer);
     var var_acceptedGeneration = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_acceptedHash = sse_decode_list_prim_u_8_strict(deserializer);
     var var_conflictHash = sse_decode_opt_list_prim_u_8_strict(deserializer);
     var var_conflict = sse_decode_opt_box_autoadd_record_view(deserializer);
     var var_cached = sse_decode_bool(deserializer);
     return RemoteRecordView(
       peer: var_peer,
       acceptedGeneration: var_acceptedGeneration,
+      acceptedHash: var_acceptedHash,
       conflictHash: var_conflictHash,
       conflict: var_conflict,
       cached: var_cached,
@@ -6213,6 +6226,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_prim_u_8_strict(self.peer, serializer);
     sse_encode_list_prim_u_8_strict(self.acceptedGeneration, serializer);
+    sse_encode_list_prim_u_8_strict(self.acceptedHash, serializer);
     sse_encode_opt_list_prim_u_8_strict(self.conflictHash, serializer);
     sse_encode_opt_box_autoadd_record_view(self.conflict, serializer);
     sse_encode_bool(self.cached, serializer);

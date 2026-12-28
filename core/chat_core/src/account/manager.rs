@@ -172,7 +172,7 @@ enum Command {
     ContactTestAdd(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Contacts(oneshot::Sender<Result<Vec<super::ContactView>, CoreError>>),
     ConfirmSafety(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
-    DismissNewDevice(PeerId, oneshot::Sender<Result<(), CoreError>>),
+    DismissNewDevice(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
     DeleteContact(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Connect(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Prepare(oneshot::Sender<Result<CandidateInfo, CoreError>>),
@@ -295,7 +295,7 @@ impl Command {
             | Self::Resolve(_, reply)
             | Self::RepublishAccepted(_, reply)
             | Self::ConfirmSafety(_, _, reply)
-            | Self::DismissNewDevice(_, reply)
+            | Self::DismissNewDevice(_, _, reply)
             | Self::DeleteContact(_, reply) => {
                 let _ = reply.send(Err(error));
             }
@@ -538,9 +538,11 @@ impl AccountHandle {
         self.send(|reply| Command::ConfirmSafety(peer, digest, reply))
             .await
     }
-    /// The user saw that `peer` has a new device: `ContactView::new_device` ends until the next one.
-    pub async fn dismiss_new_device(&self, peer: PeerId) -> Result<(), CoreError> {
-        self.send(|reply| Command::DismissNewDevice(peer, reply)).await
+    /// The user saw that `peer` has a new device, while `shown` was the hash of its accepted list:
+    /// `ContactView::new_device` ends until the next one. With another list by now it stays, as that
+    /// may have a device that nobody saw yet.
+    pub async fn dismiss_new_device(&self, peer: PeerId, shown: [u8; 32]) -> Result<(), CoreError> {
+        self.send(|reply| Command::DismissNewDevice(peer, shown, reply)).await
     }
     /// Deletes `peer` as a contact on this device (invite consent spec 13); not a contact: done.
     pub async fn delete_contact(&self, peer: PeerId) -> Result<(), CoreError> {
@@ -1499,7 +1501,7 @@ impl Manager {
                         Command::ContactTestAdd(peer,reply) => {let result=self.contact_test_add(peer).await;let _=reply.send(result);}
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
-                        Command::DismissNewDevice(peer,reply) => {let result=self.dismiss_new_device(peer).await;let _=reply.send(result);}
+                        Command::DismissNewDevice(peer,shown,reply) => {let result=self.dismiss_new_device(peer,shown).await;let _=reply.send(result);}
                         Command::DeleteContact(peer,reply) => {let result=self.delete_contact(peer).await;let _=reply.send(result);}
                         Command::Connect(peer,reply) => {self.auth.connects.push_back(super::connection::Connecting::new(peer,queued.ticket,reply));}
                         Command::Prepare(reply) => { let result = self.prepare().await; let _ = reply.send(result); }
@@ -2433,6 +2435,7 @@ impl Manager {
                 view.remote_records = local.remote.iter().map(|r| super::RemoteRecordView {
                     peer: r.peer,
                     accepted_generation: r.accepted.record.generation,
+                    accepted_hash: r.accepted.hash,
                     conflict_hash: r.conflict.as_ref().map(|c| c.hash),
                     conflict: r.conflict.as_ref().map(|c| c.record.clone()),
                     cached: self.auth.registry.0.lock().unwrap().iter().any(|s| s.grant.peer == r.peer && s.cached && s.ready && s.conn.close_reason().is_none() && self.grant_authorized(&s.grant)),
@@ -3270,7 +3273,7 @@ impl Manager {
         }
         self.remote_entry(grant.peer).is_some_and(|r| {
             r.conflict.is_none() && r.accepted.seq >= r.floor && grant.valid(&r.accepted, &[], now)
-        })
+        }) && !self.is_removed(grant.peer, grant.installation)
     }
     /// `peer`'s record as this device holds it: in account state, or in memory while the
     /// account is not known (`strangers`).
@@ -3355,7 +3358,10 @@ impl Manager {
             let Some(remote) = self.remote_entry(grant.peer) else {
                 return true;
             };
-            if remote.conflict.is_some() || remote.accepted.seq < remote.floor {
+            if remote.conflict.is_some()
+                || remote.accepted.seq < remote.floor
+                || self.is_removed(grant.peer, grant.installation)
+            {
                 return true;
             }
             &remote.accepted
@@ -3511,15 +3517,15 @@ impl Manager {
             return Ok(());
         }
         let now = self.services.clock.unix_seconds();
-        let revoked = self.revoked_of(peer);
+        let out = self.out_of(peer);
         let mut remote = self.local()?.remote.clone();
         let stranger = self.auth.strangers.iter().position(|r| r.peer == peer);
         let mut left = None;
         let result = if let Some(existing) = remote.iter_mut().find(|r| r.peer == peer) {
-            existing.observe(signed, now, &revoked)
+            existing.observe(signed, now, &out)
         } else if !durable {
             let result = match stranger {
-                Some(at) => self.auth.strangers[at].observe(signed, now, &revoked),
+                Some(at) => self.auth.strangers[at].observe(signed, now, &out),
                 None => {
                     self.prune_strangers();
                     let first = super::connection::RemoteRecord::first(peer, signed, now);
@@ -3534,7 +3540,7 @@ impl Manager {
             let (entry, result) = match stranger {
                 Some(at) => {
                     let mut entry = self.auth.strangers[at].clone();
-                    let result = entry.observe(signed, now, &revoked);
+                    let result = entry.observe(signed, now, &out);
                     (entry, result)
                 }
                 None => (super::connection::RemoteRecord::first(peer, signed, now), Ok(())),
@@ -3670,12 +3676,12 @@ impl Manager {
         peer: PeerId,
         request: Request,
     ) -> Result<(), CoreError> {
-        let revoked = self.revoked_of(peer);
+        let out = self.out_of(peer);
         for held in self.auth.strangers.iter_mut().filter(|r| r.peer == peer) {
-            held.drop_old(&revoked);
+            held.drop_old(&out);
         }
         let mut remote = self.local()?.remote.clone();
-        if remote.iter_mut().any(|r| r.peer == peer && r.drop_old(&revoked)) {
+        if remote.iter_mut().any(|r| r.peer == peer && r.drop_old(&out)) {
             self.commit_remote(remote, request).await?;
         }
         Ok(())
@@ -3875,7 +3881,7 @@ impl Manager {
         })
     }
     /// The transport key of the device `installation` in `record` (`peer`'s), unless it is this
-    /// device or a device this account revoked.
+    /// device or a device that is revoked.
     fn dial_target(
         &self,
         peer: PeerId,
@@ -3883,12 +3889,13 @@ impl Manager {
         installation: InstallationId,
     ) -> Option<[u8; 32]> {
         let local = self.local().ok()?;
-        let revoked = peer == local.keys.peer_id()
-            && local
-                .records
-                .tombstones
-                .iter()
-                .any(|t| t.target_installation == installation);
+        let revoked = self.is_removed(peer, installation)
+            || peer == local.keys.peer_id()
+                && local
+                    .records
+                    .tombstones
+                    .iter()
+                    .any(|t| t.target_installation == installation);
         record
             .record
             .devices
@@ -4610,6 +4617,7 @@ impl Manager {
             known_installation: None,
             new_device: false,
             intro: None,
+            left: Vec::new(),
         };
         self.add_contact(contact, None, request).await
     }
@@ -4727,6 +4735,7 @@ impl Manager {
             known_installation: Some(preview.issuing_cert.installation_id),
             new_device: false,
             intro: Some(intro),
+            left: Vec::new(),
         };
         self.add_contact(contact.clone(), None, request).await?;
         Ok(self.contact_view(&contact))
@@ -4748,8 +4757,11 @@ impl Manager {
         contact.verified_digest = Some(digest);
         self.commit_contacts(contacts, request).await
     }
-    async fn dismiss_new_device(&mut self, peer: PeerId) -> Result<(), CoreError> {
+    async fn dismiss_new_device(&mut self, peer: PeerId, shown: [u8; 32]) -> Result<(), CoreError> {
         let request = self.ready()?;
+        if self.remote_entry(peer).is_none_or(|r| r.accepted.hash != shown) {
+            return Ok(());
+        }
         let mut contacts = self.local()?.contacts.clone();
         let Some(contact) = contacts.iter_mut().find(|c| c.peer == peer && c.new_device) else {
             return Ok(());

@@ -8,7 +8,7 @@
 use super::*;
 use crate::account::InstallationId;
 use crate::account::auth::AuthGrant;
-use crate::account::connection::{Input, MAX_REMOTE, RemoteRecord, Session};
+use crate::account::connection::{Input, MAX_REMOTE, Out, RemoteRecord, Session};
 use crate::account::publication::SignedRecord;
 use crate::group::roster::{Revoked, Roster, newest_revokes, rank, revoked};
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
@@ -406,6 +406,30 @@ impl Manager {
         let revoked = groups.filter_map(|known| known.revoked.get(&peer));
         revoked.flatten().copied().collect()
     }
+    /// The same of everybody.
+    pub(super) fn all_revoked(&self) -> BTreeSet<DeviceId> {
+        let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
+        let revoked = groups.flat_map(|known| &known.revoked);
+        let devices = revoked.flat_map(|(peer, devices)| {
+            devices.iter().map(|installation| DeviceId { peer: *peer, installation: *installation })
+        });
+        devices.collect()
+    }
+    /// Whether `peer`, a contact, revoked that device. The accepted list may still name it, as the
+    /// device can sign a newer one. It gets nothing 1:1 all the same.
+    pub(super) fn is_removed(&self, peer: PeerId, installation: InstallationId) -> bool {
+        self.is_contact(peer) && self.revoked_of(peer).contains(&installation)
+    }
+    /// Which devices no list of `peer` brings back by itself. The groups do not go by `left`: all
+    /// members agree on who is in, and only this app saw that.
+    pub(super) fn out_of(&self, peer: PeerId) -> Out {
+        let contacts = self.local().map_or(&[][..], |local| &local.contacts);
+        let contact = contacts.iter().find(|c| c.peer == peer);
+        Out {
+            revoked: self.revoked_of(peer),
+            left: contact.into_iter().flat_map(|c| &c.left).copied().collect(),
+        }
+    }
     /// Whether the account record of `peer` is kept for a group, and whether for a leaf there.
     pub(super) fn placed(&self, peer: PeerId) -> Option<bool> {
         let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
@@ -493,6 +517,16 @@ impl Manager {
             }
         }
         self.messages.group.loading = false;
+        if read.is_ok() {
+            let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
+            let records = groups.flat_map(|known| known.records.values());
+            let contacts = records.filter(|record| self.is_contact(signer(record)));
+            let contacts = contacts.cloned().collect();
+            read = self.keep_member_records(contacts, request).await;
+            if read.is_err() {
+                self.messages.group.groups = None;
+            }
+        }
         read
     }
 
@@ -653,13 +687,15 @@ impl Manager {
             let held = remote.binary_search_by_key(&peer, |r| r.peer);
             if self.is_contact(peer) {
                 // By the rule for contacts. What the user has to look at comes from a lookup or from
-                // that person's devices.
-                let revoked = self.revoked_of(peer);
+                // that person's devices. At a start a group that is not read yet may know that a
+                // device in the list is revoked, so that `load_groups` gives these again after it.
+                let out = self.out_of(peer);
                 if let Ok(at) = held
+                    && all
                     && !record.record.is_expired(now)
-                    && remote[at].takes(&record, now, &revoked)
+                    && remote[at].takes(&record, now, &out)
                 {
-                    let _ = remote[at].observe(record, now, &revoked);
+                    let _ = remote[at].observe(record, now, &out);
                     changed = true;
                 }
                 continue;
