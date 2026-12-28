@@ -1561,6 +1561,54 @@ async fn held_lookup_leaves_a_text_under_the_stored_record_delivered() {
     .expect("a text to the account in conflict was not blocked");
 }
 
+/// B replaced its device while a text of A is on its way there: the text dials that device
+/// (`dialing`), or went to it over a session. A's lookup says so meanwhile. The text is not blocked, as
+/// there is nothing for A's user to look at, and goes to the new device once that is on.
+#[tokio::test]
+async fn a_text_goes_on_when_the_device_it_goes_to_leaves_the_list() {
+    for dialing in [true, false] {
+        let (a, b, backend, ib) = stored_records().await;
+        let point = if dialing {
+            chat_core::account::MessagePoint::Proof
+        } else {
+            a.account.connect_account(b.peer).await.unwrap();
+            chat_core::account::MessagePoint::FirstByte
+        };
+        let mut pause = a.account.message_test_pause(point).await.unwrap();
+        let text = enqueue_id(&a, &b, 10).await;
+        tokio::time::timeout(Duration::from_secs(5), pause.wait_entered()).await.unwrap();
+        let replaced = packet(2, &[13], 2, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+        backend.packets.lock().unwrap().insert(b.peer, replaced.clone());
+        a.account.refresh_record(b.peer).await.unwrap();
+        pause.release();
+        let state = async || {
+            let messages = a.account.storage_test_fixture().messages().await.unwrap();
+            let rows = messages.load_messages(text.key.conversation, None, 50).await.unwrap();
+            rows.items.into_iter().find(|m| m.key == text.key).unwrap().state
+        };
+        for _ in 0..40 {
+            a.clock.advance_monotonic_ms(1_000);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_ne!(state().await, DeliveryState::Blocked, "{dialing}");
+        }
+        assert_eq!(not_ready(&a, b.peer, ib), 1 + usize::from(!dialing));
+        assert_ne!(state().await, DeliveryState::Delivered, "{dialing}");
+
+        let new = Fixture::new(2, 13, &replaced, backend.clone()).await;
+        new.account.message_test_m4_peer(true).await.unwrap();
+        contacts(&new, &a).await;
+        a.route(&new).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while state().await != DeliveryState::Delivered {
+                a.clock.advance_monotonic_ms(1_000);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the new device did not get it, {dialing}"));
+    }
+}
+
 /// The record A holds for B is older than the one B shows: B renewed it since (each device
 /// renews its record about daily). A's lookup of B's record is held, and the text is still
 /// delivered without a retry being due: A takes the renewal B showed and authenticates again
