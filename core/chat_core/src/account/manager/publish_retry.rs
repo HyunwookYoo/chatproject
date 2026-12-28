@@ -52,6 +52,8 @@ struct Streak {
     since: u64,
     attempts: u32,
     step: PublishStep,
+    /// A put got through.
+    put: bool,
 }
 
 #[derive(Default)]
@@ -105,7 +107,14 @@ impl PublishRetry {
         };
         let streak = self.open(now);
         streak.attempts = streak.attempts.saturating_add(1);
+        // The servers are back: the delays start fast again, so the put is soon looked for. Once in a
+        // streak, so that servers that come and go are not asked more.
+        let back = attempt == Attempt::Published && !streak.put && streak.step == PublishStep::NoAnswer;
+        streak.put |= attempt == Attempt::Published;
         streak.step = step;
+        if back {
+            self.done = 0;
+        }
         if at_once && attempt == Attempt::Published {
             return Some(Duration::ZERO);
         }
@@ -173,6 +182,7 @@ impl PublishRetry {
             since: now,
             attempts: 0,
             step: PublishStep::Trying,
+            put: false,
         })
     }
 }
@@ -225,6 +235,19 @@ mod tests {
         );
         assert_eq!(end(&mut r, Attempt::Observed, 1004), None);
         assert_eq!(r.progress(1064), None);
+    }
+
+    #[test]
+    fn the_first_put_after_an_outage_is_looked_for_soon() {
+        let mut r = PublishRetry::default();
+        r.start(1000);
+        for _ in 0..7 {
+            end(&mut r, Attempt::Unanswered, 1000);
+        }
+        // Servers that come and go start the fast delays only once.
+        let answers = [Attempt::Published, Attempt::Unanswered].repeat(4);
+        let got: Vec<Option<u64>> = answers.into_iter().map(|a| end(&mut r, a, 1000)).collect();
+        assert_eq!(got, [3, 5, 10, 20, 40, 60, 60, 60].map(Some));
     }
 
     #[test]
