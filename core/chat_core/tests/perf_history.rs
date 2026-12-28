@@ -10,10 +10,10 @@
 //! (100 ms) and the least time between two reports to the app (250 ms) go by the real clock, as in the
 //! app.
 //!
-//! SQLite is built with one page cache for a whole process (`SQLITE_ENABLE_MEMORY_MANAGEMENT`), so the
-//! devices here take pages of it from each other. On devices of their own each has its 2 MB for itself. So
-//! above about 5,000 texts a page costs the old device several times what it does alone, and a hand-over
-//! looks slower here than between two devices as fast as this one.
+//! SQLite is usually built with one page cache for a whole process (`SQLITE_ENABLE_MEMORY_MANAGEMENT`), so
+//! the devices here would take pages of it from each other, which two real ones do not. Build with
+//! `LIBSQLITE3_FLAGS=-USQLITE_ENABLE_MEMORY_MANAGEMENT` in a target folder of its own, and each has its
+//! 2 MB for itself. The results say `cache=own` then, and else `cache=shared`.
 //!
 //! `PERF_RUNS` (5): how often each is measured, on new devices for a hand-over. `PERF_TEXTS`: how many
 //! texts there are, a multiple of 100. `PERF_SENDS` (200): new texts of each kind in `live_text`.
@@ -41,9 +41,15 @@ fn runs() -> u32 {
 /// `chat_core` needs debug assertions for its test hooks, so those do not tell it.
 fn build() -> &'static str {
     let exe = std::env::current_exe().unwrap();
-    match exe.components().any(|part| part.as_os_str() == "release") {
-        true => "release",
-        false => "DEBUG",
+    let release = exe.components().any(|part| part.as_os_str() == "release");
+    let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+    let shared =
+        "SELECT 1 FROM pragma_compile_options WHERE compile_options='ENABLE_MEMORY_MANAGEMENT'";
+    let shared = sqlite.prepare(shared).unwrap().exists([]).unwrap();
+    match (release, shared) {
+        (true, false) => "release cache=own",
+        (true, true) => "release cache=shared",
+        (false, _) => "DEBUG",
     }
 }
 /// Median, 95th percentile and range, in ms.
@@ -154,10 +160,18 @@ async fn fill(f: &Fixture, texts: u32) {
     let line = "가".repeat(20);
     run(f, &format!("UPDATE message SET body='{line} '||body")).await;
 }
-/// The old device with a past, and the new one, with a session.
-async fn two(texts: u32) -> GroupNet {
+/// The old device with a past, and the new one, with a session. The past is 1:1 texts, or all in groups that
+/// the new device came into after those texts, so that they do not come by the group.
+async fn two(texts: u32, in_groups: bool) -> GroupNet {
     let net = GroupNet::new(&[&[OLD, NEW]]).await;
-    fill(net.core(OLD), texts).await;
+    if in_groups {
+        for group in fill_groups(&net, &[OLD], texts).await {
+            net.admit(group, OLD, &[NEW]).await;
+            net.reread(group, &[OLD, NEW]).await;
+        }
+    } else {
+        fill(net.core(OLD), texts).await;
+    }
     net.link(OLD, NEW).await;
     for n in [OLD, NEW] {
         net.core(n).account.mailbox_sync_now().await.unwrap();
@@ -177,11 +191,17 @@ struct Took {
 /// has one worker. The line of the workers shows how much of the time they had. The rest is the
 /// connection, the coding of the page and the turns of the two actors. The more texts there are, the less
 /// of a database fits into its cache of 2 MB, so a page takes longer.
-async fn hand_over(texts: u32) -> Took {
-    let net = two(texts).await;
+async fn hand_over(texts: u32, in_groups: bool) -> Took {
+    let net = two(texts, in_groups).await;
     let (old, new) = (net.core(OLD), net.core(NEW));
     let (at_old, at_new) = (Timed::of(old), Timed::of(new));
     let to = installation(new).await;
+    let talks = if in_groups {
+        GROUPS as usize
+    } else {
+        FRIENDS.len()
+    };
+    let had = count(new, "message").await;
     let before = [timing(old), timing(new)];
     let since = Instant::now();
     old.account.history().give(to).await.unwrap();
@@ -192,7 +212,7 @@ async fn hand_over(texts: u32) -> Took {
                 if let CoreEvent::MessagesChanged { conversation, .. } = event {
                     named.insert(*conversation);
                 }
-                named.len() == FRIENDS.len()
+                named.len() == talks
             })
             .await;
         let messages = new.account.messages();
@@ -205,7 +225,7 @@ async fn hand_over(texts: u32) -> Took {
                 break;
             }
         }
-        assert_eq!(shown, FRIENDS.len());
+        assert_eq!(shown, talks);
         since.elapsed()
     };
     let here = at_new.when(1_800, |e| stands(e, HistoryRole::Take, HistoryState::Done));
@@ -236,22 +256,27 @@ async fn hand_over(texts: u32) -> Took {
     );
     // The work was done.
     all_is_there(old, new).await;
-    assert_eq!(count(new, "message").await, u64::from(texts));
+    assert_eq!(count(new, "message").await - had, count(old, GIVEN).await);
     took
 }
-async fn hand_overs(name: &str, texts: u32) {
+async fn hand_overs(name: &str, texts: u32, in_groups: bool) {
     let texts = setting("PERF_TEXTS", texts);
     let mut took: [Vec<Duration>; 3] = Default::default();
     for _ in 0..runs() {
-        let one = hand_over(texts).await;
+        let one = hand_over(texts, in_groups).await;
         for (all, one) in took.iter_mut().zip([one.list, one.here, one.told]) {
             all.push(one);
         }
     }
     let [list, here, told] = &mut took;
     println!(
-        "{name} build={} conversations=100 texts={texts} runs={} list_ms {} | all_here_ms {} | old_told_ms {}",
+        "{name} build={} conversations={} texts={texts} runs={} list_ms {} | all_here_ms {} | old_told_ms {}",
         build(),
+        if in_groups {
+            GROUPS as usize
+        } else {
+            FRIENDS.len()
+        },
         runs(),
         spread(list),
         spread(here),
@@ -265,26 +290,36 @@ async fn hand_overs(name: &str, texts: u32) {
 #[tokio::test]
 #[ignore = "measurement"]
 async fn heads() {
-    hand_overs("heads", 100).await;
+    hand_overs("heads", 100, false).await;
 }
 
 /// The goal is 15 s for `all_here_ms`.
 #[tokio::test]
 #[ignore = "measurement"]
 async fn ten_thousand() {
-    hand_overs("ten_thousand", 10_000).await;
+    hand_overs("ten_thousand", 10_000, false).await;
+}
+
+/// As `ten_thousand`, but all texts are in 5 groups, whose texts the new device stores in another way.
+#[tokio::test]
+#[ignore = "measurement"]
+async fn group_texts() {
+    hand_overs("group_texts", 10_000, true).await;
 }
 
 /// No goal. Ten times `ten_thousand`, or a page gets slower the more there is.
 #[tokio::test]
 #[ignore = "measurement"]
 async fn hundred_thousand() {
-    hand_overs("hundred_thousand", 100_000).await;
+    hand_overs("hundred_thousand", 100_000, false).await;
 }
 
 /// The goal is 50 ms for the median. A text that the old device writes for a contact, one that the new
-/// device writes, and one that the contact writes, by turns, from the call to the notification. First with
-/// no hand-over, which tells what the hand-over adds, and then only while one runs.
+/// device writes, and one that the contact writes, by turns, from the call to the notification.
+/// - `alone`: with no hand-over, which tells what the hand-over adds.
+/// - `during`: while pages go over. A hand-over that stops for another reason than its end fails the test.
+/// - `start`: called right after the button, so they wait for its whole turn and meet the first pages. There
+///   are no group texts here; with long groups that turn is longer (`long_logs_hold_the_turn`).
 ///
 /// What limits it: a text needs the actor and the storage worker of a device, and waits when they are at a
 /// page. Up to 99 ms go by before each text, so that it does not follow the end of the last one. That wait
@@ -312,7 +347,20 @@ async fn live_text() {
     let mut unread = [0u64; 3];
     let mut sent = 0u32;
     let mut phase = 0x2545_f491_4f6c_dd1d_u64;
-    let mut hand_overs = 0;
+    let mut hand_overs = 0u64;
+    let ways = [
+        "old to contact",
+        "new to contact",
+        "contact to old",
+        "contact to new",
+    ];
+    // What came by a hand-over goes, so that it is all new again.
+    let clean = async || {
+        let past = format!("conversation<>X'{}'", hex(&direct.0));
+        run(new, &format!("DELETE FROM processed_ct WHERE hash IN (SELECT payload_hash FROM message WHERE {past})")).await;
+        run(new, &format!("DELETE FROM message WHERE {past}")).await;
+        events.iter().for_each(|events| events.forget());
+    };
     for (name, during) in [("alone", false), ("during", true)] {
         let mut times: [Vec<Duration>; 4] = Default::default();
         let (mut late, mut before) = (0, [timing(old), timing(new)]);
@@ -320,11 +368,10 @@ async fn live_text() {
         let warm = if during { 0 } else { 10 };
         while times[0].len() < (sends + warm) as usize {
             if during && !is_running(new) {
-                // What came the last time goes, so that it is all new again.
-                let past = format!("conversation<>X'{}'", hex(&direct.0));
-                run(new, &format!("DELETE FROM processed_ct WHERE hash IN (SELECT payload_hash FROM message WHERE {past})")).await;
-                run(new, &format!("DELETE FROM message WHERE {past}")).await;
-                events.iter().for_each(|events| events.forget());
+                if hand_overs > 0 {
+                    assert_eq!(stage(new, HistoryRole::Take), Some(HistoryState::Done));
+                }
+                clean().await;
                 old.account.history().give(to).await.unwrap();
                 let runs = |e: &CoreEvent| stands(e, HistoryRole::Take, HistoryState::Running);
                 events[NEW].when(60, runs).await;
@@ -334,19 +381,10 @@ async fn live_text() {
             for from in [OLD, NEW, MINA] {
                 think(&mut phase).await;
                 sent += 1;
-                let mut id = [0; 16];
-                id[..4].copy_from_slice(&sent.to_be_bytes());
-                let peer = net.id(if from == MINA { OLD } else { MINA }).peer;
-                let at: &[usize] = if from == MINA { &[OLD, NEW] } else { &[MINA] };
-                let called = Instant::now();
-                let messages = net.core(from).account.messages();
-                let sending = messages.send_text(peer, MessageId(id), format!("text {sent}"));
-                sending.await.unwrap();
-                for n in at {
+                for n in heard_by(from) {
                     unread[*n] += 1;
-                    let came = |e: &CoreEvent| stored(e, direct, unread[*n]);
-                    round.push(events[*n].when(30, came).await - called);
                 }
+                round.extend(text(&net, &events, direct, from, sent, unread).await);
             }
             if during && !is_running(new) {
                 late += 1;
@@ -360,18 +398,14 @@ async fn live_text() {
             }
         }
         println!(
-            "live_text {name} build={} texts={texts} sends={sends} hand_overs={hand_overs} rounds_after_the_end={late} | old: {} | new: {}",
+            "live_text {name} build={} texts={texts} sends={sends} hand_overs={hand_overs} texts_handed_over={} rounds_after_the_end={late} | old: {} | new: {}",
             build(),
+            // Each but the last one got to its end.
+            u64::from(texts) * hand_overs.max(1) - u64::from(texts) + last_count(new),
             work(old, &before[0]),
             work(new, &before[1])
         );
         let mut all = Vec::new();
-        let ways = [
-            "old to contact",
-            "new to contact",
-            "contact to old",
-            "contact to new",
-        ];
         for (way, times) in ways.into_iter().zip(&mut times) {
             times.drain(..warm as usize);
             all.extend_from_slice(times);
@@ -379,13 +413,88 @@ async fn live_text() {
         }
         println!("live_text {name} all: ms {}", spread(&mut all));
     }
+    // The last one gets to its end too.
+    let done = |e: &CoreEvent| stands(e, HistoryRole::Take, HistoryState::Done);
+    events[NEW].when(1_800, done).await;
+
+    let mut times: [Vec<Duration>; 3] = Default::default();
+    let rounds = (sends / 10).max(1);
+    for _ in 0..rounds {
+        net.until(async || is_over(old, new)).await;
+        clean().await;
+        forget_the_give(old).await;
+        net.settle().await;
+        sent += 2;
+        unread.iter_mut().for_each(|count| *count += 1);
+        let history = old.account.history();
+        let (given, mine, theirs) = tokio::join!(
+            history.give(to),
+            text(&net, &events, direct, OLD, sent - 1, unread),
+            text(&net, &events, direct, MINA, sent, unread),
+        );
+        given.unwrap();
+        for (times, time) in times.iter_mut().zip(mine.into_iter().chain(theirs)) {
+            times.push(time);
+        }
+        history.stop(to).await.unwrap();
+    }
+    for (way, times) in [ways[0], ways[2], ways[3]].into_iter().zip(&mut times) {
+        println!(
+            "live_text start {way}: texts={texts} runs={rounds} ms {}",
+            spread(times)
+        );
+    }
 }
-/// As the app of the new device was told last.
-fn is_running(new: &Fixture) -> bool {
+/// The devices that a text of this one shows up on.
+fn heard_by(from: usize) -> &'static [usize] {
+    if from == MINA { &[OLD, NEW] } else { &[MINA] }
+}
+/// Writes a text, and returns how long it took to each device that hears of it. `unread`: how many the
+/// devices have then.
+async fn text(
+    net: &GroupNet,
+    events: &[Arc<Timed>; 3],
+    direct: ConversationId,
+    from: usize,
+    number: u32,
+    unread: [u64; 3],
+) -> Vec<Duration> {
+    let mut id = [0; 16];
+    id[..4].copy_from_slice(&number.to_be_bytes());
+    let peer = net.id(if from == MINA { OLD } else { MINA }).peer;
+    let called = Instant::now();
+    let messages = net.core(from).account.messages();
+    let sending = messages.send_text(peer, MessageId(id), format!("text {number}"));
+    sending.await.unwrap();
+    let mut times = Vec::new();
+    for n in heard_by(from) {
+        let came = |e: &CoreEvent| stored(e, direct, unread[*n]);
+        times.push(events[*n].when(30, came).await - called);
+    }
+    times
+}
+/// How a hand-over stands, as the app of a device was told last.
+fn stage(f: &Fixture, role: HistoryRole) -> Option<HistoryState> {
+    let views = changes(f).pop().unwrap_or_default();
+    let view = views.into_iter().find(|v| v.role == role);
+    view.map(|view| view.state)
+}
+/// How many texts the last hand-over brought so far.
+fn last_count(new: &Fixture) -> u64 {
     let views = changes(new).pop().unwrap_or_default();
-    views
+    let view = views.into_iter().find(|v| v.role == HistoryRole::Take);
+    view.map_or(0, |view| view.count)
+}
+fn is_running(new: &Fixture) -> bool {
+    stage(new, HistoryRole::Take) == Some(HistoryState::Running)
+}
+/// Neither device waits for the other one any more.
+fn is_over(old: &Fixture, new: &Fixture) -> bool {
+    use HistoryState::{Running, Waiting};
+    let stages = [stage(old, HistoryRole::Give), stage(new, HistoryRole::Take)];
+    !stages
         .iter()
-        .any(|v| v.role == HistoryRole::Take && v.state == HistoryState::Running)
+        .any(|stage| matches!(stage, Some(Running | Waiting)))
 }
 /// The device has its `count`th unread text of the conversation.
 fn stored(event: &CoreEvent, conversation: ConversationId, count: u64) -> bool {
@@ -446,46 +555,50 @@ async fn first_open() {
     );
 }
 
-/// How many groups `long_logs` has.
+/// How many groups `fill_groups` makes.
 const GROUPS: u32 = 5;
+/// The texts that a hand-over gives. Those of a group's own log lines (kind 8) and failed ones do not go.
+const GIVEN: &str = "message WHERE kind=1 AND outcome<>3";
 
-/// The old device with `texts` 1:1 texts and as many in the logs of `GROUPS` groups, all of which the new
-/// device may have. One in five is its own. It has no session. The rows are copies of a real one, so a
-/// real log of that length is as long but has more states.
-async fn long_logs(texts: u32) -> (GroupNet, Vec<GroupId>) {
-    let net = GroupNet::new(&[&[OLD, NEW]]).await;
+/// `GROUPS` groups of these devices with `texts` texts in all, all in the old device. One in five is its own.
+/// They are from the same time as the 1:1 texts of `fill`. The rows are copies of a real one, so a real log
+/// of that length is as long but has more states.
+async fn fill_groups(net: &GroupNet, devices: &[usize], texts: u32) -> Vec<GroupId> {
     let old = net.core(OLD);
-    fill(old, texts).await;
     let me = hex(&net.id(OLD).peer.0);
     let device = hex(&net.id(OLD).installation.0);
     let mut groups = Vec::new();
     for _ in 0..GROUPS {
-        let group = net.found(&[OLD, NEW]).await;
+        let group = net.found(devices).await;
         net.store(OLD)
             .group_seal(group, &"가".repeat(20))
             .await
             .unwrap();
         let id = hex(&group.0);
-        let each = texts / GROUPS;
+        // With the real one.
+        let each = texts / GROUPS - 1;
         let own = "i%5=0";
         // Four other people, each with one device.
         let other = "CAST(printf('%032d',i%5) AS BLOB)";
-        let text = "CAST(printf('%016d',i) AS BLOB)";
+        // Hashes and ids are random, so neither is in the order in which the rows came.
+        let hash = format!("CAST(printf('%032d',i*7919%{each}) AS BLOB)");
+        let text = format!("CAST(printf('%016d',i*7907%{each}) AS BLOB)");
+        let at = format!("{WALL}-10000000+i*{}", 11 * GROUPS);
         let numbers =
             format!("WITH RECURSIVE t(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM t WHERE i<{each})");
         for sql in [
             format!(
                 "{numbers} INSERT INTO group_entry(conversation,hash,kind,epoch,commit_hash,parent,body,maker_peer,maker_install,msg_id,tag,state,recorded_at_ms)
-                 SELECT conversation,CAST(printf('%032d',i) AS BLOB),kind,epoch,commit_hash,parent,body,iif({own},maker_peer,{other}),iif({own},maker_install,{other}),{text},{text},state,recorded_at_ms
+                 SELECT conversation,{hash},kind,epoch,commit_hash,parent,body,iif({own},maker_peer,{other}),iif({own},maker_install,{other}),{text},{text},state,recorded_at_ms
                  FROM t,(SELECT * FROM group_entry WHERE conversation=X'{id}' AND kind=2 AND msg_id IS NOT NULL LIMIT 1)"
             ),
             format!(
-                "{numbers} INSERT INTO message SELECT X'{id}',iif({own},X'{me}',{other}),iif({own},X'{device}',{other}),{text},i+100,zeroblob(32),CAST(printf('%032d',i) AS BLOB),
-                 {WALL}+i,{WALL}+i,'{} '||i,{own},{own},{WALL},NULL,1,0,NULL,NULL,X'',1 FROM t",
+                "{numbers} INSERT INTO message SELECT X'{id}',iif({own},X'{me}',{other}),iif({own},X'{device}',{other}),{text},i+100,zeroblob(32),{hash},
+                 {at},{at},'{} '||i,{own},{own},{WALL},NULL,1,0,NULL,NULL,X'',1 FROM t",
                 "가".repeat(20)
             ),
             format!(
-                "{numbers} INSERT INTO group_text SELECT X'{id}',{text},CAST(printf('%032d',i) AS BLOB),zeroblob(32),1,1 FROM t WHERE {own}"
+                "{numbers} INSERT INTO group_text SELECT X'{id}',{text},{hash},zeroblob(32),1,1 FROM t WHERE {own}"
             ),
             format!("UPDATE conversation SET lamport_max={each}+100 WHERE id=X'{id}'"),
         ] {
@@ -493,7 +606,7 @@ async fn long_logs(texts: u32) -> (GroupNet, Vec<GroupId>) {
         }
         groups.push(group);
     }
-    (net, groups)
+    groups
 }
 async fn page_of(store: &SqlFixture, give: &GiveRow, at: HistoryAt) -> HistoryPage {
     let op = HistoryDbOp::Page {
@@ -509,15 +622,29 @@ async fn page_of(store: &SqlFixture, give: &GiveRow, at: HistoryAt) -> HistoryPa
     }
 }
 /// `runs` times this, as whoever asks for it sees it.
-async fn timed<T>(name: &str, mut work: impl AsyncFnMut() -> T) -> T {
+async fn timed<T>(name: &str, work: impl AsyncFnMut() -> T) -> T {
+    timed_after(name, async || (), work).await
+}
+/// The same with something before each run that is not measured.
+async fn timed_after<T>(
+    name: &str,
+    mut before: impl AsyncFnMut(),
+    mut work: impl AsyncFnMut() -> T,
+) -> T {
     let (mut times, mut last) = (Vec::new(), None);
     for _ in 0..runs() {
+        before().await;
         let since = Instant::now();
         last = Some(work().await);
         times.push(since.elapsed());
     }
     println!("long_logs {name}: ms {}", spread(&mut times));
     last.unwrap()
+}
+/// No device has given anything yet.
+async fn forget_the_give(f: &Fixture) {
+    run(f, "DELETE FROM history_give").await;
+    run(f, "DELETE FROM history_skip").await;
 }
 
 /// The steps that grow with what the old device has, each on its own, with as many 1:1 texts as group
@@ -527,28 +654,59 @@ async fn timed<T>(name: &str, mut work: impl AsyncFnMut() -> T) -> T {
 /// answering side also ends a session when a request takes 10 s. So both are the limits to hold these
 /// against, and a phone is several times slower than this PC.
 ///
+/// The new device was in the groups before all their texts. That is the worst case for `Give`, which puts
+/// every text off that the new device can get from its group. A phone that was just linked can get none.
+///
 /// What limits them: one storage worker, which reads and decrypts all rows with a cache of 2 MB.
 #[tokio::test]
 #[ignore = "measurement"]
 async fn long_logs_hold_the_turn() {
     let texts = setting("PERF_TEXTS", 100_000);
-    let (net, groups) = long_logs(texts).await;
-    let (old, store, to) = (net.core(OLD), net.store(OLD), net.id(NEW).installation);
+    let mut net = GroupNet::new(&[&[OLD, NEW]]).await;
+    fill(net.core(OLD), texts).await;
+    net.link(OLD, NEW).await;
+    // After the devices told each other of their groups, so the new one does not ask for these rows.
+    let groups = fill_groups(&net, &[OLD, NEW], texts).await;
+    net.settle().await;
+    let to = net.id(NEW).installation;
     println!(
         "long_logs build={} direct_texts={texts} groups={GROUPS} group_texts={texts} own_group_texts={} runs={}",
         build(),
         texts / 5,
         runs()
     );
-    // Through the actor. The first is what the person sees before the button, the second is the button.
-    let summary = async || old.account.history().summary().await.unwrap().texts;
-    let there = timed("summary", summary).await;
-    assert_eq!(there, u64::from(texts) * 2 + u64::from(GROUPS));
-    let give = async || old.account.history().give(to).await.unwrap();
-    timed("give, nothing new in the log of 1:1 texts", give).await;
-    // Everything in the groups waits for the last step.
-    let late = count(old, "history_skip WHERE late=1").await;
-    assert!(late >= u64::from(texts), "{late}");
+    {
+        // Through the actor. The first is what the person sees before the button, the second is the button.
+        let (old, new) = (net.core(OLD), net.core(NEW));
+        let summary = async || old.account.history().summary().await.unwrap().texts;
+        let there = timed("summary", summary).await;
+        assert_eq!(there, u64::from(texts) * 2);
+        // The turn has `Give`, then the rows with the unsent count, and `Summary` for the offer. What the
+        // new device asks for after that is stopped.
+        let before = async || {
+            old.account.history().stop(to).await.unwrap();
+            net.until(async || is_over(old, new)).await;
+            net.settle().await;
+            forget_the_give(old).await;
+        };
+        let button = async || {
+            let ops = timing(old)["History"][0];
+            old.account.history().give(to).await.unwrap();
+            assert!(
+                timing(old)["History"][0] - ops >= 3,
+                "no summary in the turn"
+            );
+        };
+        timed_after("button, the first time", before, button).await;
+        // Everything in the groups waits for the last step.
+        let late = count(old, "history_skip WHERE late=1").await;
+        assert!(late >= u64::from(texts), "{late}");
+    }
+    // Nobody asks for pages beside the ones that are measured.
+    net.stop(NEW).await;
+    let (old, store) = (net.core(OLD), net.store(OLD));
+    forget_the_give(old).await;
+    old.account.history().give(to).await.unwrap();
     let unsent = async || store.history_op(HistoryDbOp::Unsent).await.unwrap();
     timed("unsent count", unsent).await;
 
@@ -570,7 +728,7 @@ async fn long_logs_hold_the_turn() {
     .await;
     // Each run takes the page after the last one, as one that was just read is in the cache.
     let mut next = HistoryAt::Texts {
-        before: Some((NOW * 1000 - 10_000_000 + u64::from(texts) * 5, 0)),
+        before: Some((WALL - 10_000_000 + u64::from(texts) * 5, 0)),
     };
     let mut further = async || {
         let page = page_of(&store, &given, next).await;
@@ -578,7 +736,9 @@ async fn long_logs_hold_the_turn() {
         page
     };
     timed("page of texts, further on", &mut further).await;
-    let mut next = HistoryAt::Last { after: 0 };
+    // The first one of these also passes the texts that failed, so it is not among them.
+    let begin = page_of(&store, &given, HistoryAt::Last { after: 0 }).await;
+    let mut next = begin.next.unwrap();
     let mut further = async || {
         let page = page_of(&store, &given, next).await;
         next = page.next.unwrap();
@@ -588,10 +748,13 @@ async fn long_logs_hold_the_turn() {
     assert!(put_off.items.len() > 100);
     the_slowest_link(&[page, put_off]);
 
+    // All texts of the groups are newer than all others, and the first page has to pass them.
+    let newer = "UPDATE message SET sent_at_ms=sent_at_ms+20000000 WHERE conversation IN (SELECT id FROM conversation WHERE kind=2)";
+    run(old, newer).await;
+    let passes = format!("page of texts that passes {texts} put-off ones first");
+    timed(&passes, async || page_of(&store, &given, first).await).await;
+
     // One new text in each group, so one page has the heads of them all.
-    let end = HistoryAt::Last {
-        after: count(old, "message").await * 2,
-    };
     let max = "UPDATE history_give SET max_row=(SELECT max(rowid) FROM message)";
     run(old, max).await;
     let rows = "SELECT max(rowid) FROM message";
@@ -599,11 +762,11 @@ async fn long_logs_hold_the_turn() {
     let rusqlite::types::Value::Integer(row) = rows[0][0] else {
         panic!("no row")
     };
-    assert!(page_of(&store, &given, end).await.items.is_empty());
+    let new = HistoryAt::Last { after: row as u64 };
+    assert!(page_of(&store, &given, new).await.items.is_empty());
     for group in &groups {
         store.group_seal(*group, "new").await.unwrap();
     }
-    let new = HistoryAt::Last { after: row as u64 };
     let page = timed("last page, a new text in each group", async || {
         page_of(&store, &given, new).await
     })
@@ -628,7 +791,16 @@ async fn long_logs_hold_the_turn() {
     assert!(behind >= u64::from(texts));
     let name = format!("last page, a new text in each group, {behind} log rows behind");
     timed(&name, async || page_of(&store, &given, new).await).await;
-    timed(&format!("give, {behind} log rows behind"), give).await;
+    // There is no session here, so `Summary` is asked for beside it.
+    let button = async || {
+        old.account.history().give(to).await.unwrap();
+        store
+            .history_op(HistoryDbOp::Summary { now: WALL })
+            .await
+            .unwrap();
+    };
+    let name = format!("button, the first time, {behind} log rows behind");
+    timed_after(&name, async || forget_the_give(old).await, button).await;
 }
 /// No measurement: the network of the tests cannot be made slow. A page goes over once it is read, and the
 /// new device waits 30 s for it (`PAGE_LIMIT`). The answering side has 10 s for a request, but not for the
