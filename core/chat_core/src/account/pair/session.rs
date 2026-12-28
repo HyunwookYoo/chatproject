@@ -239,7 +239,7 @@ impl Session {
         let c = self.channel.as_ref().ok_or_else(invalid)?;
         let p = super::transfer::Payload::decode(&t.payload)?;
         if t.approved_flow != self.qr.flow
-            || t.approved_hash != c.hash
+            || (t.approved_hash != c.hash && !t.carried_to(authority.hash))
             || p.cert.installation_id != c.remote.installation
             || p.cert.transport_public_key != c.remote.transport
             || Some(p.cert.kind) != c.candidate_kind

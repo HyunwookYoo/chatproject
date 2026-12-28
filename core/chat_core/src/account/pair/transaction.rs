@@ -49,6 +49,8 @@ pub(crate) struct PairTransaction {
     pub pin: ExistingPin,
     pub payload: Zeroizing<Vec<u8>>,
     pub approved_flow: FlowId,
+    /// The handshake that was approved, for a new device added to the list `Payload::base`.
+    /// Once that list was renewed, the mark of the list the approval was carried to (`carry`).
     pub approved_hash: [u8; 32],
     pub stage: Stage,
     pub receipt: Option<Receipt>,
@@ -65,6 +67,61 @@ impl PairTransaction {
             stage: self.stage,
             receipt: self.receipt.clone(),
             publication: self.publication,
+        }
+    }
+    /// A new approval, for adding the device to `list`.
+    pub(crate) fn approve(&mut self, flow: FlowId, handshake: [u8; 32], list: [u8; 32]) {
+        let carried = self.carried_to(list);
+        self.approved_flow = flow;
+        self.approved_hash = if carried { self.mark(list) } else { handshake };
+    }
+    /// The device may be added to `accepted`: it is the list the payload names, or a renewal of
+    /// that list with the same devices.
+    pub(crate) fn approves(&self, accepted: &SignedRecord) -> bool {
+        Payload::base_of(&self.payload) == Some(accepted.hash) || self.carried_to(accepted.hash)
+    }
+    pub(crate) fn carried_to(&self, list: [u8; 32]) -> bool {
+        self.approved_hash == self.mark(list)
+    }
+    fn mark(&self, list: [u8; 32]) -> [u8; 32] {
+        let label = b"ChatProject/pair-base-renewed/v1".as_slice();
+        transfer::hash(&[label, &self.tx.0, &self.approved_flow.0, &list].concat())
+    }
+    /// My accepted list went from `old` to `new`. Only the hash of the approved list is stored,
+    /// so this moment is when a renewal can be told from a change. The approval goes along if it
+    /// held for `old` and nothing but the times differs. No other list gets a mark, and one with
+    /// other devices in between ends the chain.
+    pub(crate) fn carry(&mut self, old: &SignedRecord, new: &SignedRecord) {
+        let unmatched = self.receipt.as_ref().is_some_and(|r| {
+            r.flow == self.approved_flow
+                && r.handshake != self.approved_hash
+                && !self.carried_to(old.hash)
+        });
+        if matches!(self.stage, Stage::DisclosurePossible | Stage::ReceiptVerified)
+            && old.record.generation == new.record.generation
+            && old.record.devices == new.record.devices
+            && self.approves(old)
+            && !unmatched
+        {
+            self.approved_hash = self.mark(new.hash);
+        }
+    }
+    /// The receipt of the current approval is stored and `accepted` can take the device, or has
+    /// it already: work for the next lookup that confirms `accepted`.
+    pub(crate) fn waits(&self, accepted: &SignedRecord) -> bool {
+        let Some(r) = self.receipt.as_ref().filter(|r| r.flow == self.approved_flow) else {
+            return false;
+        };
+        let devices = &accepted.record.devices;
+        match self.stage {
+            Stage::DisclosurePossible | Stage::Observed => false,
+            _ if devices.iter().any(|d| d.installation_id == r.installation) => true,
+            Stage::PublishPending => false,
+            Stage::ReceiptVerified => {
+                devices.len() < 5
+                    && self.approves(accepted)
+                    && (r.handshake == self.approved_hash || self.carried_to(accepted.hash))
+            }
         }
     }
     pub(crate) fn envelope(&self) -> Result<Envelope, CoreError> {
@@ -528,5 +585,117 @@ mod awaited_tests {
             };
             assert_eq!(import.awaited().err().map(|e| e.code), ends, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod carry_tests {
+    use super::*;
+    use crate::account::{
+        AccountKeys, DeviceKind, IdentityRecord, RecordDevice, Secret32, derive_account,
+        derive_device, record_packet, sign_cert,
+    };
+
+    const FLOW: FlowId = FlowId([5; 16]);
+    const HANDSHAKE: [u8; 32] = [6; 32];
+
+    fn keys() -> AccountKeys {
+        derive_account(&Secret32::from([7; 32])).unwrap()
+    }
+    fn list(generation: u8, seq: u64, devices: &[[u8; 32]]) -> SignedRecord {
+        let device = |id: &[u8; 32]| RecordDevice {
+            installation_id: InstallationId(*id),
+            transport_public_key: *id,
+            kind: DeviceKind::Desktop,
+        };
+        let record = IdentityRecord {
+            generation: Generation([generation; 16]),
+            issued_at: 1000 + seq,
+            expires_at: 9000 + seq,
+            devices: devices.iter().map(device).collect(),
+        };
+        let packet = record_packet(&keys(), &record, seq).unwrap();
+        SignedRecord::new(packet, keys().peer_id()).unwrap()
+    }
+    fn receipt(t: &PairTransaction, flow: FlowId, handshake: [u8; 32]) -> Receipt {
+        let device = derive_device(Secret32::from([8; 32])).unwrap();
+        Receipt::sign(t.tx, transfer::hash(&t.payload), &device, flow, handshake)
+    }
+    /// A link approved for `base`, whose receipt is stored.
+    fn received(base: &SignedRecord) -> PairTransaction {
+        let keys = keys();
+        let device = derive_device(Secret32::from([8; 32])).unwrap();
+        let cert = sign_cert(&keys, &device, DeviceKind::Desktop, 1000).unwrap();
+        let tx = TxId([4; 16]);
+        let generation = base.record.generation;
+        let mut t = PairTransaction {
+            tx,
+            pin: ExistingPin {
+                peer: keys.peer_id(),
+                installation: InstallationId([1; 32]),
+                transport: [1; 32],
+            },
+            payload: Payload::encode_parts(tx, &keys, &cert, generation, base.hash, &[]),
+            approved_flow: FLOW,
+            approved_hash: HANDSHAKE,
+            stage: Stage::ReceiptVerified,
+            receipt: None,
+            publication: None,
+        };
+        t.receipt = Some(receipt(&t, FLOW, HANDSHAKE));
+        t
+    }
+
+    #[test]
+    fn an_approval_follows_renewals_of_its_list_and_no_other_list() {
+        let (e, other) = ([1; 32], [2; 32]);
+        let approved = list(3, 10, &[e]);
+        for (name, lists, holds) in [
+            ("renewed", vec![list(3, 20, &[e])], true),
+            ("renewed twice", vec![list(3, 20, &[e]), list(3, 30, &[e])], true),
+            ("a device added", vec![list(3, 20, &[e, other])], false),
+            ("another device", vec![list(3, 20, &[other])], false),
+            ("another generation", vec![list(4, 20, &[e])], false),
+            (
+                "a device added and removed again",
+                vec![list(3, 20, &[e, other]), list(3, 30, &[e])],
+                false,
+            ),
+        ] {
+            let mut t = received(&approved);
+            assert!(t.waits(&approved), "{name}");
+            let mut old = &approved;
+            for new in &lists {
+                t.carry(old, new);
+                old = new;
+            }
+            assert_eq!(t.waits(old), holds, "{name}");
+            assert_eq!(t.approves(old), holds, "{name}");
+            // The same device list that this device did not see follow the approved one.
+            assert!(!t.waits(&list(3, 40, &[e])), "{name}");
+            // It is stored in the same form as before.
+            assert_eq!(PairTransaction::decode(&t.bytes()).unwrap().waits(old), holds, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_receipt_of_the_latest_approval_waits() {
+        let approved = list(3, 10, &[[1; 32]]);
+        let renewed = list(3, 20, &[[1; 32]]);
+        let mut t = received(&approved);
+        t.carry(&approved, &renewed);
+        // A resume that is approved again: the approval is for the renewed list as well.
+        let flow = FlowId([9; 16]);
+        t.approve(flow, [10; 32], renewed.hash);
+        assert!(t.approves(&renewed));
+        assert!(!t.waits(&renewed), "the first receipt no longer counts");
+        t.receipt = Some(receipt(&t, flow, [10; 32]));
+        assert!(t.waits(&renewed));
+
+        let mut t = received(&approved);
+        t.receipt = Some(receipt(&t, FLOW, [11; 32]));
+        assert!(!t.waits(&approved), "a receipt over another handshake");
+        t.carry(&approved, &renewed);
+        assert!(!t.waits(&renewed), "a renewal does not make it count");
     }
 }

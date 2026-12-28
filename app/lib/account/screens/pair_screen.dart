@@ -8,6 +8,12 @@ import '../public_id.dart';
 import '../sensitive_screen.dart';
 import 'device_warning_screen.dart';
 
+/// The keys are stored on this new device. Before that a pending import has no
+/// account list yet.
+bool pendingImportStored(a.AccountView view) =>
+    view.phase == a.AccountPhase.pendingImport &&
+    view.publication.accepted != null;
+
 class PairScreen extends StatefulWidget {
   const PairScreen({super.key, required this.model, this.resume});
   final AccountModel model;
@@ -30,12 +36,18 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   String? _error;
   Timer? _expiry;
 
+  /// The latest flow of this screen and its last view. Both stay when the flow
+  /// is let go: a cancel can arrive after the transfer, and then the link goes on.
+  List<int>? _latest;
+  a.PairView? _seen;
+
   /// The transfer that is over, null until then. The core follows the public
   /// list by itself from there, so this screen has nothing left to cancel.
   a.PairView? _transferred;
   bool _linked = false;
   AccountModel get model => widget.model;
   late final a.PairRole _entryRole;
+  late final bool _enteredActive;
   a.PairRole get _role => _pair?.localRole ?? _entryRole;
   a.PairView? get _pair {
     final pair = model.snapshot?.pair;
@@ -50,6 +62,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _enteredActive = model.snapshot?.phase == a.AccountPhase.active;
     _entryRole =
         widget.resume?.role ??
         ([
@@ -74,30 +87,52 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
 
   void _changed() {
     if (!mounted) return;
-    final pair = _pair;
-    if (pair != null &&
-        const [
-          a.PairPhase.receiptReady,
-          a.PairPhase.receiptVerified,
-          a.PairPhase.publishPending,
-          a.PairPhase.active,
-          a.PairPhase.observed,
-        ].contains(pair.phase)) {
-      _letGo(pair);
+    final pair = model.snapshot?.pair;
+    if (pair != null && listEquals(pair.flow, _latest)) _seen = pair;
+    if (_transferred == null && _isTransferred()) {
+      _transferred = _seen;
+      _letGo();
     }
-    if (!_linked && _isLinked()) {
+    if (_entryRole == a.PairRole.new_ &&
+        !_enteredActive &&
+        model.snapshot?.phase == a.AccountPhase.active) {
+      // Also with no flow: an earlier link of this device has just finished.
+      if (!_leaving) _letGo();
+      _leave();
+    } else if (!_linked && _isLinked()) {
       _linked = true;
       if (_transferred!.localRole == a.PairRole.new_) _leave();
     }
     setState(() {});
   }
 
+  /// The new device has the keys and nothing is left for the flow to do.
+  bool _isTransferred() {
+    final seen = _seen, view = model.snapshot;
+    if (seen == null || view == null) return false;
+    if (const [
+      a.PairPhase.receiptReady,
+      a.PairPhase.receiptVerified,
+      a.PairPhase.publishPending,
+      a.PairPhase.active,
+      a.PairPhase.observed,
+    ].contains(seen.phase)) {
+      return true;
+    }
+    // The session can be gone before its last phases were seen.
+    return seen.localRole == a.PairRole.new_
+        ? widget.resume == null && pendingImportStored(view)
+        : seen.phase == a.PairPhase.disclosurePossible &&
+              seen.transaction != null &&
+              _isPublished(view, seen);
+  }
+
   /// Forgets the flow without canceling it.
-  void _letGo(a.PairView pair) {
+  void _letGo() {
     final navigator = Navigator.of(context), route = ModalRoute.of(context);
-    _transferred = pair;
     ++_ticket;
     _flow = null;
+    _cancelFlow = null;
     _display = null;
     _pending = null;
     model.clearSecrets();
@@ -111,11 +146,14 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     if (transferred.localRole == a.PairRole.new_) {
       return view.phase == a.AccountPhase.active;
     }
-    return view.phase != a.AccountPhase.locked &&
-        !view.pendingPairTransactions.any(
-          (pending) => listEquals(pending, transferred.transaction),
-        );
+    return _isPublished(view, transferred);
   }
+
+  bool _isPublished(a.AccountView view, a.PairView pair) =>
+      view.phase != a.AccountPhase.locked &&
+      !view.pendingPairTransactions.any(
+        (pending) => listEquals(pending, pair.transaction),
+      );
 
   void _leave() {
     if (_leaving) return;
@@ -185,8 +223,15 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
       _pending = null;
       _display = reply;
       _flow = reply == null ? null : List.of(reply.flow);
+      _watch();
       _confirmed = false;
     });
+  }
+
+  void _watch() {
+    if (_flow == null) return;
+    _latest = _flow;
+    _seen = _pair;
   }
 
   Future<void> _receive(String payload) async {
@@ -205,6 +250,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
       _pending = null;
       _scan = false;
       _flow = flow;
+      _watch();
       if (flow == null && widget.resume != null) {
         _error = '선택한 연결을 확인하지 못했어요. 상대 기기의 새 QR로 다시 시도해 주세요.';
       }
@@ -299,7 +345,8 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     );
     return revoked == true
         ? '연결해 준 기기가 목록에서 해제됐어요. 이 연결은 끝낼 수 없어요. 내 기기에서 중단된 연결을 버리고 다시 연결해 주세요.'
-        : '이 기기에 키를 저장했어요. 공개 목록에 이 기기가 올라오면 연결이 끝나요. 화면을 닫아도 계속 확인해요.';
+        : '이 기기에 키를 저장했어요. 공개 목록에 이 기기가 올라오면 연결이 끝나요. 화면을 닫아도 계속 확인해요. '
+              '오래 걸리면 기존 기기가 보관 확인을 받지 못한 것일 수 있어요. 그때는 내 기기에서 중단된 기기 연결 재개를 눌러 주세요.';
   }
 
   @override
