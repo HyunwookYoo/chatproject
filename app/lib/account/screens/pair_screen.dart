@@ -29,6 +29,12 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   int _protectionTicket = 0;
   String? _error;
   Timer? _expiry;
+
+  /// The role that finished the link; null until then.
+  a.PairRole? _linkedAs;
+
+  /// Existing device: this flow's transaction while the core lists it as not published.
+  List<int>? _unpublished;
   AccountModel get model => widget.model;
   late final a.PairRole _entryRole;
   a.PairRole get _role => _pair?.localRole ?? _entryRole;
@@ -68,7 +74,50 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   }
 
   void _changed() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (_isLinked()) _finish();
+    setState(() {});
+  }
+
+  bool _isLinked() {
+    final pair = _pair, view = model.snapshot;
+    if (_role == a.PairRole.new_) return pair?.phase == a.PairPhase.active;
+    if (pair?.phase == a.PairPhase.observed) return true;
+    // A list published after the core's session ended never becomes `observed`:
+    // the core only takes the transaction off its pending ones.
+    if (_flow == null || view == null || view.phase == a.AccountPhase.locked) {
+      return false;
+    }
+    bool listed(List<int> transaction) => view.pendingPairTransactions.any(
+      (pending) => listEquals(pending, transaction),
+    );
+    if (pair case a.PairView(
+      disclosurePossible: true,
+      :final transaction?,
+    ) when listed(transaction)) {
+      _unpublished = transaction;
+    }
+    final unpublished = _unpublished;
+    return unpublished != null && !listed(unpublished);
+  }
+
+  /// Lets go of the flow without canceling it: a cancel closes the connection,
+  /// and the other device may still need it to finish.
+  void _finish() {
+    final navigator = Navigator.of(context), route = ModalRoute.of(context);
+    _linkedAs = _role;
+    ++_ticket;
+    _flow = null;
+    _display = null;
+    _pending = null;
+    model.clearSecrets();
+    navigator.popUntil((other) => other == route); // An open close dialog.
+    if (_linkedAs == a.PairRole.new_) _leave();
+  }
+
+  void _leave() {
+    _leaving = true;
+    Navigator.pop(context);
   }
 
   @override
@@ -88,6 +137,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     _flow = null;
     _display = null;
     _pending = null;
+    _unpublished = null;
     _confirmed = false;
     _scan = false;
     _error = null;
@@ -187,6 +237,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
 
   Future<void> _close() async {
     if (_leaving || _closing) return;
+    if (_linkedAs != null) return _leave();
     _closing = true;
     final yes = await showDialog<bool>(
       context: context,
@@ -350,12 +401,26 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
           title: const Text('기기 연결'),
           leading: IconButton(
             onPressed: _close,
-            tooltip: '취소',
+            tooltip: _linkedAs == null ? '취소' : '닫기',
             icon: const Icon(Icons.arrow_back),
           ),
         ),
         body: SafeArea(
-          child: _hidden
+          child: _linkedAs != null
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('기기를 연결했어요.'),
+                      if (_linkedAs == a.PairRole.existing)
+                        FilledButton(
+                          onPressed: _leave,
+                          child: const Text('완료'),
+                        ),
+                    ],
+                  ),
+                )
+              : _hidden
               ? Center(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
