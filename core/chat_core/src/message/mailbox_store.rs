@@ -469,14 +469,14 @@ pub(crate) enum HandoffOutcome {
     /// No answer, `Busy`, no session, or not in the group yet: tried again after the back-off
     /// (capped at 30 s).
     Retry,
-    /// Not in the group after many tries: a message is tried again as before, and anything else after
-    /// `REFUSED_RETRY_MS`. That is a push handle or queue address, or a text whose message did not come
-    /// from the origin's log yet. This device cannot tell which.
+    /// Not in the group, or without this contact, after many tries: a message is tried again as
+    /// before, and anything else after `REFUSED_RETRY_MS`. That is a push handle or queue address, or a
+    /// text whose message did not come from the origin's log yet. This device cannot tell which.
     Refused,
 }
 
-/// How long a ciphertext waits that a device without its group refused many times, while its message
-/// is not here. It ends with the row, which is pruned.
+/// How long a ciphertext waits that a device without its group or this contact refused many times, while
+/// its message is not here. It ends with the row, which is pruned.
 const REFUSED_RETRY_MS: u64 = 3_600_000;
 /// Most handed-off ciphertexts one `HandoffDue` returns.
 pub(crate) const HANDOFF_DUE_MAX: usize = 32;
