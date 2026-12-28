@@ -109,6 +109,8 @@ pub struct RemoteRecordView {
     pub accepted_hash: Vec<u8>,
     pub conflict_hash: Option<Vec<u8>>,
     pub conflict: Option<RecordView>,
+    /// `conflict` names a device again that was taken out of the contact's list.
+    pub conflict_returns: bool,
     pub cached: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]

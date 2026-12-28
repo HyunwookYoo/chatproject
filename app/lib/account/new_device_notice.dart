@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import 'account_model.dart';
@@ -14,16 +13,13 @@ class NewDeviceNotice extends StatelessWidget {
   final AccountModel model;
   final List<int> peer;
 
-  /// Whether the notice could be put away.
-  final ValueChanged<bool>? onClosed;
+  /// The list whose notice could not be put away, or null if it could.
+  final ValueChanged<List<int>?>? onClosed;
 
   @override
   Widget build(BuildContext context) {
     // Only what is on the screen is put away, not a device that comes meanwhile.
-    final shown = model.snapshot?.remoteRecords
-        .where((record) => listEquals(record.peer, peer))
-        .firstOrNull
-        ?.acceptedHash;
+    final shown = model.acceptedHash(peer);
     return Row(
       children: [
         Expanded(
@@ -37,7 +33,7 @@ class NewDeviceNotice extends StatelessWidget {
               ? null
               : () async {
                   final closed = await model.dismissNewDevice(peer, shown);
-                  onClosed?.call(closed);
+                  onClosed?.call(closed ? null : shown);
                 },
           child: const Text('닫기', semanticsLabel: '새 기기 알림 닫기'),
         ),

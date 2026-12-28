@@ -408,6 +408,7 @@ void main() {
           peer: peer,
           acceptedGeneration: Uint8List(16),
           acceptedHash: Uint8List(32),
+          conflictReturns: false,
           conflictHash: hash,
           cached: false,
           conflict: a.RecordView(
@@ -428,6 +429,24 @@ void main() {
       await t.tap(find.textContaining('상대 A'));
       await t.pumpAndSettle();
       expect(find.textContaining('계정 세대가 바뀌었어요'), findsOneWidget);
+      const returns = '전에 목록에서 빠졌던 기기가 다시 들어 있어요. 상대에게 직접 확인해 주세요.';
+      expect(find.text(returns), findsNothing);
+      final shown = c.remoteRecords.single;
+      c.remoteRecords = [
+        a.RemoteRecordView(
+          peer: peer,
+          acceptedGeneration: shown.conflict!.generation,
+          acceptedHash: Uint8List(32),
+          conflictReturns: true,
+          conflictHash: hash,
+          cached: false,
+          conflict: shown.conflict,
+        ),
+      ];
+      c.emit();
+      await t.pumpAndSettle();
+      expect(find.textContaining('계정 세대가 바뀌었어요'), findsNothing);
+      expect(find.text(returns), findsOneWidget);
       await tapText(t, '이 목록 확인');
       c.failure = r.ErrorCode.recordConflict;
       await tapText(t, '확인한 목록 적용');
@@ -474,6 +493,7 @@ void main() {
           peer: aPeer,
           acceptedGeneration: Uint8List(16),
           acceptedHash: Uint8List(32),
+          conflictReturns: false,
           cached: true,
         ),
       ];

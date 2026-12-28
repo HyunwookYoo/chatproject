@@ -33,8 +33,8 @@ class ConversationScreen extends StatefulWidget {
 class _ConversationScreenState extends State<ConversationScreen> {
   MessageModel get model => widget.model;
 
-  /// The last try to put the notice of a new device away failed.
-  bool _closeFailed = false;
+  /// The device list whose notice could not be put away. The next notice is about another one.
+  List<int>? _notClosed;
 
   /// Null after the contact was deleted: the history stays, nothing can be
   /// sent (invite consent spec 13.1).
@@ -55,7 +55,7 @@ class _ConversationScreenState extends State<ConversationScreen> {
     if (oldWidget.model != model || !listEquals(oldWidget.peer, widget.peer)) {
       oldWidget.model.removeListener(_changed);
       model.addListener(_changed);
-      _closeFailed = false;
+      _notClosed = null;
       unawaited(model.openConversation(widget.peer));
     }
   }
@@ -178,11 +178,15 @@ class _ConversationScreenState extends State<ConversationScreen> {
                     NewDeviceNotice(
                       model: model.account,
                       peer: widget.peer,
-                      onClosed: (closed) {
-                        if (mounted) setState(() => _closeFailed = !closed);
+                      onClosed: (list) {
+                        if (mounted) setState(() => _notClosed = list);
                       },
                     ),
-                    if (_closeFailed)
+                    if (_notClosed != null &&
+                        listEquals(
+                          _notClosed,
+                          model.account.acceptedHash(widget.peer),
+                        ))
                       Semantics(
                         liveRegion: true,
                         child: const Text('닫지 못했어요. 다시 시도해 주세요.'),

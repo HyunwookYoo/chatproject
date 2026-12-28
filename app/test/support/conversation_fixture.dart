@@ -78,6 +78,7 @@ class ConversationFixture {
               peer: bytes(2),
               acceptedGeneration: bytes(1),
               acceptedHash: bytes(list),
+              conflictReturns: false,
               cached: false,
             ),
           ],

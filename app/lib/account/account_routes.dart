@@ -453,6 +453,7 @@ class _AccountRoutesState extends State<AccountRoutes>
                 conflict.generation,
                 remote?.acceptedGeneration,
               ),
+              deviceReturns: remote?.conflictReturns ?? false,
               onConfirm: (displayedHash) =>
                   model.confirmRemoteRecord(selectedPeer, displayedHash),
             ),

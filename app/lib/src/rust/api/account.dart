@@ -663,6 +663,9 @@ class RemoteRecordView {
   final Uint8List acceptedHash;
   final Uint8List? conflictHash;
   final RecordView? conflict;
+
+  /// `conflict` names a device again that was taken out of the contact's list.
+  final bool conflictReturns;
   final bool cached;
 
   const RemoteRecordView({
@@ -671,6 +674,7 @@ class RemoteRecordView {
     required this.acceptedHash,
     this.conflictHash,
     this.conflict,
+    required this.conflictReturns,
     required this.cached,
   });
 
@@ -681,6 +685,7 @@ class RemoteRecordView {
       acceptedHash.hashCode ^
       conflictHash.hashCode ^
       conflict.hashCode ^
+      conflictReturns.hashCode ^
       cached.hashCode;
 
   @override
@@ -693,6 +698,7 @@ class RemoteRecordView {
           acceptedHash == other.acceptedHash &&
           conflictHash == other.conflictHash &&
           conflict == other.conflict &&
+          conflictReturns == other.conflictReturns &&
           cached == other.cached;
 }
 

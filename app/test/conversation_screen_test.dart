@@ -596,6 +596,8 @@ void main() {
       // Another new device, that this one tap puts away.
       f.newDevice(5, shown: true, list: 8);
       await t.pumpAndSettle();
+      expect(find.text('상대에게 새 기기가 있어요'), findsOneWidget);
+      expect(find.text('닫지 못했어요. 다시 시도해 주세요.'), findsNothing);
       f.accountClient.commandError = null;
       await t.tap(find.text('닫기'));
       f.newDevice(6, shown: false, list: 8);

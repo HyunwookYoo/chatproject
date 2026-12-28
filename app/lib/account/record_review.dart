@@ -10,11 +10,15 @@ class RecordReview extends StatelessWidget {
     required this.hash,
     required this.enabled,
     required this.generationChanged,
+    this.deviceReturns = false,
     required this.onConfirm,
   });
   final a.RecordView record;
   final List<int> hash;
   final bool enabled, generationChanged;
+
+  /// A device is in it again that was taken out of the list.
+  final bool deviceReturns;
   final Future<bool> Function(List<int>) onConfirm;
 
   @override
@@ -26,6 +30,8 @@ class RecordReview extends StatelessWidget {
       Text('목록 해시: ${publicId(hash)}'),
       if (generationChanged)
         const Text('계정 세대가 바뀌었어요. 복구 또는 기기 변경 내용을 직접 확인한 뒤 결정해 주세요.'),
+      if (deviceReturns)
+        const Text('전에 목록에서 빠졌던 기기가 다시 들어 있어요. 상대에게 직접 확인해 주세요.'),
       for (final device in record.devices)
         Text(
           '${device.kind == a.DeviceKind.desktop ? '데스크톱' : '모바일'} · ${publicId(device.installationId)}',

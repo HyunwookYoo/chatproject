@@ -208,6 +208,7 @@ void main() {
           peer: previous.peerId,
           acceptedGeneration: Uint8List(16),
           acceptedHash: list,
+          conflictReturns: false,
           cached: false,
         ),
       ];

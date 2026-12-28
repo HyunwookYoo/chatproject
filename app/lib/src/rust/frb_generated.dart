@@ -3664,15 +3664,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   RemoteRecordView dco_decode_remote_record_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return RemoteRecordView(
       peer: dco_decode_list_prim_u_8_strict(arr[0]),
       acceptedGeneration: dco_decode_list_prim_u_8_strict(arr[1]),
       acceptedHash: dco_decode_list_prim_u_8_strict(arr[2]),
       conflictHash: dco_decode_opt_list_prim_u_8_strict(arr[3]),
       conflict: dco_decode_opt_box_autoadd_record_view(arr[4]),
-      cached: dco_decode_bool(arr[5]),
+      conflictReturns: dco_decode_bool(arr[5]),
+      cached: dco_decode_bool(arr[6]),
     );
   }
 
@@ -5035,6 +5036,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_acceptedHash = sse_decode_list_prim_u_8_strict(deserializer);
     var var_conflictHash = sse_decode_opt_list_prim_u_8_strict(deserializer);
     var var_conflict = sse_decode_opt_box_autoadd_record_view(deserializer);
+    var var_conflictReturns = sse_decode_bool(deserializer);
     var var_cached = sse_decode_bool(deserializer);
     return RemoteRecordView(
       peer: var_peer,
@@ -5042,6 +5044,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       acceptedHash: var_acceptedHash,
       conflictHash: var_conflictHash,
       conflict: var_conflict,
+      conflictReturns: var_conflictReturns,
       cached: var_cached,
     );
   }
@@ -6229,6 +6232,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_list_prim_u_8_strict(self.acceptedHash, serializer);
     sse_encode_opt_list_prim_u_8_strict(self.conflictHash, serializer);
     sse_encode_opt_box_autoadd_record_view(self.conflict, serializer);
+    sse_encode_bool(self.conflictReturns, serializer);
     sse_encode_bool(self.cached, serializer);
   }
 

@@ -259,7 +259,8 @@ impl From<chat_core::account::AccountView> for crate::api::account::AccountView 
             remote_records: v.remote_records.into_iter().map(|r| crate::api::account::RemoteRecordView {
                 peer: r.peer.0.to_vec(), accepted_generation: r.accepted_generation.0.to_vec(),
                 accepted_hash: r.accepted_hash.to_vec(),
-                conflict_hash: r.conflict_hash.map(|h| h.to_vec()), conflict: r.conflict.map(Into::into), cached: r.cached,
+                conflict_hash: r.conflict_hash.map(|h| h.to_vec()), conflict: r.conflict.map(Into::into),
+                conflict_returns: r.conflict_returns, cached: r.cached,
             }).collect(),
             pair: v.pair.map(Into::into),
             publish_intents: v.publish_intents.into_iter().map(Into::into).collect(),

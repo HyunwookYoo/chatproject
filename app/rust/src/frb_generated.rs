@@ -4286,6 +4286,7 @@ impl SseDecode for crate::api::account::RemoteRecordView {
         let mut var_acceptedHash = <Vec<u8>>::sse_decode(deserializer);
         let mut var_conflictHash = <Option<Vec<u8>>>::sse_decode(deserializer);
         let mut var_conflict = <Option<crate::api::account::RecordView>>::sse_decode(deserializer);
+        let mut var_conflictReturns = <bool>::sse_decode(deserializer);
         let mut var_cached = <bool>::sse_decode(deserializer);
         return crate::api::account::RemoteRecordView {
             peer: var_peer,
@@ -4293,6 +4294,7 @@ impl SseDecode for crate::api::account::RemoteRecordView {
             accepted_hash: var_acceptedHash,
             conflict_hash: var_conflictHash,
             conflict: var_conflict,
+            conflict_returns: var_conflictReturns,
             cached: var_cached,
         };
     }
@@ -5816,6 +5818,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::account::RemoteRecordView {
             self.accepted_hash.into_into_dart().into_dart(),
             self.conflict_hash.into_into_dart().into_dart(),
             self.conflict.into_into_dart().into_dart(),
+            self.conflict_returns.into_into_dart().into_dart(),
             self.cached.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -7081,6 +7084,7 @@ impl SseEncode for crate::api::account::RemoteRecordView {
         <Vec<u8>>::sse_encode(self.accepted_hash, serializer);
         <Option<Vec<u8>>>::sse_encode(self.conflict_hash, serializer);
         <Option<crate::api::account::RecordView>>::sse_encode(self.conflict, serializer);
+        <bool>::sse_encode(self.conflict_returns, serializer);
         <bool>::sse_encode(self.cached, serializer);
     }
 }
