@@ -225,6 +225,11 @@ impl Manager {
         if !self.messages.group.dials.0 {
             return Ok(());
         }
+        // Without a good record of its own this device can dial nobody, and perhaps no server answers. That
+        // is no try of anybody.
+        if !self.local_authorized() {
+            return Ok(());
+        }
         let Some(epoch) = self.shared.network.online_epoch() else {
             return Ok(());
         };

@@ -2011,6 +2011,10 @@ impl Manager {
         self.ensure_ready(request)?;
         let old_accepted = self.local()?.records.accepted.as_ref().map(|r| r.hash);
         if self.local()?.records.encode() == records.encode() {
+            // Nothing to store; only what is kept in memory may differ.
+            if let Some(AccountState::Active(local)) = &mut self.state {
+                local.records = records;
+            }
             return Ok(());
         }
         let revision = self
@@ -2278,22 +2282,22 @@ impl Manager {
     ) -> Result<(), CoreError> {
         self.ensure_ready(request)?;
         let now = self.services.clock.unix_seconds();
+        let mut records = self.local()?.records.clone();
+        records.unconfirm();
         if matches!(action, Action::Refresh) {
-            let mut records = self.local()?.records.clone();
-            if records.drop_older_conflict(now) {
-                self.commit_records(records, request).await?;
-            }
+            records.drop_old_conflict(self.local()?, now)?;
         }
+        self.commit_records(records, request).await?;
         let local = self.publishable(action)?;
         let peer = local.keys.peer_id();
-        let older = matches!(&lookup, Ok(super::Lookup::Found(packet))
+        let history = matches!(&lookup, Ok(super::Lookup::Found(packet))
             if super::publication::SignedRecord::new(packet.clone(), peer)
-                .is_ok_and(|found| local.records.is_older_copy(&found, now)));
+                .is_ok_and(|found| local.records.is_history(&found)));
         let lookup = match action {
-            // An older copy of my record says no more than a lookup that finds nothing (M3 5.1).
-            Action::Refresh if older => Ok(super::Lookup::CompletedAbsent),
+            // History says no more than a lookup that finds nothing (M3 5.1).
+            Action::Refresh if history => Ok(super::Lookup::CompletedAbsent),
             // It is no fresh base for a change to the list.
-            Action::Revoke(_) if older && local.records.conflict.is_none() => {
+            Action::Revoke(_) if history && local.records.conflict.is_none() => {
                 return Err(unavailable(ErrorCode::RecordUnavailable));
             }
             _ => lookup,
@@ -4430,9 +4434,10 @@ impl Manager {
             self.observe_remote(peer, signed, request, durable).await
         }
     }
-    /// Takes what a device showed of this account's record. A list with a device that this account
-    /// revoked is no news: the lost device can sign its old list again and dial with it at any
-    /// time, and must not close this account's other sessions by that.
+    /// Takes what a device showed of this account's record. History (`is_history`) is no news. A
+    /// list with a device that this account revoked is none either: the lost device can sign its
+    /// old list again and dial with it at any time, and must not close this account's other
+    /// sessions by that.
     async fn apply_record_change(
         &mut self,
         signed: &super::publication::SignedRecord,
@@ -4443,17 +4448,16 @@ impl Manager {
             .accepted
             .as_ref()
             .ok_or_else(|| unavailable(ErrorCode::AccountRestricted))?;
-        let result = if records.conflict.is_none() && signed.hash == previous.hash
-            || records.is_stale_renewal(signed)
+        let result = if records.conflict.is_none()
+            && (signed.hash == previous.hash || records.is_history(signed))
             || records.accept_own(signed, self.services.clock.unix_seconds())
             || records.lists_revoked(&signed.record)
         {
             Ok(())
         } else {
-            // As in `hold`, an older copy does not take the place of a real conflict.
-            let older = records.is_older_copy(signed, self.services.clock.unix_seconds());
+            // As in `hold`, an older record does not take the place of a held conflict.
             records.observed_seq = records.observed_seq.max(signed.seq);
-            if records.conflict.is_none() || !older {
+            if records.conflict.as_ref().is_none_or(|c| signed.seq >= c.seq) {
                 records.conflict = Some(signed.clone());
             }
             records.state = PublicationState::Conflict;

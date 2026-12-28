@@ -364,7 +364,7 @@ async fn retained_republish_ack_stays_conflicted_until_lookup_and_explicit_confi
     let accepted = local.records.accepted.as_ref().unwrap().clone();
     let mut other = accepted.record.clone();
     other.devices[0].kind = DeviceKind::Mobile;
-    local.records.conflict = Some(signed(&local.keys, &other, OLD_SEQ));
+    local.records.conflict = Some(signed(&local.keys, &other, ACCEPTED_SEQ));
     let mut h = Harness::new(local, Some(accepted.packet.clone())).await;
     assert_eq!(
         h.manager

@@ -453,6 +453,33 @@ async fn unknown_device_join_request_is_looked_up() {
     assert_eq!(b1.account.mls_test_rejoin_total().await.unwrap(), 0);
 }
 
+/// A lookup that finds only an older copy of A's record says nothing new, so it does not drop
+/// what waits for A's list: a device that the newer list has may have sent it.
+#[tokio::test]
+async fn an_older_copy_is_no_fresh_list_for_a_held_join_request() {
+    let (a1, b1, net, conv) = two_party(&[A1], &[B1]).await;
+    let mb = b1.account.storage_test_fixture().messages().await.unwrap();
+    let k9 = chat_core::storage_fixture::mls_detached_key_package(a1.peer, [29; 32]);
+    let older = packet(A, &[A1], A, NOW - 1, NOW + 599, (NOW - 1) * 1_000_000);
+    publish(&net, A, &older);
+    let from_cache = || {
+        let events = b1.events.0.lock().unwrap();
+        events.iter().filter(|e| matches!(e, CoreEvent::AccountCacheUsed { .. })).count()
+    };
+    let before = from_cache();
+    assert_eq!(
+        mb.mls_join_request(conv, a1.peer, a1.peer, k9, NOW * 1000)
+            .await
+            .unwrap(),
+        "held"
+    );
+    settle!([&b1], from_cache() > before);
+    assert_eq!(state(&b1, conv).await.holds, 1);
+    // The record itself settles it.
+    publish(&net, A, &record(A, &[A1], 0));
+    settle!([&b1], state(&b1, conv).await.holds == 0);
+}
+
 /// A1 and B1 in a group at epoch 1, nothing left to deliver.
 async fn two_party(
     a_devices: &[u8],
