@@ -2,14 +2,14 @@
 //!
 //! Every inner body is canonical CBOR `[1, op, ...]` and at most `MAX_INNER` (61,434 B), so the
 //! complete account envelope `auth::envelope(18, inner)` stays within the 61,440 B frame limit.
-//! Requests use ops 0-4 and replies ops 8-13 so a request can never be read as a reply. Decoding
+//! Requests use ops 0-5 and replies ops 8-14 so a request can never be read as a reply. Decoding
 //! follows `mls::wire`: the size is checked before anything is parsed, byte strings and text are
 //! borrowed (never allocated from a length claim) until their length is checked, array lengths
 //! are bounded before any element is read, and the result must re-encode to exactly the input.
 use super::PAGE_MAX_ENTRIES;
 use crate::account::{InstallationId, PeerId};
 use crate::message::push_store::MAX_HANDLE;
-use crate::message::types::{ConversationId, MessageId};
+use crate::message::types::{ConversationId, MessageId, MessageKey};
 use crate::mls::wire::MAX_INNER;
 use crate::{CoreError, ErrorCode};
 use minicbor::{Decoder, Encoder};
@@ -41,12 +41,14 @@ const OP_NOTIFY: u64 = 1;
 const OP_PLAIN_REQ: u64 = 2;
 const OP_HANDOFF: u64 = 3;
 const OP_ANNOUNCE: u64 = 4;
+const OP_TEXT_REQ: u64 = 5;
 const OP_SYNC_RESP: u64 = 8;
 const OP_OK: u64 = 9;
 const OP_PLAIN: u64 = 10;
 const OP_NO_PLAIN: u64 = 11;
 const OP_BUSY: u64 = 12;
 const OP_REFUSED: u64 = 13;
+const OP_TEXT: u64 = 14;
 
 const BODY_FRAME: u64 = 1;
 const BODY_DELIVERED: u64 = 2;
@@ -99,6 +101,17 @@ pub struct PlainRecord {
     pub body: String,
 }
 
+impl PlainRecord {
+    pub(crate) fn key(&self) -> MessageKey {
+        MessageKey {
+            conversation: self.conversation,
+            sender: self.sender_peer,
+            installation: self.sender_install,
+            id: self.msg_id,
+        }
+    }
+}
+
 /// A ciphertext an own device passes to a mailbox for delivery.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HandoffEntry {
@@ -114,6 +127,9 @@ pub enum MailboxFrame {
     SyncReq { since_seq: u64 },
     Notify { head_seq: u64 },
     PlainReq { seq: u64 },
+    /// The text itself, whether the log still has its entry or not. An older device answers
+    /// `Busy`, as to anything it cannot read.
+    TextReq(MessageKey),
     /// One to `PAGE_MAX_ENTRIES` entries.
     Handoff { entries: Vec<HandoffEntry> },
     /// Whether the sender is a mailbox, its own-device push handle (M7 spec 5.2; `None`: it has
@@ -163,6 +179,12 @@ pub enum MailboxReply {
     },
     Ok,
     Plain(PlainRecord),
+    /// `seen`: it is read there, and that device shares what is read.
+    Text {
+        record: PlainRecord,
+        payload_hash: [u8; 32],
+        seen: bool,
+    },
     NoPlain,
     Busy,
     /// The peer is not (or no longer) one of the account's devices.
@@ -454,6 +476,19 @@ impl MailboxFrame {
                 e = start(3, OP_PLAIN_REQ);
                 e.u64(*seq).unwrap();
             }
+            Self::TextReq(key) => {
+                e = start(3, OP_TEXT_REQ);
+                e.array(4)
+                    .unwrap()
+                    .bytes(&key.conversation.0)
+                    .unwrap()
+                    .bytes(&key.sender.0)
+                    .unwrap()
+                    .bytes(&key.installation.0)
+                    .unwrap()
+                    .bytes(&key.id.0)
+                    .unwrap();
+            }
             Self::Handoff { entries } => {
                 e = start(3, OP_HANDOFF);
                 e.array(entries.len() as u64).unwrap();
@@ -511,6 +546,17 @@ impl MailboxFrame {
                 head_seq: int(&mut d)?,
             },
             OP_PLAIN_REQ => Self::PlainReq { seq: int(&mut d)? },
+            OP_TEXT_REQ => {
+                if array(&mut d, 4)? != 4 {
+                    return Err(invalid());
+                }
+                Self::TextReq(MessageKey {
+                    conversation: conversation(&mut d)?,
+                    sender: peer(&mut d)?,
+                    installation: install(&mut d)?,
+                    id: msg_id(&mut d)?,
+                })
+            }
             OP_HANDOFF => {
                 let n = array(&mut d, PAGE_MAX_ENTRIES)?;
                 if n == 0 {
@@ -586,6 +632,15 @@ impl MailboxReply {
                 e = start(11, OP_PLAIN);
                 put_record(&mut e, record);
             }
+            Self::Text {
+                record,
+                payload_hash,
+                seen,
+            } => {
+                e = start(13, OP_TEXT);
+                put_record(&mut e, record);
+                e.bytes(payload_hash).unwrap().bool(*seen).unwrap();
+            }
             Self::NoPlain => e = start(2, OP_NO_PLAIN),
             Self::Busy => e = start(2, OP_BUSY),
             Self::Refused => e = start(2, OP_REFUSED),
@@ -613,6 +668,11 @@ impl MailboxReply {
             }
             (OP_OK, 2) => Self::Ok,
             (OP_PLAIN, 11) => Self::Plain(take_record(&mut d)?),
+            (OP_TEXT, 13) => Self::Text {
+                record: take_record(&mut d)?,
+                payload_hash: fixed(&mut d)?,
+                seen: d.bool().map_err(|_| invalid())?,
+            },
             (OP_NO_PLAIN, 2) => Self::NoPlain,
             (OP_BUSY, 2) => Self::Busy,
             (OP_REFUSED, 2) => Self::Refused,

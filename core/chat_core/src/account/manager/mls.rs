@@ -361,14 +361,9 @@ pub(super) struct Origin {
 pub(super) enum Via {
     /// Over an authenticated session with the device that sent it; it waits for the answer.
     Direct(Box<Session>),
-    /// Entry `seq` of own device `holder`'s log (M6 sync): nobody waits for an answer, and
-    /// nothing is sent to the original sender.
-    Mailbox {
-        holder: InstallationId,
-        // Names the entry for the plaintext hand-over (Task 7).
-        #[allow(dead_code)]
-        seq: u64,
-    },
+    /// Own device `holder`'s log (M6 sync): nobody waits for an answer, and nothing is sent to the
+    /// original sender.
+    Mailbox { holder: InstallationId },
     /// A push (M7 spec 5.3): no device carried it, nobody waits for an answer, and nothing is
     /// sent to the sender (it learns of the delivery from its next direct attempt).
     Push,
