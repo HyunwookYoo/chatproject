@@ -47,6 +47,13 @@ class FakeAccountClient implements AccountClient {
     if (commandError != null) throw commandError!;
   }
 
+  final dismissed = <List<int>>[];
+  @override
+  Future<void> dismissNewDevice(List<int> peer) async {
+    dismissed.add(List.of(peer));
+    if (commandError != null) throw commandError!;
+  }
+
   Object? openError;
   Object? commandError;
   @override

@@ -573,6 +573,39 @@ void main() {
   );
 
   testWidgets(
+    'a new device of the contact is one line that goes when it is put away',
+    (t) async {
+      await f.open();
+      f.newDevice(3, shown: false);
+      await show(t);
+      expect(find.text('새 기기가 있어요'), findsNothing, reason: 'that is 3');
+
+      f.newDevice(4, shown: true);
+      await t.pumpAndSettle();
+      expect(find.text('새 기기가 있어요'), findsOneWidget);
+      expect(find.byType(TextField), findsOneWidget, reason: 'can be sent');
+      f.accountClient.commandError = const rust.CoreError(
+        code: rust.ErrorCode.storageFull,
+        detail: 'private',
+      );
+      await t.tap(find.text('닫기'));
+      await t.pumpAndSettle();
+      expect(find.text('새 기기가 있어요'), findsOneWidget);
+
+      f.accountClient.commandError = null;
+      await t.tap(find.text('닫기'));
+      f.newDevice(5, shown: false);
+      await t.pumpAndSettle();
+      expect(f.accountClient.dismissed, [bytes(2), bytes(2)]);
+      expect(find.text('새 기기가 있어요'), findsNothing);
+
+      f.newDevice(6, shown: true);
+      await t.pumpAndSettle();
+      expect(find.text('새 기기가 있어요'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'conversation with a deleted contact keeps history without a composer',
     (t) async {
       await t.binding.setSurfaceSize(const Size(800, 1600));

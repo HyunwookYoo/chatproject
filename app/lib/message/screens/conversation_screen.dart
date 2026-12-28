@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../group/invite_card.dart';
+import '../../src/rust/api/account.dart' show ContactView;
 import '../../theme/tokens.dart';
 import '../message_bridge.dart';
 import '../message_model.dart';
@@ -31,13 +32,11 @@ class ConversationScreen extends StatefulWidget {
 class _ConversationScreenState extends State<ConversationScreen> {
   MessageModel get model => widget.model;
 
-  /// False after the contact was deleted: the history stays, nothing can be
+  /// Null after the contact was deleted: the history stays, nothing can be
   /// sent (invite consent spec 13.1).
-  bool get _contact =>
-      model.account.snapshot?.contacts.any(
-        (contact) => listEquals(contact.peerId, widget.peer),
-      ) ??
-      false;
+  ContactView? get _contact => model.account.snapshot?.contacts
+      .where((contact) => listEquals(contact.peerId, widget.peer))
+      .firstOrNull;
 
   @override
   void initState() {
@@ -158,21 +157,45 @@ class _ConversationScreenState extends State<ConversationScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final contact = _contact;
+    final view = _contact;
+    final contact = view != null;
     return Scaffold(
       appBar: AppBar(title: Text(peerLabel(model, widget.peer))),
       body: SafeArea(
-        child: RoomView(
-          model: model,
-          room: PersonRoom(widget.peer),
-          row: (row) => _message(row, contact: contact),
-          empty: contact ? '첫 메시지를 보내 보세요.' : null,
-          closed: contact
-              ? null
-              : const Padding(
-                  padding: EdgeInsets.all(12),
-                  child: Text('연락처에서 삭제한 상대예요. 다시 연락처에 추가하면 메시지를 보낼 수 있어요.'),
+        child: Column(
+          children: [
+            if (view?.newDevice ?? false)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  children: [
+                    const Expanded(child: Text('새 기기가 있어요')),
+                    TextButton(
+                      onPressed: model.account.busy
+                          ? null
+                          : () => model.account.dismissNewDevice(widget.peer),
+                      child: const Text('닫기'),
+                    ),
+                  ],
                 ),
+              ),
+            Expanded(
+              child: RoomView(
+                model: model,
+                room: PersonRoom(widget.peer),
+                row: (row) => _message(row, contact: contact),
+                empty: contact ? '첫 메시지를 보내 보세요.' : null,
+                closed: contact
+                    ? null
+                    : const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Text(
+                          '연락처에서 삭제한 상대예요. 다시 연락처에 추가하면 메시지를 보낼 수 있어요.',
+                        ),
+                      ),
+              ),
+            ),
+          ],
         ),
       ),
     );

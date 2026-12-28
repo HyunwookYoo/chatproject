@@ -314,6 +314,13 @@ pub async fn confirm_safety(peer: Vec<u8>, digest: Vec<u8>) -> Result<(), CoreEr
         .await
         .map_err(Into::into)
 }
+/// Puts away the notice that the contact has a new device, until the next one.
+pub async fn dismiss_new_device(peer: Vec<u8>) -> Result<(), CoreError> {
+    handle()?
+        .dismiss_new_device(chat_core::account::PeerId(id(peer)?))
+        .await
+        .map_err(Into::into)
+}
 /// Deletes the contact on this device; history stays (invite consent spec 13).
 pub async fn delete_contact(peer: Vec<u8>) -> Result<(), CoreError> {
     handle()?

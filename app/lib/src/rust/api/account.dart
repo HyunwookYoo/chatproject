@@ -73,6 +73,10 @@ Future<void> confirmSafety({
   digest: digest,
 );
 
+/// Puts away the notice that the contact has a new device, until the next one.
+Future<void> dismissNewDevice({required List<int> peer}) =>
+    RustLib.instance.api.crateApiAccountDismissNewDevice(peer: peer);
+
 /// Deletes the contact on this device; history stays (invite consent spec 13).
 Future<void> deleteContact({required List<int> peer}) =>
     RustLib.instance.api.crateApiAccountDeleteContact(peer: peer);
