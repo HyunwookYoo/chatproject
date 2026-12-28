@@ -41,7 +41,8 @@
 //! back-off capped at `MAILBOX_MAX_DELAY_MS`) and logs how it ended as a note for the origin:
 //! `Delivered`, or `HandoffStop` when the peer could not open it, which the origin takes as its
 //! own decrypt failure (only the origin re-encrypts). A peer without the group yet is tried
-//! again, with a push handle or queue address up to `REFUSED_TRIES` times. The origin keeps
+//! again. After `REFUSED_TRIES` refusals what is no message here (a push handle, a queue address, or
+//! a text that this device only has the ciphertext of) goes once an hour. The origin keeps
 //! retrying too; the peer drops the duplicate.
 //!
 //! The mailbox role (spec 8.4): a device set as a mailbox (`set_mailbox`) tells my other devices

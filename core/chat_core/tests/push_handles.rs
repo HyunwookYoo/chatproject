@@ -401,10 +401,10 @@ async fn handle_that_nobody_can_open_is_given_up() {
 }
 
 /// A1 hands its new handle to its mailbox A2, and then its group loses to that of B1. A1 seals the
-/// handle again in B1's group and brings it to B1 itself. Nobody can open what A2 has, so A2 stops
-/// sending it after a while, but not a text, which A1 may still replace.
+/// handle again in B1's group and brings it to B1 itself. Nobody can open what A2 has, so after a while
+/// A2 sends it once an hour only, but a text, which A1 may still replace, as often as before.
 #[tokio::test]
-async fn mailbox_gives_up_a_handle_of_a_lost_group() {
+async fn mailbox_seldom_tries_a_handle_of_a_lost_group() {
     let (a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
     let [a1, a2] = <[Fixture; 2]>::try_from(a).ok().unwrap();
     let _proxy = proxy(&net);
@@ -440,21 +440,27 @@ async fn mailbox_gives_up_a_handle_of_a_lost_group() {
             && push_state(&a1).await.deliveries.is_empty()
     );
     let _a1 = stop(a1);
-    let due = async || {
-        let mut rows = handed().await;
+    // The tries of the text, and those of the handle.
+    let tries = async || {
+        let rows = handed().await;
         assert!(rows.iter().zip(&old).all(|(now, old)| now.ciphertext == old.ciphertext));
-        rows.retain(|r| r.next_retry_at_ms < i64::MAX as u64);
-        rows.into_iter().map(|r| r.msg_id).collect::<Vec<_>>()
+        let (text, handle): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.msg_id == text.id);
+        (text[0].attempts, handle[0].attempts)
     };
-    assert_eq!(due().await.len(), 2);
-    let mut rounds = 0;
-    while due().await.len() == 2 {
-        rounds += 1;
-        assert!(rounds < 900, "still sent");
-        step(&[&a2, &b1], 30_000).await;
-    }
-    assert_eq!(due().await, [text.id]);
-    assert!(rounds > 250, "{rounds} rounds");
+    let hours = async |hours: u32| {
+        let before = tries().await;
+        for _ in 0..hours * 120 {
+            step(&[&a2, &b1], 30_000).await;
+        }
+        let after = tries().await;
+        (after.0 - before.0, after.1 - before.1)
+    };
+    let (_, handle) = hours(2).await;
+    assert!(handle > 100, "{handle} tries of the handle");
+    hours(3).await;
+    let (text, handle) = hours(4).await;
+    assert!(text > 200, "{text} tries of the text");
+    assert!((3..=5).contains(&handle), "{handle} tries of the handle");
 }
 
 /// B1 did not get what A1 said in a group that is lost: its handle, or that push is off. The group that
