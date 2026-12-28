@@ -194,7 +194,10 @@ impl RemovedPeers {
         self.0.len() != before
     }
     pub(crate) fn contains(&self, peer: PeerId) -> bool {
-        self.0.iter().any(|r| r.peer == peer)
+        self.peers().any(|p| p == peer)
+    }
+    pub(crate) fn peers(&self) -> impl Iterator<Item = PeerId> + '_ {
+        self.0.iter().map(|r| r.peer)
     }
     /// Whether an invite issued at `issued_at` may not add `peer` again: it was made by the time
     /// `peer` was deleted.

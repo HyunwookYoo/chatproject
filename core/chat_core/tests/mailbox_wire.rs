@@ -164,6 +164,43 @@ fn independent_vectors_for_requests_and_replies() {
     assert_eq!(seen, 14);
 }
 
+/// The request for a text by its key, and its answer (spec 6.5).
+#[test]
+fn a_text_is_asked_for_by_its_key() {
+    let key = chat_core::storage_fixture::MessageKey {
+        conversation: CONV,
+        sender: PEER,
+        installation: INSTALL,
+        id: MSG,
+    };
+    let request = MailboxFrame::TextReq(key).inner();
+    let mut expected = vec![0x83, 0x01, 0x05, 0x84];
+    for id in [&CONV.0, &PEER.0, &INSTALL.0] {
+        expected.extend([0x58, 0x20]);
+        expected.extend(id);
+    }
+    expected.push(0x50);
+    expected.extend(MSG.0);
+    assert_eq!(*request, expected);
+    assert!(MailboxFrame::decode(&request).unwrap() == MailboxFrame::TextReq(key));
+    assert!(MailboxReply::decode(&request).is_err());
+
+    let record = plain("hello".into());
+    let mut expected = MailboxReply::Plain(record.clone()).inner().to_vec();
+    (expected[0], expected[2]) = (0x8d, 0x0e);
+    expected.extend([0x58, 0x20]);
+    expected.extend([6; 32]);
+    expected.push(0xf5);
+    let reply = MailboxReply::Text {
+        record,
+        payload_hash: [6; 32],
+        seen: true,
+    };
+    assert_eq!(*reply.inner(), expected);
+    assert!(MailboxReply::decode(&expected).unwrap() == reply);
+    assert!(MailboxFrame::decode(&expected).is_err());
+}
+
 #[test]
 fn requests_and_replies_do_not_cross_decode() {
     for v in fixture()["vectors"].as_array().unwrap() {

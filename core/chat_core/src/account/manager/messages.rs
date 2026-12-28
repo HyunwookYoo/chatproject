@@ -766,7 +766,7 @@ impl Manager {
             }
         }
     }
-    fn refuses_texts(&self, device: InstallationId) -> bool {
+    pub(super) fn refuses_texts(&self, device: InstallationId) -> bool {
         let refused = self.messages.refused.get(&device);
         refused.is_some_and(|(_, until)| self.schedule_now() < *until)
     }

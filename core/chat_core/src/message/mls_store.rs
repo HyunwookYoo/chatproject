@@ -1561,6 +1561,8 @@ fn store_text(
     if collision {
         return Ok(Stored::Rejected);
     }
+    // By whichever way it came: it does not wait for its contact any more.
+    super::mailbox_store::stop_waiting(tx, key)?;
     // What another own device learned about this message before it came here (spec 6.4,
     // Review Focus 1): read by me (kind 1), or delivered (2) or read (3) by the peer.
     let ahead: Vec<(u8, i64)> = {

@@ -448,3 +448,132 @@ async fn delivered_pulled_before_the_handoff_frame_keeps_it_out() {
     assert!(handoffs(&a2).await.is_empty(), "no row");
     assert!(sends(&a2).await.is_empty(), "no attempt");
 }
+
+async fn connected(a: &Fixture, b: &Fixture) -> bool {
+    let id = installation(b).await;
+    let (_, sessions) = a.account.mls_test_sessions().await.unwrap();
+    sessions.iter().any(|(i, _)| *i == id)
+}
+
+/// A1, its mailbox A2, B1 and B2 in one group. A2 has a session with both devices of B; B1's is the
+/// older one, so a ciphertext goes to B1 first.
+async fn two_and_two() -> (Fixture, Fixture, Fixture, Fixture, Arc<Backend>) {
+    let (mut a, b1, net, conv) = accounts(&[A1, A2], &[B1, B2]).await;
+    let a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    mark_mailbox(&a1, &a2).await;
+    let b2 = device(B, B2, &record(B, &[B1, B2], 0), &net).await;
+    b2.account.intro_test_hold(true).await.unwrap();
+    link(&a2, &b2).await;
+    befriend(&b2, &a2).await;
+    let ib2 = installation(&b2).await;
+    a2.account.mls_test_dial(b2.peer, ib2).await.unwrap();
+    settle!(
+        [&a1, &a2, &b1, &b2],
+        connected(&a2, &b2).await
+            && agreed(&a1, &a2, conv).await
+            && agreed(&a2, &b1, conv).await
+            && agreed(&a2, &b2, conv).await
+            && state(&a2, conv).await.deliveries.is_empty()
+    );
+    (a1, a2, b1, b2, net)
+}
+
+/// `two_and_two`, and B1 deleted A.
+async fn refused_by_b1() -> (Fixture, Fixture, Fixture, Fixture, Arc<Backend>) {
+    let all = two_and_two().await;
+    all.2.account.delete_contact(all.0.peer).await.unwrap();
+    all
+}
+
+/// A1 hands text `n` to A2 without an attempt of its own, and goes off.
+async fn hand_over(a1: Fixture, a2: &Fixture, b: PeerId, n: u8) -> (MessageKey, tempfile::TempDir) {
+    a1.account.message_test_hold_scheduler(true).await.unwrap();
+    let messages = a1.account.messages();
+    let sent = messages.send_text(b, MessageId([n; 16]), format!("text {n}"));
+    let key = sent.await.unwrap().key;
+    until!(connected(&a1, a2).await);
+    assert_eq!(a1.account.mailbox_background().await.unwrap(), 1);
+    (key, stop(a1))
+}
+
+/// Invite consent spec 13.6: the text goes on to B2 at once. B1 is not asked for the next one.
+#[tokio::test]
+async fn handoff_goes_to_the_device_that_still_has_me() {
+    let (a1, a2, b1, b2, net) = refused_by_b1().await;
+    let (one, a1) = hand_over(a1, &a2, b1.peer, 1).await;
+    until!(message(&b2, one).await.is_some() && handoffs(&a2).await.is_empty());
+    assert_eq!(sends(&a2).await.len(), 2, "B1, then B2");
+
+    let a1 = on(a1, &net, &[&a2]).await;
+    settle!(
+        [&a1, &a2],
+        delivery(&a1, one).await == DeliveryState::Delivered
+    );
+    let (two, _a1) = hand_over(a1, &a2, b1.peer, 2).await;
+    until!(message(&b2, two).await.is_some() && handoffs(&a2).await.is_empty());
+    assert_eq!(sends(&a2).await.len(), 3, "B2 only");
+    assert!(message(&b1, one).await.is_none() && message(&b1, two).await.is_none());
+}
+
+/// As above, but A2 has no session with B2: it dials it.
+#[tokio::test]
+async fn handoff_dials_the_device_that_still_has_me() {
+    let (a1, a2, b1, b2, _net) = refused_by_b1().await;
+    let ib2 = installation(&b2).await;
+    a2.account.mls_test_close_session(ib2).await.unwrap();
+    until!(!connected(&a2, &b2).await);
+    let (key, _a1) = hand_over(a1, &a2, b1.peer, 1).await;
+    until!(message(&b2, key).await.is_some() && handoffs(&a2).await.is_empty());
+    assert!(connected(&a2, &b1).await);
+}
+
+/// No device of B takes it: each is asked once, then A2 goes on with B1, once in 30 s. B1 adds A
+/// back, which nothing tells A2, and gets it with the next try.
+#[tokio::test]
+async fn handoff_no_device_takes_is_tried_again() {
+    let (a1, a2, b1, b2, _net) = refused_by_b1().await;
+    b2.account.delete_contact(a2.peer).await.unwrap();
+    let (key, _a1) = hand_over(a1, &a2, b1.peer, 1).await;
+    for tries in 2..10 {
+        until!(handoffs(&a2).await[0].attempts >= tries);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(sends(&a2).await.len() as u64, tries);
+        a2.clock.advance_monotonic_ms(30_000);
+    }
+    until!(handoffs(&a2).await[0].attempts == 10);
+    b1.account.intro_test_hold(true).await.unwrap();
+    befriend(&b1, &a2).await;
+    a2.clock.advance_monotonic_ms(30_000);
+    until!(message(&b1, key).await.is_some() && handoffs(&a2).await.is_empty());
+}
+
+/// B1 sent A2 a text, deleted A and refused a text of A1. Then A1 gets the old text from A2's log:
+/// that does not show that B1 has A again, so B1 is not asked for the next one.
+#[tokio::test]
+async fn an_old_text_from_the_log_does_not_end_a_refusal() {
+    let (a1, a2, b1, b2, net) = two_and_two().await;
+    let a1 = stop(a1);
+    let old = delivered(&b1, &a2, &[&b2], 9).await;
+    b1.account.delete_contact(a2.peer).await.unwrap();
+    let a1 = start(a1, net).await;
+    for b in [&b1, &b2] {
+        link(&a1, b).await;
+        let id = installation(b).await;
+        a1.account.mls_test_dial(b.peer, id).await.unwrap();
+        until!(connected(&a1, b).await);
+    }
+    let one = send(&a1, &b1, 1, "1").await.key;
+    until!(delivery(&a1, one).await == DeliveryState::Delivered);
+    assert!(message(&b1, one).await.is_none());
+
+    link(&a1, &a2).await;
+    a1.account.mailbox_sync_now().await.unwrap();
+    until!(message(&a1, old).await.is_some() && caught_up(&a1, &a2).await);
+    let before = app_ciphertexts(&a1).await.len();
+    let two = send(&a1, &b1, 2, "2").await.key;
+    until!(delivery(&a1, two).await == DeliveryState::Delivered);
+    quiet(&[&a1, &a2, &b1, &b2]).await;
+    let frames = app_ciphertexts(&a1).await.len() - before;
+    assert_eq!(frames, 3, "B2, and the copies for B1 and A2");
+}

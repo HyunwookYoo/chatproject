@@ -555,7 +555,7 @@ impl Messages {
         now: u64,
     ) -> Result<bool, CoreError> {
         let holder = crate::account::InstallationId([0; 32]);
-        match self.mailbox(MailboxDbOp::StorePlain { record: Box::new(record), peer, ct_hash, holder, now }).await? {
+        match self.mailbox(MailboxDbOp::StorePlain { record: Box::new(record), peer, ct_hash, seen: false, holder, now }).await? {
             MailboxDbReply::Stored(stored) => Ok(stored),
             _ => unreachable!(),
         }

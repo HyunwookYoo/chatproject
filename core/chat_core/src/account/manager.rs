@@ -4573,6 +4573,7 @@ impl Manager {
             self.auth.strangers.retain(|r| r.peer != peer);
         }
         self.release_contact(peer).await;
+        self.mailbox_contact_added(request).await;
         Ok(())
     }
     /// `AccountHandle::contact_test_add`: a bare contact, through the one place contacts are added.

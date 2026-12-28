@@ -474,6 +474,50 @@ async fn handed_off_entry_is_queued_by_mailbox() {
     assert_eq!(texts_from(&b1, conv, key.sender).await.len(), 1);
 }
 
+/// Invite consent spec 13.6: B1 refuses the text A1 handed to A2, and B2 takes it a moment later.
+/// Nothing goes to the server for it.
+#[tokio::test]
+async fn handed_off_text_the_next_device_takes_is_not_queued() {
+    let (ra, rb) = (week_record(A, &[A1, A2]), week_record(B, &[B1, B2]));
+    let (mut a, b1, net, conv) = accounts_with(&[A1, A2], ra, rb.clone()).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let b2 = device(B, B2, &rb, &net).await;
+    b2.account.intro_test_hold(true).await.unwrap();
+    link(&a2, &b2).await;
+    befriend(&b2, &a2).await;
+    let ib2 = installation(&b2).await;
+    a2.account.mls_test_dial(b2.peer, ib2).await.unwrap();
+    let server = queue_server(&net);
+    for f in [&a2, &b1, &b2] {
+        configure(f, QUEUE_URL);
+    }
+    settle!(
+        [&a1, &a2, &b1, &b2],
+        ready_with(&a2, ib2)
+            && agreed(&a1, &b2, conv).await
+            && peer_queue(&a2, conv, &b1).await.flatten().is_some()
+            && peer_queue(&a2, conv, &b2).await.flatten().is_some()
+            && announced_by(&a2).await
+    );
+    a2.account.set_mailbox(true).await.unwrap();
+    let marks = a1.account.storage_test_fixture();
+    let ia2 = installation(&a2).await;
+    marks.mailbox_mark(ia2, true, NOW * 1000).await.unwrap();
+    b1.account.delete_contact(a2.peer).await.unwrap();
+    a1.account.message_test_hold_scheduler(true).await.unwrap();
+    let before = server.sends(&a2).len();
+    let key = send(&a1, &b1, 1, "handed over").await.key;
+    assert_eq!(a1.account.mailbox_background().await.unwrap(), 1);
+    settle!(
+        [&a1, &a2],
+        message(&b2, key).await.is_some() && mailbox(&a2).await.handoff_rows.is_empty()
+    );
+    let tries = a2.account.mailbox_test_handoff_sends().await.unwrap();
+    assert_eq!(tries.len(), 2, "B1, then B2");
+    quiet(&[&a1, &a2, &b1, &b2]).await;
+    assert_eq!(server.sends(&a2).len(), before);
+}
+
 /// Global Constraints: a sender in the mode "never" puts nothing into any queue, though it
 /// keeps A1's.
 #[tokio::test]
