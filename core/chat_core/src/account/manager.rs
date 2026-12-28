@@ -4767,13 +4767,14 @@ impl Manager {
         self.stop_group_setup(conversation);
         Ok(())
     }
-    /// Both accounts have each other now (spec 10): the texts `peer` refused may go again, and
-    /// the conversation's group back-off ends. Without `peer`'s record the release fails here;
-    /// the next session's `install_grant` does it.
+    /// Both accounts have each other now (spec 10): the texts `peer` refused may go again, what was
+    /// handed over for it is due, and the conversation's group back-off ends. Without `peer`'s record
+    /// the release fails here; the next session's `install_grant` does it.
     async fn release_contact(&mut self, peer: PeerId) {
         // The dial for a text goes to another device; the text goes to the one that is here.
         self.stop_acquiring(peer);
         let _ = self.release_message_peer(peer, None).await;
+        self.mailbox_wake(peer);
         self.retry_group_with(peer);
     }
     /// The conversation with `peer` stops backing off its group setup.

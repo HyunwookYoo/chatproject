@@ -553,6 +553,105 @@ async fn contact_that_deleted_me_and_adds_me_again_gets_the_handle() {
     );
 }
 
+/// B1 deleted A. The phone A1 hands its handle for B1 to its mailbox A2, `with_text` a text too, and goes
+/// off. B1 is connected to A2 for 3 hours and refuses what A2 brings.
+async fn mailbox_of_a_contact_that_deleted_me(
+    with_text: bool,
+) -> (Fixture, Fixture, Arc<Backend>, ConversationId) {
+    let (a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let [a1, a2] = <[Fixture; 2]>::try_from(a).ok().unwrap();
+    let _proxy = proxy(&net);
+    let all = [&a1, &a2, &b1];
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    let mut text = None;
+    if with_text {
+        a1.account.message_test_hold_scheduler(true).await.unwrap();
+        text = Some(send(&a1, &b1, 1, "to a contact that deleted me").await.key);
+    }
+    android(&a1, "token-a1").await;
+    settle!(all, push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
+    a2.account.set_mailbox(true).await.unwrap();
+    let fixture = a1.account.storage_test_fixture();
+    fixture.mailbox_mark(installation(&a2).await, true, NOW * 1000).await.unwrap();
+    a1.account.mailbox_background().await.unwrap();
+    settle!(
+        all,
+        mailbox(&a2).await.handoff_rows.len() == 1 + usize::from(with_text)
+            && match text {
+                Some(text) => message(&a2, text).await.is_some(),
+                None => true,
+            }
+    );
+    drop(stop(a1));
+    for _ in 0..360 {
+        step(&[&a2, &b1], 30_000).await;
+    }
+    (a2, b1, net, conv)
+}
+
+/// The tries of what A2 has while the clocks of `on` move by 2 hours, the most tried last.
+async fn tries_in_2_hours(a2: &Fixture, on: &[&Fixture]) -> Vec<u64> {
+    let tries = async || {
+        let rows = mailbox(a2).await.handoff_rows;
+        rows.iter().map(|r| r.attempts).collect::<Vec<_>>()
+    };
+    let before = tries().await;
+    for _ in 0..240 {
+        step(on, 30_000).await;
+    }
+    let mut more: Vec<_> = tries().await.iter().zip(before).map(|(now, old)| now - old).collect();
+    more.sort_unstable();
+    more
+}
+
+/// B1 goes off, and `f` sees it gone.
+async fn goes_off(b1: Fixture, f: &Fixture) -> tempfile::TempDir {
+    let id = installation(&b1).await;
+    let dir = stop(b1);
+    f.account.mls_test_close_session(id).await.unwrap();
+    dir
+}
+
+/// B1 gets the handle at once when it has added A again, whether it was away or not.
+#[tokio::test]
+async fn mailbox_seldom_tries_a_contact_that_deleted_me_for_a_handle() {
+    for away in [true, false] {
+        let (a2, mut b1, net, conv) = mailbox_of_a_contact_that_deleted_me(false).await;
+        let handle = tries_in_2_hours(&a2, &[&a2, &b1]).await;
+        assert!((1..=3).contains(&handle[0]), "{handle:?} tries, connected");
+        if away {
+            let dir = goes_off(b1, &a2).await;
+            let to_b1 = derive_device(Secret32::from([B1; 32])).unwrap().transport_public_key();
+            let network = a2.slot.network().unwrap();
+            let before = network.account_dials_for_test(to_b1);
+            let handle = tries_in_2_hours(&a2, &[&a2]).await;
+            assert!((1..=3).contains(&handle[0]), "{handle:?} tries, away");
+            let dials = network.account_dials_for_test(to_b1) - before;
+            assert!(dials <= 3, "{dials} dials");
+            b1 = start_as(B, dir, net).await;
+            link(&a2, &b1).await;
+        }
+        befriend(&b1, &a2).await;
+        let a1_id = derive_device(Secret32::from([A1; 32])).unwrap().installation_id();
+        let mut rounds = 0;
+        while peer_handle(&b1, conv, a1_id).await.flatten().is_none() {
+            rounds += 1;
+            assert!(rounds <= 60, "no handle a minute after B1 added A again, away: {away}");
+            step(&[&a2, &b1], 1_000).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn mailbox_keeps_trying_a_contact_that_deleted_me_for_a_text() {
+    let (a2, b1, _net, _conv) = mailbox_of_a_contact_that_deleted_me(true).await;
+    let tries = tries_in_2_hours(&a2, &[&a2, &b1]).await;
+    assert!(tries[0] <= 3 && tries[1] > 100, "{tries:?} tries, connected");
+    let _b1 = goes_off(b1, &a2).await;
+    let tries = tries_in_2_hours(&a2, &[&a2]).await;
+    assert!(tries[0] <= 3 && tries[1] > 100, "{tries:?} tries, away");
+}
+
 /// B1 did not get what A1 said in a group that is lost: its handle, or that push is off. The group that
 /// A1 makes when it joins again finds none tells B1.
 #[tokio::test]

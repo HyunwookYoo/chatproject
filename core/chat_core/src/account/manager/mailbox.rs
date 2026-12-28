@@ -40,10 +40,10 @@
 //! devices recorded as mailboxes). A mailbox retries each as it is (kind 17 `App` to the peer,
 //! back-off capped at `MAILBOX_MAX_DELAY_MS`) and logs how it ended as a note for the origin:
 //! `Delivered`, or `HandoffStop` when the peer could not open it, which the origin takes as its
-//! own decrypt failure (only the origin re-encrypts). A peer without the group yet is tried
-//! again. After `REFUSED_TRIES` refusals what is no message here (a push handle, a queue address, or
-//! a text that this device only has the ciphertext of) goes once an hour. The origin keeps
-//! retrying too; the peer drops the duplicate.
+//! own decrypt failure (only the origin re-encrypts). A peer without the group or
+//! this contact is tried again. After `REFUSED_TRIES` refusals what is no message here (a push
+//! handle, a queue address, or a text that this device only has the ciphertext of) goes once an
+//! hour. The origin keeps retrying too; the peer drops the duplicate.
 //!
 //! The mailbox role (spec 8.4): a device set as a mailbox (`set_mailbox`) tells my other devices
 //! with `Announce`, when it changes and on every session with one that becomes ready, again
@@ -155,8 +155,8 @@ pub(crate) struct Runtime {
     handoff_due: bool,
     /// Handed-off ciphertexts being tried now.
     sending: BTreeSet<HandoffKey>,
-    /// Handed-off ciphertexts (SHA-256) a peer without their group refused, and how often since the
-    /// start.
+    /// Handed-off ciphertexts (SHA-256) a peer without their group, or without this contact, refused,
+    /// and how often since the start.
     refused: BTreeMap<HandoffKey, ([u8; 32], u64)>,
     /// Scheduler time handed-off ciphertexts are next due (`None`: read the table to know;
     /// `u64::MAX`: none is).
@@ -1955,17 +1955,7 @@ impl Manager {
                 ..
             }) if self.grant_authorized(grant) => {
                 no_group = true;
-                let key = (origin, conversation, msg_id);
-                let refused = self.messages.mailbox.refused.entry(key).or_insert((ct_hash, 0));
-                if refused.0 != ct_hash {
-                    *refused = (ct_hash, 0);
-                }
-                refused.1 += 1;
-                if refused.1 < super::push::REFUSED_TRIES {
-                    HandoffOutcome::Retry
-                } else {
-                    HandoffOutcome::Refused
-                }
+                self.handoff_refused((origin, conversation, msg_id), ct_hash)
             }
             Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(grant) => {
                 HandoffOutcome::Stop { class, epoch }
@@ -1974,7 +1964,7 @@ impl Manager {
                 if self.grant_authorized(grant) && !self.intro_pending(grant.peer) =>
             {
                 next = self.refused_by(grant.peer, &[grant.installation]);
-                HandoffOutcome::Retry
+                self.handoff_refused((origin, conversation, msg_id), ct_hash)
             }
             _ => HandoffOutcome::Retry,
         };
@@ -2014,6 +2004,20 @@ impl Manager {
             self.mailbox_wake(session.grant.peer);
         }
         self.passes_over(&session);
+    }
+
+    /// The peer refused a handed-off ciphertext, for want of its group or of this contact: counts it.
+    fn handoff_refused(&mut self, key: HandoffKey, ct_hash: [u8; 32]) -> HandoffOutcome {
+        let refused = self.messages.mailbox.refused.entry(key).or_insert((ct_hash, 0));
+        if refused.0 != ct_hash {
+            *refused = (ct_hash, 0);
+        }
+        refused.1 += 1;
+        if refused.1 < super::push::REFUSED_TRIES {
+            HandoffOutcome::Retry
+        } else {
+            HandoffOutcome::Refused
+        }
     }
 
     /// What was handed over for `peer` is due, and its devices may be dialed at once.
