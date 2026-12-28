@@ -1156,8 +1156,8 @@ pub(super) fn announced_handle(
     .map_err(sql)
 }
 
-/// This device joined the conversation's group. With push off, the withdrawal of its handle is to be
-/// sealed again (`seal`): one that was still queued does not open there.
+/// This device joined the conversation's group, or made it. With push off, the withdrawal of its
+/// handle is to be sealed again (`seal`): one that was still queued does not open there.
 pub(super) fn withdraw_again(tx: &Transaction<'_>, conversation: ConversationId) -> R<()> {
     tx.execute(
         "UPDATE push_tag SET announced=0 WHERE conversation=?1 AND handle IS NULL AND issued_at_ms IS NOT NULL AND (SELECT enabled FROM push_local WHERE id=1)=0",

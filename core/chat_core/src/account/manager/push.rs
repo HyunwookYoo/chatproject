@@ -2043,7 +2043,7 @@ impl Drop for NetworkUse {
 /// with another one, is tried again. Unlike a text, the frame goes with no `Welcome` ahead of it,
 /// and the group's own delivery may not have brought one yet (E2E m8: a slow phone); dropped, it
 /// would be lost until the next frame, a queue's 7 days on. If this device is the one that changes
-/// groups, it seals the frame again there (`mls_group::join`). Two devices may also stay in
+/// groups, it seals the frame again there (`mls_group::give`). Two devices may also stay in
 /// different groups for good, so that ends after `REFUSED_TRIES`. `attempts`: the tries before this
 /// one, counted from the start again when the recipient takes its `Welcome` (`push_joined`) or a
 /// newer frame takes the row.

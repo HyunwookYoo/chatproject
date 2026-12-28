@@ -1679,3 +1679,61 @@ async fn own_phone_that_just_left_gets_a_queue_entry() {
         phone.gets_an_entry(&pc, &b1, offline).await;
     }
 }
+
+/// A1 made a group that B1 never joined, and has announced its handle and its queue there. One of the
+/// two (`a_deletes`) deletes the other, adds it again, at once or `later`, and writes to it. B1 gets A1's
+/// handle and queue address like a new contact, without waiting for new ones, and A1 asks for no other
+/// handle.
+async fn deleted_and_added_again(a_deletes: bool, later: bool) {
+    let (ra, rb) = (week_record(A, &[A1]), week_record(B, &[B1]));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let (_server, proxy) = (queue_server(&net), proxy(&net));
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    link(&a1, &b1).await;
+    befriend(&a1, &b1).await;
+    befriend(&b1, &a1).await;
+    a1.account.connect_account(b1.peer).await.unwrap();
+    let conv = conversation(&b1, &a1).await;
+    let all = [&a1, &b1];
+    configure(&a1, QUEUE_URL);
+    configure(&b1, QUEUE_URL);
+    android(&a1, "token-a1").await;
+    a1.account.mls_test_hold_delivery(true).await.unwrap();
+    ensure(&a1, b1.peer).await;
+    settle!(all, {
+        let sent = push_state(&a1).await.deliveries;
+        let refused = sent.iter().filter(|d| d.attempts >= 1);
+        refused.map(|d| d.kind).collect::<Vec<_>>() == [1, 2]
+    });
+
+    let (me, other) = if a_deletes { (&a1, &b1) } else { (&b1, &a1) };
+    me.account.delete_contact(other.peer).await.unwrap();
+    a1.account.mls_test_hold_delivery(false).await.unwrap();
+    if later {
+        quiet(&all).await;
+    }
+    befriend(me, other).await;
+    send(me, other, 1, "again").await;
+    let id = installation(&a1).await;
+    settle!(
+        all,
+        peer_handle(&b1, conv, id).await.flatten().is_some()
+            && peer_queue(&b1, conv, &a1).await.flatten().is_some()
+    );
+    assert_eq!(proxy.handle_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn contact_i_added_again_gets_my_handle_and_queue_at_once() {
+    for later in [false, true] {
+        deleted_and_added_again(true, later).await;
+    }
+}
+
+#[tokio::test]
+async fn contact_that_added_me_again_gets_my_handle_and_queue_at_once() {
+    for later in [false, true] {
+        deleted_and_added_again(false, later).await;
+    }
+}

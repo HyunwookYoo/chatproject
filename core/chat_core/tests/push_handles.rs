@@ -457,6 +457,41 @@ async fn mailbox_gives_up_a_handle_of_a_lost_group() {
     assert!(rounds > 250, "{rounds} rounds");
 }
 
+/// B1 did not get what A1 said in a group that is lost: its handle, or that push is off. The group that
+/// A1 makes when it joins again finds none tells B1.
+#[tokio::test]
+async fn group_made_after_a_rejoin_tells_what_the_lost_one_did_not() {
+    for off in [false, true] {
+        let (a1, b1, net, conv) = setup(&[B1]).await;
+        let all = [&a1, &b1];
+        grouped(&a1, &b1, conv).await;
+        let _proxy = proxy(&net);
+        let a1_id = installation(&a1).await;
+        let has_handle = async || peer_handle(&b1, conv, a1_id).await.flatten().is_some();
+        if off {
+            android(&a1, "token-a1").await;
+            settle!(all, has_handle().await && push_state(&a1).await.deliveries.is_empty());
+        }
+        groups_apart(&a1, &b1, &all, conv, None, a1.peer).await;
+        if off {
+            a1.account.push_set_enabled(false).await.unwrap();
+        } else {
+            android(&a1, "token-a1").await;
+        }
+        settle!(all, push_state(&a1).await.deliveries.iter().any(|d| d.attempts >= 1));
+        assert_eq!(has_handle().await, off);
+
+        let store = b1.account.storage_test_fixture().messages().await.unwrap();
+        store.mls_drop_group(conv).await.unwrap();
+        for f in all {
+            f.account.mls_test_hold_delivery(false).await.unwrap();
+        }
+        assert!(a1.account.mls_test_rejoin(b1.peer).await.unwrap());
+        settle!(all, agreed(&a1, &b1, conv).await);
+        settle!(all, has_handle().await != off);
+    }
+}
+
 /// B1 has A1's handle from a group they had. A1 turns push off while each of them has a group of its
 /// own, and A1's is the one that is lost. B1 still learns that it must not push to A1 any more.
 #[tokio::test]

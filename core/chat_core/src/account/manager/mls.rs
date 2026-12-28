@@ -930,7 +930,8 @@ impl Manager {
     ) -> Result<GroupReply, CoreError> {
         let gives = matches!(
             op,
-            GroupOp::Join { .. }
+            GroupOp::Create { .. }
+                | GroupOp::Join { .. }
                 | GroupOp::ApplyCommit { .. }
                 | GroupOp::JoinRequest { .. }
                 | GroupOp::Commit { .. }
@@ -1691,6 +1692,7 @@ impl Manager {
             members: key_packages,
             rejoin,
             now,
+            giving: self.giving(),
         };
         match self.group_db(conversation, op, request).await {
             Ok(_) => self.after_group(conversation, peer, request).await,

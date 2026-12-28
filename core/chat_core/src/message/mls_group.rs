@@ -73,6 +73,7 @@ pub(crate) enum GroupOp {
         /// `(rejoin_count, rejoin_after_ms)` carried over from a group this device left.
         rejoin: Option<(u32, u64)>,
         now: u64,
+        giving: Giving,
     },
     /// Joins through a Welcome. With a group already present the smaller first-Commit hash
     /// wins (spec 4.4) and switching to it counts as a rejoin (rate limited, Ruling 15); a
@@ -682,6 +683,7 @@ pub(super) fn group_op(
             members,
             rejoin,
             now,
+            giving,
         } => create(
             c,
             identity,
@@ -691,6 +693,7 @@ pub(super) fn group_op(
             &members,
             rejoin,
             now,
+            &giving,
             fault,
         )?,
         GroupOp::Join {
@@ -969,6 +972,7 @@ fn create(
     members: &[Vec<u8>],
     rejoin: Option<(u32, u64)>,
     now: u64,
+    giving: &Giving,
     fault: Fault,
 ) -> R<GroupReply> {
     check_conversation(identity, peer, conversation)?;
@@ -1033,11 +1037,11 @@ fn create(
     )?;
     if !added.is_empty() {
         let frame = welcome_frame(&tx, identity, conversation, &created.welcome, now)?;
-        for installation in added {
+        for installation in &added {
             deliver(
                 &tx,
                 conversation,
-                installation,
+                *installation,
                 DELIVER_WELCOME,
                 epoch,
                 &frame,
@@ -1045,6 +1049,10 @@ fn create(
             )?;
         }
     }
+    // What this device announced before was sealed in a group that is gone: one that nobody joined,
+    // or that this device left.
+    give(&tx, identity, local, conversation, peer, &added, now, giving)?;
+    push_store::withdraw_again(&tx, conversation)?;
     finish(tx, fault)?;
     Ok(GroupReply::Created {
         group_id: created.group_id,
@@ -1598,8 +1606,8 @@ fn plan(
 }
 
 /// A Commit gave `added` new leaves in the conversation with `peer`, or this device joined their
-/// group: what it sealed before does not open there, so its `PushHandle` and `QueueRef` are sealed
-/// for them once more, in the transaction of the Commit or the join (M9 spec 16).
+/// group or made one with them: what it sealed before does not open there, so its `PushHandle` and
+/// `QueueRef` are sealed for them once more, in the transaction of that change (M9 spec 16).
 #[allow(clippy::too_many_arguments)]
 fn give(
     tx: &Transaction<'_>,
