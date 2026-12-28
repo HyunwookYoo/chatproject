@@ -967,9 +967,20 @@ async fn crossed_first_texts_wait_for_the_group_that_stays() {
         send(&a1, &b1, 1, "a to b").await,
         send(&b1, &a1, 2, "b to a").await,
     );
-    idle(&[&a1, &b1], 20).await;
-    assert_ne!(delivery(&a1, ab.key).await, DeliveryState::Failed);
-    assert_ne!(delivery(&b1, ba.key).await, DeliveryState::Failed);
+    // Each text is refused again and again, for longer than a device without a group waits
+    // before it asks for one (30 s; the sixth try is 31 s after the first).
+    settle!(
+        [&a1, &b1],
+        outbox(&a1, ab.key).await.attempts >= 7 && outbox(&b1, ba.key).await.attempts >= 7
+    );
+    for (d, key) in [(&a1, ab.key), (&b1, ba.key)] {
+        assert_ne!(delivery(d, key).await, DeliveryState::Failed);
+        let tried = d.account.message_test_outbox(key).await.unwrap().attempt;
+        assert_eq!(tried, Some("decrypt_failed"));
+        // It has a group: it does not ask to be let into the other one.
+        let frames = d.account.mls_test_sent_frames().await.unwrap();
+        assert!(!frames.iter().any(|f| f == "join_request"), "{frames:?}");
+    }
 
     for d in [&a1, &b1] {
         d.account.mls_test_hold_delivery(false).await.unwrap();

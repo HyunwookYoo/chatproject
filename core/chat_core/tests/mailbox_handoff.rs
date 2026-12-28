@@ -236,6 +236,65 @@ async fn handoff_reencrypt_goes_back_to_origin() {
     );
 }
 
+/// Two people who scanned each other: A1 and B1 have each made a group of its own, and A1's is
+/// the one that stays. A2 brings A1's text to B1 before B1 has A1's `Welcome`: B1 cannot open it
+/// yet. A1 then meets B1, which joins, and goes off without another try of its own. A2 still has
+/// the text, and B1 gets it once.
+#[tokio::test]
+async fn handed_off_text_waits_for_the_receiver_to_join() {
+    let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a2, a1) = (a.pop().unwrap(), a.pop().unwrap());
+    for d in [&a1, &a2, &b1] {
+        d.account.mls_test_hold_delivery(true).await.unwrap();
+    }
+    let (ma, mb) = (
+        a1.account.storage_test_fixture().messages().await.unwrap(),
+        b1.account.storage_test_fixture().messages().await.unwrap(),
+    );
+    // The group they all had is gone, A2's too: its hash could be the smallest.
+    let m2 = a2.account.storage_test_fixture().messages().await.unwrap();
+    m2.mls_drop_group(conv).await.unwrap();
+    loop {
+        ma.mls_drop_group(conv).await.unwrap();
+        mb.mls_drop_group(conv).await.unwrap();
+        let (ka, kb) = (
+            ma.mls_key_package().await.unwrap(),
+            mb.mls_key_package().await.unwrap(),
+        );
+        let ours = ma.mls_create_group(conv, b1.peer, vec![kb], NOW * 1000).await.unwrap();
+        let theirs = mb.mls_create_group(conv, a1.peer, vec![ka], NOW * 1000).await.unwrap();
+        // The smaller first-Commit hash stays.
+        if ours.first_commit_hash < theirs.first_commit_hash {
+            break;
+        }
+    }
+    a1.account.message_test_hold_scheduler(true).await.unwrap();
+    mark_mailbox(&a1, &a2).await;
+    let key = send(&a1, &b1, 1, "before the Welcome").await.key;
+    assert_eq!(a1.account.mailbox_background().await.unwrap(), 1);
+    // The first try is over: backed off, or stopped.
+    settle!(
+        [&a1, &a2, &b1],
+        handoffs(&a2).await.first().is_some_and(|r| r.attempts >= 1 || r.next_retry_at_ms == STOPPED)
+    );
+    assert!(message(&b1, key).await.is_none());
+
+    a1.account.mls_test_hold_delivery(false).await.unwrap();
+    // Joined. B1 may be an epoch ahead already: its Commit that adds A2 is held here.
+    let kept = state(&a1, conv).await.first_commit_hash;
+    settle!([&a1, &b1], state(&b1, conv).await.first_commit_hash == kept);
+    let a_peer = a1.peer;
+    let _a1 = stop(a1);
+    settle!(
+        [&a2, &b1],
+        message(&b1, key).await.is_some() && handoffs(&a2).await.is_empty()
+    );
+    assert_eq!(texts_from(&b1, conv, a_peer).await.len(), 1);
+    let sent = sends(&a2).await;
+    quiet(&[&a2, &b1]).await;
+    assert_eq!(sends(&a2).await, sent, "nothing after the Ack");
+}
+
 /// Only messages still on their way are handed over: not a delivered one, a cancelled one, or
 /// one waiting for the peer's update.
 #[tokio::test]
