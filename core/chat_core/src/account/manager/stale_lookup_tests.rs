@@ -368,7 +368,7 @@ async fn stale_lookup_remote_uses_cached_provenance_without_installing_grant() {
 #[tokio::test]
 async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
     // Every row must retain evidence rather than use the accepted cache, but for an expired older
-    // copy of my own record, which is no evidence.
+    // copy, which is no evidence.
     for case in [
         "equal",
         "generation",
@@ -454,12 +454,17 @@ async fn stale_lookup_strict_candidate_matrix_preserves_conflict_paths() {
             conflict: None,
         });
         let mut h = Harness::new(local, Some(candidate.packet)).await;
-        assert_eq!(
-            h.remote_record(peer).await.err().unwrap().code,
-            ErrorCode::RecordConflict,
-            "{case}"
-        );
+        let result = h.remote_record(peer).await;
         let entry = &h.manager.local().unwrap().remote[0];
+        if case == "expired" {
+            assert_eq!(result.unwrap().hash, entry.accepted.hash);
+            assert!(entry.conflict.is_none());
+            assert_eq!(entry.floor, floor);
+            assert!(h.manager.auth.cached_lookups.contains(&peer));
+            h.no_effects();
+            continue;
+        }
+        assert_eq!(result.err().unwrap().code, ErrorCode::RecordConflict, "{case}");
         assert_eq!(
             entry.conflict.as_ref().unwrap().hash,
             candidate.hash,
@@ -581,14 +586,26 @@ async fn stale_lookup_ineligible_remote_authority_keeps_strict_path() {
                 None
             },
         });
+        let accepted = local.remote[0].accepted.hash;
         let mut h = Harness::new(local, Some(candidate.packet)).await;
+        let result = h.remote_record(peer).await.map(|r| r.hash).map_err(|e| e.code);
         assert_eq!(
-            h.remote_record(peer).await.err().unwrap().code,
-            ErrorCode::RecordConflict,
+            result,
+            match case {
+                "higher_floor" => Err(ErrorCode::RecordConflict),
+                // The held older copy is dropped, and the accepted record is still good.
+                "retained" => Ok(accepted),
+                // Nothing new, but no authority from a record that is not valid now.
+                _ => Err(ErrorCode::AccountRestricted),
+            },
             "{case}"
         );
-        assert!(h.manager.local().unwrap().remote[0].conflict.is_some());
-        assert!(!h.manager.auth.cached_lookups.contains(&peer));
+        assert_eq!(
+            h.manager.local().unwrap().remote[0].conflict.is_some(),
+            case == "higher_floor",
+            "{case}"
+        );
+        assert_eq!(h.manager.auth.cached_lookups.contains(&peer), case == "retained", "{case}");
         h.no_effects();
     }
 }
@@ -688,8 +705,9 @@ async fn stale_lookup_revalidates_time_after_lookup_await() {
     *h.backend.clock_after_lookup.lock().unwrap() = Some((h.clock.clone(), 2000));
     assert_eq!(
         h.remote_record(peer).await.err().unwrap().code,
-        ErrorCode::RecordConflict
+        ErrorCode::AccountRestricted
     );
+    assert!(h.manager.local().unwrap().remote[0].conflict.is_none());
     assert!(!h.manager.auth.cached_lookups.contains(&peer));
     h.no_effects();
 }
@@ -953,6 +971,108 @@ async fn an_older_packet_does_not_end_or_replace_another_conflict() {
                 assert_eq!(records.conflict.as_ref().unwrap().hash, held.hash, "{case} {step}");
             }
             assert!(!h.manager.local_authorized(), "{case} {step}");
+        }
+        h.no_effects();
+    }
+}
+
+/// This account with a contact's record: the peer, its accepted record, and an older copy of it.
+fn contact_fixture() -> (LocalAccount, LocalAccount, SignedRecord, SignedRecord) {
+    let mut local = local_fixture(1);
+    let contact = local_fixture(2);
+    let accepted = contact.records.accepted.as_ref().unwrap().clone();
+    let older = signed(&contact.keys, &accepted.record, OLD_SEQ);
+    local.remote.push(RemoteRecord {
+        peer: contact.keys.peer_id(),
+        accepted: accepted.clone(),
+        floor: ACCEPTED_SEQ,
+        conflict: None,
+    });
+    (local, contact, accepted, older)
+}
+
+/// A contact's older packet, found after its accepted record expired, is nothing new: no conflict,
+/// and no authority from the expired record. The contact's next renewal is taken.
+#[tokio::test]
+async fn a_contacts_older_packet_found_after_the_accepted_one_expired_is_nothing_new() {
+    let (local, contact, accepted, older) = contact_fixture();
+    let peer = contact.keys.peer_id();
+    let mut h = Harness::new(local, Some(older.packet)).await;
+    h.clock.set_unix_seconds(2001);
+    let before = h.bytes();
+    let code = h.remote_record(peer).await.err().unwrap().code;
+    let entry = &h.manager.local().unwrap().remote[0];
+    assert!(entry.conflict.is_none(), "an older copy puts the contact in conflict: {code:?}");
+    assert_eq!(code, ErrorCode::AccountRestricted, "an expired record gives no authority");
+    assert_eq!(h.bytes(), before);
+    assert!(!h.manager.auth.cached_lookups.contains(&peer));
+    let mut record = accepted.record.clone();
+    (record.issued_at, record.expires_at) = (2001, 3000);
+    let renewal = signed(&contact.keys, &record, 2_001_000_000);
+    *h.backend.lookup.lock().unwrap() = Some(renewal.packet.clone());
+    assert_eq!(h.remote_record(peer).await.unwrap().hash, renewal.hash);
+    h.no_effects();
+}
+
+/// A contact saved in such a conflict leaves it at the next lookup of its record, whatever that
+/// lookup returns. An expired accepted record still gives no authority.
+#[tokio::test]
+async fn a_saved_contact_conflict_with_an_older_packet_heals_at_the_next_lookup() {
+    for expired in [true, false] {
+        for answer in ["older", "nothing", "none"] {
+            let (mut local, contact, accepted, older) = contact_fixture();
+            let peer = contact.keys.peer_id();
+            local.remote[0].conflict = Some(older.clone());
+            let packet = (answer == "older").then(|| older.packet.clone());
+            let mut h = Harness::new(local, packet).await;
+            h.backend.unavailable.store(answer == "none", Ordering::SeqCst);
+            h.clock.set_unix_seconds(if expired { 2001 } else { NOW });
+            let result = h.remote_record(peer).await.map(|r| r.hash).map_err(|e| e.code);
+            h.reload().await;
+            let entry = &h.manager.local().unwrap().remote[0];
+            assert!(entry.conflict.is_none(), "{answer} expired={expired}: {result:?}");
+            assert_eq!(entry.accepted.hash, accepted.hash);
+            assert_eq!(entry.floor, ACCEPTED_SEQ);
+            assert_eq!(
+                result,
+                if expired { Err(ErrorCode::AccountRestricted) } else { Ok(accepted.hash) },
+                "{answer}"
+            );
+            // Without a fresh lookup, only as a cached record.
+            assert_eq!(h.manager.auth.cached_lookups.contains(&peer), !expired);
+            assert!(h.manager.auth.registry.0.lock().unwrap().is_empty());
+            h.no_effects();
+        }
+    }
+}
+
+/// A contact's real conflict stays, with its own evidence, when an older copy of the accepted
+/// record comes in after it, from a lookup or at authentication.
+#[tokio::test]
+async fn a_contacts_older_packet_does_not_end_or_replace_another_conflict() {
+    for case in ["membership", "generation", "equal"] {
+        let (mut local, contact, accepted, older) = contact_fixture();
+        let peer = contact.keys.peer_id();
+        let mut record = accepted.record.clone();
+        match case {
+            "membership" => record.devices[0].kind = DeviceKind::Mobile,
+            "generation" => record.generation = Generation([9; 16]),
+            "equal" => record.issued_at += 1,
+            _ => unreachable!(),
+        }
+        let held = signed(&contact.keys, &record, ACCEPTED_SEQ);
+        local.remote[0].conflict = Some(held.clone());
+        let mut h = Harness::new(local, Some(older.packet.clone())).await;
+        for step in ["authentication", "lookup", "lookup again"] {
+            let result = if step == "authentication" {
+                let request = h.manager.ready().unwrap();
+                h.manager.observe_remote(peer, older.clone(), request, true).await
+            } else {
+                h.remote_record(peer).await.map(|_| ())
+            };
+            assert_eq!(result.unwrap_err().code, ErrorCode::RecordConflict, "{case} {step}");
+            let entry = &h.manager.local().unwrap().remote[0];
+            assert!(entry.conflict.as_ref().unwrap().hash == held.hash, "{case} {step}");
         }
         h.no_effects();
     }

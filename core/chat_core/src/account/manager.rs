@@ -3228,18 +3228,6 @@ mod tests {
 }
 
 impl Manager {
-    fn stale_lookup(
-        candidate: &super::publication::SignedRecord,
-        accepted: &super::publication::SignedRecord,
-        now: u64,
-    ) -> bool {
-        candidate.seq < accepted.seq
-            && super::publication::same_shape(candidate, accepted, &[])
-            && candidate.current(now)
-            && !candidate.record.is_expired(now)
-            && accepted.current(now)
-            && !accepted.record.is_expired(now)
-    }
     fn local_authorized(&self) -> bool {
         self.ready().is_ok() && self.local().is_ok_and(|local| Self::local_authorized_at(local,self.services.clock.unix_seconds()))
     }
@@ -3653,6 +3641,26 @@ impl Manager {
         self.start_remote_lookup(ticket, backend, peer, super::connection::LookupFor::Alongside);
         Some(record)
     }
+    /// Drops a conflict held for `peer` that is only an older copy of its accepted record, as
+    /// earlier versions saved it. That gives no authority to an expired record.
+    async fn drop_older_remote_conflict(
+        &mut self,
+        peer: PeerId,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let now = self.services.clock.unix_seconds();
+        for held in self.auth.strangers.iter_mut().filter(|r| r.peer == peer) {
+            if held.holds_older_copy(now) {
+                held.conflict = None;
+            }
+        }
+        let mut remote = self.local()?.remote.clone();
+        match remote.iter_mut().find(|r| r.peer == peer && r.holds_older_copy(now)) {
+            Some(held) => held.conflict = None,
+            None => return Ok(()),
+        }
+        self.commit_remote(remote, request).await
+    }
     /// Takes the lookup of `peer`'s record, as `observe_remote` with `durable`.
     async fn finish_remote_record(
         &mut self, peer: PeerId, lookup: Result<super::Lookup, CoreError>, request: Request,
@@ -3660,16 +3668,16 @@ impl Manager {
     ) -> Result<super::publication::SignedRecord, CoreError> {
         self.ensure_ready(request)?;
         self.auth.cached_lookups.remove(&peer);
+        self.drop_older_remote_conflict(peer, request).await?;
         let cached;
         match lookup {
             Ok(super::Lookup::Found(packet)) => {
                 let signed = super::publication::SignedRecord::new(packet, peer)?;
                 let now = self.services.clock.unix_seconds();
-                cached = self.remote_entry(peer).is_some_and(|r| {
-                    r.conflict.is_none()
-                        && r.accepted.seq >= r.floor
-                        && Self::stale_lookup(&signed, &r.accepted, now)
-                });
+                // An older copy is nothing new, as if the lookup had found nothing (M3 5.1).
+                cached = self
+                    .remote_entry(peer)
+                    .is_some_and(|r| r.conflict.is_none() && r.is_older_copy(&signed, now));
                 if !cached {
                     let observed = self.observe_remote(peer, signed, request, durable).await;
                     if let Err(error) = &observed && error.code == ErrorCode::RecordConflict {

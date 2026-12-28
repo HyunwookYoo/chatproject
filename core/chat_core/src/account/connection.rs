@@ -3,7 +3,7 @@ use super::{
     InstallationId, PeerId, RecordFuture, RevocationNotifier, RevokeIntent,
     auth::{self, AuthGrant},
     clock::Clock,
-    publication::{Recipient, SignedRecord},
+    publication::{Recipient, SignedRecord, older_copy},
     wire,
 };
 use crate::group::roster::rank;
@@ -55,6 +55,14 @@ impl RemoteRecord {
             accepted: found,
         }
     }
+    /// `found` is an older copy of the accepted record (`older_copy`): nothing new.
+    pub(crate) fn is_older_copy(&self, found: &SignedRecord, now: u64) -> bool {
+        self.accepted.seq >= self.floor && older_copy(found, &self.accepted, now)
+    }
+    /// Whether the conflict held is only an older copy (`is_older_copy`), which is none.
+    pub(crate) fn holds_older_copy(&self, now: u64) -> bool {
+        self.conflict.as_ref().is_some_and(|c| self.is_older_copy(c, now))
+    }
     pub(crate) fn observe(&mut self, found: SignedRecord, now: u64) -> Result<(), CoreError> {
         let comparison = RemoteRecordComparison {
             retained_before: self.conflict.is_some(),
@@ -84,7 +92,10 @@ impl RemoteRecord {
             self.accepted = found;
             Ok(())
         } else {
-            self.conflict = Some(found);
+            // An older copy must not take the place of a real conflict: it would then be dropped.
+            if self.conflict.is_none() || !self.is_older_copy(&found, now) {
+                self.conflict = Some(found);
+            }
             Err(conflict(comparison))
         }
     }
@@ -767,7 +778,9 @@ mod tests {
                 let error = result.unwrap_err();
                 assert_eq!(error.code, ErrorCode::RecordConflict);
                 assert_eq!(error.detail, "Account record conflict");
-                assert_eq!(remote.conflict.as_ref().unwrap().packet.as_bytes(), found.packet.as_bytes());
+                // An older copy does not take the place of the conflict that is held.
+                let kept = if retained && case == "lower" { signed(SEQ, 2, 7, NOW, NOW + 600) } else { found.clone() };
+                assert_eq!(remote.conflict.as_ref().unwrap().packet.as_bytes(), kept.packet.as_bytes());
             }
             let expected_accepted = if succeeds && case == "renewal" { &found } else { &accepted };
             assert_eq!(remote.accepted.packet.as_bytes(), expected_accepted.packet.as_bytes());
