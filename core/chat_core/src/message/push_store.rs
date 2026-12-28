@@ -1935,6 +1935,17 @@ pub(super) mod tests {
         c.execute("UPDATE outbox SET pushed=1", []).unwrap();
         assert_eq!(answered_by_pc(&mut c, 5), (vec![], vec![PHONE]));
         assert!(end(&mut c, &[PHONE]).is_empty());
+
+        // The attempt that pushed it was acknowledged, but the text stayed in the outbox: its row is
+        // there, and the wait of the next attempt ends it.
+        let (mut c, _) = sealed_text();
+        let tx = c.transaction().unwrap();
+        open_copies(&tx, KEY, &[(PEER, PHONE)], 5).unwrap();
+        tx.execute("UPDATE outbox SET pushed=1", []).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(answered_by_pc(&mut c, 6), (vec![], vec![PHONE]));
+        assert_eq!(end(&mut c, &[PHONE]), [[11]]);
+        assert!(end(&mut c, &[PHONE]).is_empty());
     }
 
     #[test]

@@ -801,9 +801,9 @@ impl Manager {
             self.queue_put_late(key, to, frame.to_vec(), request).await;
             push.extend((theirs && self.push_on()).then_some(to));
         }
-        if copy.pushed.is_none() {
-            self.end_copy(key, to, push, request).await;
-        }
+        // Also for a text that was pushed before: an earlier attempt may have left a row, and without
+        // one nothing is pushed.
+        self.end_copy(key, to, push, request).await;
     }
 
     async fn end_copy(
