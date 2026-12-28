@@ -1672,8 +1672,9 @@ async fn a_refused_list_keeps_the_finished_session() {
     assert_eq!((pair.flow, pair.phase), (f, PairPhase::PublishPending));
 }
 
+/// A broken frame still ends the channel after the transfer. The link does not need it any more.
 #[tokio::test]
-async fn a_bad_frame_after_the_transfer_keeps_the_session() {
+async fn a_bad_frame_after_the_transfer_ends_only_the_channel() {
     let (e, n, b, f) = linking().await;
     b.hold_publish.store(true, std::sync::atomic::Ordering::SeqCst);
     e.a.pair_approve(f).await.unwrap();
@@ -1682,8 +1683,17 @@ async fn a_bad_frame_after_the_transfer_keeps_the_session() {
     for _ in 0..2 {
         e.a.pair_fixture_send(f, vec![7; 16_000]).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(n.a.pair_view().await.unwrap().is_some());
+    for device in [&n, &e] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while device.a.pair_view().await.unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the channel ends");
+    }
+    b.hold_publish.store(false, std::sync::atomic::Ordering::SeqCst);
+    finished(&e, &n).await;
 }
 
 /// A pending import whose list waits: `older` is a list from before the one it was linked with,

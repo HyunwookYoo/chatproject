@@ -1643,6 +1643,57 @@ void expandedTests() {
     await t.pumpAndSettle();
     expect(find.text('OPEN PAIR'), findsOneWidget);
   });
+  for (final (role, phase) in [
+    (a.PairRole.existing, a.PairPhase.receiptVerified),
+    (a.PairRole.new_, a.PairPhase.receiptReady),
+  ]) {
+    testWidgets('a transfer that ends while the canceled screen closes leaves '
+        'the page below ${role.name}', (t) async {
+      final c = await transferred(t, role, a.PairPhase.disclosurePossible);
+      final pair = c.pairing;
+      await t.tap(find.byTooltip('취소'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('연결 취소'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 50));
+      expect(c.canceled, [c.flow]);
+      expect(find.byType(PairScreen), findsOneWidget); // Closing.
+      c
+        ..pairing = pair
+        ..paired(phase, c.beganDirection!);
+      await t.pumpAndSettle();
+      expect(find.byType(PairScreen), findsNothing);
+      expect(find.text('OPEN PAIR'), findsOneWidget);
+    });
+  }
+  for (final (role, phase) in [
+    (a.PairRole.existing, a.PairPhase.receiptVerified),
+    (a.PairRole.new_, a.PairPhase.active),
+  ]) {
+    testWidgets('a link that ends below another page leaves that page open '
+        '${role.name}', (t) async {
+      final c = await transferred(t, role, a.PairPhase.disclosurePossible);
+      final navigator = t.state<NavigatorState>(find.byType(Navigator));
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const Text('CHAT')),
+        ),
+      );
+      await t.pumpAndSettle();
+      if (role == a.PairRole.new_) c.phase = a.AccountPhase.active;
+      c.paired(phase, c.beganDirection!);
+      await t.pumpAndSettle();
+      expect(find.text('CHAT'), findsOneWidget);
+      navigator.pop();
+      await t.pumpAndSettle();
+      final existing = role == a.PairRole.existing;
+      expect(
+        find.textContaining(publishing),
+        existing ? findsOneWidget : findsNothing,
+      );
+      expect(find.text('OPEN PAIR'), existing ? findsNothing : findsOneWidget);
+    });
+  }
   testWidgets('a waiting new device names the resume for a lost receipt', (
     t,
   ) async {
