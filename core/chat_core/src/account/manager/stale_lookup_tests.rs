@@ -782,6 +782,86 @@ async fn stale_lookup_exact_ready_pending_keeps_acceptance_path() {
     h.no_effects();
 }
 
+/// What each way out of a conflict gives while the network returns the older packet:
+/// [look again, confirm the found list, put the saved list again].
+async fn ways_out(h: &mut Harness, old: [u8; 32], accepted: [u8; 32]) -> [Result<(), ErrorCode>; 3] {
+    [
+        h.manager.publication(Action::Refresh).await.map_err(|e| e.code),
+        h.manager.publication(Action::Confirm(old)).await.map_err(|e| e.code),
+        h.manager.republish_accepted_record(accepted).await.map_err(|e| e.code),
+    ]
+}
+
+/// The only device renews its list, stays off for longer than a record lives, and its first
+/// lookup returns the packet from before the renewal. Both list the same device.
+#[tokio::test]
+async fn an_older_packet_found_after_the_accepted_one_expired_is_no_conflict() {
+    let mut local = local_fixture(1);
+    local.records.tombstones.clear();
+    local.records.allocated_seq = ACCEPTED_SEQ;
+    let old = local.records.accepted.as_ref().unwrap().clone();
+    let mut h = Harness::new(local, Some(old.packet.clone())).await;
+    // A day on: the list is renewed, and the next lookup finds the renewal.
+    let renewed = NOW + 24 * 3600;
+    h.clock.set_unix_seconds(renewed);
+    h.manager.publication(Action::Refresh).await.unwrap();
+    let renewal = h.manager.local().unwrap().records.pending[0].signed.clone();
+    *h.backend.lookup.lock().unwrap() = Some(renewal.packet.clone());
+    h.manager.publication(Action::Refresh).await.unwrap();
+    assert!(h.manager.local_authorized());
+    // The device is off until the renewal has expired too.
+    h.clock.set_unix_seconds(renewed + crate::account::RECORD_LIFETIME_SECONDS + 1);
+    h.reload().await;
+    *h.backend.lookup.lock().unwrap() = Some(old.packet.clone());
+
+    let outcomes = ways_out(&mut h, old.hash, renewal.hash).await;
+
+    let records = &h.manager.local().unwrap().records;
+    assert!(
+        records.state != PublicationState::Conflict && records.conflict.is_none(),
+        "an older packet with the same device list is held as a conflict; \
+         [refresh, confirm, republish] = {outcomes:?}"
+    );
+    // The unchanged list goes out as a new packet, and the device has its authority again.
+    let sent = h.backend.published_bytes.lock().unwrap().last().unwrap().clone();
+    let sent = SignedRecord::decode(&sent, h.manager.local().unwrap().keys.peer_id()).unwrap();
+    assert!(sent.seq > renewal.seq);
+    assert_eq!(sent.record.devices, renewal.record.devices);
+    *h.backend.lookup.lock().unwrap() = Some(sent.packet);
+    h.manager.publication(Action::Refresh).await.unwrap();
+    assert!(h.manager.local_authorized());
+}
+
+/// A store that already holds such a conflict heals at its next lookup, without the person,
+/// whether that lookup returns the older packet again or nothing.
+#[tokio::test]
+async fn a_saved_conflict_with_an_older_packet_of_the_same_list_heals_at_the_next_lookup() {
+    for found in [true, false] {
+        let mut local = local_fixture(1);
+        local.records.tombstones.clear();
+        local.records.allocated_seq = ACCEPTED_SEQ;
+        let accepted = local.records.accepted.as_ref().unwrap().clone();
+        let old = signed(&local.keys, &accepted.record, OLD_SEQ);
+        local.records.conflict = Some(old.clone());
+        local.records.state = PublicationState::Conflict;
+        let mut h = Harness::new(local, found.then(|| old.packet.clone())).await;
+        h.clock.set_unix_seconds(accepted.record.expires_at + 1);
+
+        let outcomes = ways_out(&mut h, old.hash, accepted.hash).await;
+
+        let sent = h.backend.published_bytes.lock().unwrap().last().cloned();
+        let Some(sent) = sent else {
+            panic!("no way out (found={found}); [refresh, confirm, republish] = {outcomes:?}");
+        };
+        let sent = SignedRecord::decode(&sent, h.manager.local().unwrap().keys.peer_id()).unwrap();
+        assert!(sent.seq > accepted.seq);
+        assert_eq!(sent.record.devices, accepted.record.devices);
+        *h.backend.lookup.lock().unwrap() = Some(sent.packet);
+        h.manager.publication(Action::Refresh).await.unwrap();
+        assert!(h.manager.local_authorized());
+    }
+}
+
 #[path = "retained_republish_tests.rs"]
 mod retained_republish_tests;
 
