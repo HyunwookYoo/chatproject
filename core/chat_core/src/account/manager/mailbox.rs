@@ -1687,6 +1687,9 @@ impl Manager {
     /// that it is up. Then the verdict (M8 spec 5.1): my devices seen over a new session are
     /// recorded as seen now, and the verdict is worked out when it is due.
     async fn mailbox_role(&mut self, request: Request) -> Result<(), CoreError> {
+        // Read before the wall clock: a clock that moves in between makes the next record early,
+        // and never puts it off with the old time recorded.
+        let now = self.schedule_now();
         let wall = self.services.clock.wall_ms();
         if self.messages.mailbox.enabled.is_none() {
             let MailboxDbReply::Local { enabled, .. } = self
@@ -1705,7 +1708,6 @@ impl Manager {
             };
             self.messages.mailbox.mailboxes = Some(mailboxes.into_iter().collect());
         }
-        let now = self.schedule_now();
         let mailbox = &self.messages.mailbox;
         if mailbox.enabled == Some(true) && now >= mailbox.uptime_at {
             self.mailbox_db(MailboxDbOp::Uptime { now: wall }, request)
