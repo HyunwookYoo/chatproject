@@ -6,7 +6,7 @@
 //! recipient's `Ack` takes the place of the M4 `Receipt`.
 include!("support/mls_messaging.rs");
 
-use chat_core::account::MessagePoint;
+use chat_core::account::{AccountPhase, MessagePoint};
 
 /// A third account, offline in one test.
 const C: u8 = 3;
@@ -218,6 +218,8 @@ async fn expiry_after_stream_open_sends_no_message_bytes() {
             .unwrap(),
         counts
     );
+    // The own record ran over under it. The text is not refused.
+    assert_eq!(stored_state(&a, m.key).await.unwrap().state, DeliveryState::Queued);
 }
 
 #[tokio::test]
@@ -463,5 +465,138 @@ async fn queued_text_goes_out_without_waiting_for_the_tick() {
     while delivery(&a, m.key).await != DeliveryState::Delivered {
         assert!(tokio::time::Instant::now() < deadline, "not delivered");
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const DAYS_8: u64 = 8 * 86_400;
+
+/// Whether the record servers answer.
+fn servers(net: &Backend, answer: bool) {
+    net.offline.store(!answer, Ordering::SeqCst);
+    *net.publish_error.lock().unwrap() = (!answer).then_some(ErrorCode::RecordUnavailable);
+}
+/// `f` publishes an account record that is good now, and sees it.
+async fn gets_its_record(f: &Fixture) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while f.view().await.phase != AccountPhase::Active {
+        assert!(tokio::time::Instant::now() < deadline, "no good record");
+        let _ = f.account.refresh_record(f.peer).await;
+    }
+}
+/// Waits until the text is delivered. No clock moves, so no wait between two tries ends. It is never blocked.
+async fn arrives(f: &Fixture, key: MessageKey) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match stored_state(f, key).await.unwrap().state {
+            DeliveryState::Delivered => return,
+            state => assert_ne!(state, DeliveryState::Blocked),
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not delivered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+/// 20 seconds of the scheduler's clock in which the text waits.
+async fn waits(f: &Fixture, key: MessageKey) {
+    for _ in 0..20 {
+        f.clock.advance_monotonic_ms(1_000);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stored_state(f, key).await.unwrap().state, DeliveryState::Queued);
+    }
+}
+/// A and B share a group. A writes a text that does not go out, and opens the app again after 8 days.
+/// B was on all the time.
+async fn back_after_8_days(
+    answer: bool,
+) -> (Fixture, Fixture, Arc<Backend>, ConversationId, MessageKey) {
+    let (a, b, net, conv) = manual().await;
+    let m = send(&a, &b, 9, "from before").await;
+    let dir = stop(a);
+    b.clock.set_unix_seconds(NOW + DAYS_8);
+    gets_its_record(&b).await;
+    servers(&net, answer);
+    let a = start_as_at(A, dir, net.clone(), NOW + DAYS_8).await;
+    link(&a, &b).await;
+    (a, b, net, conv, m.key)
+}
+
+#[tokio::test]
+async fn texts_wait_for_the_own_record_after_8_days_and_then_go_at_once() {
+    for at_once in [true, false] {
+        let (a, b, net, _, before) = back_after_8_days(at_once).await;
+        let after = send(&a, &b, 10, "from after").await.key;
+        if !at_once {
+            waits(&a, before).await;
+            waits(&a, after).await;
+            servers(&net, true);
+        }
+        gets_its_record(&a).await;
+        arrives(&a, before).await;
+        arrives(&a, after).await;
+    }
+}
+
+/// After 8 days the contact's record is over as well. The servers do not have the new one yet.
+#[tokio::test]
+async fn a_text_waits_for_the_record_of_its_contact() {
+    let (a, b, net, _, before) = back_after_8_days(false).await;
+    servers(&net, true);
+    let record = net.packets.lock().unwrap().remove(&b.peer).unwrap();
+    gets_its_record(&a).await;
+    waits(&a, before).await;
+    net.packets.lock().unwrap().insert(b.peer, record);
+    settle!([&a], stored_state(&a, before).await.unwrap().state == DeliveryState::Delivered);
+}
+
+/// The contact is the one who comes back. It lets nobody in before its own record is good.
+#[tokio::test]
+async fn a_text_to_a_contact_who_is_back_after_8_days_is_not_blocked() {
+    let (a, b, net, _) = manual().await;
+    let (dir_a, dir, late) = (stop(a), stop(b), NOW + DAYS_8);
+    let a = start_as_at(A, dir_a, net.clone(), late).await;
+    gets_its_record(&a).await;
+    // B's new record is out, and B does not see it yet.
+    publish(&net, B, &packet(B, &[B1], B, late, late + 600, late * 1_000_000));
+    a.account.refresh_record(peer_of(B)).await.unwrap();
+    let hold = Arc::new(tokio::sync::Notify::new());
+    net.lookup_holds.lock().unwrap().insert(peer_of(B), hold.clone());
+    let b = start_as_at(B, dir, net.clone(), late).await;
+    link(&a, &b).await;
+    assert_ne!(b.view().await.phase, AccountPhase::Active);
+    let m = send(&a, &b, 9, "hello").await;
+    waits(&a, m.key).await;
+
+    net.lookup_holds.lock().unwrap().clear();
+    hold.notify_waiters();
+    gets_its_record(&b).await;
+    settle!([&a], stored_state(&a, m.key).await.unwrap().state == DeliveryState::Delivered);
+}
+
+/// Earlier versions blocked a text when an account record was only over.
+#[tokio::test]
+async fn a_text_an_earlier_version_blocked_goes_after_a_restart_unless_it_is_refused() {
+    use chat_core::BlockReason::{Account, ContactRequired};
+    for (reason, changed) in [(Account, false), (ContactRequired, false), (Account, true)] {
+        let (a, b, net, _) = manual().await;
+        let m = send(&a, &b, 9, "from before").await;
+        a.account.storage_test_fixture().messages().await.unwrap().hold(m.key, reason).await.unwrap();
+        if changed {
+            publish(&net, B, &record(B, &[B2], 1));
+            let error = a.account.refresh_record(b.peer).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::RecordConflict);
+        }
+        let a = start(stop(a), net.clone()).await;
+        link(&a, &b).await;
+        if (reason, changed) == (Account, false) {
+            settle!([&a], stored_state(&a, m.key).await.unwrap().state == DeliveryState::Delivered);
+            continue;
+        }
+        for _ in 0..20 {
+            a.clock.advance_monotonic_ms(1_000);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let text = stored_state(&a, m.key).await.unwrap();
+            assert_eq!((text.state, text.block), (DeliveryState::Blocked, Some(reason)));
+        }
+        let tried = |e: &CoreEvent| matches!(e, CoreEvent::MessageStateChanged { .. });
+        assert!(!a.events.0.lock().unwrap().iter().any(tried), "it was tried again");
     }
 }

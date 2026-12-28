@@ -1530,7 +1530,7 @@ impl Manager {
                         None
                     } else {
                         reach = None;
-                        Some(BlockReason::Account)
+                        (!self.record_over(pending.peer)).then_some(BlockReason::Account)
                     };
                     self.attempt_db(
                         MessageDbOp::AttemptOutcome(
@@ -2227,6 +2227,10 @@ impl Manager {
                 return;
             }
         }
+        // Nothing can go to anybody yet. What is due stays due.
+        if self.own_record_over() {
+            return;
+        }
         if self.messages.pending.len()
             + self.messages.unlaunched.len()
             + self.messages.acquiring.len()
@@ -2455,7 +2459,9 @@ impl Manager {
             };
             self.messages.attempts.insert(key, name);
         }
-        if !receipt && block.is_some() {
+        // A record that is only over is a wait. The text goes on once there is a new one.
+        let waits = block == Some(BlockReason::Account) && self.record_over(peer);
+        if !receipt && block.is_some() && !waits {
             self.message_db(
                 MessageDbOp::AttemptOutcome(key, block, None, false),
                 request,
@@ -2464,7 +2470,7 @@ impl Manager {
         } else {
             let now = self.messages.scheduler.as_ref().unwrap().now_ms();
             // A text no device of the peer was reached for decides its push (M7 spec 6.1) and
-            // its queues (M8 spec 8.1) now; a receipt its queue, unless it may not go.
+            // its queues (M8 spec 8.1) now; a receipt its queue. Neither does if it may not go yet.
             let reach = if block.is_some() {
                 None
             } else {

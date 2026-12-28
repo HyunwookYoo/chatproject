@@ -3320,6 +3320,29 @@ impl Manager {
     fn local_authorized(&self) -> bool {
         self.ready().is_ok() && self.local().is_ok_and(|local| Self::local_authorized_at(local,self.services.clock.unix_seconds()))
     }
+    /// Whether this device only waits for a good record of its own: the last one is over, or none is
+    /// published yet. A conflict and a removed device are no wait.
+    fn own_record_over(&self) -> bool {
+        let now = self.services.clock.unix_seconds();
+        self.local().is_ok_and(|local| {
+            let records = &local.records;
+            records.conflict.is_none()
+                && records.state != PublicationState::Conflict
+                && !records.removed(local)
+                && records.accepted.as_ref().is_none_or(|r| r.record.is_expired(now))
+        })
+    }
+    /// The same for a record that a text to `peer` needs: the own one, or `peer`'s.
+    fn record_over(&self, peer: PeerId) -> bool {
+        let now = self.services.clock.unix_seconds();
+        self.own_record_over()
+            || self.local_authorized()
+                && self.remote_entry(peer).is_some_and(|r| {
+                    r.conflict.is_none()
+                        && r.accepted.seq >= r.floor
+                        && r.accepted.record.is_expired(now)
+                })
+    }
     fn local_authorized_at(local: &LocalAccount, now:u64) -> bool {
         let Some(record)=&local.records.accepted else {return false;};
         local.records.conflict.is_none()

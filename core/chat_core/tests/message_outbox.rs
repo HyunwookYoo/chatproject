@@ -246,6 +246,17 @@ async fn offline_peer_does_not_starve_other_peer() {
             .all(|m| m.state != DeliveryState::Delivered)
     );
 }
+/// A record that is over holds the text back for 20 s of the clock, and does not block it.
+async fn still_queued(f: &Fixture, key: chat_core::storage_fixture::MessageKey) {
+    let messages = f.account.storage_test_fixture().messages().await.unwrap();
+    for _ in 0..20 {
+        f.clock.advance_monotonic_ms(1_000);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let rows = messages.load_messages(key.conversation, None, 50).await.unwrap();
+        let text = rows.items.iter().find(|m| m.key == key).unwrap();
+        assert_eq!(text.state, DeliveryState::Queued);
+    }
+}
 #[tokio::test]
 async fn ninety_days_preserves_jobs_but_not_auth() {
     let (a, b, _) = pair().await;
@@ -257,7 +268,7 @@ async fn ninety_days_preserves_jobs_but_not_auth() {
     a.clock.advance_monotonic_ms(90 * 86400 * 1000);
     b.clock.advance_monotonic_ms(90 * 86400 * 1000);
     let m = enqueue(&a, &b).await;
-    wait_state(&a, m.key, DeliveryState::Blocked).await;
+    still_queued(&a, m.key).await;
     assert_eq!(
         a.account
             .storage_test_fixture()
@@ -269,11 +280,10 @@ async fn ninety_days_preserves_jobs_but_not_auth() {
     );
     assert_eq!(a.account.message_test_write_starts().await.unwrap().0, 0);
     // Normal owners publish new records; old clock/grant state alone cannot resume.
-    a.account.refresh_record(a.peer).await.unwrap();
-    a.account.refresh_record(a.peer).await.unwrap();
     b.account.refresh_record(b.peer).await.unwrap();
     b.account.refresh_record(b.peer).await.unwrap();
-    a.account.connect_account(b.peer).await.unwrap();
+    a.account.refresh_record(a.peer).await.unwrap();
+    a.account.refresh_record(a.peer).await.unwrap();
     wait_state(&a, m.key, DeliveryState::Delivered).await;
 }
 
@@ -1050,14 +1060,20 @@ async fn expired_acquisition_cannot_enter_signature_write() {
     tokio::time::timeout(Duration::from_secs(5), pause.wait_entered())
         .await
         .unwrap();
-    a.clock.set_unix_seconds(NOW + 601);
+    a.clock.set_unix_seconds(NOW + 8 * 86_400);
     pause.release();
-    wait_state(&a, m.key, DeliveryState::Blocked).await;
+    still_queued(&a, m.key).await;
     assert_eq!(
         a.account.message_test_proof_write_starts().await.unwrap(),
         0
     );
     assert_eq!(a.account.message_test_write_starts().await.unwrap().0, 0);
+    b.clock.set_unix_seconds(NOW + 8 * 86_400);
+    for f in [&b, &a] {
+        f.account.refresh_record(f.peer).await.unwrap();
+        f.account.refresh_record(f.peer).await.unwrap();
+    }
+    wait_state(&a, m.key, DeliveryState::Delivered).await;
 }
 #[tokio::test]
 async fn lifecycle_cancels_before_signature_and_current_proof_can_resume() {
