@@ -1,10 +1,10 @@
 #![cfg(all(feature = "test-hooks", debug_assertions))]
 use chat_core::account::{
     AccountHandle, AccountPhase, AccountServices, FlowId, Lookup, PairDirection, PairPhase,
-    PairTestStop, PeerId, RecordBackend, RecordFuture, Secret32, StoreId, TxId, clock::FakeClock,
+    PairTestStop, PeerId, PublicationState, RecordBackend, RecordFuture, Secret32, StoreId, TxId, clock::FakeClock,
     storage::KeyProtector,
 };
-use chat_core::{CoreConfig, CoreError, CoreSlot, EventBus, NetworkOp, NetworkReply};
+use chat_core::{CoreConfig, CoreError, CoreSlot, ErrorCode, EventBus, NetworkOp, NetworkReply};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -1495,11 +1495,108 @@ async fn a_staged_add_goes_on_when_the_lookup_finds_nothing() {
     assert_eq!(packets(&seen.net).len(), 3, "the add is signed once");
 }
 
-/// The add never reached the network and expired. It is dropped, the list goes on without the new
-/// device, and the person links it again.
+/// `e` links `n` and sees it in the list.
+async fn link(e: &Fixture, n: &Fixture) {
+    let flow = fresh(e, n, None).await;
+    confirm_wait(e, n, flow).await;
+    e.a.pair_approve(flow).await.unwrap();
+    active(n).await;
+    refresh(e).await.unwrap();
+    e.a.pair_cancel(flow).await.unwrap();
+}
+/// `e` adds `n`, which finds itself in the list. `e` does not find that list, and is then off for
+/// longer than a record lasts, while the others renew the list.
+async fn off_after_a_missed_add(e: Fixture, seen: &Answers, n: &Fixture, others: &[&Fixture]) -> Fixture {
+    let flow = fresh(&e, n, None).await;
+    confirm_wait(&e, n, flow).await;
+    // The approval and the lookup after the receipt find the record, no later lookup does.
+    seen.after(2, None);
+    e.a.pair_approve(flow).await.unwrap();
+    active(n).await;
+    for f in others {
+        confirm_list(f).await.unwrap();
+    }
+    for day in 2..=9 {
+        for f in [&[n], others].concat() {
+            f.clock.set_unix_seconds(NOW + day * 24 * 3600);
+            for _ in 0..2 {
+                refresh(f).await.unwrap();
+            }
+        }
+    }
+    e.clock.set_unix_seconds(NOW + 9 * 24 * 3600 + 60);
+    e.restart().await
+}
+async fn refresh(f: &Fixture) -> Result<(), ErrorCode> {
+    let peer = f.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    f.a.refresh_record(peer).await.map_err(|e| e.code)
+}
+/// The person confirms the list that another device changed.
+async fn confirm_list(f: &Fixture) -> Result<(), ErrorCode> {
+    assert_eq!(refresh(f).await, Err(ErrorCode::RecordConflict));
+    let hash = f.a.snapshot().await.unwrap().publication.conflict_hash.unwrap();
+    f.a.confirm_record_conflict(hash).await.map_err(|e| e.code)?;
+    refresh(f).await
+}
+/// The state of the list, and how many devices it names.
+async fn list(f: &Fixture) -> (PublicationState, usize) {
+    let list = f.a.snapshot().await.unwrap().publication;
+    (list.state, list.accepted.unwrap().devices.len())
+}
+
+/// Only this device was in the list, so nobody revoked anything: the add is signed again, and the
+/// new device, which was active all the time, stays in the list.
+#[tokio::test]
+async fn an_expired_add_to_a_list_of_one_keeps_the_new_device() {
+    let (e, n, seen, _) = renewed().await;
+    let e = off_after_a_missed_add(e, &seen, &n, &[]).await;
+    refresh(&e).await.unwrap();
+    *seen.then.lock().unwrap() = None;
+    for f in [&e, &n] {
+        f.clock.set_unix_seconds(NOW + 9 * 24 * 3600 + 120);
+        refresh(f).await.unwrap();
+        assert_eq!(list(f).await, (PublicationState::Observed, 2));
+    }
+}
+
+/// Another device in the list may have revoked one meanwhile: the add is dropped. The new device is
+/// out, and only a new installation of it can be linked again.
+#[tokio::test]
+async fn an_expired_add_to_a_longer_list_is_dropped() {
+    let (e, third, seen, _) = renewed().await;
+    link(&e, &third).await;
+    let n = Fixture::with_clock(false, seen.net.clone(), Arc::new(FakeClock::new(NOW + 24 * 3600, 0))).await;
+    let e = off_after_a_missed_add(e, &seen, &n, &[&third]).await;
+    refresh(&e).await.unwrap();
+    *seen.then.lock().unwrap() = None;
+    refresh(&e).await.unwrap();
+    assert_eq!(list(&e).await, (PublicationState::Observed, 2));
+
+    for f in [&n, &third] {
+        f.clock.set_unix_seconds(NOW + 9 * 24 * 3600 + 120);
+    }
+    assert_eq!(confirm_list(&n).await, Err(ErrorCode::AccountRestricted));
+    assert_eq!(confirm_list(&third).await, Ok(()));
+    assert!(n.a.discard_pending_import().await.is_err());
+    assert!(n.a.pair_begin(PairDirection::NewDisplays, None).await.is_err());
+
+    for f in [&third, &e] {
+        refresh(f).await.unwrap();
+        assert_eq!(list(f).await, (PublicationState::Observed, 2));
+    }
+    let clock = Arc::new(FakeClock::new(NOW + 9 * 24 * 3600 + 120, 0));
+    let again = Fixture::with_clock(false, seen.net.clone(), clock).await;
+    link(&e, &again).await;
+    assert_eq!(list(&e).await, (PublicationState::Observed, 3));
+}
+
+/// The same, but the add never reached the network, so the new device waits: the person discards
+/// that and links it again.
 #[tokio::test]
 async fn a_device_whose_add_expired_is_linked_again() {
-    let (e, n, seen, _) = renewed().await;
+    let (e, third, seen, _) = renewed().await;
+    link(&e, &third).await;
+    let n = Fixture::with_clock(false, seen.net.clone(), Arc::new(FakeClock::new(NOW + 24 * 3600, 0))).await;
     let hold = &seen.net.hold_publish;
     let flow = fresh(&e, &n, None).await;
     confirm_wait(&e, &n, flow).await;
@@ -1517,14 +1614,14 @@ async fn a_device_whose_add_expired_is_linked_again() {
     *seen.then.lock().unwrap() = None;
     e.a.refresh_record(peer).await.unwrap();
     let list = e.a.snapshot().await.unwrap().publication;
-    assert_eq!((list.pending_count, list.accepted.unwrap().devices.len()), (0, 1));
+    assert_eq!((list.pending_count, list.accepted.unwrap().devices.len()), (0, 2));
 
     n.a.discard_pending_import().await.unwrap();
     let flow = fresh(&e, &n, None).await;
     confirm_wait(&e, &n, flow).await;
     e.a.pair_approve(flow).await.unwrap();
     active(&n).await;
-    assert_eq!(n.a.snapshot().await.unwrap().publication.accepted.unwrap().devices.len(), 2);
+    assert_eq!(n.a.snapshot().await.unwrap().publication.accepted.unwrap().devices.len(), 3);
 }
 
 /// The list has the device already: a second receipt changes nothing, so it needs no lookup.
