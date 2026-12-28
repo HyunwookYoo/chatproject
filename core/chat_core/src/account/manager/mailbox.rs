@@ -40,8 +40,8 @@
 //! devices recorded as mailboxes). A mailbox retries each as it is (kind 17 `App` to the peer,
 //! back-off capped at `MAILBOX_MAX_DELAY_MS`) and logs how it ended as a note for the origin:
 //! `Delivered`, or `HandoffStop` when the peer could not open it, which the origin takes as its
-//! own decrypt failure (only the origin re-encrypts). The origin keeps retrying too; the peer
-//! drops the duplicate.
+//! own decrypt failure (only the origin re-encrypts). A peer without the group yet is tried
+//! again. The origin keeps retrying too; the peer drops the duplicate.
 //!
 //! The mailbox role (spec 8.4): a device set as a mailbox (`set_mailbox`) tells my other devices
 //! with `Announce`, when it changes and on every session with one that becomes ready, again
@@ -76,6 +76,7 @@ use crate::message::{
     store::{MessageDbOp, MessageDbReply, conversation_id},
     types::{ConversationId, MessageId, MessageKey},
 };
+use crate::mls::group::CLASS_NO_GROUP;
 use crate::mls::wire::{MlsFrame, MlsReply};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1929,7 +1930,7 @@ impl Manager {
         let Some(request) = self.ready().ok().filter(|r| r.ticket == ticket) else {
             return;
         };
-        let mut next = false;
+        let (mut next, mut no_group) = (false, false);
         let outcome = match answer {
             Ok(MlsReply::Ack { ct_hash: acked })
                 if acked == ct_hash && self.grant_authorized(grant) =>
@@ -1938,6 +1939,14 @@ impl Manager {
                 HandoffOutcome::Acked {
                     receiver: grant.installation,
                 }
+            }
+            // The group's `Welcome` may still come, and the ciphertext opens then.
+            Ok(MlsReply::DecryptFailed {
+                class: CLASS_NO_GROUP,
+                ..
+            }) if self.grant_authorized(grant) => {
+                no_group = true;
+                HandoffOutcome::Retry
             }
             Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(grant) => {
                 HandoffOutcome::Stop { class, epoch }
@@ -1956,6 +1965,9 @@ impl Manager {
             HandoffOutcome::Acked { receiver } => Some(vec![receiver]),
             // The next device is asked first.
             HandoffOutcome::Retry if next => None,
+            // A device with another group would take it from its queue and drop it, and the same
+            // frame is not put in twice.
+            HandoffOutcome::Retry if no_group => None,
             HandoffOutcome::Retry => Some(Vec::new()),
             HandoffOutcome::Stop { .. } => None,
         };

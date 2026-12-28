@@ -463,10 +463,11 @@ impl MailboxDbOp {
 pub(crate) enum HandoffOutcome {
     /// The recipient `receiver` stored it: the row goes, and a `Delivered` note tells the origin.
     Acked { receiver: InstallationId },
-    /// The recipient could not open it: it is not tried again, and a `HandoffStop` note tells
-    /// the origin, which alone re-encrypts.
+    /// The recipient has the group and could not open it: it is not tried again, and a
+    /// `HandoffStop` note tells the origin, which alone re-encrypts.
     Stop { class: u8, epoch: u64 },
-    /// No answer, `Busy`, no session: tried again after the back-off (capped at 30 s).
+    /// No answer, `Busy`, no session, or not in the group yet: tried again after the back-off
+    /// (capped at 30 s).
     Retry,
 }
 

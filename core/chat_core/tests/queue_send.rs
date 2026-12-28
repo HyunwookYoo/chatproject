@@ -518,6 +518,42 @@ async fn handed_off_text_the_next_device_takes_is_not_queued() {
     assert_eq!(server.sends(&a2).len(), before);
 }
 
+/// A text handed to A2 that B1 cannot open yet, for want of the group, goes on being tried with
+/// B1 itself. It is not put into B1's queue: a device with another group would take it from there
+/// and drop it, and the same entry is not put in twice.
+#[tokio::test]
+async fn handed_off_text_of_a_group_to_come_is_not_queued() {
+    let (mut a, b1, net, conv) = queue_accounts(&[A1, A2]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let server = queue_server(&net);
+    configure(&a2, QUEUE_URL);
+    configure(&b1, QUEUE_URL);
+    settle!(
+        [&a1, &a2, &b1],
+        peer_queue(&a2, conv, &b1).await.flatten().is_some()
+            && announced_by(&a2).await
+            && announced_by(&b1).await
+    );
+    a2.account.set_mailbox(true).await.unwrap();
+    a1.account
+        .storage_test_fixture()
+        .mailbox_mark(installation(&a2).await, true, NOW * 1000)
+        .await
+        .unwrap();
+    let groups = b1.account.storage_test_fixture().messages().await.unwrap();
+    groups.mls_drop_group(conv).await.unwrap();
+    a1.account.message_test_hold_scheduler(true).await.unwrap();
+    let before = server.sends(&a2).len();
+    let key = send(&a1, &b1, 1, "handed over").await.key;
+    assert_eq!(a1.account.mailbox_background().await.unwrap(), 1);
+    settle!(
+        [&a1, &a2],
+        mailbox(&a2).await.handoff_rows.first().is_some_and(|r| r.attempts >= 3)
+    );
+    assert!(message(&b1, key).await.is_none());
+    assert_eq!(server.sends(&a2).len(), before);
+}
+
 /// Global Constraints: a sender in the mode "never" puts nothing into any queue, though it
 /// keeps A1's.
 #[tokio::test]

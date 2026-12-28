@@ -105,7 +105,9 @@ class _AccountRoutesState extends State<AccountRoutes>
     final phase = model.snapshot?.phase;
     if (state == AppLifecycleState.resumed &&
         (phase == a.AccountPhase.localReady ||
-            phase == a.AccountPhase.publishPending) &&
+            phase == a.AccountPhase.publishPending ||
+            phase == a.AccountPhase.pendingImport ||
+            model.snapshot?.pendingPairTransactions.isNotEmpty == true) &&
         defaultTargetPlatform != TargetPlatform.iOS) {
       unawaited(model.nudgeMyRecord());
     }
@@ -601,12 +603,19 @@ class _AccountRoutesState extends State<AccountRoutes>
         },
       ),
       _Page.home =>
-        unconfigured
+        unconfigured || view.phase == a.AccountPhase.pendingImport
             ? Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (view?.pendingPairTransactions.isNotEmpty == true) ...[
-                    const Text('중단된 기기 연결이 있어요. 새 QR로 재개하거나 로컬 연결을 버릴 수 있어요.'),
+                    Text(
+                      view != null &&
+                              pendingImportStored(view) &&
+                              view.publication.state !=
+                                  a.PublicationState.conflict
+                          ? '이 기기를 연결하고 있어요. 공개 목록에 이 기기가 올라오면 저절로 끝나요. 오래 걸리면 내 기기에서 연결을 재개하거나 버릴 수 있어요.'
+                          : '중단된 기기 연결이 있어요. 새 QR로 재개하거나 로컬 연결을 버릴 수 있어요.',
+                    ),
                     TextButton(onPressed: _devices, child: const Text('내 기기')),
                   ] else ...[
                     WelcomeScreen(

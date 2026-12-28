@@ -114,6 +114,20 @@ impl Session {
                 .as_ref()
                 .is_none_or(|c| c.conn.close_reason().is_none())
     }
+    /// The receipt was sent (new device) or stored (existing device): the account does the rest
+    /// without this session.
+    pub(crate) fn transferred(&self) -> bool {
+        matches!(
+            self.phase,
+            Some(
+                PairPhase::ReceiptReady
+                    | PairPhase::ReceiptVerified
+                    | PairPhase::PublishPending
+                    | PairPhase::Active
+                    | PairPhase::Observed
+            )
+        )
+    }
     pub(crate) fn bind(&mut self, remote: [u8; 32]) -> Result<(), CoreError> {
         if self.channel.is_some() || self.candidate.is_some_and(|p| p != remote) {
             return Err(invalid());
@@ -225,7 +239,7 @@ impl Session {
         let c = self.channel.as_ref().ok_or_else(invalid)?;
         let p = super::transfer::Payload::decode(&t.payload)?;
         if t.approved_flow != self.qr.flow
-            || t.approved_hash != c.hash
+            || (t.approved_hash != c.hash && !t.carried_to(authority.hash))
             || p.cert.installation_id != c.remote.installation
             || p.cert.transport_public_key != c.remote.transport
             || Some(p.cert.kind) != c.candidate_kind
