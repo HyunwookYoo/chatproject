@@ -613,7 +613,7 @@ pub(super) fn mailbox_op(
             }
             let known: Vec<[u8; 32]> = {
                 let mut q = tx
-                    .prepare("SELECT installation FROM mailbox_cursor UNION SELECT installation FROM mailbox_pull UNION SELECT installation FROM mailbox_device UNION SELECT origin_install FROM mailbox_handoff")
+                    .prepare("SELECT installation FROM mailbox_cursor UNION SELECT installation FROM mailbox_pull UNION SELECT installation FROM mailbox_device UNION SELECT origin_install FROM mailbox_handoff UNION SELECT installation FROM history_give UNION SELECT installation FROM history_take")
                     .map_err(sql)?;
                 q.query_map([], |r| bytes::<32>(r, 0))
                     .map_err(sql)?
@@ -630,6 +630,11 @@ pub(super) fn mailbox_op(
                     "DELETE FROM mailbox_device WHERE installation=?1",
                     "DELETE FROM mailbox_handoff WHERE origin_install=?1",
                     &format!("DELETE FROM mailbox_notify AS n WHERE holder=?1 AND NOT {HERE}"),
+                    "DELETE FROM history_give WHERE installation=?1",
+                    "DELETE FROM history_skip WHERE installation=?1",
+                    "DELETE FROM history_take WHERE installation=?1",
+                    "DELETE FROM history_head WHERE installation=?1",
+                    "DELETE FROM history_start WHERE from_install=?1",
                 ] {
                     tx.execute(statement, params![revoked.as_slice()])
                         .map_err(sql)?;
