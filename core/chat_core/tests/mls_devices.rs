@@ -796,10 +796,10 @@ async fn recovered(silent: bool) -> (Fixture, Fixture, ConversationId, u64) {
 }
 
 /// A types the phrase into a new device, which revokes A1 by that. The new device asks B1 to let it in,
-/// and B1 does so while A1 still has its leaf: B1 changes nothing by itself as long as it waits for the
-/// KeyPackage of B2.
+/// and B1 does so in the Commit that takes the leaf of A1 out: B1 changes nothing by itself as long as it
+/// waits for the KeyPackage of B2.
 #[tokio::test]
-async fn a_recovered_device_is_let_in_before_the_old_leaf_goes() {
+async fn a_recovered_device_is_let_in_as_the_old_leaf_goes() {
     let (a1, b1, net, conv) = setup(&[B1, B2]).await;
     grouped(&a1, &b1, conv).await;
     b1.account.mls_test_hold_answers(true).await.unwrap();
@@ -825,11 +825,13 @@ async fn a_recovered_device_is_let_in_before_the_old_leaf_goes() {
     befriend(&a2, &b1).await;
     conversation(&a2, &b1).await;
     a2.account.connect_account(b1.peer).await.unwrap();
+    let before = state(&b1, conv).await.group_epoch.unwrap();
     let first = send(&a2, &b1, 1, "from the new device").await;
     settle!([&a2], state(&b1, conv).await.members.contains(&ia2));
     assert!(sent_to(&a2, ib1, "join_request").await >= 1);
-    let members = state(&b1, conv).await.members;
-    assert!(members.contains(&ia1), "the old leaf went first");
+    let after = state(&b1, conv).await;
+    assert_eq!(after.group_epoch, Some(before + 1));
+    assert!(!after.members.contains(&ia1), "the old leaf stayed");
 
     link(&a2, &b2).await;
     befriend(&b2, &a2).await;

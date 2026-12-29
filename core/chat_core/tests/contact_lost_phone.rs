@@ -637,3 +637,18 @@ async fn a_device_that_asks_to_join_is_not_waited_for() {
         assert!(reply == if somebody_else { MlsReply::Busy } else { MlsReply::Accepted });
     }
 }
+
+/// The PC asks B to let it in while B, who knows of the revocation, still has the phone in the group.
+#[tokio::test]
+async fn the_answer_to_a_join_request_takes_the_phone_out() {
+    let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    settle!([&a1, &a2, &b1], state(&b1, conv).await.deliveries.is_empty());
+    off(&a1, &[&a2, &b1]).await;
+    a2.account.mls_test_hold_delivery(true).await.unwrap();
+    a2.account.revoke_device(id_of(A1)).await.unwrap();
+    b1.account.refresh_record(a2.peer).await.unwrap();
+    assert!(is_in(&b1, conv, A1).await);
+    assert!(asks_to_join(&a2, &b1, conv).await == MlsReply::Accepted);
+    assert!(!is_in(&b1, conv, A1).await);
+}

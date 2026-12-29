@@ -1762,6 +1762,12 @@ fn join_request(
     let asker = key_package_installation(key_package)?;
     // The asker has no group and never answers this device's last Commit.
     let waits = waits && somebody_can_answer(c, conversation, asker)?;
+    // The asker refuses a group with a device that is on neither list.
+    let plan = plan(c, identity, local, conversation, arrival.peer)?;
+    let mut remove = plan.map_or_else(Vec::new, |plan| plan.remove);
+    if !remove.contains(&asker) {
+        remove.push(asker);
+    }
     let committed = own_commit(
         c,
         identity,
@@ -1769,7 +1775,7 @@ fn join_request(
         conversation,
         arrival.peer,
         &[key_package.to_vec()],
-        &[asker],
+        &remove,
         None,
         waits,
         arrival.now,
