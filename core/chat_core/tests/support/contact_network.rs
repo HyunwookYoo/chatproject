@@ -42,14 +42,28 @@ async fn text_within(seconds: u64, from: &Fixture, to: &Fixture, n: u8, seen_by:
     assert!(took <= seconds * 1_000, "text {n} took {took} ms");
 }
 
-/// `revoked` opens none of the texts that `from` sent.
+/// `revoked` opens none of the texts that `from` sent, also if it gets every Commit that `from` logged.
 async fn cannot_open(revoked: &Fixture, from: &Fixture, conv: ConversationId) {
     let sealed = app_ciphertexts(from).await;
     assert!(!sealed.is_empty());
-    for ciphertext in sealed {
-        let (id, now) = (installation(from).await, NOW * 1000);
-        let opened = store(revoked).await.mls_open_app(from.peer, id, conv, ciphertext, now).await;
-        assert!(!opened.is_ok_and(|reply| acked(&reply)), "a revoked device opened a text");
+    let (phone, id, now) = (store(revoked).await, installation(from).await, NOW * 1000);
+    let other = if revoked.peer == peer_of(A) { peer_of(B) } else { peer_of(A) };
+    let mut commits = Vec::new();
+    for entry in mailbox(from).await.entries.iter().filter(|e| e.kind == 1 && e.conversation == conv) {
+        if let Ok(MlsFrame::Commit { epoch, commit, .. }) = MlsFrame::decode(&entry.body) {
+            commits.push((entry.sender_peer, epoch, commit));
+        }
+    }
+    // It keeps no old epoch for good, so it tries after every Commit.
+    for next in std::iter::once(None).chain(commits.into_iter().map(Some)) {
+        if let Some((sender, epoch, commit)) = next {
+            // The one that takes it out, and those after that, are of no use to it.
+            let _ = phone.mls_apply_commit(conv, other, sender, epoch, commit, now).await;
+        }
+        for ciphertext in &sealed {
+            let opened = phone.mls_open_app(from.peer, id, conv, ciphertext.clone(), now).await;
+            assert!(!opened.is_ok_and(|reply| acked(&reply)), "a revoked device opened a text");
+        }
     }
 }
 
