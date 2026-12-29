@@ -303,18 +303,12 @@ pub(super) fn seal(
         settle(g, &state, &leaves)?;
     }
     let message = match due {
-        Due::Text => loop {
-            let text = next_text(g)?;
-            let Some(first) = text.as_ref().filter(|_| others) else {
-                break text;
-            };
-            if !alone(g, g.me.installation, first.msg_id)? {
-                break text;
+        Due::Text => match next_text(g)? {
+            Some(first) if others && alone(g, g.me.installation, first.msg_id)? => {
+                pass_alone(g)?;
+                next_text(g)?
             }
-            set_sealed(g, first.msg_id, 2)?;
-            if set_sent(g, first.msg_id, false)? {
-                g.changed()?;
-            }
+            first => first,
         },
         Due::Read => next_read(g, wall)?,
     };
@@ -378,6 +372,32 @@ pub(super) fn seal(
         entry: Some(hash),
         more,
     })
+}
+/// The texts up to the first that was not written `alone` are not sealed any more. There may be thousands.
+fn pass_alone(g: &Group<'_>) -> R<()> {
+    let company = Company::read(g)?;
+    let texts = rows(
+        g.tx,
+        &format!("SELECT m.rowid,m.sent_at_ms,m.msg_id FROM {TO_SEAL} ORDER BY m.lamport"),
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice()
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?, MessageId(bytes(r, 2)?))),
+    )?;
+    let mut news = false;
+    for (row, sent_at, id) in texts {
+        if !company.alone(company.after(row, sent_at)) {
+            break;
+        }
+        set_sealed(g, id, 2)?;
+        news |= set_sent(g, id, false)?;
+    }
+    if news {
+        g.changed()?;
+    }
+    Ok(())
 }
 fn others(g: &Group<'_>, leaves: &[Leaf]) -> bool {
     leaves.iter().any(|leaf| leaf.device.peer != g.me.peer)
