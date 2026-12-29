@@ -2102,8 +2102,9 @@ impl Manager {
     }
 
     /// `peer` was added as a contact. Their conversation may still have the group from before it was
-    /// deleted. A device revoked since leaves that group before anything is sealed in it, and the
-    /// routing frames held back are sealed again for the present epoch.
+    /// deleted. A device revoked since leaves that group before any text is sealed in it, and the
+    /// routing frames held back are sealed again for the present epoch. If the removal has to wait for an
+    /// answer (`plan_waits`), they are sealed with that device still in the group.
     pub(super) async fn resume_group(&mut self, peer: PeerId, request: Request) {
         let Ok(own) = self.local().map(|local| local.keys.peer_id()) else {
             return;
