@@ -916,7 +916,7 @@ impl Manager {
         body: &[u8],
     ) -> Result<MlsTestReply, CoreError> {
         let session = self
-            .mls_sessions()
+            .ready_sessions()
             .into_iter()
             .find(|s| s.grant.installation == installation)
             .ok_or_else(|| unavailable(ErrorCode::PeerNotConnected))?;
@@ -959,8 +959,21 @@ impl Manager {
         }
     }
 
-    /// Ready, currently authorized sessions to other installations, one per installation.
+    /// Whether `peer`'s devices are given and asked anything 1:1: my own, and those of a contact. A
+    /// deleted contact's are not, until it is added again (invite consent spec 13.4).
+    pub(super) fn may_give(&self, peer: PeerId) -> bool {
+        self.local().is_ok_and(|local| local.keys.peer_id() == peer) || self.is_contact(peer)
+    }
+
+    /// The sessions of `ready_sessions` that 1:1 work goes over (`may_give`).
     pub(super) fn mls_sessions(&self) -> Vec<Session> {
+        let mut sessions = self.ready_sessions();
+        sessions.retain(|s| self.may_give(s.grant.peer));
+        sessions
+    }
+
+    /// Ready, currently authorized sessions to other installations, one per installation.
+    fn ready_sessions(&self) -> Vec<Session> {
         let Ok(local) = self.local() else {
             return Vec::new();
         };
@@ -1253,6 +1266,21 @@ impl Manager {
         }
     }
 
+    /// The peer of a conversation whose Commit `sender` hands over: as `conversation_peer`, and also
+    /// somebody who is no contact now while the group is kept (the record stays with it). Without its
+    /// Commits this device could not go on in that group once the contact is added again.
+    fn commit_peer(&self, conversation: ConversationId, sender: PeerId) -> Option<PeerId> {
+        self.conversation_peer(conversation, sender).or_else(|| {
+            let local = self.local().ok()?;
+            let own = local.keys.peer_id();
+            let mut kept = local.remote.iter().map(|r| r.peer);
+            kept.find(|peer| {
+                (sender == own || sender == *peer)
+                    && conversation_id(own, *peer).ok() == Some(conversation)
+            })
+        })
+    }
+
     /// Whether a Welcome for `conversation` from `sender` may be joined, and who it is from: a
     /// local contact (the contact rule of every other request), or, spec 4.4a, one of this
     /// account's own devices, whose Welcome may also bring in a conversation with someone who is
@@ -1362,13 +1390,17 @@ impl Manager {
     }
 
     /// Asks the present devices of both accounts who has the conversation's group. `queried` joins
-    /// it there, or creates one if none has it and the conversation is `wanted`.
+    /// it there, or creates one if none has it and the conversation is `wanted`. Nobody is asked while
+    /// `peer` is no contact.
     fn look_for_group(
         &mut self,
         conversation: ConversationId,
         peer: PeerId,
         request: Request,
     ) -> Result<GroupState, CoreError> {
+        if !self.may_give(peer) {
+            return Ok(GroupState::WaitingForPeer);
+        }
         let now = self.schedule_now();
         match self.messages.mls.phases.get(&conversation) {
             Some(Phase::Joining { since }) if now < since.saturating_add(JOIN_WAIT_MS) => {
@@ -1435,9 +1467,11 @@ impl Manager {
         Ok(())
     }
 
-    /// The conversation stops getting a group: it is not driven again, and answers to the
-    /// requests still out find no setup to continue.
+    /// The conversation stops getting a group or members: it is not driven again, and answers to the
+    /// requests still out find nothing to continue.
     pub(super) fn stop_group_setup(&mut self, conversation: ConversationId) {
+        self.messages.mls.collecting.remove(&conversation);
+        self.messages.mls.sync.remove(&conversation);
         self.messages.mls.wanted.remove(&conversation);
         self.messages.mls.outside.remove(&conversation);
         self.messages.mls.phases.remove(&conversation);
@@ -1731,13 +1765,18 @@ impl Manager {
 
     /// Compares the group with both accounts' device lists and commits the difference (spec
     /// 4.5): devices it can reach now are added with fresh KeyPackages, devices no longer listed
-    /// are removed. No Commit is made while the own previous one is unacknowledged.
+    /// are removed. No Commit is made while the own previous one is unacknowledged, and none while
+    /// `peer` is no contact: it would not get it.
     pub(super) async fn sync_members(
         &mut self,
         conversation: ConversationId,
         peer: PeerId,
         request: Request,
     ) {
+        if !self.may_give(peer) {
+            self.messages.mls.sync.remove(&conversation);
+            return;
+        }
         let plan = match self
             .group_db(conversation, GroupOp::Plan { peer }, request)
             .await
@@ -1886,6 +1925,50 @@ impl Manager {
             Ok(_) => {}
             Err(_) => self.sync_again(conversation, peer),
         }
+    }
+
+    /// `peer` was added as a contact. Their conversation may still have the group from before it was
+    /// deleted. A device revoked since leaves that group before anything is sealed in it, and the
+    /// routing frames held back are sealed again for the present epoch.
+    pub(super) async fn resume_group(&mut self, peer: PeerId, request: Request) {
+        let Ok(own) = self.local().map(|local| local.keys.peer_id()) else {
+            return;
+        };
+        let Ok(conversation) = conversation_id(own, peer) else {
+            return;
+        };
+        self.messages.mls.sync.insert(conversation, (peer, 0));
+        let Ok(GroupReply::Plan(Some(plan))) =
+            self.group_db(conversation, GroupOp::Plan { peer }, request).await
+        else {
+            return;
+        };
+        if !plan.remove.is_empty() {
+            self.commit_members(conversation, peer, Vec::new(), plan.remove, request)
+                .await;
+        }
+        let op = GroupOp::GiveAgain {
+            peer,
+            now: self.schedule_now(),
+            giving: self.giving(),
+        };
+        let _ = self.group_db(conversation, op, request).await;
+        self.push_deliver_soon();
+    }
+
+    /// `recipient` said it is at `epoch` of the conversation's group, behind this device. If nothing
+    /// is queued for it that leads on from there, it gets the missing Commits from this device's log:
+    /// the device that made them may be off, or may have deleted the contact.
+    pub(super) async fn catch_up(
+        &mut self,
+        conversation: ConversationId,
+        recipient: InstallationId,
+        epoch: u64,
+        request: Request,
+    ) {
+        let now = self.schedule_now();
+        let op = GroupOp::CatchUp { recipient, epoch, now };
+        let _ = self.group_db(conversation, op, request).await;
     }
 
     /// Leaves the conversation's group to rejoin it (spec 4.6), when the rate limit allows
@@ -2511,7 +2594,7 @@ impl Manager {
 
     /// The account to dial `recipient` under: this one if its record lists the device (none if
     /// this account revoked it), else the conversation's `peer` if its record lists it (none if it
-    /// is out).
+    /// is out, or `peer` is no contact).
     pub(super) fn recipient_account(
         &self,
         peer: PeerId,
@@ -2537,7 +2620,7 @@ impl Manager {
             .remote
             .iter()
             .find(|r| r.peer == peer)
-            .filter(|r| lists(&r.accepted) && !self.is_out(peer, recipient))
+            .filter(|r| lists(&r.accepted) && !self.is_out(peer, recipient) && self.may_give(peer))
             .map(|_| peer)
     }
 
@@ -3065,12 +3148,13 @@ impl Manager {
                 epoch,
                 commit,
             } => {
-                let Some(peer) = self.conversation_peer(conversation, sender) else {
+                let Some(peer) = self.commit_peer(conversation, sender) else {
                     return Ok(MlsReply::DecryptFailed {
                         class: CLASS_OTHER,
                         epoch: 0,
                     });
                 };
+                let led_to = epoch;
                 let ct_hash = sha256(&commit);
                 // Ruling 25: a logged (or queued) Commit that cannot be vetted because the
                 // peer's record is not here is held and the record looked up (as for a missing
@@ -3107,6 +3191,15 @@ impl Manager {
                         class: CLASS_FUTURE_EPOCH,
                         epoch,
                     } => self.note_missing(conversation, peer, epoch, request).await,
+                    // It lost to the Commit that this device has for that epoch, which is then missing
+                    // there.
+                    Outcome::Failed {
+                        class: CLASS_OTHER,
+                        epoch,
+                    } if epoch == led_to && epoch > 0 && matches!(via, Via::Direct(_)) => {
+                        self.catch_up(conversation, from.installation, epoch - 1, request)
+                            .await;
+                    }
                     Outcome::Failed { .. } => {}
                     // This device moved on: nothing is missing any more.
                     _ => {

@@ -2,7 +2,7 @@
 //! conversation's group, the per-installation Commit/Welcome delivery queue (`mls_delivery`) and
 //! the holds for devices missing from a cached record (`mls_hold`). Like the rest of
 //! `mls_store`, every operation is one SQL transaction carrying the MLS state it changed.
-use super::mailbox_store::record_frame;
+use super::mailbox_store::{logged_commits, record_frame};
 use super::mls_store::{Fault, GLOBAL, MAX_FRAME, NO_FAULT, finish};
 use super::push_store::{self, FrameKind, Routing};
 use super::queue_store::announced_queue;
@@ -26,6 +26,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 type R<T> = Result<T, CoreError>;
@@ -165,6 +166,20 @@ pub(crate) enum GroupOp {
         epoch: u64,
         outcome: Delivery,
         now: u64,
+    },
+    /// `recipient` is at `epoch`, behind this device, and nothing queued here leads on from there:
+    /// the Commits it lacks are queued for it from this device's log, if they are all there.
+    CatchUp {
+        recipient: InstallationId,
+        epoch: u64,
+        now: u64,
+    },
+    /// The routing frames still queued in the conversation are sealed again in the group's present
+    /// epoch: held back for long, they may be from one that no recipient can open any more.
+    GiveAgain {
+        peer: PeerId,
+        now: u64,
+        giving: Giving,
     },
     /// Accounts whose record lacked a device that a held Commit/Welcome needs.
     HoldPeers,
@@ -463,6 +478,79 @@ fn deliver(
     .map_err(sql)?;
     Ok(())
 }
+
+/// `GroupOp::CatchUp`.
+fn catch_up(
+    c: &mut Connection,
+    conversation: ConversationId,
+    recipient: InstallationId,
+    epoch: u64,
+    now: u64,
+    fault: Fault,
+) -> R<()> {
+    let tx = c.transaction().map_err(sql)?;
+    let Some(row) = load_row(&tx, conversation)?.filter(|row| row.epoch > epoch) else {
+        return Ok(());
+    };
+    let queued: Vec<u64> = tx
+        .prepare("SELECT epoch FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2")
+        .and_then(|mut q| {
+            q.query_map(
+                params![conversation.0.as_slice(), recipient.0.as_slice()],
+                |r| uint(r, 0),
+            )?
+            .collect()
+        })
+        .map_err(sql)?;
+    if queued.contains(&(epoch + 1)) || !group_members(&tx, conversation)?.contains(&recipient) {
+        return Ok(());
+    }
+    // Of two for one epoch the later one is the one that this device went on with.
+    let mut missing = BTreeMap::new();
+    for body in logged_commits(&tx, conversation)? {
+        let frame = MlsFrame::decode(&body)?;
+        if let MlsFrame::Commit { epoch: at, commit, .. } = &frame
+            && (epoch + 1..=row.epoch).contains(at)
+            && membership::message_group_id(commit).as_deref() == Some(row.group_id.as_slice())
+        {
+            missing.insert(*at, frame.encode());
+        }
+    }
+    if missing.len() as u64 != row.epoch - epoch {
+        return Ok(());
+    }
+    for (at, frame) in missing.iter().filter(|(at, _)| !queued.contains(at)) {
+        deliver(&tx, conversation, recipient, DELIVER_COMMIT, *at, frame, now)?;
+    }
+    finish(tx, fault)
+}
+
+/// `GroupOp::GiveAgain`.
+#[allow(clippy::too_many_arguments)]
+fn give_again(
+    c: &mut Connection,
+    identity: Identity,
+    local: &LocalAccount,
+    conversation: ConversationId,
+    peer: PeerId,
+    now: u64,
+    giving: &Giving,
+    fault: Fault,
+) -> R<()> {
+    let tx = c.transaction().map_err(sql)?;
+    let mut waiting: Vec<InstallationId> = tx
+        .prepare("SELECT DISTINCT recipient_install FROM push_delivery WHERE conversation=?1 AND kind IN (1,2)")
+        .and_then(|mut q| {
+            q.query_map(params![conversation.0.as_slice()], |r| Ok(InstallationId(bytes(r, 0)?)))?
+                .collect()
+        })
+        .map_err(sql)?;
+    let members = group_members(&tx, conversation)?;
+    waiting.retain(|i| members.contains(i));
+    give(&tx, identity, local, conversation, peer, &waiting, now, giving)?;
+    finish(tx, fault)
+}
+
 fn drop_deliveries_to(
     tx: &Transaction<'_>,
     conversation: ConversationId,
@@ -819,6 +907,18 @@ pub(super) fn group_op(
             &giving,
             fault,
         )?),
+        GroupOp::CatchUp {
+            recipient,
+            epoch,
+            now,
+        } => {
+            catch_up(c, conversation, recipient, epoch, now, fault)?;
+            GroupReply::Done
+        }
+        GroupOp::GiveAgain { peer, now, giving } => {
+            give_again(c, identity, local, conversation, peer, now, &giving, fault)?;
+            GroupReply::Done
+        }
         GroupOp::Plan { peer } => GroupReply::Plan(plan(c, identity, local, conversation, peer)?),
         GroupOp::Commit {
             peer,
@@ -2133,7 +2233,10 @@ fn reprocess_one(
                 conversation: id,
                 key_package,
             },
-        ) if id == conversation => {
+        ) if id == conversation
+            // No Commit for a contact that was deleted meanwhile: its device asks again.
+            && local.contacts.iter().any(|contact| contact.peer == arrival.peer) =>
+        {
             Ok(
                 match join_request(
                     c,

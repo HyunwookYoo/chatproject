@@ -25,7 +25,7 @@ use super::mailbox_store::STOPPED;
 use super::mls_group::{PENDING_LIMIT, sql};
 use super::mls_store::{Fault, finish};
 use super::push_store::{FrameKind, Routing, recipients};
-use super::store::{Identity, MessageDbReply, bytes, integer, uint};
+use super::store::{Identity, MessageDbReply, bytes, conversation_id, integer, uint};
 use super::types::{ConversationId, MessageKey};
 use crate::account::{InstallationId, PeerId, storage::schema::LocalAccount};
 use crate::mailbox::verdict::QueueMode;
@@ -411,7 +411,20 @@ pub(super) fn queue_op(
             unreached,
             server_url,
             wall,
-        } => QueueDbReply::ToSend(to_send(c, identity, unreached, &server_url, wall)?),
+        } => {
+            // Nothing for a person who is no contact, but for my other devices in that conversation.
+            let contacts = local.contacts.iter();
+            let contacts: BTreeSet<_> = contacts
+                .map(|contact| conversation_id(identity.peer, contact.peer))
+                .collect::<R<_>>()?;
+            let accepted = local.records.accepted.iter();
+            let mine = accepted.flat_map(|own| &own.record.devices);
+            let mine: BTreeSet<_> = mine.map(|device| device.installation_id).collect();
+            let gives = |conversation: &ConversationId, installation: &InstallationId| {
+                contacts.contains(conversation) || mine.contains(installation)
+            };
+            QueueDbReply::ToSend(to_send(c, identity, unreached, &server_url, wall, gives)?)
+        }
         QueueDbOp::Sent { taken, gone, ts } => {
             // A later answer of an older `SEND` never shortens the hold the same queue has.
             let expires_at = ts.saturating_add(ENTRY_TTL_MS);
@@ -516,7 +529,8 @@ fn receipt(c: &Connection, identity: Identity, key: MessageKey) -> R<Option<Vec<
     .map_err(sql)
 }
 
-/// See `QueueDbOp::ToSend`. Six reads whatever the number of devices and conversations: the
+/// See `QueueDbOp::ToSend`; only to the devices that `gives` allows in a conversation. Six
+/// reads whatever the number of devices and conversations: the
 /// mode, the targets, the text or receipt, the frames their queues hold, and the `mls_delivery`
 /// and `push_delivery` frames queued for them. A message's read covers its conversation
 /// only; the standing one every conversation (a range over the whole id space). With no live
@@ -528,6 +542,7 @@ fn to_send(
     unreached: Unreached,
     server_url: &str,
     wall: u64,
+    gives: impl Fn(&ConversationId, &InstallationId) -> bool,
 ) -> R<Option<ToSend>> {
     if mode(c)? == QueueMode::Never {
         return Ok(None);
@@ -570,6 +585,7 @@ fn to_send(
     targets.retain(|t| {
         only.as_ref().is_none_or(|only| only.contains(&t.installation))
             && !but.contains(&t.installation)
+            && gives(&t.conversation, &t.installation)
     });
     if targets.is_empty() {
         return Ok(None);
@@ -1182,7 +1198,7 @@ mod tests {
                 devices: vec![PHONE],
                 frame,
             };
-            let send = to_send(c, ME, unreached, URL, 5).unwrap();
+            let send = to_send(c, ME, unreached, URL, 5, |_, _| true).unwrap();
             let targets = send.into_iter().flat_map(|send| send.targets);
             Vec::from_iter(targets.map(|to| (to.installation, to.frames)))
         };
@@ -1257,7 +1273,7 @@ mod tests {
             .unwrap();
         };
         let sends = |reached: Vec<InstallationId>, wall: u64| {
-            to_send(&c, identity, Unreached::Standing { reached }, URL, wall)
+            to_send(&c, identity, Unreached::Standing { reached }, URL, wall, |_, _| true)
                 .unwrap()
                 .map(|send| {
                     send.targets

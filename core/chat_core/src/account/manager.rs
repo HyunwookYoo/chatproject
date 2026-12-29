@@ -4744,6 +4744,7 @@ impl Manager {
         if moved {
             self.auth.strangers.retain(|r| r.peer != peer);
         }
+        self.resume_group(peer, request).await;
         self.release_contact(peer).await;
         self.mailbox_contact_added(request).await;
         Ok(())
@@ -4766,7 +4767,7 @@ impl Manager {
     /// The one place a contact is deleted (spec 13.2). Its texts still waiting are cancelled
     /// first, and a group none of its devices has taken goes (spec 13.4). Then one commit drops
     /// the contact (its pending introduction with it), and its record unless their conversation
-    /// still has a group (its members are still synced, spec 13.4), and records the account as
+    /// still has a group (its Commits are still taken, spec 13.4), and records the account as
     /// removed. Stopped in between, the contact stays and deleting again ends the same. Not a
     /// contact: nothing to do.
     async fn delete_contact(&mut self, peer: PeerId) -> Result<(), CoreError> {
@@ -4806,7 +4807,7 @@ impl Manager {
         }
         self.intro_forget(peer);
         self.follow_group_record_of(peer);
-        // Left going, the setup could make a group with an account that is no contact.
+        // Left going, the setup could make a group, or a Commit, for an account that is no contact.
         self.stop_group_setup(conversation);
         Ok(())
     }

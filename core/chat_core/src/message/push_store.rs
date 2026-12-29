@@ -33,7 +33,7 @@ type R<T> = Result<T, CoreError>;
 /// Most due `push_delivery` rows one `DueDeliveries` returns.
 const DUE_MAX: i64 = 16;
 /// Most unreachable recipients one `UnreachableDue` returns.
-const UNREACHABLE_MAX: i64 = 64;
+const UNREACHABLE_MAX: usize = 64;
 /// A frame refused this often (about 9 min of connection), for want of the group or of the contact, is
 /// worth no dial of its own: it goes when there is a session anyway, or when the recipient joins the
 /// group (`joined`).
@@ -644,7 +644,15 @@ pub(super) fn push_op(
             }
         }
         PushDbOp::DueDeliveries { now, recipients } => due(c, now, &recipients)?,
-        PushDbOp::UnreachableDue { now } => PushDbReply::Unreachable(unreachable(c, now)?),
+        PushDbOp::UnreachableDue { now } => {
+            let mine = local.records.accepted.iter();
+            let mine: Vec<_> =
+                mine.flat_map(|own| &own.record.devices).map(|device| device.installation_id).collect();
+            let gives = |to: &InstallationId, peer: &PeerId| {
+                local.contacts.iter().any(|contact| contact.peer == *peer) || mine.contains(to)
+            };
+            PushDbReply::Unreachable(unreachable(c, now, gives)?)
+        }
         PushDbOp::Delivered {
             conversation,
             recipient,
@@ -1255,12 +1263,16 @@ fn joined(
     Ok(changed as u64)
 }
 
-/// The recipients of due frames that are worth a dial.
-fn unreachable(c: &Connection, now: u64) -> R<Vec<(ConversationId, InstallationId, PeerId)>> {
+/// The recipients of due frames that are worth a dial, of those that `gives` allows.
+fn unreachable(
+    c: &Connection,
+    now: u64,
+    gives: impl Fn(&InstallationId, &PeerId) -> bool,
+) -> R<Vec<(ConversationId, InstallationId, PeerId)>> {
     let mut q = c
-        .prepare("SELECT DISTINCT d.conversation,d.recipient_install,v.peer FROM push_delivery d JOIN conversation v ON v.id=d.conversation WHERE d.kind IN (1,2) AND d.next_retry_at_ms<=?1 AND d.attempts<?3 ORDER BY d.recipient_install,d.conversation LIMIT ?2")
+        .prepare("SELECT DISTINCT d.conversation,d.recipient_install,v.peer FROM push_delivery d JOIN conversation v ON v.id=d.conversation WHERE d.kind IN (1,2) AND d.next_retry_at_ms<=?1 AND d.attempts<?2 ORDER BY d.recipient_install,d.conversation")
         .map_err(sql)?;
-    q.query_map(params![integer(now)?, UNREACHABLE_MAX, integer(DIAL_TRIES)?], |r| {
+    q.query_map(params![integer(now)?, integer(DIAL_TRIES)?], |r| {
         Ok((
             ConversationId(bytes(r, 0)?),
             InstallationId(bytes(r, 1)?),
@@ -1268,6 +1280,8 @@ fn unreachable(c: &Connection, now: u64) -> R<Vec<(ConversationId, InstallationI
         ))
     })
     .map_err(sql)?
+    .filter(|row| !matches!(row, Ok((_, to, peer)) if !gives(to, peer)))
+    .take(UNREACHABLE_MAX)
     .collect::<Result<_, _>>()
     .map_err(sql)
 }
@@ -2110,15 +2124,16 @@ pub(super) mod tests {
     #[test]
     fn many_tries_end_the_dials_until_the_device_joins() {
         let (mut c, conv, _, peer, [theirs, mine]) = queued_for_both();
-        assert_eq!(unreachable(&c, 5).unwrap(), [(conv, theirs, peer), (conv, mine, peer)]);
+        assert_eq!(unreachable(&c, 5, |_, _| true).unwrap(), [(conv, theirs, peer), (conv, mine, peer)]);
+        assert_eq!(unreachable(&c, 5, |to, _| *to == mine).unwrap(), [(conv, mine, peer)]);
         let frame = (conv, theirs, FrameKind::QueueRef, [1].as_slice());
         for _ in 0..DIAL_TRIES {
-            assert_eq!(unreachable(&c, u64::MAX >> 1).unwrap().len(), 2);
+            assert_eq!(unreachable(&c, u64::MAX >> 1, |_, _| true).unwrap().len(), 2);
             delivered(&mut c, frame, Delivery::Refused, 5, super::super::mls_store::NO_FAULT).unwrap();
         }
-        assert_eq!(unreachable(&c, u64::MAX >> 1).unwrap(), [(conv, mine, peer)]);
+        assert_eq!(unreachable(&c, u64::MAX >> 1, |_, _| true).unwrap(), [(conv, mine, peer)]);
         joined(&mut c, conv, theirs, 6, super::super::mls_store::NO_FAULT).unwrap();
-        assert_eq!(unreachable(&c, 6).unwrap().len(), 2);
+        assert_eq!(unreachable(&c, 6, |_, _| true).unwrap().len(), 2);
     }
 
     /// A device that gives no answer, or is busy, has refused nothing. However often that is, the frame

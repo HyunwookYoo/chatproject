@@ -1626,6 +1626,10 @@ impl Manager {
                     MessageDbOp::Applied(pending.receipt.clone().unwrap(), pending.peer)
                 }
                 AttemptOutcome::DecryptFailed(class, epoch) => {
+                    if class == CLASS_FUTURE_EPOCH {
+                        let to = result.lease.session.grant.installation;
+                        self.catch_up(result.key.conversation, to, epoch, request).await;
+                    }
                     if pending.receipt.is_none() {
                         self.message_db(
                             MessageDbOp::AttemptOutcome(result.key, None, None, false),
