@@ -2000,6 +2000,7 @@ impl Manager {
             giving: self.giving(),
         };
         let _ = self.group_db(conversation, op, request).await;
+        self.push_seal_soon();
         self.push_deliver_soon();
     }
 

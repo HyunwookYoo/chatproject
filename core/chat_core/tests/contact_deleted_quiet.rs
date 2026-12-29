@@ -537,6 +537,26 @@ async fn new_queue_and_push_handle_wait_for_the_contact() {
     );
 }
 
+/// B has A1's push handle. A1 deletes B and turns push off, and the group goes seven epochs on. B learns
+/// it when A1 has added B again.
+#[tokio::test]
+async fn push_turned_off_meanwhile_is_told_afterwards() {
+    let (mut a, b1, net, conv) = accounts(&[A1], &[B1]).await;
+    let a1 = a.remove(0);
+    let _proxy = proxy(&net);
+    android(&a1, "token-a1").await;
+    settle!([&a1, &b1], peer_handle(&b1, conv, id_of(A1)).await.flatten().is_some());
+    settle!([&a1, &b1], push_state(&a1).await.deliveries.is_empty());
+    a1.account.delete_contact(b1.peer).await.unwrap();
+    let before = given(&a1).await;
+    a1.account.push_set_enabled(false).await.unwrap();
+    pass(&[&a1, &b1], 10).await;
+    seven_commits(&b1, &a1, conv).await;
+    assert_eq!(given(&a1).await, before, "dials, frames");
+    befriend(&a1, &b1).await;
+    settle!([&a1, &b1], peer_handle(&b1, conv, id_of(A1)).await == Some(None));
+}
+
 /// A1 is a mailbox and has a text that A2 handed over for B, who is off. Then A1 deletes B. A1 neither
 /// dials B nor sends it the text when B is back, and does when it has added B again.
 #[tokio::test]

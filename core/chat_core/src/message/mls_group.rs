@@ -172,7 +172,8 @@ pub(crate) enum GroupOp {
         now: u64,
     },
     /// The routing frames still queued in the conversation are sealed again in the group's present
-    /// epoch: held back for long, they may be from one that no recipient can open any more.
+    /// epoch: held back for long, they may be from one that no recipient can open any more. The
+    /// withdrawal of a push handle is to be sealed again (`push_store::withdraw_again`).
     GiveAgain {
         peer: PeerId,
         now: u64,
@@ -502,6 +503,7 @@ fn give_again(
     let members = group_members(&tx, conversation)?;
     waiting.retain(|i| members.contains(i));
     give(&tx, identity, local, conversation, peer, &waiting, now, giving)?;
+    push_store::withdraw_again(&tx, conversation)?;
     finish(tx, fault)
 }
 
