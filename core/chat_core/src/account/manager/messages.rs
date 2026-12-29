@@ -150,7 +150,7 @@ pub(super) struct Runtime {
     /// The epoch each message was last sealed again in without counting (at most once per
     /// epoch, so a recipient cannot make this device re-encrypt without end).
     epoch_resealed: BTreeMap<MessageKey, u64>,
-    /// When a refusal of each message was last counted (`REFUSAL_GAP_MS`).
+    /// When a refusal of each message was last counted, for `REFUSAL_GAP_MS`.
     counted: BTreeMap<MessageKey, u64>,
     /// The recipient epoch each message was last answered class 2 from behind (M2): a repeat at
     /// the same epoch means the Commit carried ahead did not help, and it is counted.
@@ -1620,7 +1620,6 @@ impl Manager {
                 // The recipient stored the sealed text: delivered.
                 AttemptOutcome::Acked if pending.receipt.is_none() => {
                     self.messages.epoch_resealed.remove(&result.key);
-                    self.messages.counted.remove(&result.key);
                     self.messages.epoch_waits.remove(&result.key);
                     self.messages.behind.remove(&result.key);
                     self.lacks_nothing(result.key.conversation, recipient);
@@ -1871,6 +1870,9 @@ impl Manager {
     /// Messages waiting for this device to reach a recipient's newer epoch (C1) are sealed again
     /// once the group is there; a group left meanwhile seals them afresh anyway.
     async fn poll_epoch_waits(&mut self) {
+        // However a message ended, delivered, failed or cancelled, nothing of it stays.
+        let now = self.schedule_now();
+        self.messages.counted.retain(|_, at| now < at.saturating_add(REFUSAL_GAP_MS));
         if self.messages.epoch_waits.is_empty() {
             return;
         }
