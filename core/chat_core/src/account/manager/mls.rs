@@ -59,8 +59,9 @@ const SYNC_RETRY_MS: u64 = 1_000;
 /// A removal and an answer to a `JoinRequest` wait this long at most for the acknowledgement of the last own
 /// Commit: a request that is lost (`REQUEST_TIMEOUT`) goes again meanwhile. Who could answer may be off or gone.
 const ANSWER_WAIT_MS: u64 = 10_000;
-/// A device that the contact revoked is left this long to the Commits of the contact's own devices. They may
-/// have two on their way, and one made here would be a fork of two steps.
+/// A device that the contact revoked is left this long to the Commits of the contact's own devices, once one
+/// of them is connected, and `ANSWER_WAIT_MS` at most. They may have two on their way, and one made here
+/// would be a fork of two steps.
 const THEIR_COMMIT_WAIT_MS: u64 = 2_000;
 /// A recipient of a queued Commit/Welcome without a session is dialed at most this often.
 pub(super) const DIAL_RETRY_MS: u64 = 30_000;
@@ -155,6 +156,17 @@ struct Collect {
     missed: bool,
 }
 
+/// What this device's next Commit in a conversation waits for (`held_up`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Wait {
+    /// The acknowledgement of its last one.
+    Answer,
+    /// The contact's own Commits.
+    Contact,
+    /// The same, with one of the contact's devices connected.
+    Connected,
+}
+
 #[derive(Default)]
 pub(crate) struct Runtime {
     /// Conversations that need a group; every poll drives `ensure_group` until it is ready.
@@ -172,7 +184,7 @@ pub(crate) struct Runtime {
     sync: BTreeMap<ConversationId, (PeerId, u64)>,
     collecting: BTreeMap<ConversationId, Collect>,
     /// Since when something waits before this device makes its next Commit (`held_up`), and in which epoch.
-    held_up: BTreeMap<ConversationId, (u64, Option<u64>)>,
+    held_up: BTreeMap<(ConversationId, Wait), (u64, Option<u64>)>,
     /// How many times a conversation was left with a present device that is not in yet, since the
     /// device lists or the sessions changed.
     missed: BTreeMap<ConversationId, u64>,
@@ -1008,14 +1020,15 @@ impl Manager {
         }
     }
     /// Whether what needs a Commit now still waits. A Commit made too soon could end in a fork of two steps,
-    /// which only a rejoin settles. The wait ends `limit` after the first call in an epoch.
-    async fn held_up(&mut self, conversation: ConversationId, limit: u64, request: Request) -> bool {
+    /// which only a rejoin settles. The wait ends some time after its first call in an epoch.
+    async fn held_up(&mut self, conversation: ConversationId, wait: Wait, request: Request) -> bool {
         let epoch = self.group_epoch(conversation, request).await.ok().flatten();
         let now = self.schedule_now();
-        let held_up = self.messages.mls.held_up.entry(conversation).or_insert((now, epoch));
+        let held_up = self.messages.mls.held_up.entry((conversation, wait)).or_insert((now, epoch));
         if held_up.1 != epoch {
             *held_up = (now, epoch);
         }
+        let limit = if wait == Wait::Connected { THEIR_COMMIT_WAIT_MS } else { ANSWER_WAIT_MS };
         now.saturating_sub(held_up.0) < limit
     }
 
@@ -1028,13 +1041,16 @@ impl Manager {
         request: Request,
     ) -> bool {
         if plan.unacked {
-            return self.held_up(conversation, ANSWER_WAIT_MS, request).await;
+            return self.held_up(conversation, Wait::Answer, request).await;
+        }
+        if plan.remove.is_empty() || plan.theirs.is_empty() {
+            return false;
         }
         // While a Commit is missing here, one made here helps nobody: this device is about to rejoin.
-        !plan.remove.is_empty()
-            && !plan.theirs.is_empty()
-            && (self.lacks_one(conversation)
-                || self.held_up(conversation, THEIR_COMMIT_WAIT_MS, request).await)
+        let connected = plan.theirs.iter().any(|device| self.mls_session_for(*device).is_some());
+        self.lacks_one(conversation)
+            || self.held_up(conversation, Wait::Contact, request).await
+                && (!connected || self.held_up(conversation, Wait::Connected, request).await)
     }
 
     /// Whether a Commit is missing here. Only for a while: the Commit's sender may be gone.
@@ -2054,7 +2070,7 @@ impl Manager {
     /// Takes the devices that are in no list out of the group, without waiting for the KeyPackages of those
     /// that are to come in. False if there is none, or it still waits (`plan_waits`). Only `patient` leaves
     /// it to the contact first.
-    async fn take_out(
+    pub(super) async fn take_out(
         &mut self,
         conversation: ConversationId,
         peer: PeerId,
@@ -3374,7 +3390,7 @@ impl Manager {
                     peer,
                     sender_peer: sender,
                     key_package,
-                    waits: self.held_up(conversation, ANSWER_WAIT_MS, request).await,
+                    waits: self.held_up(conversation, Wait::Answer, request).await,
                     now,
                     giving: self.giving(),
                 };

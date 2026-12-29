@@ -316,9 +316,9 @@ async fn a_text_waits_ten_seconds_at_most_for_a_removal() {
 }
 
 /// The PC made two Commits that nobody answered. B comes back, knows that the phone is revoked, and writes.
-/// It leaves the removal to the PC's Commits. One of its own would be a fork of two steps and cost a rejoin.
-#[tokio::test]
-async fn a_contact_takes_two_unanswered_commits_without_a_rejoin() {
+/// The connection to the PC takes `seconds` from then on. B leaves the removal to the PC's Commits. One of its
+/// own would be a fork of two steps and cost a rejoin.
+async fn two_unanswered_commits(seconds: usize) {
     let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
     let (a1, a2) = (a.remove(0), a.remove(0));
     off(&b1, &[&a1, &a2]).await;
@@ -326,9 +326,18 @@ async fn a_contact_takes_two_unanswered_commits_without_a_rejoin() {
     let epoch = commits_once(&a2, b1.peer, conv).await;
     a2.account.revoke_device(id_of(A1)).await.unwrap();
     settle!([&a2], epoch_of(&a2, conv).await == Some(epoch + 1));
+    let bar = async |bar| {
+        a2.account.mls_test_bar(id_of(B1), bar).await.unwrap();
+        b1.account.mls_test_bar(id_of(A2), bar).await.unwrap();
+    };
+    bar(true).await;
     online(&b1).await;
-    link(&a2, &b1).await;
+    b1.account.refresh_record(a2.peer).await.unwrap();
     let key = send(&b1, &a2, 1, "1").await.key;
+    pass(&[&a2, &b1], seconds).await;
+    assert_eq!(epoch_of(&b1, conv).await, Some(epoch - 1), "B made a Commit");
+    bar(false).await;
+    link(&a2, &b1).await;
     // Slower than `settle!`: how long a connection takes counts here.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while message(&a2, key).await.is_none() {
@@ -342,6 +351,112 @@ async fn a_contact_takes_two_unanswered_commits_without_a_rejoin() {
     goes_on(30, &a1, &a2, &b1, conv).await;
     for f in [&a2, &b1] {
         assert_eq!(f.account.mls_test_rejoin_total().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_contact_takes_two_unanswered_commits_without_a_rejoin() {
+    two_unanswered_commits(0).await;
+}
+
+#[tokio::test]
+async fn a_contact_takes_them_over_a_slow_connection_too() {
+    for seconds in [2, 4] {
+        two_unanswered_commits(seconds).await;
+    }
+}
+
+/// B revoked B2 and is off, and A1 has a text for B, whose server queue has nothing of that yet. With
+/// `unanswered`, B has not answered A1's last Commit.
+async fn text_to_a_contact_who_is_off(unanswered: bool) -> (Fixture, ConversationId, MessageKey, impl Fn() -> usize) {
+    let (mut a, b1, net, conv) = accounts(&[A1], &[B1, B2]).await;
+    let a1 = a.remove(0);
+    let server = queue_server(&net);
+    configure(&a1, QUEUE_URL);
+    configure(&b1, QUEUE_URL);
+    settle!([&a1, &b1], peer_queue(&a1, conv, &b1).await.flatten().is_some());
+    let epoch = adds_b2(&a1, b1.peer, conv).await;
+    settle!([&a1, &b1], epoch_of(&b1, conv).await == Some(epoch));
+    settle!([&a1, &b1], state(&a1, conv).await.own_commit_unacked == Some(false));
+    let queue = peer_queue(&a1, conv, &b1).await.flatten().unwrap().1;
+    off(&b1, &[&a1]).await;
+    if unanswered {
+        commits_once(&a1, b1.peer, conv).await;
+    }
+    publish(&net, B, &record(B, &[B1], 1));
+    a1.account.refresh_record(b1.peer).await.unwrap();
+    let held = server.held(queue);
+    let key = send(&a1, &b1, 1, "1").await.key;
+    (a1, conv, key, move || server.held(queue) - held)
+}
+
+/// A text does not wait for Commits of a contact who is off: it lies in B's server queue as soon as the
+/// attempt to connect has failed. A1's clock hardly moves meanwhile.
+#[tokio::test]
+async fn a_text_to_a_contact_who_is_off_is_in_the_queue_without_a_wait() {
+    let (a1, conv, _, queued) = text_to_a_contact_who_is_off(false).await;
+    let start = a1.clock.monotonic_ms();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    // The Commit and the text.
+    while queued() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "not in the queue");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        a1.clock.advance_monotonic_ms(1);
+    }
+    assert!(a1.clock.monotonic_ms() - start < 5_000);
+    assert!(!is_in(&a1, conv, B2).await);
+}
+
+/// The 10 s for the answer to A1's own last Commit stay, also when the attempt to connect has failed.
+#[tokio::test]
+async fn a_failed_attempt_does_not_shorten_the_wait_for_an_answer() {
+    let (a1, conv, key, _) = text_to_a_contact_who_is_off(true).await;
+    let start = a1.clock.monotonic_ms();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while outbox(&a1, key).await.attempts == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "no attempt ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        a1.clock.advance_monotonic_ms(1);
+    }
+    pass(&[&a1], 5).await;
+    assert!(a1.clock.monotonic_ms() - start < 10_000);
+    assert!(is_in(&a1, conv, B2).await, "the wait was cut short");
+    assert_ne!(outbox(&a1, key).await.codec, Some(2), "sealed for a revoked device");
+    settle!([&a1], outbox(&a1, key).await.codec == Some(2));
+    assert!(!is_in(&a1, conv, B2).await);
+}
+
+/// The PC made two Commits that nobody answered. B's attempt to reach it fails, B takes the phone out, and
+/// the PC is back that moment. This is a fork of two steps: one device rejoins, and the texts go on.
+#[tokio::test]
+async fn the_pc_comes_back_right_after_a_failed_attempt() {
+    let (mut a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let _server = queue_server(&net);
+    configure(&b1, QUEUE_URL);
+    off(&b1, &[&a1, &a2]).await;
+    off(&a1, &[&a2]).await;
+    let epoch = commits_once(&a2, b1.peer, conv).await;
+    a2.account.revoke_device(id_of(A1)).await.unwrap();
+    settle!([&a2], epoch_of(&a2, conv).await == Some(epoch + 1));
+    a2.account.mls_test_bar(id_of(B1), true).await.unwrap();
+    b1.account.mls_test_bar(id_of(A2), true).await.unwrap();
+    online(&b1).await;
+    b1.account.refresh_record(a2.peer).await.unwrap();
+    let key = send(&b1, &a2, 1, "1").await.key;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while is_in(&b1, conv, A1).await {
+        assert!(tokio::time::Instant::now() < deadline, "the phone stays in");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        b1.clock.advance_monotonic_ms(1);
+    }
+    a2.account.mls_test_bar(id_of(B1), false).await.unwrap();
+    b1.account.mls_test_bar(id_of(A2), false).await.unwrap();
+    link(&a2, &b1).await;
+    settle!([&a2, &b1], message(&a2, key).await.is_some());
+    goes_on(90, &a1, &a2, &b1, conv).await;
+    for f in [&a2, &b1] {
+        assert!(f.account.mls_test_rejoin_total().await.unwrap() <= 1);
     }
 }
 

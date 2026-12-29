@@ -2486,6 +2486,8 @@ impl Manager {
                 MessageDbOp::Seal(key, wall)
             }
         };
+        // None of the contact's Commits comes from a device that is off.
+        self.take_out(key.conversation, peer, false, request).await;
         let sealed = match self.seal_in_group(key.conversation, peer, seal, request).await {
             Ok(MessageDbReply::Sealed { .. }) => !receipt,
             Ok(MessageDbReply::Done) => receipt,
