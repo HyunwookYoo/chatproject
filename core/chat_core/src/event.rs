@@ -47,6 +47,8 @@ pub enum CoreEvent {
     /// as a contact with `alias`, the name it shows (empty without one). Sent when it is added,
     /// not for a repeated introduction.
     ContactIntroduced { peer: crate::account::PeerId, conversation: crate::message::ConversationId, alias: String },
+    /// All hand-overs of past conversations (M9b) as they are now, those that ended too.
+    HistoryChanged { views: Vec<crate::HistoryView> },
 }
 
 /// One conversation of a [`CoreEvent::Notify`].

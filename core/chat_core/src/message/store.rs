@@ -107,6 +107,8 @@ pub(crate) enum MessageDbOp {
     Push(super::push_store::PushDbOp),
     /// This device's queues and the ones other devices announced (M8).
     Queue(super::queue_store::QueueDbOp),
+    /// Past conversations that go to or come from another own device (M9b).
+    History(super::history_store::HistoryDbOp),
     /// The outcome of a text's first attempt (`MlsAcked`, `AttemptOutcome`, or `Defer` of a
     /// text no device was reached for) with its push decision in the same transaction (M7 spec
     /// 6.1). Replies `Push(First)`.
@@ -180,6 +182,7 @@ impl MessageDbOp {
             Self::Mailbox(..) => "Mailbox",
             Self::Push(..) => "Push",
             Self::Queue(..) => "Queue",
+            Self::History(..) => "History",
             Self::NotifyItems(..) => "NotifyItems",
             Self::Messages(..) => "Messages",
             Self::Conversations(..) => "Conversations",
@@ -488,9 +491,13 @@ pub(crate) fn execute(
             // when it moved (M6 `Notify`).
             let head = super::mailbox_store::high_water(c)?;
             let mut events = Vec::new();
-            if after > before && let MessageDbReply::GroupDb(reply) = &reply {
-                let others = reply.others().into_iter();
-                events.extend(others.map(|conversation| crate::CoreEvent::MessagesChanged { revision: after, conversation }));
+            if after > before {
+                let others = match &reply {
+                    MessageDbReply::GroupDb(reply) => reply.others(),
+                    MessageDbReply::History(super::history_store::HistoryDbReply::Took { changed, .. }) => changed.clone(),
+                    _ => Vec::new(),
+                };
+                events.extend(others.into_iter().map(|conversation| crate::CoreEvent::MessagesChanged { revision: after, conversation }));
             }
             if after > before && let Some(conversation) = cid {
                 events.push(crate::CoreEvent::MessagesChanged { revision: after, conversation });
@@ -752,6 +759,7 @@ pub(crate) fn execute(
         MessageDbOp::Mailbox(op) => super::mailbox_store::mailbox_op(c, identity, &local.contacts, op, mls_fault!(fault)),
         MessageDbOp::Push(op) => super::push_store::push_op(c, identity, local, op, mls_fault!(fault)),
         MessageDbOp::Queue(op) => super::queue_store::queue_op(c, identity, local, op, mls_fault!(fault)),
+        MessageDbOp::History(op) => super::history_store::history_op(c, identity, local, op, mls_fault!(fault)),
         MessageDbOp::Group(id, op) => super::group_store::group_op(c, identity, local, id, op, mls_fault!(fault)),
         MessageDbOp::Relays => super::relay_store::load(c).map(MessageDbReply::Relays),
         MessageDbOp::RelaySeen(transport, relay) => {
@@ -979,14 +987,13 @@ pub(crate) fn reconcile(c: &mut Connection, pending: PendingMessage) -> R<()> {
         // MLS ciphertext hash) is not an M4 frame: its wire is not the canonical M4 encoding. A
         // promoted M4 row keeps its canonical payload hash even after it is sealed.
         let mls:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND codec IN (2,3)) OR EXISTS(SELECT 1 FROM processed_ct WHERE codec=2 AND sender_peer=?2 AND sender_install=?3 AND hash=?5)",params![key.conversation.0.as_slice(),key.sender.0.as_slice(),key.installation.0.as_slice(),key.id.0.as_slice(),hash.as_slice()],|r|r.get(0)).map_err(sql_error)?;
-        if !m.outgoing {
-            let processed:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM processed_ct WHERE codec IN (1,2) AND sender_peer=?1 AND sender_install=?2 AND hash=?3)",params![key.sender.0.as_slice(),key.installation.0.as_slice(),hash.as_slice()],|r|r.get(0)).map_err(sql_error)?;
-            if !processed || wire.is_some() {
-                return Err(CoreError::new(
-                    ErrorCode::StorageCorrupt,
-                    "message_outcome_invalid",
-                ));
-            }
+        // A received text has no `processed_ct` row when another own device handed it over and it
+        // is from before MLS (`came_here`): its hash, checked below, says that it is whole.
+        if !m.outgoing && wire.is_some() {
+            return Err(CoreError::new(
+                ErrorCode::StorageCorrupt,
+                "message_outcome_invalid",
+            ));
         }
         let frame = TextFrame {
             key,
@@ -1089,6 +1096,8 @@ pub(crate) enum FixtureOp {
     /// Deletes one message row and the jobs that refer to it (as deleting its conversation
     /// would).
     DropMessage(MessageKey, tokio::sync::oneshot::Sender<R<()>>),
+    /// Runs one statement and answers with its rows.
+    Sql(String, tokio::sync::oneshot::Sender<R<Vec<Vec<rusqlite::types::Value>>>>),
     /// The `push_peer` rows and the number of `mailbox_notify` marks.
     PushPeerState(tokio::sync::oneshot::Sender<R<super::push_store::PushPeerState>>),
     /// This device's push rows (`push_local`, `push_tag`, `push_own`, `push_delivery`).
@@ -1292,6 +1301,16 @@ pub(crate) fn fixture(c: &mut Connection, op: FixtureOp) {
             };
             let _ = reply.send(c.execute_batch(sql).map_err(sql_error));
         }
+        FixtureOp::Sql(sql, reply) => {
+            let run = || -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+                let mut statement = c.prepare(&sql)?;
+                let columns = statement.column_count();
+                statement
+                    .query_map([], |row| (0..columns).map(|n| row.get(n)).collect())?
+                    .collect()
+            };
+            let _ = reply.send(run().map_err(|e| CoreError::new(ErrorCode::InvalidMessage, e.to_string())));
+        }
         FixtureOp::DropMessage(k, reply) => {
             let result = ["receipt_job", "mls_receipt", "outbox", "message"].iter().try_for_each(|table| {
                 c.execute(&format!("DELETE FROM {table} WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4"), params![k.conversation.0.as_slice(), k.sender.0.as_slice(), k.installation.0.as_slice(), k.id.0.as_slice()]).map(|_| ()).map_err(sql_error)
@@ -1456,6 +1475,7 @@ pub(crate) enum MessageDbReply {
     Mailbox(super::mailbox_store::MailboxDbReply),
     Push(super::push_store::PushDbReply),
     Queue(super::queue_store::QueueDbReply),
+    History(super::history_store::HistoryDbReply),
     Notify(Vec<crate::event::NotifyItem>),
     /// `MarkRead`: how many messages were read just now, and the conversation's notification
     /// item when the read changed what it shows (none otherwise; Ruling R21).
@@ -1571,6 +1591,7 @@ impl MessageDbOp {
             Self::Mailbox(op) => op.writes(),
             Self::Push(op) => op.writes(),
             Self::Queue(op) => op.writes(),
+            Self::History(op) => op.writes(),
             Self::FirstAttempt(op, _) => return op.faultable(identity),
             _ => self.key(identity)?.is_some(),
         })
@@ -2852,6 +2873,19 @@ mod due_tests {
     }
 }
 
+/// Whether received message `key` came to this device itself, or over MLS: such a message has a
+/// `processed_ct` row (codec 1 or 2), and none is ever deleted. A text from before MLS that
+/// another own device handed over has none (M9b spec 8.4): its sender never tried this device and
+/// refuses its receipts.
+fn came_here(c: &Connection, key: MessageKey) -> R<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message m JOIN processed_ct p ON p.codec IN (1,2) AND p.sender_peer=m.sender_peer AND p.sender_install=m.sender_install AND p.hash=m.payload_hash WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=?4)",
+        params![key.conversation.0.as_slice(), key.sender.0.as_slice(), key.installation.0.as_slice(), key.id.0.as_slice()],
+        |r| r.get(0),
+    )
+    .map_err(sql_error)
+}
+
 fn mark_read(
     c: &mut Connection,
     identity: Identity,
@@ -2890,7 +2924,7 @@ fn mark_read(
             continue;
         }
         changed += count;
-        if !share_read {
+        if !share_read || !came_here(&tx, k)? {
             continue;
         }
         // Read subsumes Delivered. Repeating mark_read never resets an existing obligation's backoff.

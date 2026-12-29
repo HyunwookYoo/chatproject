@@ -222,6 +222,28 @@ fn come_in(
     Ok(news)
 }
 
+/// Another device of this account hands over its past conversations, and this group is among them. If
+/// this device has nothing of the group, the person counts as out of it. One that the person is out of
+/// is in the conversation list from now on, and gets its title here if it has none. Whether that shows.
+pub(in crate::message) fn was_in(
+    tx: &Transaction<'_>,
+    group: GroupId,
+    title: &str,
+    members: u32,
+    wall: u64,
+) -> R<bool> {
+    let new = view::phase(tx, group)?.is_none();
+    if new {
+        states::begin(tx, group, GroupPhase::Left, 0, wall)?;
+    }
+    let shown = write(
+        tx,
+        "UPDATE group_chat SET title=?2,members=iif(?3,?4,members),joined_at_ms=coalesce(joined_at_ms,?5) WHERE conversation=?1 AND phase=2 AND title='' AND (?2<>'' OR joined_at_ms IS NULL)",
+        params![group.0.as_slice(), title, new, members, integer(wall)?],
+    )?;
+    Ok(new || shown > 0)
+}
+
 /// Forgets the group of an earlier time in it. Returns the last `join_at`, which the next one has
 /// to be above.
 pub(super) fn clear(

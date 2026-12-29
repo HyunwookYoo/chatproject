@@ -5,6 +5,7 @@ pub mod account;
 pub mod error;
 pub mod event;
 mod group;
+mod history;
 mod mailbox;
 pub mod runtime;
 pub mod message;
@@ -47,6 +48,9 @@ pub mod group_fixture {
 pub use group::GroupId;
 pub use group::service::{
     FormerMember, GroupHandle, GroupMember, GroupView, InviteCard, InviteState,
+};
+pub use history::service::{
+    HistoryHandle, HistoryRole, HistoryState, HistorySummary, HistoryView,
 };
 pub use message::{
     BlockReason, ConversationCursor, ConversationId, ConversationPage, ConversationView,

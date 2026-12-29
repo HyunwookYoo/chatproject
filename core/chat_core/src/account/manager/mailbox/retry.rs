@@ -18,6 +18,13 @@ impl Runtime {
             }
         }
     }
+    /// As `schedule`, unless a back-off is running, which would start anew.
+    pub(in crate::account::manager) fn look_for(&mut self, installation: InstallationId) {
+        let waits = |retry: &Retry| retry.at.is_some();
+        if !self.retry.get(&installation).is_some_and(waits) {
+            self.schedule(installation);
+        }
+    }
     /// A pull from `installation` failed: it is tried again after a back-off twice the last one
     /// (`PULL_RETRY_MIN_MS` the first time), at most `PULL_RETRY_MAX_MS`.
     pub(super) fn back_off(&mut self, installation: InstallationId, now: u64) {

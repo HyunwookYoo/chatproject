@@ -59,7 +59,7 @@ const MAX_GROUNDLESS: usize = 16;
 /// name anything there, and whoever gives what the entry still waits for gives them again.
 const NAMED_MS: u64 = 86_400_000;
 /// A text that says it is further ahead of the last known lamport than this is only this far ahead.
-pub(super) const LAMPORT_LEAD: u64 = 1_000_000;
+pub(in crate::message) const LAMPORT_LEAD: u64 = 1_000_000;
 
 /// The detail of the error of an entry that is not its giver's to give.
 pub(crate) const REFUSED: &str = "group_entry_refused";
@@ -831,14 +831,64 @@ fn lines(g: &Group<'_>, before: &Roster, fact: &Fact, wall: u64) -> R<()> {
     Ok(())
 }
 /// The line over everything this device will ever see of the group. It comes from the stay, so
-/// there is one for each time the person is in the group.
+/// there is one for each time the person is in the group. It goes where the history says, which may be
+/// nowhere. That holds too for what a giver said before its hand-over is over, or was stopped.
 pub(super) fn start(g: &Group<'_>, wall: u64) -> R<()> {
     // Nobody, if the Welcome came after the person was removed again.
     let me = g.now.people.get(&g.me.peer);
     let Some((me, stay)) = me.and_then(|me| Some((me, me.stays.first()?))) else {
         return Ok(());
     };
-    line(g, START_LINE, g.me.peer, ChangeId(stay.0), &me.name, wall)
+    let id = &stay.0[..16];
+    let said = one(
+        g.tx,
+        "SELECT lamport,from_install=zeroblob(32) FROM history_start WHERE conversation=?1 AND line=?2 ORDER BY 2 DESC,1 DESC LIMIT 1",
+        params![g.id.0.as_slice(), id],
+        |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, bool>(1)?)),
+    )?;
+    let put = |at| put_start(g.tx, g.id, (g.me.peer, &me.name), id, at, wall);
+    match said {
+        Some((Some(at), _)) => put(at),
+        Some((None, true)) => Ok(()),
+        // The head has raised `lamport_max` to the last text. Above it is the place of the next one: with
+        // the line there, a text that was read on another device before it came here would be unread.
+        Some((None, false)) => put(i64::MAX),
+        None => line(g, START_LINE, g.me.peer, ChangeId(stay.0), &me.name, wall),
+    }
+}
+/// Whether the person was in the group before the stay with this line, as far as this device knows.
+pub(in crate::message) fn is_return(
+    tx: &Transaction<'_>,
+    group: GroupId,
+    me: PeerId,
+    line: MessageId,
+) -> R<bool> {
+    let first = super::facts(tx, group)?.first_stay(me);
+    Ok(first.is_some_and(|stay| stay.0[..16] != line.0))
+}
+/// Writes that line at a place in the history, if it is not here.
+pub(in crate::message) fn put_start(
+    tx: &Transaction<'_>,
+    group: GroupId,
+    (me, name): (PeerId, &str),
+    id: &[u8],
+    at: i64,
+    wall: u64,
+) -> R<()> {
+    write(
+        tx,
+        "INSERT OR IGNORE INTO message SELECT id,?2,zeroblob(32),?3,min(?4,lamport_max),zeroblob(32),zeroblob(32),?5,?5,?6,0,1,NULL,NULL,1,0,NULL,NULL,X'',?7 FROM conversation WHERE id=?1",
+        params![
+            group.0.as_slice(),
+            me.0.as_slice(),
+            id,
+            at,
+            integer(wall)?,
+            name,
+            START_LINE
+        ],
+    )?;
+    Ok(())
 }
 /// The id of the line comes from the change, so a change makes it once.
 pub(super) fn line(
@@ -850,7 +900,7 @@ pub(super) fn line(
     wall: u64,
 ) -> R<()> {
     let wall = integer(wall)?;
-    write(
+    let new = write(
         g.tx,
         "INSERT OR IGNORE INTO message SELECT ?1,?2,zeroblob(32),?3,min(lamport_max,9223372036854775806)+1,zeroblob(32),?4,?5,?5,?6,0,1,NULL,NULL,1,0,NULL,NULL,X'',?7 FROM conversation WHERE id=?1",
         params![
@@ -863,11 +913,13 @@ pub(super) fn line(
             kind
         ],
     )?;
-    write(
-        g.tx,
-        "UPDATE conversation SET lamport_max=(SELECT max(lamport) FROM message WHERE conversation=?1) WHERE id=?1",
-        params![g.id.0.as_slice()],
-    )?;
+    if new > 0 {
+        write(
+            g.tx,
+            "UPDATE conversation SET lamport_max=min(lamport_max,9223372036854775806)+1 WHERE id=?1",
+            params![g.id.0.as_slice()],
+        )?;
+    }
     Ok(())
 }
 
@@ -1411,17 +1463,17 @@ fn had_before(g: &Group<'_>, seq: u64, tag: [u8; 16]) -> R<bool> {
 /// Where a text goes in the list. Its sender may say any lamport, and a device that comes in later
 /// starts at 0, so a text is never refused for it. Another person's text with the same installation
 /// id and message id may have the place; then it is the next free one.
-fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
-    let most = newest_lamport(g)?
+pub(in crate::message) fn place(tx: &Transaction<'_>, key: MessageKey, said: u64) -> R<i64> {
+    let most = newest_lamport(tx, key.conversation)?
         .saturating_add(LAMPORT_LEAD)
         .min(i64::MAX as u64);
     let lamport = integer(said.min(most))?;
     for free in (lamport..=i64::MAX).chain((0..lamport).rev()) {
         let taken = one(
-            g.tx,
+            tx,
             "SELECT 1 FROM message WHERE conversation=?1 AND lamport=?2 AND sender_install=?3 AND msg_id=?4",
             params![
-                g.id.0.as_slice(),
+                key.conversation.0.as_slice(),
                 free,
                 key.installation.0.as_slice(),
                 key.id.0.as_slice()
@@ -1435,11 +1487,11 @@ fn place(g: &Group<'_>, key: MessageKey, said: u64) -> R<i64> {
     Err(corrupt())
 }
 
-pub(super) fn newest_lamport(g: &Group<'_>) -> R<u64> {
+pub(super) fn newest_lamport(tx: &Transaction<'_>, id: ConversationId) -> R<u64> {
     let newest = one(
-        g.tx,
+        tx,
         "SELECT lamport_max FROM conversation WHERE id=?1",
-        params![g.id.0.as_slice()],
+        params![id.0.as_slice()],
         |r| uint(r, 0),
     )?;
     newest.ok_or_else(corrupt)
@@ -1472,7 +1524,7 @@ pub(super) fn store_text(
     if !can_keep(message, body) {
         return Ok(None);
     }
-    let lamport = place(g, key, message.lamport)?;
+    let lamport = place(g.tx, key, message.lamport)?;
     // Another device of this account: sent already, and nothing to read.
     let own = maker.peer == g.me.peer;
     let seen = own || texts::read_elsewhere(g, lamport)?;

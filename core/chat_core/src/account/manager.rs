@@ -5363,6 +5363,11 @@ pub use group::{GroupTrace,GroupWant,group_dials_from_start,group_targets};
 mod intro;
 mod publish_retry;
 pub(super) mod mailbox;
+pub(super) mod history;
+#[cfg(all(feature="test-hooks",debug_assertions))]
+pub use history::HistoryPoint;
+#[cfg(all(feature="test-hooks",debug_assertions))]
+pub(crate) use history::HistoryTest;
 pub(super) mod push;
 pub(super) mod queue;
 pub(super) mod relays;

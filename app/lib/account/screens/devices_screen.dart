@@ -1,6 +1,12 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import '../../group/on_top.dart';
+import '../../history/history_model.dart';
+import '../../history/history_offer_screen.dart';
+import '../../history/history_text.dart';
+import '../../history/history_tile.dart';
+import '../../message/message_model.dart' show hasConversations;
 import '../../src/rust/api/account.dart' as a;
 import '../account_model.dart';
 import '../public_id.dart';
@@ -10,9 +16,19 @@ import '../sensitive_screen.dart';
 import 'device_warning_screen.dart';
 
 class DevicesScreen extends StatefulWidget {
-  const DevicesScreen({super.key, required this.model, required this.onPair});
+  const DevicesScreen({
+    super.key,
+    required this.model,
+    required this.onPair,
+    this.history,
+    this.onTop,
+  });
   final AccountModel model;
   final void Function(a.PairResumeView?) onPair;
+  final HistoryModel? history;
+
+  /// Called whenever this screen is the one the person looks at.
+  final VoidCallback? onTop;
   @override
   State<DevicesScreen> createState() => _DevicesScreenState();
 }
@@ -26,6 +42,13 @@ class _DevicesScreenState extends State<DevicesScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (hasConversations(model.snapshot)) unawaited(widget.history?.refresh());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (ModalRoute.isCurrentOf(context) == true) widget.onTop?.call();
   }
 
   @override
@@ -110,9 +133,20 @@ class _DevicesScreenState extends State<DevicesScreen>
       builder: (context) => AlertDialog(
         title: const Text('이 기기를 해제할까요?'),
         content: SingleChildScrollView(
-          child: DeviceWarningScreen(
-            disclosurePossible: true,
-            target: publicId(target),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DeviceWarningScreen(
+                disclosurePossible: true,
+                target: publicId(target),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '해제하면 그 기기가 아직 전달하지 못한 글은 전달되지 않을 수 있어요. '
+                '그 기기에서 아직 받지 못한 대화 기록도 받을 수 없어요.',
+              ),
+            ],
           ),
         ),
         actions: [
@@ -128,6 +162,22 @@ class _DevicesScreenState extends State<DevicesScreen>
       ),
     );
     if (confirmed == true) await model.revokeDevice(target);
+  }
+
+  /// Asks first, as after linking (M9b spec 5.3).
+  Future<void> _handOver(HistoryModel history, List<int> to) async {
+    final summary = await history.summary();
+    if (!mounted || !isOnTop(context)) return;
+    if (summary == null) return sayHistory(context, historyFailed);
+    if (summary.texts == BigInt.zero) {
+      return sayHistory(context, '넘길 대화 기록이 없어요');
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            HistoryOfferScreen(model: history, to: to, summary: summary),
+      ),
+    );
   }
 
   @override
@@ -213,7 +263,7 @@ class _DevicesScreenState extends State<DevicesScreen>
                   ),
                 Text('게시 대기 작업: ${view.publication.pendingCount}'),
                 const Text('이전에 수용한 기기 목록'),
-                for (final device in view.devices)
+                for (final device in view.devices) ...[
                   ListTile(
                     isThreeLine: true,
                     title: Text(
@@ -235,6 +285,16 @@ class _DevicesScreenState extends State<DevicesScreen>
                       child: const Text('해제'),
                     ),
                   ),
+                  if (widget.history case final history?
+                      when hasConversations(view) &&
+                          !listEquals(device.installationId, view.installation))
+                    HistoryTile(
+                      model: history,
+                      installation: device.installationId,
+                      onStart: () =>
+                          unawaited(_handOver(history, device.installationId)),
+                    ),
+                ],
                 if (view.devices.length >= 5)
                   const Text('연결할 수 있는 기기는 최대 5대예요.'),
                 FilledButton(

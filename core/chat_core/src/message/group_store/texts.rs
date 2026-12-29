@@ -35,14 +35,76 @@ use crate::group::work::work;
 use crate::mls::MAX_PAST_EPOCHS;
 use crate::mls::payload::{ChatMessage, Content};
 
-/// Whether nobody else was in the group when an own device wrote this text, as far as that shows here. The
-/// first line about a person after the text says whether they were in before it, and without one they were
-/// in as they are now.
-///
-/// What this device stored after its own text is such a line, unless its time is older: then it came with a
-/// history. The time this device came in at bounds that, for a clock that was set back. A text of another
-/// device may come here long after it was written, so there only the times tell.
+/// Who else is in the group now, and the lines about whoever came or went, by their place in the
+/// conversation. That tells whether nobody else was in when an own device wrote a text. The first line about
+/// a person after the text says whether they were in before it, and without one they were in as they are now.
+struct Company {
+    now: BTreeSet<PeerId>,
+    lines: Vec<Line>,
+    joined_at: Option<i64>,
+}
+struct Line {
+    row: i64,
+    at: i64,
+    person: PeerId,
+    kind: u8,
+}
+impl Company {
+    fn read(g: &Group<'_>) -> R<Self> {
+        let mut lines = rows(g.tx, &lines_sql(), params![g.id.0.as_slice()], |r| {
+            Ok(Line {
+                row: r.get(0)?,
+                at: r.get(1)?,
+                person: PeerId(bytes(r, 2)?),
+                kind: r.get(3)?,
+            })
+        })?;
+        lines.retain(|line| line.person != g.me.peer);
+        let joined_at = one(
+            g.tx,
+            "SELECT joined_at_ms FROM group_chat WHERE conversation=?1",
+            params![g.id.0.as_slice()],
+            |r| r.get(0),
+        )?;
+        let now = g.now.people.keys().copied();
+        Ok(Self {
+            now: now.filter(|person| *person != g.me.peer).collect(),
+            lines,
+            joined_at: joined_at.flatten(),
+        })
+    }
+    /// The lines after a text of this device, and since when they count.
+    ///
+    /// What this device stored after its own text is such a line, unless its time is older: then it came with
+    /// a history. The time this device came in at bounds that, for a clock that was set back.
+    fn after(&self, row: i64, sent_at: i64) -> (&[Line], i64) {
+        let from = self.lines.partition_point(|line| line.row <= row);
+        let since = self.joined_at.map_or(i64::MAX, |at| at.min(sent_at));
+        (&self.lines[from..], since)
+    }
+    /// A text of another own device may come here long after it was written, so there only the times tell.
+    fn since(&self, sent_at: i64) -> (&[Line], i64) {
+        (&self.lines, sent_at)
+    }
+    fn alone(&self, (lines, since): (&[Line], i64)) -> bool {
+        let lines = lines.iter().rev().filter(|line| line.at >= since);
+        // The last one that goes in here is the first line. The rows tell which one that is, and not the times:
+        // the clock may have been set back between two lines. Those of a history come newest first, so there it
+        // is the last line. That is accepted, as it needs somebody who left and came back.
+        let first: BTreeMap<_, _> = lines.map(|line| (&line.person, line.kind)).collect();
+        let mut people = self.now.iter().chain(first.keys().copied());
+        people.all(|person| first.get(person) == Some(&JOINED_LINE))
+    }
+}
+/// The index `message_line` has just these.
+fn lines_sql() -> String {
+    format!(
+        "SELECT rowid,recv_at_ms,sender_peer,kind FROM message WHERE conversation=?1 AND kind IN ({JOINED_LINE},{LEFT_LINE},{REMOVED_LINE}) AND sender_install=zeroblob(32) ORDER BY rowid"
+    )
+}
+/// Whether nobody else was in the group when an own device wrote this text, as far as that shows here.
 pub(super) fn alone(g: &Group<'_>, maker: InstallationId, id: MessageId) -> R<bool> {
+    let company = Company::read(g)?;
     let text = one(
         g.tx,
         "SELECT rowid,sent_at_ms FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
@@ -54,65 +116,83 @@ pub(super) fn alone(g: &Group<'_>, maker: InstallationId, id: MessageId) -> R<bo
         ],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let text = text.ok_or_else(corrupt)?;
-    Ok(Lines::read(g)?.alone(g, maker == g.me.installation, text))
+    let Some((row, sent_at)) = text else {
+        return Ok(company.now.is_empty());
+    };
+    Ok(company.alone(if maker == g.me.installation {
+        company.after(row, sent_at)
+    } else {
+        company.since(sent_at)
+    }))
 }
-/// What `alone` goes by. To find it takes a look at each message of the group, so whoever asks about many
-/// texts reads it once.
-struct Lines {
-    /// When this device came in.
-    joined_at: Option<i64>,
-    /// The lines about people, oldest first: the row, when it was stored, the person and what it says.
-    lines: Vec<(i64, i64, PeerId, u8)>,
+/// The texts of this device that are not sent. The index `message_unsent` has just these, so what was sent
+/// is not read.
+const UNSENT: &str = "sender_install=?1 AND outgoing=1 AND outcome=0 AND cancel_requested=0";
+fn unsent_groups_sql() -> String {
+    format!(
+        "SELECT conversation FROM group_chat c WHERE EXISTS(SELECT 1 FROM message m WHERE m.conversation=c.conversation AND {UNSENT})"
+    )
 }
-impl Lines {
-    fn read(g: &Group<'_>) -> R<Self> {
-        let joined_at = one(
-            g.tx,
-            "SELECT joined_at_ms FROM group_chat WHERE conversation=?1",
-            params![g.id.0.as_slice()],
-            |r| r.get(0),
-        )?;
-        let lines = rows(
-            g.tx,
-            "SELECT rowid,recv_at_ms,sender_peer,kind FROM message WHERE conversation=?1 AND sender_install=zeroblob(32) AND kind IN (?2,?3,?4) ORDER BY rowid",
-            params![g.id.0.as_slice(), JOINED_LINE, LEFT_LINE, REMOVED_LINE],
-            |r| Ok((r.get(0)?, r.get(1)?, PeerId(bytes(r, 2)?), r.get(3)?)),
-        )?;
-        Ok(Self {
-            joined_at: joined_at.flatten(),
-            lines,
-        })
+fn unsent_sql() -> String {
+    format!("SELECT rowid,sent_at_ms FROM message WHERE conversation=?2 AND {UNSENT}")
+}
+const UNSEALED: &str = "SELECT count(*) FROM group_text t CROSS JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?1 AND m.sender_install=?2 AND m.msg_id=t.msg_id WHERE t.conversation=?3 AND t.hash IS NULL AND t.sealed<2 AND m.outcome=0 AND m.cancel_requested=0";
+/// The groups with a text of this device that is not sent.
+pub(in crate::message) fn unsent_groups(
+    tx: &Transaction<'_>,
+    me: InstallationId,
+) -> R<Vec<GroupId>> {
+    rows(tx, &unsent_groups_sql(), params![me.0.as_slice()], |r| {
+        bytes(r, 0).map(ConversationId)
+    })
+}
+/// How many texts of this device nobody else has, and somebody else may still get.
+pub(in crate::message) fn unsent(g: &Group<'_>) -> R<u32> {
+    let unsealed: Option<u32> = one(
+        g.tx,
+        UNSEALED,
+        params![
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice(),
+            g.id.0.as_slice()
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(unsealed.unwrap_or(0) + owed(g)?)
+}
+/// How many of them are sealed. What was written `alone` never goes to anybody else, so it is none of them.
+/// It stays unsent for good, so there can be many such texts, and none of them is looked at one by one.
+fn owed(g: &Group<'_>) -> R<u32> {
+    let company = Company::read(g)?;
+    if company.now.is_empty() && company.lines.is_empty() {
+        return Ok(0);
     }
-    /// All own texts up to this row are `alone`: nobody else was in before the first line about somebody. 0 if
-    /// that does not show at once.
-    fn alone_until(&self, g: &Group<'_>) -> i64 {
-        let mut others = self.lines.iter().filter(|line| line.2 != g.me.peer);
-        let first = others.clone().next().map_or(0, |line| line.0);
-        let all_count = others.all(|line| self.joined_at.is_some_and(|at| line.1 >= at));
-        if all_count && self.alone(g, true, (0, i64::MAX)) {
-            first
-        } else {
-            0
+    let mut count = 0;
+    let texts = rows(
+        g.tx,
+        &unsent_sql(),
+        params![g.me.installation.0.as_slice(), g.id.0.as_slice()],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    // The same lines count for all texts between two of them, so it is judged once for these.
+    let mut judged = BTreeMap::new();
+    for (row, sent_at) in texts {
+        let (lines, since) = company.after(row, sent_at);
+        let counted = lines.iter().filter(|line| line.at >= since).count();
+        let alone = *judged
+            .entry((lines.len(), counted))
+            .or_insert_with(|| company.alone((lines, since)));
+        if !alone {
+            let sealed = one(
+                g.tx,
+                "SELECT 1 FROM message m JOIN group_text t USING(conversation,msg_id) WHERE m.rowid=?1 AND t.hash IS NOT NULL",
+                params![row],
+                |_| Ok(()),
+            )?;
+            count += u32::from(sealed.is_some());
         }
     }
-    /// `own`: this device wrote the text. `text` is its row, and when it was written.
-    fn alone(&self, g: &Group<'_>, own: bool, (row, sent_at): (i64, i64)) -> bool {
-        let since = self.joined_at.map(|joined_at| joined_at.min(sent_at));
-        let mut first = BTreeMap::new();
-        for (line, at, person, kind) in &self.lines {
-            let after = if own {
-                *line > row && since.is_some_and(|since| *at >= since)
-            } else {
-                *at >= sent_at
-            };
-            if after {
-                first.entry(person).or_insert(*kind);
-            }
-        }
-        let mut people = g.now.people.keys().chain(first.keys().copied());
-        !people.any(|person| *person != g.me.peer && first.get(person) != Some(&JOINED_LINE))
-    }
+    Ok(count)
 }
 /// The first epoch that whoever is in this state still has keys of (`states::trim`).
 fn keys_from(state: &State) -> u64 {
@@ -296,7 +376,7 @@ pub(super) fn seal(
 }
 /// The texts up to the first that was not written `alone` are not sealed any more. There may be thousands.
 fn pass_alone(g: &Group<'_>) -> R<()> {
-    let lines = Lines::read(g)?;
+    let company = Company::read(g)?;
     let texts = rows(
         g.tx,
         &format!("SELECT m.rowid,m.sent_at_ms,m.msg_id FROM {TO_SEAL} ORDER BY m.lamport"),
@@ -305,12 +385,15 @@ fn pass_alone(g: &Group<'_>) -> R<()> {
             g.me.peer.0.as_slice(),
             g.me.installation.0.as_slice()
         ],
-        |r| Ok(((r.get(0)?, r.get(1)?), MessageId(bytes(r, 2)?))),
+        |r| Ok((r.get(0)?, r.get(1)?, MessageId(bytes(r, 2)?))),
     )?;
     let mut news = false;
-    for (_, id) in texts.iter().take_while(|text| lines.alone(g, true, text.0)) {
-        set_sealed(g, *id, 2)?;
-        news |= set_sent(g, *id, false)?;
+    for (row, sent_at, id) in texts {
+        if !company.alone(company.after(row, sent_at)) {
+            break;
+        }
+        set_sealed(g, id, 2)?;
+        news |= set_sent(g, id, false)?;
     }
     if news {
         g.changed()?;
@@ -572,27 +655,10 @@ pub(super) fn waiting(g: &Group<'_>, leaves: &[Leaf]) -> R<Waiting> {
     Ok(Waiting {
         text_since: since.flatten(),
         unsure: !unsure(g, &state, leaves)?.is_empty(),
-        owes: still_to_come(g, leaves)? && has_open(g)?,
+        owes: still_to_come(g, leaves)? && owed(g)? > 0,
         read_after: untold_read(g)?.map(|read| read.1),
         unopened: newest.unwrap_or(0).max(missed::newest(g)?),
     })
-}
-/// Whether a text is sealed and not sent, and was not written `alone`: that one never goes to anybody else.
-fn has_open(g: &Group<'_>) -> R<bool> {
-    let lines = Lines::read(g)?;
-    // CROSS JOIN keeps the order: what was written before anybody came is left out first.
-    let open = rows(
-        g.tx,
-        "SELECT m.rowid,m.sent_at_ms FROM message m CROSS JOIN group_text t ON t.conversation=m.conversation AND t.msg_id=m.msg_id WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.rowid>?4 AND t.hash IS NOT NULL AND m.outcome=0",
-        params![
-            g.id.0.as_slice(),
-            g.me.peer.0.as_slice(),
-            g.me.installation.0.as_slice(),
-            lines.alone_until(g)
-        ],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok(open.into_iter().any(|text| !lines.alone(g, true, text)))
 }
 /// Entries whose text every member's device is asked for. One that says it is a read position is not
 /// among them: whoever changed what an entry says made another entry, which its maker does not know.
@@ -705,7 +771,7 @@ pub(super) fn take_read(g: &Group<'_>, maker: DeviceId, lamport: u64) -> R<bool>
     if g.phase != GroupPhase::Member || !g.now.allows(maker) {
         return Ok(false);
     }
-    let here = entries::newest_lamport(g)?;
+    let here = entries::newest_lamport(g.tx, g.id)?;
     let most = here.saturating_add(LAMPORT_LEAD).min(i64::MAX as u64);
     let lamport = lamport.min(most);
     if raise(g, maker.peer, lamport)? {
@@ -790,4 +856,34 @@ pub(super) fn cancel(tx: &Transaction<'_>, group: GroupId, leaving: bool) -> R<(
         params![group.0.as_slice()],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The count runs while the person writes, so it must not read what was sent.
+    #[test]
+    fn unsent_texts_are_found_by_their_index() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("../../storage/schema.sql"))
+            .unwrap();
+        let id = [1u8; 32];
+        let plan = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+            let mut statement = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let steps = statement.query_map(params, |r| r.get::<_, String>(3)).unwrap();
+            steps.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let groups = plan(&unsent_groups_sql(), &[&id]);
+        let of_it = "SEARCH m EXISTS USING COVERING INDEX message_unsent (conversation=? AND sender_install=?)";
+        assert!(groups.iter().any(|step| step == of_it), "{groups:?}");
+        let of_group = "SEARCH message USING COVERING INDEX message_unsent (conversation=? AND sender_install=?)";
+        assert_eq!(plan(&unsent_sql(), &[&id, &id]), [of_group]);
+        let lines = "SEARCH message USING INDEX message_line (conversation=?)";
+        assert_eq!(plan(&lines_sql(), &[&id]), [lines]);
+        let unsealed = plan(UNSEALED, &[&id, &id, &id]);
+        let waiting = "SEARCH t USING INDEX group_text_hash (conversation=? AND hash=?)";
+        assert_eq!(unsealed[0], waiting, "{unsealed:?}");
+        assert!(unsealed[1].starts_with("SEARCH m "), "{unsealed:?}");
+    }
 }

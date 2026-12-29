@@ -13,9 +13,15 @@ import 'package:chat_app/message/screens/conversation_screen.dart';
 import 'package:chat_app/theme/app_theme.dart';
 import 'package:chat_app/src/rust/api/account.dart' as account;
 import 'package:chat_app/src/rust/api/chat.dart' as chat;
+import 'package:chat_app/src/rust/api/history.dart' as history;
 import 'package:chat_app/message/message_bridge.dart' as message;
 import 'package:chat_app/src/rust/frb_generated.dart';
+import 'package:chat_app/src/rust/frb_generated.io.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+// ignore: implementation_imports
+import 'package:flutter_rust_bridge/src/generalized_frb_rust_binding/generalized_frb_rust_binding.dart';
+// ignore: implementation_imports
+import 'package:flutter_rust_bridge/src/main_components/port_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
 
@@ -62,6 +68,22 @@ class _CaptureApi implements RustLibApi {
     };
   }
 }
+
+class _NoHandler extends Fake implements BaseHandler {}
+
+class _NoWire extends Fake implements RustLibWire {}
+
+class _NoBinding extends Fake implements GeneralizedFrbRustBinding {}
+
+class _NoPorts extends Fake implements PortManager {}
+
+/// The generated codecs alone, without the native library.
+RustLibApiImpl _codecs() => RustLibApiImpl(
+  handler: _NoHandler(),
+  wire: _NoWire(),
+  generalizedFrbRustBinding: _NoBinding(),
+  portManager: _NoPorts(),
+);
 
 Future<Map<Symbol, Map<Symbol, dynamic>>> _captureOwnedInputs() async {
   final conversation = bytes(32, 1),
@@ -182,6 +204,36 @@ void main() {
       }
     },
   );
+
+  // Rust writes the same bytes: `history_events_keep_every_field` in
+  // rust/src/convert.rs compares them with this file.
+  test('history events keep every field', () {
+    final hex = File(
+      'test/support/history_changed.hex',
+    ).readAsStringSync().replaceAll(RegExp(r'\s'), '');
+    final data = Uint8List.fromList([
+      for (var i = 0; i < hex.length; i += 2)
+        int.parse(hex.substring(i, i + 2), radix: 16),
+    ]);
+    final input = SseDeserializer(ByteData.sublistView(data));
+    final event = _codecs().sse_decode_chat_event(input);
+    expect(input.buffer.hasRemaining, isFalse);
+    final views = (event as chat.ChatEvent_HistoryChanged).views;
+    expect(views.map((view) => view.state), history.HistoryState.values);
+    for (final (n, view) in views.indexed) {
+      final take = n.isOdd;
+      expect(view.installation, bytes(32, n + 1));
+      expect(
+        view.role,
+        take ? history.HistoryRole.take : history.HistoryRole.give,
+      );
+      expect(view.count, BigInt.from((1 << 40) + n));
+      expect(view.total, BigInt.from((1 << 41) + n));
+      expect(view.lost, 10 + n);
+      expect(view.endedAtMs, take ? BigInt.from((1 << 42) + n) : null);
+      expect(view.unsent, 20 + n);
+    }
+  });
 
   // Required native gate sets an explicit current-source test-hooks DLL. Ordinary
   // app-only suites can run without native tooling; an invalid supplied path fails.
@@ -757,7 +809,5 @@ void main() {
       },
       timeout: const Timeout(Duration(minutes: 2)),
     );
-
-
   });
 }

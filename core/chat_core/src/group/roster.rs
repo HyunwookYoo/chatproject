@@ -466,6 +466,21 @@ impl ChangeSet {
             })
     }
 
+    /// The stay with which a person was in the group for the first time.
+    pub fn first_stay(&self, person: PeerId) -> Option<StayId> {
+        let found = |(_, change): (ChangeId, &Change)| {
+            change.signer == person && matches!(change.body, ChangeBody::Found { .. })
+        };
+        if self.changes().any(found) {
+            return Some(StayId(self.group.0));
+        }
+        let invites = self.taken_up(person).filter_map(|invite| match invite.body {
+            ChangeBody::Invite { expires_at_ms, .. } => Some((expires_at_ms, invite.id())),
+            _ => None,
+        });
+        invites.min().map(|(_, id)| StayId(id.0))
+    }
+
     /// The sorted ids that a Commit adds to a state that reflects `held`. A record comes with it
     /// only when the member's devices are others without it, because each device signs a new one
     /// every day.

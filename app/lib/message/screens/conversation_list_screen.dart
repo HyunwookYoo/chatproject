@@ -13,10 +13,14 @@ class ConversationListScreen extends StatefulWidget {
     required this.model,
     required this.onOpen,
     this.onOpenGroup,
+    this.top,
   });
   final MessageModel model;
   final ValueChanged<List<int>> onOpen;
   final ValueChanged<List<int>>? onOpenGroup;
+
+  /// Stands above the conversations and scrolls with them.
+  final Widget? top;
   @override
   State<ConversationListScreen> createState() => _ConversationListScreenState();
 }
@@ -83,6 +87,7 @@ class _ConversationListScreenState extends State<ConversationListScreen> {
       final conversations = model.conversations;
       final people = People(model.account.snapshot);
       final header = [
+        ?widget.top,
         if (model.error case final String error)
           Padding(
             padding: const EdgeInsets.all(16),

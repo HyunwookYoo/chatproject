@@ -3,11 +3,15 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, listEquals;
+import '../group/on_top.dart';
+import '../history/history_model.dart';
+import '../history/history_offer_screen.dart';
 import '../mailbox/first_link_screen.dart';
 import '../mailbox/mailbox_model.dart';
 import '../mailbox/mailbox_settings_screen.dart';
 import '../push/notification_permission_screen.dart';
 import '../push/notification_settings_screen.dart';
+import '../message/message_model.dart' show hasConversations;
 import '../push/push_model.dart';
 import '../src/rust/api/account.dart' as a;
 import 'account_model.dart';
@@ -47,6 +51,7 @@ class AccountRoutes extends StatefulWidget {
     this.onOpenConversation,
     this.mailbox,
     this.push,
+    this.history,
   });
   final AccountModel model;
   final Widget child;
@@ -54,6 +59,7 @@ class AccountRoutes extends StatefulWidget {
   final ValueChanged<List<int>>? onOpenConversation;
   final MailboxModel? mailbox;
   final PushModel? push;
+  final HistoryModel? history;
   @override
   State<AccountRoutes> createState() => _AccountRoutesState();
 }
@@ -77,12 +83,16 @@ class _AccountRoutesState extends State<AccountRoutes>
 
   /// The notification question was shown in this run.
   bool _pushAsked = false;
+
+  Route<void>? _devicesRoute;
   AccountModel get model => widget.model;
   @override
   void initState() {
     super.initState();
     model.addListener(_changed);
     widget.push?.addListener(_askPush);
+    widget.mailbox?.addListener(_askHistory);
+    widget.history?.addListener(_askHistory);
     WidgetsBinding.instance.addObserver(this);
     _mailboxActive();
     WidgetsBinding.instance.addPostFrameCallback((_) => _askPush());
@@ -98,6 +108,12 @@ class _AccountRoutesState extends State<AccountRoutes>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     widget.mailbox?.lifecycle(state);
     widget.push?.lifecycle(state);
+    if (state == AppLifecycleState.resumed) {
+      // Its answer also asks the question that may still wait.
+      if (hasConversations(model.snapshot)) {
+        unawaited(widget.history?.refresh());
+      }
+    }
     // Before a display exists there is no SensitiveScreen observer yet.
     if (state != AppLifecycleState.resumed && _page == _Page.home && _working) {
       unawaited(_cancel());
@@ -146,6 +162,7 @@ class _AccountRoutesState extends State<AccountRoutes>
       unawaited(widget.mailbox?.accountActive());
       unawaited(widget.push?.start());
     }
+    if (hasConversations(model.snapshot)) unawaited(widget.history?.start());
   }
 
   /// The page after onboarding: the notification question while the platform
@@ -227,6 +244,8 @@ class _AccountRoutesState extends State<AccountRoutes>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.push?.removeListener(_askPush);
+    widget.mailbox?.removeListener(_askHistory);
+    widget.history?.removeListener(_askHistory);
     model.removeListener(_changed);
     _links.dispose();
     _incomingInvite = null;
@@ -411,12 +430,52 @@ class _AccountRoutesState extends State<AccountRoutes>
 
   void _pair([a.PairResumeView? resume]) => Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) => PairScreen(model: model, resume: resume),
+      builder: (_) => PairScreen(
+        model: model,
+        resume: resume,
+        onLinkedAsNew: widget.history?.linkedAsNew,
+        // The page below asks when this one has closed.
+        onLinkedTo: widget.history?.questions.linked,
+      ),
     ),
   );
+
+  /// The question about the history belongs to "내 기기" and to this home, and covers nothing else.
+  /// On Windows [FirstLinkScreen] goes first. The notification question is a page of this route: a
+  /// question from "내 기기" comes before it, and else this one waits for it.
+  bool _mayAskHistory() =>
+      mounted &&
+      widget.mailbox?.firstLinkDone != false &&
+      (_devicesRoute?.isCurrent == true ||
+          isOnTop(context) && _page == _Page.home);
+
+  void _askHistory() {
+    final history = widget.history;
+    if (history == null) return;
+    unawaited(
+      history.questions.ask(
+        mayAsk: _mayAskHistory,
+        open: (device, summary) => Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => HistoryOfferScreen(
+              model: history,
+              to: device,
+              summary: summary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   void _devices() => Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) => DevicesScreen(model: model, onPair: _pair),
+    _devicesRoute = MaterialPageRoute<void>(
+      builder: (_) => DevicesScreen(
+        model: model,
+        onPair: _pair,
+        history: widget.history,
+        onTop: _askHistory,
+      ),
     ),
   );
   void _mailboxSettings(MailboxModel mailbox) => Navigator.of(context).push(
@@ -568,6 +627,11 @@ class _AccountRoutesState extends State<AccountRoutes>
   );
   @override
   Widget build(BuildContext context) {
+    // This home may be what a waiting question waits for.
+    if (ModalRoute.isCurrentOf(context) == true &&
+        widget.history?.questions.isEmpty == false) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _askHistory());
+    }
     final view = model.snapshot;
     final unconfigured =
         view == null ||

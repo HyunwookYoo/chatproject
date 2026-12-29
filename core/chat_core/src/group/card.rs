@@ -112,7 +112,7 @@ fn open(bytes: &[u8], fields: usize) -> R<Decoder<'_>> {
 }
 
 /// An array of at most `max` items.
-pub(super) fn list<T>(
+pub(crate) fn list<T>(
     d: &mut Decoder<'_>,
     max: usize,
     mut item: impl FnMut(&mut Decoder<'_>) -> R<T>,

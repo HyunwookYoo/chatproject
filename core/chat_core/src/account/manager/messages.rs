@@ -113,6 +113,8 @@ pub(super) struct Runtime {
     pub(super) intro: super::intro::IntroRuntime,
     /// Group conversations (`manager/group/`).
     pub(super) group: super::group::Runtime,
+    /// Hand-overs of past conversations (`manager/history.rs`).
+    pub(super) history: super::history::Runtime,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     writes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -859,6 +861,7 @@ impl Manager {
         // local() requires this owning actor to be Active; Candidate and PendingImport cannot enqueue.
         let op = match operation {
             Q::Group(asked) => return self.group_asked(asked, request).await.map(A::Group),
+            Q::History(asked) => return self.history_asked(asked, request).await.map(A::History),
             Q::Open(peer) => MessageDbOp::Open(local.keys.peer_id(), peer),
             Q::Conversations(before, limit) => MessageDbOp::Conversations(before, limit),
             Q::Messages(id, before, limit) => MessageDbOp::Messages(id, before, limit),
@@ -1011,6 +1014,17 @@ impl Manager {
         op: MessageDbOp,
         request: Request,
     ) -> Result<MessageDbReply, CoreError> {
+        let (reply, events) = self.observed_db(op, request).await?;
+        self.messages.history.recount |= !events.is_empty();
+        for event in events { self.bus.publish(event); }
+        Ok(reply)
+    }
+    /// The events are not published yet.
+    pub(super) async fn observed_db(
+        &mut self,
+        op: MessageDbOp,
+        request: Request,
+    ) -> Result<(MessageDbReply, Vec<crate::CoreEvent>), CoreError> {
         self.ensure_ready(request)?;
         let result = self.message_repo()?.operation(MessageDbOp::Observed(Box::new(op))).await;
         if let Err(e) = &result {
@@ -1021,8 +1035,7 @@ impl Manager {
                 let mailbox = &mut self.messages.mailbox;
                 mailbox.head = mailbox.head.max(head);
                 self.ensure_ready(request)?;
-                for event in events { self.bus.publish(event); }
-                Ok(*reply)
+                Ok((*reply, events))
             }
             Ok(_) => unreachable!(),
             Err(e) => Err(e),
@@ -2246,6 +2259,8 @@ impl Manager {
         stage!(poll_outbox);
         // Group entries (`manager/group/`): last, so a catch-up never goes before a 1:1 text.
         stage!(poll_group);
+        // Past conversations of and for my other devices (`manager/history.rs`).
+        stage!(poll_history);
     }
 
     async fn poll_outbox(&mut self) {

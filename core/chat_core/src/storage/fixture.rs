@@ -9,6 +9,11 @@ pub use crate::message::group_store::{
         devices_by, pushed_form, reflected_entry, with_commits, with_ids, with_join_at, with_parent,
     },
 };
+pub use crate::history::{
+    HeadOf, HistoryAt, HistoryEnd, HistoryHead, HistoryId, HistoryInvite, HistoryItem, HistoryPage,
+    HistoryText, StartLine, service::HistorySummary, wire::{HistoryFrame, HistoryReply},
+};
+pub use crate::message::history_store::{GiveRow, HistoryDbOp, HistoryDbReply, TakeRow};
 pub use crate::message::mailbox_store::{HandoffRow, MailboxPage, MailboxRow, MailboxState};
 use crate::message::mailbox_store::{MailboxDbOp, MailboxDbReply};
 pub use crate::message::mls_store::{MlsOutbox, MlsState};
@@ -640,8 +645,11 @@ pub struct DbProbe {
     pub kinds: (Vec<i64>, Vec<i64>),
     /// `group_budget` rows as (id, tokens, at_ms); empty before v9.
     pub group_budget: Vec<(i64, i64, i64)>,
+    /// Canonical dump of every table but the `history_*` ones (rowid and all columns, rowid order),
+    /// keyed by name. Omits `storage_meta.schema_version`.
+    pub v9_rows: Vec<(String, Vec<u8>)>,
 }
-/// What the v8 to v9 upgrade returned, and the state of the connection it ran on.
+/// What one upgrade returned, and the state of the connection it ran on.
 #[derive(Debug, PartialEq, Eq)]
 pub struct UpgradeProbe {
     pub result: Result<(), ErrorCode>,
@@ -835,6 +843,16 @@ DROP TABLE service_local;
 const V7_DOWNGRADE: &str = "
 ALTER TABLE service_local DROP COLUMN share_read;
 ";
+const V9_DOWNGRADE: &str = "
+DROP TABLE history_give;
+DROP TABLE history_skip;
+DROP TABLE history_take;
+DROP TABLE history_head;
+DROP TABLE history_start;
+DROP INDEX message_sent;
+DROP INDEX message_unsent;
+DROP INDEX message_line;
+";
 const V8_DOWNGRADE: &str = "
 DROP TABLE group_chat;
 DROP TABLE group_change;
@@ -893,6 +911,7 @@ ALTER TABLE storage_meta_old RENAME TO storage_meta;"
 fn begin_at_v8(c: &mut rusqlite::Connection) -> Result<rusqlite::Transaction<'_>, CoreError> {
     c.pragma_update(None, "foreign_keys", false).map_err(probe_error)?;
     let tx = c.transaction().map_err(probe_error)?;
+    tx.execute_batch(V9_DOWNGRADE).map_err(probe_error)?;
     tx.execute_batch(V8_DOWNGRADE).map_err(probe_error)?;
     Ok(tx)
 }
@@ -905,6 +924,24 @@ fn downgrade(root: &Path, p: Arc<dyn KeyProtector>, version: i64, steps: &[&str]
         storage_meta_at(&tx, version)?;
         tx.pragma_update(None, "user_version", version).map_err(probe_error)?;
         tx.commit().map_err(probe_error)
+    })
+}
+/// Runs one upgrade on a closed store, and looks at the connection it ran on: a store that opens
+/// normally has a new one by then.
+fn upgrade_only(
+    root: &Path,
+    p: Arc<dyn KeyProtector>,
+    upgrade: fn(&mut rusqlite::Connection) -> Result<(), CoreError>,
+) -> Result<UpgradeProbe, CoreError> {
+    crate::storage::migration::with_raw_connection(root, &*p, |c| {
+        let result = upgrade(c).map_err(|e| e.code);
+        Ok(UpgradeProbe {
+            result,
+            foreign_keys: c
+                .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+                .map_err(probe_error)?,
+            violations: dump_rows(c, "PRAGMA foreign_key_check")?.1,
+        })
     })
 }
 /// `bytes` as an SQL blob literal.
@@ -955,6 +992,7 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
             || table.starts_with("push_")
             || table.starts_with("queue_")
             || table.starts_with("group_")
+            || table.starts_with("history_")
             || table == "device_relay"
             || table == "service_local"
             || table == "sqlite_sequence"
@@ -1118,6 +1156,11 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
     } else {
         ((Vec::new(), Vec::new()), Vec::new())
     };
+    let mut v9_rows = Vec::new();
+    for table in tables.iter().filter(|t| !t.starts_with("history_")) {
+        let columns = names(&format!("SELECT name FROM pragma_table_info('{table}') WHERE name<>'schema_version' ORDER BY cid"))?.join(",");
+        v9_rows.push((table.clone(), dump_rows(c, &format!("SELECT rowid,{columns} FROM {table} ORDER BY rowid"))?.0));
+    }
     let outbox = c
         .prepare(&format!(
             "SELECT msg_id,codec,wire,attempts,retry_delay_ms,next_retry_at_ms,dispatch_state,{columns} \
@@ -1160,6 +1203,7 @@ fn probe(c: &rusqlite::Connection) -> Result<DbProbe, CoreError> {
         v8_rows,
         kinds,
         group_budget,
+        v9_rows,
     })
 }
 /// Canonical, type-tagged dump of every row `sql` returns, and the row count.
@@ -1346,6 +1390,19 @@ impl Fixture {
     }
     pub(crate) async fn message_op(&self, op: MessageDbOp) -> Result<MessageDbReply, CoreError> {
         self.messages().await?.mls(op).await
+    }
+    pub async fn history_op(&self, op: HistoryDbOp) -> Result<HistoryDbReply, CoreError> {
+        match self.message_op(MessageDbOp::History(op)).await? {
+            MessageDbReply::History(reply) => Ok(reply),
+            _ => unreachable!(),
+        }
+    }
+    /// Runs one SQL statement and answers with its rows, for a state that no operation makes. The
+    /// error says what SQLite said.
+    pub async fn sql(&self, sql: &str) -> Result<Vec<Vec<rusqlite::types::Value>>, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.handle.0.test(TestOp::Message(FixtureOp::Sql(sql.into(), tx))).await;
+        rx.await.unwrap()
     }
     pub async fn messages(&self) -> Result<Messages, CoreError> {
         use crate::account::storage::schema::AccountState;
@@ -1735,19 +1792,67 @@ impl Fixture {
             .map_err(probe_error)
         })
     }
-    /// Run only the v8 to v9 upgrade on a closed v8 store, and look at the connection it ran on:
-    /// a store that opens normally has a new one by then.
+    /// Run only the v8 to v9 upgrade on a closed v8 store.
     pub fn upgrade_v8(root: &Path, p: Arc<dyn KeyProtector>) -> Result<UpgradeProbe, CoreError> {
+        upgrade_only(root, p, crate::storage::migration::upgrade_v8_to_v9)
+    }
+    /// Rewrite a closed, migrated store into the exact v9 shape: the history tables and the
+    /// indexes on `message` that came with them go away. Every other row stays, groups included.
+    pub fn downgrade_to_v9(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
-            let result = crate::storage::migration::upgrade_v8_to_v9(c).map_err(|e| e.code);
-            Ok(UpgradeProbe {
-                result,
-                foreign_keys: c
-                    .pragma_query_value(None, "foreign_keys", |r| r.get(0))
-                    .map_err(probe_error)?,
-                violations: dump_rows(c, "PRAGMA foreign_key_check")?.1,
-            })
+            let tx = c.transaction().map_err(probe_error)?;
+            tx.execute_batch(V9_DOWNGRADE).map_err(probe_error)?;
+            storage_meta_at(&tx, 9)?;
+            tx.pragma_update(None, "user_version", 9).map_err(probe_error)?;
+            tx.commit().map_err(probe_error)
         })
+    }
+    /// Give a closed v9 store that has the v8 rows a group, and a row in every table that is still
+    /// empty, all in the exact v9 column shapes. The group's rowids in `message` start after a gap.
+    pub fn seed_v9_rows(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        crate::storage::migration::with_raw_connection(root, &*p, |c| {
+            let tx = c.transaction().map_err(probe_error)?;
+            let [group, peer, install, hash, other] = [0xEE, 2u8, 3, 5, 8].map(|n| blob(&[n; 32]));
+            let [id, line] = [0xE1u8, 0xE2].map(|n| blob(&[n; 16]));
+            tx.execute_batch(&format!(
+                "INSERT INTO conversation VALUES({group},NULL,7,{hash},100,1,2);
+                 INSERT INTO message VALUES({group},{peer},{install},{line},1,{hash},{hash},80,81,'start',0,0,NULL,NULL,1,0,NULL,NULL,x'',8);
+                 INSERT INTO message VALUES({group},{peer},{install},{id},2,{hash},{hash},82,83,'to the group',0,0,83,NULL,0,0,NULL,NULL,x'',1);
+                 UPDATE message SET rowid=rowid+100 WHERE conversation={group};
+                 UPDATE outbox SET payload=x'10' WHERE msg_id=(SELECT min(msg_id) FROM outbox);
+                 UPDATE queue_own SET whole_at_ms=84,taken_since=6;
+                 INSERT INTO mls_hold VALUES({other},{peer},{hash},x'11',85);
+                 INSERT INTO mailbox_cursor VALUES({install},10);
+                 INSERT INTO mailbox_pull VALUES({install},11);
+                 INSERT INTO mailbox_status_ahead VALUES({other},{peer},{id},3,86);
+                 INSERT INTO mailbox_handoff VALUES({install},{other},{id},{peer},x'12',2,87,88);
+                 INSERT INTO mailbox_uptime VALUES(89,90);
+                 INSERT INTO push_own VALUES({install},x'13');
+                 INSERT INTO push_old_tag VALUES({line},{group},91);
+                 INSERT INTO group_chat VALUES({group},{hash},3,0,92,93,94,1,95,'hiking',4,x'14',96,97,1,2,{hash},98,1,{hash},99,1,2,1,100,1);
+                 INSERT INTO group_change VALUES({group},{hash},1,{peer},1,x'15');
+                 INSERT INTO group_state VALUES({group},{hash},NULL,3,{hash},x'16',NULL,NULL,1,101);
+                 INSERT INTO group_state VALUES({group},{other},{hash},2,x'',x'17',x'18',102,0,103);
+                 INSERT INTO group_entry VALUES(40,{group},{hash},4,3,{hash},NULL,x'19',{peer},{install},{id},{id},1,104,NULL,NULL);
+                 INSERT INTO group_cursor VALUES({group},{peer},{install},12,105);
+                 INSERT INTO group_card VALUES({group},{peer},{install},13,x'1a',1);
+                 INSERT INTO group_join VALUES({group},{peer},{install},106,x'1b');
+                 INSERT INTO group_name VALUES({group},{peer},'Mina');
+                 INSERT INTO group_text VALUES({group},{id},{hash},{hash},1,107);
+                 INSERT INTO group_unpushed VALUES({group},{id},{peer},{install},108);
+                 INSERT INTO group_read VALUES({group},{peer},0,2);
+                 INSERT INTO group_queued VALUES(41,{group},{peer},{install},{hash},1,2,109,110);
+                 INSERT INTO group_held VALUES(42,{group},{peer},{install},{hash},x'1c',111);
+                 UPDATE group_budget SET tokens=112,at_ms=113;
+                 INSERT INTO group_invite VALUES({hash},{other},{install},{id},{group},{peer},'hiking',x'1d',4,x'1e',114,1,{id},1);"
+            ))
+            .map_err(probe_error)?;
+            tx.commit().map_err(probe_error)
+        })
+    }
+    /// Run only the v9 to v10 upgrade on a closed v9 store.
+    pub fn upgrade_v9(root: &Path, p: Arc<dyn KeyProtector>) -> Result<UpgradeProbe, CoreError> {
+        upgrade_only(root, p, crate::storage::migration::upgrade_v9_to_v10)
     }
     /// Give a closed store a group of 4 people with a text from one of them and then one from
     /// this device, which two of the others have read. Returns the key of the second text.
@@ -1936,6 +2041,12 @@ impl Fixture {
     pub fn v5_reader_check(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
         crate::storage::migration::with_raw_connection(root, &*p, |c| {
             crate::storage::migration::ready_v5(c)
+        })
+    }
+    /// Run the M9 (v9) reader's version check against a closed store.
+    pub fn v9_reader_check(root: &Path, p: Arc<dyn KeyProtector>) -> Result<(), CoreError> {
+        crate::storage::migration::with_raw_connection(root, &*p, |c| {
+            crate::storage::migration::ready_v9(c)
         })
     }
     /// The next schema upgrade of the store under `root` fails after its DDL, before commit.
