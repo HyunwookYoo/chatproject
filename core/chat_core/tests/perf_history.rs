@@ -486,15 +486,16 @@ fn last_count(new: &Fixture) -> u64 {
     view.map_or(0, |view| view.count)
 }
 fn is_running(new: &Fixture) -> bool {
-    stage(new, HistoryRole::Take) == Some(HistoryState::Running)
+    use HistoryState::{Finishing, Running};
+    matches!(stage(new, HistoryRole::Take), Some(Running | Finishing))
 }
 /// Neither device waits for the other one any more.
 fn is_over(old: &Fixture, new: &Fixture) -> bool {
-    use HistoryState::{Running, Waiting};
+    use HistoryState::{Finishing, Running, Waiting};
     let stages = [stage(old, HistoryRole::Give), stage(new, HistoryRole::Take)];
     !stages
         .iter()
-        .any(|stage| matches!(stage, Some(Running | Waiting)))
+        .any(|stage| matches!(stage, Some(Running | Finishing | Waiting)))
 }
 /// The device has its `count`th unread text of the conversation.
 fn stored(event: &CoreEvent, conversation: ConversationId, count: u64) -> bool {
@@ -742,9 +743,21 @@ async fn long_logs_hold_the_turn() {
     );
     run(old, &lines).await;
     timed("unsent count, and then ten people came", unsent).await;
-    for table in ["message", "group_text"] {
-        let id = hex(&alone.0);
-        run(old, &format!("DELETE FROM {table} WHERE conversation=X'{id}'")).await;
+    let forget = async |group: &GroupId| {
+        for table in ["message", "group_text"] {
+            let id = hex(&group.0);
+            run(old, &format!("DELETE FROM {table} WHERE conversation=X'{id}'")).await;
+        }
+    };
+    forget(&alone).await;
+    // The count looks at each group on its own.
+    let mut single = Vec::new();
+    for _ in 0..100 {
+        single.push(fill_alone(&net, 1).await);
+    }
+    timed("unsent count, 100 groups with one text written alone", unsent).await;
+    for group in &single {
+        forget(group).await;
     }
 
     // Read once and not with each page: this counts the unsent texts too.
