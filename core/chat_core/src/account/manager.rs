@@ -4809,6 +4809,13 @@ impl Manager {
         self.follow_group_record_of(peer);
         // Left going, the setup could make a group, or a Commit, for an account that is no contact.
         self.stop_group_setup(conversation);
+        // A connect that goes on would dial the rest of its devices.
+        let (gone, rest): (VecDeque<_>, VecDeque<_>) =
+            std::mem::take(&mut self.auth.connects).into_iter().partition(|c| c.peer == peer);
+        self.auth.connects = rest;
+        for connect in self.auth.connecting.take_if(|c| c.peer == peer).into_iter().chain(gone) {
+            let _ = connect.reply.send(Err(unavailable(ErrorCode::ContactRequired)));
+        }
         Ok(())
     }
     /// Both accounts have each other now (spec 10): the texts `peer` refused may go again, what was

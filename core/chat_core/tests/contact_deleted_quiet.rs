@@ -557,6 +557,27 @@ async fn push_turned_off_meanwhile_is_told_afterwards() {
     settle!([&a1, &b1], peer_handle(&b1, conv, id_of(A1)).await == Some(None));
 }
 
+/// The user deletes B while a connect to it is still going on. A1 dials no more of B's devices.
+#[tokio::test]
+async fn a_connect_ends_with_the_contact() {
+    let (mut a, b1, _net, _conv) = accounts(&[A1], &[B1, B2]).await;
+    let a1 = a.remove(0);
+    let b = b1.peer;
+    let _b1 = stop(b1);
+    a1.account.mls_test_close_session(id_of(B1)).await.unwrap();
+    a1.account.mls_test_hold_answers(true).await.unwrap();
+    let before = given(&a1).await;
+    let account = a1.account.clone();
+    let connect = tokio::spawn(async move { account.connect_account(b).await });
+    settle!([&a1], given(&a1).await.0 > before.0);
+    a1.account.delete_contact(b).await.unwrap();
+    let before = given(&a1).await;
+    a1.account.mls_test_hold_answers(false).await.unwrap();
+    pass(&[&a1], 60).await;
+    assert_eq!(given(&a1).await, before, "dials, frames");
+    assert!(connect.await.unwrap().is_err());
+}
+
 /// A1 is a mailbox and has a text that A2 handed over for B, who is off. Then A1 deletes B. A1 neither
 /// dials B nor sends it the text when B is back, and does when it has added B again.
 #[tokio::test]
