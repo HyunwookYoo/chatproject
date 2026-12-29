@@ -5,8 +5,7 @@
 //!
 //! Each other own device has a cursor here (`mailbox_cursor`: the first seq it has not taken)
 //! and this device keeps how far it took each of theirs (`mailbox_pull`). Entries every cursor
-//! has passed, and entries older than `MAILBOX_RETENTION_MS`, are pruned. A `Commit` that every cursor
-//! has passed stays that long too: a member may still lack it (`GroupOp::CatchUp`).
+//! has passed, and entries older than `MAILBOX_RETENTION_MS`, are pruned.
 //!
 //! As a mailbox (spec 7), this device also keeps the ciphertexts its other devices handed over
 //! (`mailbox_handoff`) with their retry state; how each attempt ended goes into the log as a
@@ -252,18 +251,6 @@ pub(super) fn record_frame(
             now,
         },
     )
-}
-
-/// Holds for the log entries that are a `Commit` of a 1:1 group: its frame's first three bytes
-/// (`MlsFrame::inner`).
-const IS_COMMIT: &str = "(kind=1 AND msg_id IS NULL AND substr(body,1,3)=X'850104')";
-
-/// The `Commit` frames (inner bodies) of the conversation in the log, in the order this device took or
-/// made them.
-pub(super) fn logged_commits(tx: &Transaction, conversation: ConversationId) -> R<Vec<Vec<u8>>> {
-    tx.prepare(&format!("SELECT body FROM mailbox_store WHERE conversation=?1 AND {IS_COMMIT} ORDER BY seq"))
-        .and_then(|mut q| q.query_map(params![conversation.0.as_slice()], |r| r.get(0))?.collect())
-        .map_err(sql)
 }
 
 /// Logs a note (`Delivered`, `HandoffStop`, `HandoffWithdraw`) about message `msg_id` that
@@ -1725,7 +1712,7 @@ fn prune(tx: &Transaction, now: u64) -> R<u64> {
     let before = integer(now.saturating_sub(MAILBOX_RETENTION_MS))?;
     let pruned = tx
         .execute(
-            &format!("DELETE FROM mailbox_store WHERE ((seq<coalesce((SELECT min(next_seq) FROM mailbox_cursor),9223372036854775807) AND NOT {IS_COMMIT}) OR recorded_at_ms<?1) AND NOT EXISTS(SELECT 1 FROM group_unpushed u WHERE u.conversation=mailbox_store.conversation AND u.msg_id=mailbox_store.msg_id)"),
+            "DELETE FROM mailbox_store WHERE (seq<coalesce((SELECT min(next_seq) FROM mailbox_cursor),9223372036854775807) OR recorded_at_ms<?1) AND NOT EXISTS(SELECT 1 FROM group_unpushed u WHERE u.conversation=mailbox_store.conversation AND u.msg_id=mailbox_store.msg_id)",
             params![before],
         )
         .map_err(sql)?;
@@ -2006,23 +1993,6 @@ mod tests {
             .unwrap();
         c
     }
-    /// A member may still lack a `Commit` that all my devices have. It stays its 30 days.
-    #[test]
-    fn prune_keeps_commits_until_they_are_old() {
-        let mut c = fresh();
-        let tx = c.transaction().unwrap();
-        let conversation = ConversationId([1; 32]);
-        let commit = MlsFrame::Commit { conversation, epoch: 7, commit: vec![2; 9] };
-        let receipt = MlsFrame::App { conversation, ciphertext: vec![3; 9] };
-        let logged = [&commit, &receipt].map(|frame| {
-            record_frame(&tx, PeerId([4; 32]), InstallationId([5; 32]), None, frame, 6).unwrap()
-        });
-        assert!(logged.iter().all(Option::is_some));
-        assert_eq!(prune(&tx, MAILBOX_RETENTION_MS).unwrap(), 1);
-        assert_eq!(logged_commits(&tx, conversation).unwrap(), [commit.inner().to_vec()]);
-        assert_eq!(prune(&tx, MAILBOX_RETENTION_MS + 7).unwrap(), 1);
-    }
-
     /// With no other device of mine nothing holds an entry back. The text that a device was sent a
     /// copy of is pushed from its entry when no answer comes, also after a restart, which prunes.
     #[test]

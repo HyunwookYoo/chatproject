@@ -79,7 +79,7 @@ use crate::message::{
     store::{MessageDbOp, MessageDbReply, conversation_id},
     types::{ConversationId, MessageId, MessageKey},
 };
-use crate::mls::group::CLASS_NO_GROUP;
+use crate::mls::group::{CLASS_FUTURE_EPOCH, CLASS_NO_GROUP};
 use crate::mls::wire::{MlsFrame, MlsReply};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2000,7 +2000,17 @@ impl Manager {
                 self.handoff_refused((origin, conversation, msg_id), ct_hash)
             }
             Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(grant) => {
-                HandoffOutcome::Stop { class, epoch }
+                // The device lacks a Commit, and the ciphertext opens once it has it.
+                let behind = class == CLASS_FUTURE_EPOCH
+                    && self.is_behind(conversation, epoch, request).await;
+                if behind {
+                    let (peer, device) = (grant.peer, grant.installation);
+                    let _ = self.lacks_commit(conversation, peer, device, epoch, request).await;
+                    no_group = true;
+                    HandoffOutcome::Retry
+                } else {
+                    HandoffOutcome::Stop { class, epoch }
+                }
             }
             Ok(MlsReply::ContactRequired)
                 if self.grant_authorized(grant) && !self.intro_pending(grant.peer) =>

@@ -2,7 +2,7 @@
 //! conversation's group, the per-installation Commit/Welcome delivery queue (`mls_delivery`) and
 //! the holds for devices missing from a cached record (`mls_hold`). Like the rest of
 //! `mls_store`, every operation is one SQL transaction carrying the MLS state it changed.
-use super::mailbox_store::{logged_commits, record_frame};
+use super::mailbox_store::record_frame;
 use super::mls_store::{Fault, GLOBAL, MAX_FRAME, NO_FAULT, finish};
 use super::push_store::{self, FrameKind, Routing};
 use super::queue_store::announced_queue;
@@ -26,7 +26,6 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 type R<T> = Result<T, CoreError>;
@@ -141,8 +140,13 @@ pub(crate) enum GroupOp {
     },
     /// One own Commit with no proposals, only a path update (C1): every member moves to a new
     /// epoch whose sender ratchets all start over. Refused (`Busy`) while an own Commit is
-    /// unacknowledged, like any own Commit.
-    Update { peer: PeerId, now: u64 },
+    /// unacknowledged, like any own Commit. If it is not `confirmed`, the next own Commit does not
+    /// wait for an acknowledgement of this one.
+    Update {
+        peer: PeerId,
+        confirmed: bool,
+        now: u64,
+    },
     /// Leaves the group to rejoin it (spec 4.6), if the rate limit allows.
     Rejoin { now: u64 },
     /// Due Commit/Welcome deliveries to the given (reachable) recipients, the oldest epoch of
@@ -165,13 +169,6 @@ pub(crate) enum GroupOp {
         kind: u8,
         epoch: u64,
         outcome: Delivery,
-        now: u64,
-    },
-    /// `recipient` is at `epoch`, behind this device, and nothing queued here leads on from there:
-    /// the Commits it lacks are queued for it from this device's log, if they are all there.
-    CatchUp {
-        recipient: InstallationId,
-        epoch: u64,
         now: u64,
     },
     /// The routing frames still queued in the conversation are sealed again in the group's present
@@ -238,6 +235,9 @@ pub(crate) enum Delivery {
     Acked,
     /// The recipient settled it otherwise (refused, or a fork it resolved); never resent.
     Settled,
+    /// The recipient is at the epoch that this Commit leads to, by another Commit. Recorded as
+    /// `Retry` while this device is on the lost branch, else as `Settled`.
+    Lost,
     /// Try again after the back-off.
     Retry,
     /// As `Retry`, of a routing frame that the recipient has no group for (yet), or refuses as it has
@@ -477,52 +477,6 @@ fn deliver(
     )
     .map_err(sql)?;
     Ok(())
-}
-
-/// `GroupOp::CatchUp`.
-fn catch_up(
-    c: &mut Connection,
-    conversation: ConversationId,
-    recipient: InstallationId,
-    epoch: u64,
-    now: u64,
-    fault: Fault,
-) -> R<()> {
-    let tx = c.transaction().map_err(sql)?;
-    let Some(row) = load_row(&tx, conversation)?.filter(|row| row.epoch > epoch) else {
-        return Ok(());
-    };
-    let queued: Vec<u64> = tx
-        .prepare("SELECT epoch FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2")
-        .and_then(|mut q| {
-            q.query_map(
-                params![conversation.0.as_slice(), recipient.0.as_slice()],
-                |r| uint(r, 0),
-            )?
-            .collect()
-        })
-        .map_err(sql)?;
-    if queued.contains(&(epoch + 1)) || !group_members(&tx, conversation)?.contains(&recipient) {
-        return Ok(());
-    }
-    // Of two for one epoch the later one is the one that this device went on with.
-    let mut missing = BTreeMap::new();
-    for body in logged_commits(&tx, conversation)? {
-        let frame = MlsFrame::decode(&body)?;
-        if let MlsFrame::Commit { epoch: at, commit, .. } = &frame
-            && (epoch + 1..=row.epoch).contains(at)
-            && membership::message_group_id(commit).as_deref() == Some(row.group_id.as_slice())
-        {
-            missing.insert(*at, frame.encode());
-        }
-    }
-    if missing.len() as u64 != row.epoch - epoch {
-        return Ok(());
-    }
-    for (at, frame) in missing.iter().filter(|(at, _)| !queued.contains(at)) {
-        deliver(&tx, conversation, recipient, DELIVER_COMMIT, *at, frame, now)?;
-    }
-    finish(tx, fault)
 }
 
 /// `GroupOp::GiveAgain`.
@@ -907,14 +861,6 @@ pub(super) fn group_op(
             &giving,
             fault,
         )?),
-        GroupOp::CatchUp {
-            recipient,
-            epoch,
-            now,
-        } => {
-            catch_up(c, conversation, recipient, epoch, now, fault)?;
-            GroupReply::Done
-        }
         GroupOp::GiveAgain { peer, now, giving } => {
             give_again(c, identity, local, conversation, peer, now, &giving, fault)?;
             GroupReply::Done
@@ -934,12 +880,12 @@ pub(super) fn group_op(
             peer,
             &add,
             &remove,
-            false,
+            None,
             now,
             &giving,
             fault,
         )?),
-        GroupOp::Update { peer, now } => GroupReply::Committed(own_commit(
+        GroupOp::Update { peer, confirmed, now } => GroupReply::Committed(own_commit(
             c,
             identity,
             local,
@@ -947,7 +893,7 @@ pub(super) fn group_op(
             peer,
             &[],
             &[],
-            true,
+            Some(confirmed),
             now,
             &Giving::default(),
             fault,
@@ -1779,7 +1725,7 @@ fn join_request(
         arrival.peer,
         &[key_package.to_vec()],
         &[asker],
-        false,
+        None,
         arrival.now,
         giving,
         fault,
@@ -1809,7 +1755,7 @@ fn own_commit(
     peer: PeerId,
     add: &[Vec<u8>],
     remove: &[InstallationId],
-    update: bool,
+    update: Option<bool>,
     now: u64,
     giving: &Giving,
     fault: Fault,
@@ -1838,7 +1784,7 @@ fn own_commit(
         .filter(|i| before.contains(i) && *i != identity.installation)
         .collect();
     let empty = add.is_empty() && remove.is_empty();
-    if empty && !update {
+    if empty && update.is_none() {
         return Ok(Committed::Done { epoch: row.epoch });
     }
     let remove = remove.as_slice();
@@ -1912,7 +1858,7 @@ fn own_commit(
             previous: Some(committed.previous),
             last_commit_hash: Some(hash),
             // Only members that were in the group before can fork it.
-            unacked: !members.is_empty(),
+            unacked: !members.is_empty() && update != Some(false),
             rejoin: row.rejoin,
             peer_mls: row.peer_mls,
         },
@@ -2052,7 +1998,7 @@ fn delivered(
         epoch_value
     ];
     match outcome {
-        Delivery::Acked | Delivery::Settled => {
+        Delivery::Acked | Delivery::Settled | Delivery::Lost => {
             tx.execute(
                 "DELETE FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?3 AND epoch=?4",
                 key,

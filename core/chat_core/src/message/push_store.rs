@@ -1195,7 +1195,7 @@ fn delivered(
         kind.value()
     ];
     let changed = match outcome {
-        Delivery::Acked | Delivery::Settled => tx
+        Delivery::Acked | Delivery::Settled | Delivery::Lost => tx
             .execute(
                 "DELETE FROM push_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?4 AND wire=?3",
                 key,

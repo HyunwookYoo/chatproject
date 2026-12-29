@@ -39,6 +39,10 @@ async fn pass(devices: &[&Fixture], seconds: usize) {
 
 /// `from` sends a text, and `to` and `seen_by` have it within 30 s.
 async fn text(from: &Fixture, to: &Fixture, n: u8, seen_by: &[&Fixture]) {
+    text_within(30, from, to, n, seen_by).await;
+}
+
+async fn text_within(seconds: u64, from: &Fixture, to: &Fixture, n: u8, seen_by: &[&Fixture]) {
     let key = send(from, to, n, &format!("text {n}")).await.key;
     let mut all = vec![from, to];
     all.extend_from_slice(seen_by);
@@ -51,7 +55,7 @@ async fn text(from: &Fixture, to: &Fixture, n: u8, seen_by: &[&Fixture]) {
         ok
     });
     let took = from.clock.monotonic_ms() - start;
-    assert!(took <= 30_000, "text {n} took {took} ms");
+    assert!(took <= seconds * 1_000, "text {n} took {took} ms");
 }
 
 /// `revoked` opens none of the texts that `from` sent.
@@ -252,10 +256,9 @@ async fn a_device_linked_meanwhile_joins_afterwards() {
     text(&a1, &b1, 2, &[&a2]).await;
 }
 
-/// A1's Commit reached A2 and not B, who is off, and A1 deletes B. A2 has B still: its texts reach B,
-/// and B's reach it, also when A1 read all of A2's log long ago. A1 gives B nothing.
-#[tokio::test]
-async fn my_other_device_gives_the_commit_held_back() {
+/// A1's Commit reached A2 and not B, who is off, and A1 deletes B, or is off itself. A2 has B still:
+/// when B is back, `days` later, texts go both ways between them. A1 gives B nothing.
+async fn commit_held_back(deletes: bool, a1_off: bool, days: u64) {
     let (mut a, b1, net, conv) = accounts(&[A1, A2], &[B1, B2]).await;
     let (a1, a2) = (a.remove(0), a.remove(0));
     let b = stop(b1);
@@ -264,55 +267,198 @@ async fn my_other_device_gives_the_commit_held_back() {
     }
     let epoch = adds_b2(&a1, peer_of(B), conv).await;
     settle!([&a1, &a2], state(&a2, conv).await.group_epoch == Some(epoch));
-    a1.account.delete_contact(peer_of(B)).await.unwrap();
+    if deletes {
+        a1.account.delete_contact(peer_of(B)).await.unwrap();
+    }
+    if a1_off {
+        off(&a1, &[&a2]).await;
+    }
     let before = given(&a1).await;
-    // A1 takes A2's log and says so with its next question. A2 clears its log up an hour later.
-    settle!([&a1, &a2], caught_up(&a1, &a2).await);
-    a1.account.mailbox_sync_now().await.unwrap();
-    settle!([&a1, &a2], {
-        let log = mailbox(&a2).await;
-        let last = log.entries.iter().map(|entry| entry.seq).max();
-        !log.cursors.is_empty() && log.cursors.iter().all(|(_, next)| Some(*next) > last)
-    });
-    a2.clock.advance_monotonic_ms(3_600_000);
-    pass(&[&a1, &a2], 10).await;
-
-    let b1 = start_as(B, b, net.clone()).await;
-    link(&a1, &b1).await;
+    let later = NOW + days * 86_400;
+    if days > 0 {
+        for f in [&a1, &a2] {
+            f.clock.set_unix_seconds(later);
+            f.clock.advance_monotonic_ms(days * 86_400_000);
+        }
+        pass(&[&a1, &a2], 30).await;
+    }
+    let b1 = start_as_at(B, b, net.clone(), later).await;
+    if !a1_off {
+        link(&a1, &b1).await;
+    }
     link(&a2, &b1).await;
-    text(&a2, &b1, 1, &[]).await;
+    // After weeks each looks the other's record up first.
+    settle!([&a1, &a2, &b1], {
+        let _ = a2.account.connect_account(b1.peer).await;
+        let (_, sessions) = a2.account.mls_test_sessions().await.unwrap();
+        sessions.contains(&(id_of(B1), true))
+    });
+    text_within(90, &a2, &b1, 1, &[]).await;
     text(&b1, &a2, 2, &[]).await;
+    text(&a2, &b1, 3, &[]).await;
     assert!(agreed(&a2, &b1, conv).await);
+    assert_eq!(a2.account.mls_test_recovery_total().await.unwrap(), 1, "Commits for it");
     assert_eq!(given(&a1).await, before, "dials, frames");
-
-    befriend(&a1, &b1).await;
-    text(&a1, &b1, 3, &[&a2]).await;
-    text(&b1, &a1, 4, &[&a2]).await;
+    if a1_off {
+        online(&a1).await;
+        link(&a1, &a2).await;
+        link(&a1, &b1).await;
+    }
+    if deletes {
+        befriend(&a1, &b1).await;
+    }
+    settle!([&a1, &a2, &b1], agreed(&a1, &b1, conv).await);
+    text(&a1, &b1, 4, &[&a2]).await;
+    text(&b1, &a1, 5, &[&a2]).await;
 }
 
-/// As above, and B made a Commit for the same epoch while it was off. One of the two stays, whichever
-/// it is.
+#[tokio::test]
+async fn my_other_device_reaches_a_contact_that_lacks_a_commit() {
+    commit_held_back(true, false, 0).await;
+}
+
+#[tokio::test]
+async fn my_other_device_reaches_it_after_40_days() {
+    commit_held_back(true, false, 40).await;
+}
+
+#[tokio::test]
+async fn my_other_device_reaches_it_with_the_first_one_off() {
+    commit_held_back(true, true, 0).await;
+}
+
+/// A2 cannot reach B, and hands its text to A3, a mailbox. A1, which deleted B, holds back the Commit
+/// that B lacks. A3 makes up for it. The text, sealed again, reaches B with a later hand-over.
+#[tokio::test]
+async fn my_mailbox_reaches_a_contact_that_lacks_a_commit() {
+    let (mut a, b1, net, conv) = accounts(&[A1, A2, A3], &[B1, B2]).await;
+    let (a1, a2, a3) = (a.remove(0), a.remove(0), a.remove(0));
+    a3.account.set_mailbox(true).await.unwrap();
+    let marked = a2.account.storage_test_fixture();
+    marked.mailbox_mark(id_of(A3), true, NOW * 1000).await.unwrap();
+    let b = stop(b1);
+    for f in [&a1, &a2, &a3] {
+        f.account.mls_test_close_session(id_of(B1)).await.unwrap();
+    }
+    let epoch = adds_b2(&a1, peer_of(B), conv).await;
+    settle!([&a1, &a2, &a3], {
+        let (a2, a3) = (state(&a2, conv).await, state(&a3, conv).await);
+        a2.group_epoch == Some(epoch) && a3.group_epoch == Some(epoch)
+    });
+    a1.account.delete_contact(peer_of(B)).await.unwrap();
+    a2.account.message_test_hold_scheduler(true).await.unwrap();
+    let texts = a2.account.messages();
+    let sent = texts.send_text(peer_of(B), MessageId([1; 16]), "1".into()).await.unwrap().key;
+    assert_eq!(a2.account.mailbox_background().await.unwrap(), 1);
+    settle!([&a1, &a2, &a3], mailbox(&a3).await.handoff_rows.len() == 1);
+    let b1 = start_as(B, b, net.clone()).await;
+    link(&a3, &b1).await;
+    settle!([&a1, &a2, &a3, &b1], {
+        let _ = a2.account.mailbox_background().await;
+        message(&b1, sent).await.is_some()
+    });
+}
+
+/// Nobody deleted anybody.
+#[tokio::test]
+async fn a_commit_whose_maker_is_off_is_made_up_for() {
+    commit_held_back(false, true, 0).await;
+}
+
+/// A1 holds a Commit back from B, which it deleted, and B made one for the same epoch while it was off.
+/// Once A1's wins, once B's.
 #[tokio::test]
 async fn my_other_device_settles_two_commits_for_one_epoch() {
+    for a1_wins in [true, false] {
+        // Which hash is smaller is chance.
+        let (a1, a2, b1, conv) = loop {
+            let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1, B2]).await;
+            let (a1, a2) = (a.remove(0), a.remove(0));
+            off(&b1, &[&a1, &a2]).await;
+            let epoch = adds_b2(&a1, b1.peer, conv).await;
+            settle!([&a1, &a2], state(&a2, conv).await.group_epoch == Some(epoch));
+            assert_eq!(adds_b2(&b1, a1.peer, conv).await, epoch);
+            let hash = async |f| state(f, conv).await.last_commit_hash.unwrap();
+            if (hash(&a1).await < hash(&b1).await) == a1_wins {
+                break (a1, a2, b1, conv);
+            }
+        };
+        a1.account.delete_contact(b1.peer).await.unwrap();
+        let before = given(&a1).await;
+        online(&b1).await;
+        link(&a1, &b1).await;
+        link(&a2, &b1).await;
+        b1.account.connect_account(a1.peer).await.unwrap();
+        // Written at once by both.
+        let texts = [send(&a2, &b1, 1, "1").await.key, send(&b1, &a2, 2, "2").await.key];
+        let start = a2.clock.monotonic_ms();
+        settle!(
+            [&a1, &a2, &b1],
+            message(&b1, texts[0]).await.is_some() && message(&a2, texts[1]).await.is_some()
+        );
+        let took = a2.clock.monotonic_ms() - start;
+        assert!(took <= 90_000, "took {took} ms");
+        assert!(agreed(&a2, &b1, conv).await);
+        text(&a2, &b1, 3, &[]).await;
+        assert_eq!(given(&a1).await, before, "dials, frames");
+        befriend(&a1, &b1).await;
+        text(&a1, &b1, 4, &[&a2]).await;
+        text(&b1, &a1, 5, &[&a2]).await;
+    }
+}
+
+/// A1 did not delete B, and only takes 20 s to give it the Commit. A2 makes none for that.
+#[tokio::test]
+async fn a_slow_commit_brings_no_other_one() {
     let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1, B2]).await;
     let (a1, a2) = (a.remove(0), a.remove(0));
-    off(&b1, &[&a1, &a2]).await;
+    a1.account.mls_test_hold_delivery(true).await.unwrap();
     let epoch = adds_b2(&a1, b1.peer, conv).await;
+    a1.account.mailbox_sync_now().await.unwrap();
+    a2.account.mailbox_sync_now().await.unwrap();
     settle!([&a1, &a2], state(&a2, conv).await.group_epoch == Some(epoch));
-    assert_eq!(adds_b2(&b1, a1.peer, conv).await, epoch);
+    let key = send(&a2, &b1, 1, "1").await.key;
+    pass(&[&a1, &a2, &b1], 20).await;
+    assert_eq!(delivery(&a2, key).await, DeliveryState::Queued);
+    a1.account.mls_test_hold_delivery(false).await.unwrap();
+    settle!([&a1, &a2, &b1], delivery(&a2, key).await == DeliveryState::Delivered);
+    pass(&[&a1, &a2, &b1], 60).await;
+    assert_eq!(state(&a2, conv).await.group_epoch, Some(epoch));
+    assert_eq!(b1.account.mls_test_rejoin_total().await.unwrap(), 0);
+}
+
+/// B1 has not read a text yet, which only B2 took, when A2 makes up for the Commit that B1 lacks. B1
+/// joins the group anew for that, and gets the text from B2 later.
+#[tokio::test]
+async fn an_unread_text_outlives_the_joining_anew() {
+    let (ra, rb) = (record(A, &[A1, A2], 0), record(B, &[B1, B2], 0));
+    let (mut a, b1, net, conv) = accounts_with(&[A1, A2], ra, rb.clone()).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let b2 = device(B, B2, &rb, &net).await;
+    link(&b2, &b1).await;
+    link(&b2, &a1).await;
+    befriend(&b2, &a1).await;
+    b1.account.mailbox_sync_now().await.unwrap();
+    settle!([&a1, &a2, &b1, &b2], own_session(&b1, &b2).await);
+    settle!([&a1, &a2, &b1, &b2], agreed(&b2, &a1, conv).await && agreed(&b1, &a1, conv).await);
+    settle!([&a1, &a2, &b1, &b2], state(&a1, conv).await.deliveries.is_empty());
+    off(&b1, &[&a1, &a2, &b2]).await;
+    let unread = send(&a1, &b2, 1, "unread").await.key;
+    settle!([&a1, &b2], message(&b2, unread).await.is_some());
+    off(&b2, &[&a1]).await;
+    let made = store(&a1).await.mls_update(conv, b1.peer, NOW * 1000).await;
+    let epoch = made.unwrap().expect("an own Commit");
+    settle!([&a1, &a2], state(&a2, conv).await.group_epoch == Some(epoch));
     a1.account.delete_contact(b1.peer).await.unwrap();
-    let before = given(&a1).await;
     online(&b1).await;
-    link(&a1, &b1).await;
     link(&a2, &b1).await;
-    b1.account.connect_account(a1.peer).await.unwrap();
-    settle!([&a1, &a2, &b1], agreed(&a2, &b1, conv).await);
-    text(&a2, &b1, 1, &[]).await;
-    text(&b1, &a2, 2, &[]).await;
-    assert_eq!(given(&a1).await, before, "dials, frames");
-    befriend(&a1, &b1).await;
-    text(&a1, &b1, 3, &[&a2]).await;
-    text(&b1, &a1, 4, &[&a2]).await;
+    assert!(message(&b1, unread).await.is_none());
+    text_within(90, &a2, &b1, 2, &[]).await;
+    assert_eq!(b1.account.mls_test_rejoin_total().await.unwrap(), 1);
+    online(&b2).await;
+    link(&b1, &b2).await;
+    b1.account.mailbox_sync_now().await.unwrap();
+    settle!([&a2, &b1, &b2], message(&b1, unread).await.is_some());
 }
 
 /// A1 loses the group while B is deleted. It asks nobody for it until B is back, and then has it soon.

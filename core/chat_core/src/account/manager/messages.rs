@@ -494,11 +494,13 @@ impl NetworkAttempt {
                 }
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 self.frames.lock().unwrap().push(delivery.body.clone());
-                let outcome = super::mls::delivery_outcome(
+                let outcome = super::mls::group_delivery_outcome(
+                    delivery.kind,
+                    delivery.epoch,
                     &super::mls::exchange(&lease.session, &delivery.body).await,
                 );
                 ahead.push((delivery, outcome));
-                if outcome == Delivery::Retry {
+                if matches!(outcome, Delivery::Retry | Delivery::Lost) {
                     return Err(ErrorCode::Busy);
                 }
             }
@@ -1615,9 +1617,10 @@ impl Manager {
                     self.messages.epoch_resealed.remove(&result.key);
                     self.messages.epoch_waits.remove(&result.key);
                     self.messages.behind.remove(&result.key);
+                    self.lacks_nothing(result.key.conversation, recipient);
                     MessageDbOp::MlsAcked(
                         result.key,
-                        result.lease.session.grant.installation,
+                        recipient,
                         self.services.clock.wall_ms(),
                     )
                 }
@@ -1626,18 +1629,21 @@ impl Manager {
                     MessageDbOp::Applied(pending.receipt.clone().unwrap(), pending.peer)
                 }
                 AttemptOutcome::DecryptFailed(class, epoch) => {
-                    if class == CLASS_FUTURE_EPOCH {
-                        let to = result.lease.session.grant.installation;
-                        self.catch_up(result.key.conversation, to, epoch, request).await;
-                    }
+                    let conversation = result.key.conversation;
+                    let waits = class == CLASS_FUTURE_EPOCH
+                        && self
+                            .lacks_commit(conversation, pending.peer, recipient, epoch, request)
+                            .await?;
                     if pending.receipt.is_none() {
                         self.message_db(
                             MessageDbOp::AttemptOutcome(result.key, None, None, false),
                             request,
                         )
                         .await?;
-                        self.after_decrypt_failed(result.key, pending.peer, class, epoch, request)
-                            .await?;
+                        if !waits {
+                            self.after_decrypt_failed(result.key, pending.peer, class, epoch, request)
+                                .await?;
+                        }
                     } else {
                         // The sealed receipt is not resent as is: its next attempt seals again.
                         self.message_db(MessageDbOp::ResealReceipt(result.key), request)

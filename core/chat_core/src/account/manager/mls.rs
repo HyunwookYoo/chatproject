@@ -28,7 +28,7 @@ use crate::account::{
     connection::{Input, Session, unanswered},
 };
 use crate::message::mls_group::{
-    Committed, DELIVER_WELCOME, Delivery, DueDelivery, Giving, GroupOp, GroupReply, Outcome,
+    Committed, DELIVER_COMMIT, DELIVER_WELCOME, Delivery, DueDelivery, Giving, GroupOp, GroupReply, Outcome,
     OwnWelcome,
 };
 use crate::message::store::{MessageDbOp, MessageDbReply, OpenFrom, conversation_id};
@@ -68,6 +68,9 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const HOLD_CHECK_MS: u64 = 30_000;
 /// A conversation that keeps answering class 2 (a Commit it will never get) this long rejoins.
 const MISSING_REJOIN_MS: u64 = 30_000;
+/// A contact's device that lacks a Commit has this long to get it from the device that made it. Then
+/// this device makes another one, which tells it to rejoin (`lacks_commit`).
+const COMMIT_WAIT_MS: u64 = 30_000;
 /// An account that refused kind 17 (an M4 app) is not asked again for this long, doubling up to
 /// `OUTDATED_MAX_MS`, unless its record changes.
 const OUTDATED_RETRY_MS: u64 = 300_000;
@@ -190,6 +193,8 @@ pub(crate) struct Runtime {
     recheck: bool,
     /// Conversations answering class 2 (a Commit missing here): since when, and at which epoch.
     missing: BTreeMap<ConversationId, (u64, u64)>,
+    /// Contacts' devices that lack a Commit which is not queued here (`lacks_commit`).
+    lacking: BTreeMap<(ConversationId, InstallationId), Lacking>,
     /// Hash of the device lists and ready sessions seen by the last poll.
     fingerprint: Option<[u8; 32]>,
     /// Accounts that refused kind 17 like an M4 app: they answered the M4 `Reject
@@ -251,6 +256,17 @@ pub(crate) struct Runtime {
     /// spawned, and accepted ones.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) settled: u64,
+}
+
+/// A contact's device that lacks a Commit which is not queued here.
+#[derive(Clone, Copy)]
+struct Lacking {
+    peer: PeerId,
+    /// Its epoch, and since when it is known to be there.
+    epoch: u64,
+    since: u64,
+    /// `COMMIT_WAIT_MS` is over, and what waits for the device was sent again to see whether it still is.
+    asked: bool,
 }
 
 /// Back-off of an installation that refused kind 17.
@@ -466,6 +482,22 @@ pub(super) fn delivery_outcome(result: &Result<MlsReply, ErrorCode>) -> Delivery
         // Refused, or settled as a fork on the other side: resending cannot help.
         Ok(MlsReply::DecryptFailed { .. }) => Delivery::Settled,
         _ => Delivery::Retry,
+    }
+}
+
+/// `delivery_outcome` of the Commit or Welcome (`kind`) that leads to `epoch`. A recipient that
+/// refuses a Commit and is at that very epoch has another one for it, which won.
+pub(super) fn group_delivery_outcome(
+    kind: u8,
+    epoch: u64,
+    result: &Result<MlsReply, ErrorCode>,
+) -> Delivery {
+    match result {
+        Ok(MlsReply::DecryptFailed {
+            class: CLASS_OTHER,
+            epoch: at,
+        }) if kind == DELIVER_COMMIT && *at == epoch => Delivery::Lost,
+        result => delivery_outcome(result),
     }
 }
 
@@ -1065,6 +1097,11 @@ impl Manager {
         request: Request,
     ) -> Result<(), CoreError> {
         let joined = kind == DELIVER_WELCOME && matches!(outcome, Delivery::Acked);
+        // The Commit that won comes from its maker. Until then the lost one stays queued, and if that
+        // goes on for `MISSING_REJOIN_MS`, this device rejoins as with any missing Commit.
+        let lost = outcome == Delivery::Lost
+            && self.group_epoch(conversation, request).await? == Some(epoch);
+        let outcome = if lost { Delivery::Retry } else { outcome };
         let now = self.schedule_now();
         let op = GroupOp::Delivered {
             recipient,
@@ -1076,6 +1113,16 @@ impl Manager {
         self.group_db(conversation, op, request).await?;
         if joined {
             self.push_joined(conversation, recipient, request).await?;
+        }
+        let Some(peer) = self.conversation_peer(conversation, self.local()?.keys.peer_id()) else {
+            return Ok(());
+        };
+        // A text that `lacks_commit` held back opens now.
+        if joined && self.messages.mls.lacking.remove(&(conversation, recipient)).is_some() {
+            self.wake_peer(peer, request).await?;
+        }
+        if lost {
+            self.note_missing(conversation, peer, epoch, request).await;
         }
         Ok(())
     }
@@ -1956,21 +2003,6 @@ impl Manager {
         self.push_deliver_soon();
     }
 
-    /// `recipient` said it is at `epoch` of the conversation's group, behind this device. If nothing
-    /// is queued for it that leads on from there, it gets the missing Commits from this device's log:
-    /// the device that made them may be off, or may have deleted the contact.
-    pub(super) async fn catch_up(
-        &mut self,
-        conversation: ConversationId,
-        recipient: InstallationId,
-        epoch: u64,
-        request: Request,
-    ) {
-        let now = self.schedule_now();
-        let op = GroupOp::CatchUp { recipient, epoch, now };
-        let _ = self.group_db(conversation, op, request).await;
-    }
-
     /// Leaves the conversation's group to rejoin it (spec 4.6), when the rate limit allows
     /// (checked in the store with the up-to-date count, Ruling 15). The unacknowledged sent
     /// messages wait for the next group; `ensure_group` starts asking right away.
@@ -2038,6 +2070,92 @@ impl Manager {
             self.messages.mls.missing.remove(&conversation);
             let _ = self.rejoin(conversation, peer, request).await;
         }
+    }
+
+    /// `device` of the contact `peer` could not open a text, being at `epoch`: whether it lacks a
+    /// Commit that is not queued for it here, so that the text has to wait. The device that made the
+    /// Commit may be off, or may have deleted the contact. If this lasts for `COMMIT_WAIT_MS`, this
+    /// device makes a Commit of its own. That one is queued, `device` cannot apply it, and rejoins
+    /// (`note_missing` there).
+    pub(super) async fn lacks_commit(
+        &mut self,
+        conversation: ConversationId,
+        peer: PeerId,
+        device: InstallationId,
+        epoch: u64,
+        request: Request,
+    ) -> Result<bool, CoreError> {
+        let queued = GroupOp::Pending { recipient: device };
+        if !self.is_behind(conversation, epoch, request).await
+            || !matches!(
+                self.group_db(conversation, queued, request).await?,
+                GroupReply::Due(rows) if rows.is_empty()
+            )
+        {
+            return Ok(false);
+        }
+        let now = self.schedule_now();
+        let found = Lacking { peer, epoch, since: now, asked: false };
+        let lacking = self.messages.mls.lacking.entry((conversation, device)).or_insert(found);
+        if lacking.epoch != epoch {
+            *lacking = found;
+        }
+        if now.saturating_sub(lacking.since) >= COMMIT_WAIT_MS {
+            // The other devices may be off for long, and this one has to let `device` in.
+            self.new_epoch(conversation, peer, false, request).await?;
+        }
+        Ok(true)
+    }
+
+    /// Whether a device at `epoch` of the conversation's group is behind this one.
+    pub(super) async fn is_behind(
+        &mut self,
+        conversation: ConversationId,
+        epoch: u64,
+        request: Request,
+    ) -> bool {
+        let own = self.group_epoch(conversation, request).await;
+        own.is_ok_and(|own| own.is_some_and(|own| epoch < own))
+    }
+
+    /// What waits for a device in `lacking` goes again as soon as `COMMIT_WAIT_MS` is over: its back-off
+    /// may be twice that by then.
+    async fn poll_lacking(&mut self, request: Request) {
+        let now = self.schedule_now();
+        let due = self.messages.mls.lacking.values_mut().filter(|lacking| {
+            !lacking.asked && now.saturating_sub(lacking.since) >= COMMIT_WAIT_MS
+        });
+        let due: Vec<_> = due
+            .map(|lacking| {
+                lacking.asked = true;
+                lacking.peer
+            })
+            .collect();
+        for peer in due {
+            let _ = self.wake_peer(peer, request).await;
+        }
+    }
+
+    /// `device` opened a text.
+    pub(super) fn lacks_nothing(&mut self, conversation: ConversationId, device: InstallationId) {
+        self.messages.mls.lacking.remove(&(conversation, device));
+    }
+
+    /// Whether what `device` seals in this device's present `epoch` may be of another branch: it has not
+    /// taken the Commit of this device that led there.
+    async fn may_be_forked(
+        &mut self,
+        conversation: ConversationId,
+        device: InstallationId,
+        epoch: u64,
+        request: Request,
+    ) -> Result<bool, CoreError> {
+        let op = GroupOp::Pending { recipient: device };
+        Ok(matches!(
+            self.group_db(conversation, op, request).await?,
+            GroupReply::Due(rows)
+                if rows.iter().any(|row| row.kind == DELIVER_COMMIT && row.epoch == epoch)
+        ))
     }
 
     async fn after_outcome(
@@ -2755,6 +2873,7 @@ impl Manager {
             self.sync_members(conversation, peer, request).await;
         }
         self.poll_holds(request).await;
+        self.poll_lacking(request).await;
         self.poll_deliveries(request).await;
     }
 
@@ -2943,7 +3062,7 @@ impl Manager {
                 kind,
                 epoch,
             } => {
-                let outcome = delivery_outcome(&result);
+                let outcome = group_delivery_outcome(kind, epoch, &result);
                 self.delivery_done(conversation, recipient, kind, epoch, outcome, request)
                     .await
             }
@@ -3154,7 +3273,6 @@ impl Manager {
                         epoch: 0,
                     });
                 };
-                let led_to = epoch;
                 let ct_hash = sha256(&commit);
                 // Ruling 25: a logged (or queued) Commit that cannot be vetted because the
                 // peer's record is not here is held and the record looked up (as for a missing
@@ -3191,15 +3309,6 @@ impl Manager {
                         class: CLASS_FUTURE_EPOCH,
                         epoch,
                     } => self.note_missing(conversation, peer, epoch, request).await,
-                    // It lost to the Commit that this device has for that epoch, which is then missing
-                    // there.
-                    Outcome::Failed {
-                        class: CLASS_OTHER,
-                        epoch,
-                    } if epoch == led_to && epoch > 0 && matches!(via, Via::Direct(_)) => {
-                        self.catch_up(conversation, from.installation, epoch - 1, request)
-                            .await;
-                    }
                     Outcome::Failed { .. } => {}
                     // This device moved on: nothing is missing any more.
                     _ => {
@@ -3211,6 +3320,13 @@ impl Manager {
                         .await?;
                 }
                 let reply = match outcome {
+                    // Both have a Commit for that epoch, and this device holds the one that won back.
+                    // The other device keeps its group until it gets it.
+                    Outcome::Failed { class: CLASS_OTHER, epoch: at }
+                        if at == epoch && !self.may_give(sender) =>
+                    {
+                        MlsReply::Busy
+                    }
                     Outcome::Failed { class, epoch } => MlsReply::DecryptFailed { class, epoch },
                     Outcome::Rejoin { epoch } => MlsReply::DecryptFailed {
                         class: CLASS_OTHER,
@@ -3354,11 +3470,28 @@ impl Manager {
         epoch: u64,
         request: Request,
     ) -> Result<MlsReply, CoreError> {
+        Ok(match self.new_epoch(conversation, peer, true, request).await? {
+            Some(moved) if moved > epoch => MlsReply::DecryptFailed {
+                class: CLASS_FUTURE_EPOCH,
+                epoch: moved,
+            },
+            _ => MlsReply::DecryptFailed {
+                class: CLASS_OUT_OF_ORDER,
+                epoch,
+            },
+        })
+    }
+
+    /// An empty Commit of this device (`GroupOp::Update`), if one can be made now, at most
+    /// `RECOVERY_LIMIT` per `RECOVERY_WINDOW_MS`. Returns the epoch it leads to.
+    async fn new_epoch(
+        &mut self,
+        conversation: ConversationId,
+        peer: PeerId,
+        confirmed: bool,
+        request: Request,
+    ) -> Result<Option<u64>, CoreError> {
         let now = self.schedule_now();
-        let out_of_order = MlsReply::DecryptFailed {
-            class: CLASS_OUT_OF_ORDER,
-            epoch,
-        };
         let recent = self
             .messages
             .mls
@@ -3366,25 +3499,22 @@ impl Manager {
             .entry(conversation)
             .or_default();
         if !recovery_allowed(recent, now) {
-            return Ok(out_of_order);
+            return Ok(None);
         }
         match self
-            .group_db(conversation, GroupOp::Update { peer, now }, request)
+            .group_db(conversation, GroupOp::Update { peer, confirmed, now }, request)
             .await?
         {
-            GroupReply::Committed(Committed::Done { epoch: moved }) if moved > epoch => {
+            GroupReply::Committed(Committed::Done { epoch }) => {
                 let mls = &mut self.messages.mls;
                 mls.recoveries.entry(conversation).or_default().push(now);
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 {
                     mls.recovered += 1;
                 }
-                Ok(MlsReply::DecryptFailed {
-                    class: CLASS_FUTURE_EPOCH,
-                    epoch: moved,
-                })
+                Ok(Some(epoch))
             }
-            _ => Ok(out_of_order),
+            _ => Ok(None),
         }
     }
 
@@ -3488,6 +3618,15 @@ impl Manager {
                 // With another group (epoch 1 or later) the smaller first Commit decides who joins.
                 let outside =
                     matches!(reply, MlsReply::DecryptFailed { class: CLASS_NO_GROUP, epoch: 0 });
+                // The sender keeps it until both are on one branch again.
+                if let (MlsReply::DecryptFailed { class: CLASS_OTHER, epoch }, Via::Direct(from)) =
+                    (&reply, via)
+                    && self
+                        .may_be_forked(conversation, from.grant.installation, *epoch, request)
+                        .await?
+                {
+                    return Ok(answer(Some(MlsReply::Busy)));
+                }
                 // A log may be older than this device, and may bring the `Welcome` further on.
                 if outside && matches!(via, Via::Direct(_)) {
                     let ask_at = self.schedule_now().saturating_add(WELCOME_WAIT_MS);
