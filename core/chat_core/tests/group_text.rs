@@ -1061,23 +1061,6 @@ async fn a_text_sealed_far_behind_reaches_a_phone_that_replaced_another() {
 // Somebody is in, and has no leaf yet
 
 impl GroupNet {
-    /// These people accept an invite of `by`, whose group is as old as they know, and ask for a leaf.
-    /// Whoever `by` is linked to hears of it.
-    async fn come(&self, group: GroupId, by: usize, guests: &[usize]) {
-        let mut asked = Vec::new();
-        for n in guests {
-            let (person, founder) = (self.person(*n), StayId(group.0));
-            let accept = person.accept(group, &self.name(*n), &self.person(by), founder, &[]);
-            let record = person.published(&self.records[&self.cores[*n].account]);
-            let join = self.store(*n).group_ask(group, WALL).await.unwrap();
-            for entry in [&accept.entry, &record.entry, &join] {
-                asked.push(self.change(by, group, entry).await);
-            }
-        }
-        self.spread(by, group, &asked).await;
-        self.reread(group, guests).await;
-        self.settle().await;
-    }
     /// The founders are linked, and `guests` are in as far as they know. None of them commits.
     async fn at_the_door(&self, founders: &[usize], guests: &[usize]) -> GroupId {
         let group = self.found(founders).await;
@@ -1143,6 +1126,65 @@ async fn a_text_for_the_first_who_came_in_reaches_them() {
     net.all_show(group, &[0, 1], &["welcome"]).await;
     assert_eq!(net.alerts(1, group), 1);
     assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
+}
+
+/// The devices in front of the writer are linked and never commit. It does not wait 10 s for each of them.
+#[tokio::test]
+async fn whoever_wrote_to_a_newcomer_waits_for_nobody_in_front() {
+    let net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+    let group = net.at_the_door(&[0, 1, 2], &[3]).await;
+    let writer = (0..3).max_by_key(|n| net.id(*n)).unwrap();
+    net.link(writer, 3).await;
+    net.settle().await;
+    net.never_commit(writer, false).await;
+    net.pass(5_000, 100).await;
+    assert!(!net.is_in(3, group).await, "it has no text to wait for");
+    let key = net.text(writer, group, 1, "welcome").await;
+    net.pass(1_000, 100).await;
+    net.all_show(group, &[0, 1, 2, 3], &["welcome"]).await;
+    assert_eq!(net.alerts(3, group), 1);
+    assert_eq!(net.state_of(writer, key).await, DeliveryState::SentDirect);
+}
+
+/// 0 and 1 are one person's. What 0 wrote before 2 came never goes to 2, so 0 has no reason to hurry.
+#[tokio::test]
+async fn a_text_written_alone_does_not_wait_for_a_newcomer() {
+    let net = GroupNet::new(&[&[0, 1], &[2]]).await;
+    let group = net.found(&[0, 1]).await;
+    for n in [0, 1] {
+        net.never_commit(n, true).await;
+    }
+    net.link(0, 1).await;
+    net.text(0, group, 1, "note").await;
+    net.settle().await;
+    assert_eq!(net.sealed(0, group).await.0, 1);
+    net.come(group, 0, &[2]).await;
+    let owes = async || net.store(0).group_status(group).await.unwrap().waiting.owes;
+    assert!(!owes().await);
+    net.text(0, group, 2, "welcome").await;
+    net.settle().await;
+    assert!(owes().await);
+}
+
+/// The first in turn and the writer let 2 in at the same moment, so there are two branches.
+#[tokio::test]
+async fn a_text_for_a_newcomer_shows_once_when_two_commits_meet() {
+    let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let group = net.at_the_door(&[0, 1], &[2]).await;
+    let key = net.text(1, group, 1, "welcome").await;
+    net.settle().await;
+    for n in [0, 1] {
+        let made = net.store(n).group_commit(group, false, WALL).await;
+        assert!(made.unwrap().is_some());
+    }
+    net.reread(group, &[0, 1]).await;
+    net.let_in(group, 0, &[2]).await;
+    net.link(1, 2).await;
+    net.pass(60_000, 5_000).await;
+    net.together(group, 0, &[1, 2]).await;
+    net.all_show(group, &[0, 1, 2], &["welcome"]).await;
+    assert_eq!((net.alerts(0, group), net.alerts(2, group)), (1, 1));
+    assert_eq!(net.state_of(1, key).await, DeliveryState::SentDirect);
 }
 
 /// 2 goes again, is removed, or asked with something that no Commit can use. Then the text is sent as it is.

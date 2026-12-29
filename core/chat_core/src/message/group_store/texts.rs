@@ -471,6 +471,8 @@ pub struct Waiting {
     pub text_since: Option<u64>,
     /// There is one that is known to be sent, or has to be sealed again, once this device has met the others.
     pub unsure: bool,
+    /// There is one that is sealed, and somebody is `still_to_come` whom it is for too.
+    pub owes: bool,
     /// When the last read position was sealed (scheduler time), if there is a newer one.
     pub read_after: Option<u64>,
     /// The place in the log of the newest entry with a text that no state here opens, 0 if there is
@@ -502,9 +504,29 @@ pub(super) fn waiting(g: &Group<'_>, leaves: &[Leaf]) -> R<Waiting> {
     Ok(Waiting {
         text_since: since.flatten(),
         unsure: !unsure(g, &state, leaves)?.is_empty(),
+        owes: still_to_come(g, leaves)? && has_open(g)?,
         read_after: untold_read(g)?.map(|read| read.1),
         unopened: newest.unwrap_or(0).max(missed::newest(g)?),
     })
+}
+/// Whether a text is sealed and not sent, and was not written `alone`: that one never goes to anybody else.
+fn has_open(g: &Group<'_>) -> R<bool> {
+    let open = rows(
+        g.tx,
+        "SELECT t.msg_id FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NOT NULL AND m.outcome=0",
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice()
+        ],
+        |r| Ok(MessageId(bytes(r, 0)?)),
+    )?;
+    for id in open {
+        if !alone(g, g.me.installation, id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 /// Entries whose text every member's device is asked for. One that says it is a read position is not
 /// among them: whoever changed what an entry says made another entry, which its maker does not know.

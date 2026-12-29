@@ -121,7 +121,8 @@ async fn the_next_device_takes_over() {
         if off {
             net.stop(order[0]).await;
         }
-        // What others write meanwhile does not put it off.
+        // What others write meanwhile does not put it off. The writer itself would not wait for that long.
+        net.never_commit(order[2], true).await;
         for n in 0..5 {
             net.say(order[2], group, &format!("text {n}")).await;
             net.pass(2_000).await;
