@@ -8,7 +8,7 @@
 //! store (and its provider) is dropped; the next operation loads a fresh one.
 use super::group_store::invite;
 use super::mailbox_store::{record_frame, record_note};
-use super::mls_group::{check_own, group_row, signer_of, sql};
+use super::mls_group::{check_own, group_row, signer_of, someone_has_to_go, sql};
 use super::store::{
     ANSWER_KIND, INVITE_KIND, Identity, TEXT_KIND, MessageDbReply, OpenFrom, bump, bytes, cancel_row, commit, ensure_conversation, find, integer,
     invalid, missing, receipt_for, schedule_retry, target, touch, uint,
@@ -251,6 +251,9 @@ pub(super) fn seal(
         return Ok(MessageDbReply::NeedGroup(key.conversation));
     };
     let provider = MlsProvider::new(KvStore::load_scope(&tx, key.conversation.0)?);
+    if someone_has_to_go(&tx, identity, local, key.conversation, &provider, &group.group_id)? {
+        return Ok(MessageDbReply::NeedGroup(key.conversation));
+    }
     let (signer, _) = signer_of(local);
     let (hash, frame) = seal_one(
         &tx,
@@ -315,6 +318,9 @@ pub(super) fn seal_pending(
         return Ok(MessageDbReply::Count(0));
     }
     let provider = MlsProvider::new(KvStore::load_scope(&tx, conversation.0)?);
+    if someone_has_to_go(&tx, identity, local, conversation, &provider, &group.group_id)? {
+        return Ok(MessageDbReply::NeedGroup(conversation));
+    }
     let (signer, _) = signer_of(local);
     for id in &ids {
         let key = MessageKey {
@@ -432,6 +438,9 @@ pub(super) fn reencrypt(
         return Ok(MessageDbReply::NeedGroup(key.conversation));
     };
     let provider = MlsProvider::new(KvStore::load_scope(&tx, key.conversation.0)?);
+    if someone_has_to_go(&tx, identity, local, key.conversation, &provider, &group.group_id)? {
+        return Ok(MessageDbReply::NeedGroup(key.conversation));
+    }
     let (signer, _) = signer_of(local);
     let (_, frame) = seal_one(
         &tx,

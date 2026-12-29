@@ -1433,7 +1433,8 @@ pub(crate) enum MessageDbReply {
     Prepared(Zeroizing<Vec<u8>>, Option<ReceiptFrame>),
     Peer(PeerId),
     Done,
-    /// The conversation has no group yet; nothing was sealed.
+    /// The conversation has no group that may be sealed in; nothing was sealed. Either it has none yet, or a
+    /// device that has to go is still in it (`mls_group::someone_has_to_go`).
     NeedGroup(ConversationId),
     Sealed { ct_hash: [u8; 32] },
     Count(u64),

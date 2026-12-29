@@ -423,9 +423,9 @@ async fn a_stuck_join_keeps_one_key_package() {
     conversation(&b1, &a1).await;
     conversation(&a2, &b1).await;
     grouped(&a1, &b1, conv).await;
-    // A1's own Commit stays unacknowledged: it answers every JoinRequest Busy.
-    a1.account.mls_test_hold_delivery(true).await.unwrap();
-    commits_held(&a1, &b1, conv).await;
+    // A1 cannot add it either.
+    a1.account.mls_test_refuse_joins(true).await.unwrap();
+    a2.account.mls_test_answer_key_packages(Some(MlsReply::Busy)).await.unwrap();
     a2.account.connect_account(a2.peer).await.unwrap();
     ensure(&a2, b1.peer).await;
     settle!(
@@ -441,23 +441,6 @@ async fn a_stuck_join_keeps_one_key_package() {
     );
     assert_eq!(state(&a2, conv).await.group_epoch, None);
     assert!(key_packages_kept(&a2).await <= 1);
-}
-
-/// One own Commit on `a` (adding B's never-online B2) whose delivery is held.
-async fn commits_held(a: &Fixture, b: &Fixture, conv: ConversationId) {
-    let messages = a.account.storage_test_fixture().messages().await.unwrap();
-    messages
-        .mls_commit(
-            conv,
-            b.peer,
-            vec![mls_detached_key_package(b.peer, [B2; 32])],
-            vec![],
-            NOW * 1000,
-        )
-        .await
-        .unwrap()
-        .expect("an own Commit");
-    assert_eq!(state(a, conv).await.own_commit_unacked, Some(true));
 }
 
 /// The transport key (endpoint id) of the installation derived from `seed`.
@@ -696,15 +679,11 @@ async fn a_deleted_contact_ends_the_wait_for_a_welcome() {
     assert_eq!(sent_to(&a2, ib1, "group_query").await, 0);
 }
 
-/// B1's own Commit (adding B2, which never comes on) stays unacknowledged, so B1 refuses every
-/// `JoinRequest`. A2 waits twice as long after each one, up to 5 min.
+/// B1 refuses every `JoinRequest`. A2 waits twice as long after each one, up to 5 min.
 #[tokio::test]
 async fn a_device_that_is_not_let_in_asks_less_and_less() {
     let (a2, b1, _net, conv) = left_without_a_welcome(&[B1, B2]).await;
-    let store = b1.account.storage_test_fixture().messages().await.unwrap();
-    let b2 = vec![mls_detached_key_package(b1.peer, [B2; 32])];
-    let own = store.mls_commit(conv, a2.peer, b2, vec![], NOW * 1000).await;
-    own.unwrap().expect("an own Commit");
+    b1.account.mls_test_refuse_joins(true).await.unwrap();
     let ib1 = installation(&b1).await;
     send(&b1, &a2, 1, "to a device that B1 refuses").await;
     settle!([&a2, &b1], sent_to(&a2, ib1, "join_request").await >= 1);

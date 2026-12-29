@@ -105,6 +105,8 @@ pub(crate) enum GroupOp {
         peer: PeerId,
         sender_peer: PeerId,
         key_package: Vec<u8>,
+        /// Refused (`Busy`) while an own Commit is unacknowledged.
+        waits: bool,
         now: u64,
         giving: Giving,
     },
@@ -130,11 +132,12 @@ pub(crate) enum GroupOp {
     /// What `diff_members` says the group needs, and whether an own Commit is unacknowledged.
     Plan { peer: PeerId },
     /// One own Commit adding `add` and removing `remove`; queues it for every other member
-    /// and a Welcome for every added one.
+    /// and a Welcome for every added one. `waits` as in `JoinRequest`.
     Commit {
         peer: PeerId,
         add: Vec<Vec<u8>>,
         remove: Vec<InstallationId>,
+        waits: bool,
         now: u64,
         giving: Giving,
     },
@@ -273,7 +276,8 @@ pub(crate) struct GroupInfo {
 }
 
 pub(crate) struct Plan {
-    /// An own Commit has no acknowledgement yet; no other Commit may be made.
+    /// An own Commit has no acknowledgement yet. The next one waits for it, but not without end
+    /// (`Manager::held_up`).
     pub unacked: bool,
     pub add: Vec<InstallationId>,
     pub remove: Vec<InstallationId>,
@@ -845,6 +849,7 @@ pub(super) fn group_op(
             peer,
             sender_peer,
             key_package,
+            waits,
             now,
             giving,
         } => GroupReply::Committed(join_request(
@@ -860,6 +865,7 @@ pub(super) fn group_op(
                 wall: now,
             },
             &key_package,
+            waits,
             &giving,
             fault,
         )?),
@@ -872,6 +878,7 @@ pub(super) fn group_op(
             peer,
             add,
             remove,
+            waits,
             now,
             giving,
         } => GroupReply::Committed(own_commit(
@@ -883,6 +890,7 @@ pub(super) fn group_op(
             &add,
             &remove,
             None,
+            waits,
             now,
             &giving,
             fault,
@@ -896,6 +904,7 @@ pub(super) fn group_op(
             &[],
             &[],
             Some(confirmed),
+            true,
             now,
             &Giving::default(),
             fault,
@@ -1623,6 +1632,27 @@ fn settle_applied(
     )
 }
 
+/// Whether the group of `provider` still has a device that is in neither account's list. Nothing may be
+/// sealed for it: it goes first (`plan`).
+pub(super) fn someone_has_to_go(
+    c: &Connection,
+    identity: Identity,
+    local: &LocalAccount,
+    conversation: ConversationId,
+    provider: &MlsProvider,
+    group_id: &[u8],
+) -> R<bool> {
+    let peer: [u8; 32] = c
+        .query_row("SELECT peer FROM conversation WHERE id=?1", params![conversation.0.as_slice()], |r| {
+            bytes(r, 0)
+        })
+        .map_err(sql)?;
+    let records = records(local, PeerId(peer))?;
+    let leaves = membership::group_installations(provider, group_id)?;
+    let diff = membership::diff_members(&leaves, &records.own, &records.remote);
+    Ok(diff.remove.iter().any(|installation| *installation != identity.installation))
+}
+
 fn plan(
     c: &mut Connection,
     identity: Identity,
@@ -1635,13 +1665,6 @@ fn plan(
     let Some(row) = load_row(c, conversation)? else {
         return Ok(None);
     };
-    if row.unacked {
-        return Ok(Some(Plan {
-            unacked: true,
-            add: Vec::new(),
-            remove: Vec::new(),
-        }));
-    }
     let provider = MlsProvider::new(KvStore::load(c, conversation.0)?);
     let leaves = membership::group_installations(&provider, &row.group_id)?;
     let diff = membership::diff_members(&leaves, &records.own, &records.remote);
@@ -1715,6 +1738,7 @@ fn join_request(
     conversation: ConversationId,
     arrival: Arrival,
     key_package: &[u8],
+    waits: bool,
     giving: &Giving,
     fault: Fault,
 ) -> R<Committed> {
@@ -1728,6 +1752,7 @@ fn join_request(
         &[key_package.to_vec()],
         &[asker],
         None,
+        waits,
         arrival.now,
         giving,
         fault,
@@ -1758,6 +1783,7 @@ fn own_commit(
     add: &[Vec<u8>],
     remove: &[InstallationId],
     update: Option<bool>,
+    waits: bool,
     now: u64,
     giving: &Giving,
     fault: Fault,
@@ -1773,7 +1799,7 @@ fn own_commit(
     let Some(row) = load_row(&tx, conversation)? else {
         return Ok(Committed::Busy);
     };
-    if row.unacked {
+    if row.unacked && waits {
         return Ok(Committed::Busy);
     }
     let provider = MlsProvider::new(KvStore::load(&tx, conversation.0)?);
@@ -2193,6 +2219,7 @@ fn reprocess_one(
                     conversation,
                     arrival,
                     &key_package,
+                    true,
                     giving,
                     NO_FAULT,
                 )? {

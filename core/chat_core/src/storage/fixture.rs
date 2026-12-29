@@ -149,7 +149,7 @@ impl Messages {
         remove: Vec<crate::account::InstallationId>,
         now: u64,
     ) -> Result<Option<u64>, CoreError> {
-        let op = MessageDbOp::MlsGroupOp(conversation, GroupOp::Commit { peer, add, remove, now, giving: Giving::default() });
+        let op = MessageDbOp::MlsGroupOp(conversation, GroupOp::Commit { peer, add, remove, waits: true, now, giving: Giving::default() });
         match self.mls(op).await? {
             MessageDbReply::Group(GroupReply::Committed(Committed::Done { epoch })) => Ok(Some(epoch)),
             MessageDbReply::Group(GroupReply::Committed(_)) => Ok(None),
@@ -188,7 +188,7 @@ impl Messages {
     ) -> Result<&'static str, CoreError> {
         let op = MessageDbOp::MlsGroupOp(
             conversation,
-            GroupOp::JoinRequest { peer, sender_peer, key_package, now, giving: Giving::default() },
+            GroupOp::JoinRequest { peer, sender_peer, key_package, waits: true, now, giving: Giving::default() },
         );
         match self.mls(op).await? {
             MessageDbReply::Group(GroupReply::Committed(Committed::Done { .. })) => Ok("done"),

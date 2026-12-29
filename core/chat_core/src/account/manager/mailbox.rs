@@ -1247,11 +1247,12 @@ impl Manager {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
         let now = self.schedule_now();
+        let own = self.local()?.keys.peer_id();
         for conversation in unsealed {
             // Without a group (or room in the queue) a row stays unsealed and is not handed over.
-            let _ = self
-                .message_db(MessageDbOp::SealPending(conversation, now), request)
-                .await;
+            let Some(peer) = self.conversation_peer(conversation, own) else { continue };
+            let seal = || MessageDbOp::SealPending(conversation, now);
+            let _ = self.seal_in_group(conversation, peer, seal, request).await;
         }
         let MailboxDbReply::Handoff(mut entries) =
             self.mailbox_db(MailboxDbOp::HandoffRows, request).await?

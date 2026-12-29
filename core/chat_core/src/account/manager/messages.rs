@@ -1207,7 +1207,7 @@ impl Manager {
                     #[cfg(all(feature = "test-hooks", debug_assertions))]
                     self.message_db(MessageDbOp::M4Encode(key), request).await?;
                 } else if let MessageDbReply::NeedGroup(conversation) = self
-                    .seal(key, request)
+                    .seal(key, peer, request)
                     .await?
                 {
                     self.wait_for_group(key, false, conversation, peer, request)
@@ -1903,13 +1903,12 @@ impl Manager {
     async fn seal(
         &mut self,
         key: MessageKey,
+        peer: PeerId,
         request: Request,
     ) -> Result<MessageDbReply, CoreError> {
+        let wall = self.services.clock.wall_ms();
         match self
-            .message_db(
-                MessageDbOp::Seal(key, self.services.clock.wall_ms()),
-                request,
-            )
+            .seal_in_group(key.conversation, peer, || MessageDbOp::Seal(key, wall), request)
             .await
         {
             Err(error) if error.code == ErrorCode::StorageFull => {
@@ -1932,8 +1931,9 @@ impl Manager {
         request: Request,
     ) -> Result<(), CoreError> {
         let now = self.schedule_now();
+        let op = || MessageDbOp::Reencrypt(key, now, counted);
         match self
-            .message_db(MessageDbOp::Reencrypt(key, now, counted), request)
+            .seal_in_group(key.conversation, peer, op, request)
             .await
         {
             Ok(MessageDbReply::NeedGroup(conversation)) => {
@@ -2479,12 +2479,14 @@ impl Manager {
             return None;
         }
         let wall = self.services.clock.wall_ms();
-        let seal = if receipt {
-            MessageDbOp::SealReceipt(key, wall)
-        } else {
-            MessageDbOp::Seal(key, wall)
+        let seal = || {
+            if receipt {
+                MessageDbOp::SealReceipt(key, wall)
+            } else {
+                MessageDbOp::Seal(key, wall)
+            }
         };
-        let sealed = match self.message_db(seal, request).await {
+        let sealed = match self.seal_in_group(key.conversation, peer, seal, request).await {
             Ok(MessageDbReply::Sealed { .. }) => !receipt,
             Ok(MessageDbReply::Done) => receipt,
             _ => false,
