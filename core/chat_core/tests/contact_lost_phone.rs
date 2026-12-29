@@ -58,8 +58,7 @@ async fn lost_after_a_commit(days: u64, restart: bool) {
     link(&a2, &b1).await;
     settle!([&a2, &b1], {
         let _ = a2.account.connect_account(b1.peer).await;
-        let (_, sessions) = a2.account.mls_test_sessions().await.unwrap();
-        sessions.contains(&(id_of(B1), true))
+        reaches(&a2, B1).await
     });
     goes_on(90, &a1, &a2, &b1, conv).await;
     assert!(b1.account.mls_test_rejoin_total().await.unwrap() <= 1);

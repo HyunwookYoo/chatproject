@@ -78,6 +78,13 @@ async fn off(f: &Fixture, others: &[&Fixture]) {
     });
 }
 
+/// `f` has a session with the device derived from `seed`. How long a connection takes in real time says
+/// nothing about the product while a test's clock runs ahead, so the tests that measure start here.
+async fn reaches(f: &Fixture, seed: u8) -> bool {
+    let (_, sessions) = f.account.mls_test_sessions().await.unwrap();
+    sessions.contains(&(id_of(seed), true))
+}
+
 /// `f` starts again on its data and may dial `others`.
 async fn restarted(account: u8, f: Fixture, net: &Arc<Backend>, others: &[&Fixture]) -> Fixture {
     let f = start_as(account, stop(f), net.clone()).await;
