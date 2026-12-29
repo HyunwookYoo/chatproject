@@ -380,7 +380,12 @@ async fn a_full_device_stops_and_goes_on() {
         assert_eq!(texts(&a2).await, some);
         let (f, other) = if giver_retries { (&a1, &a2) } else { (&a2, &a1) };
         let other = installation(other).await;
+        let held = pause(&a2, HistoryPoint::BeforeStore).await;
         f.account.history().retry(other).await.unwrap();
+        // It runs once a page is here again.
+        let at = reached(held, &[&a1, &a2]).await;
+        assert!(is(&a2, HistoryRole::Take, &a1, HistoryState::Waiting).await, "{giver_retries}");
+        drop(at);
         settle!([&a1, &a2], both(&a1, &a2, HistoryState::Done).await);
         all_is_there(&a1, &a2).await;
         same_history(&a1, &a2).await;
