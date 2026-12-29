@@ -105,6 +105,8 @@ pub(crate) enum GroupOp {
         peer: PeerId,
         sender_peer: PeerId,
         key_package: Vec<u8>,
+        /// Refused (`Busy`) while an own Commit is unacknowledged.
+        waits: bool,
         now: u64,
         giving: Giving,
     },
@@ -130,18 +132,24 @@ pub(crate) enum GroupOp {
     /// What `diff_members` says the group needs, and whether an own Commit is unacknowledged.
     Plan { peer: PeerId },
     /// One own Commit adding `add` and removing `remove`; queues it for every other member
-    /// and a Welcome for every added one.
+    /// and a Welcome for every added one. `waits` as in `JoinRequest`.
     Commit {
         peer: PeerId,
         add: Vec<Vec<u8>>,
         remove: Vec<InstallationId>,
+        waits: bool,
         now: u64,
         giving: Giving,
     },
     /// One own Commit with no proposals, only a path update (C1): every member moves to a new
     /// epoch whose sender ratchets all start over. Refused (`Busy`) while an own Commit is
-    /// unacknowledged, like any own Commit.
-    Update { peer: PeerId, now: u64 },
+    /// unacknowledged, like any own Commit. If it is not `confirmed`, the next own Commit does not
+    /// wait for an acknowledgement of this one.
+    Update {
+        peer: PeerId,
+        confirmed: bool,
+        now: u64,
+    },
     /// Leaves the group to rejoin it (spec 4.6), if the rate limit allows.
     Rejoin { now: u64 },
     /// Due Commit/Welcome deliveries to the given (reachable) recipients, the oldest epoch of
@@ -165,6 +173,14 @@ pub(crate) enum GroupOp {
         epoch: u64,
         outcome: Delivery,
         now: u64,
+    },
+    /// The routing frames still queued in the conversation are sealed again in the group's present
+    /// epoch: held back for long, they may be from one that no recipient can open any more. The
+    /// withdrawal of a push handle is to be sealed again (`push_store::withdraw_again`).
+    GiveAgain {
+        peer: PeerId,
+        now: u64,
+        giving: Giving,
     },
     /// Accounts whose record lacked a device that a held Commit/Welcome needs.
     HoldPeers,
@@ -223,6 +239,9 @@ pub(crate) enum Delivery {
     Acked,
     /// The recipient settled it otherwise (refused, or a fork it resolved); never resent.
     Settled,
+    /// The recipient is at the epoch that this Commit leads to, by another Commit. Recorded as
+    /// `Retry` while this device is on the lost branch, else as `Settled`.
+    Lost,
     /// Try again after the back-off.
     Retry,
     /// As `Retry`, of a routing frame that the recipient has no group for (yet), or refuses as it has
@@ -257,10 +276,13 @@ pub(crate) struct GroupInfo {
 }
 
 pub(crate) struct Plan {
-    /// An own Commit has no acknowledgement yet; no other Commit may be made.
+    /// An own Commit has no acknowledgement yet. The next one waits for it, but not without end
+    /// (`Manager::held_up`).
     pub unacked: bool,
     pub add: Vec<InstallationId>,
     pub remove: Vec<InstallationId>,
+    /// If all in `remove` are devices of the contact: its other devices in the group, which can remove them.
+    pub theirs: Vec<InstallationId>,
 }
 
 pub(crate) struct DueDelivery {
@@ -463,6 +485,34 @@ fn deliver(
     .map_err(sql)?;
     Ok(())
 }
+
+/// `GroupOp::GiveAgain`.
+#[allow(clippy::too_many_arguments)]
+fn give_again(
+    c: &mut Connection,
+    identity: Identity,
+    local: &LocalAccount,
+    conversation: ConversationId,
+    peer: PeerId,
+    now: u64,
+    giving: &Giving,
+    fault: Fault,
+) -> R<()> {
+    let tx = c.transaction().map_err(sql)?;
+    let mut waiting: Vec<InstallationId> = tx
+        .prepare("SELECT DISTINCT recipient_install FROM push_delivery WHERE conversation=?1 AND kind IN (1,2)")
+        .and_then(|mut q| {
+            q.query_map(params![conversation.0.as_slice()], |r| Ok(InstallationId(bytes(r, 0)?)))?
+                .collect()
+        })
+        .map_err(sql)?;
+    let members = group_members(&tx, conversation)?;
+    waiting.retain(|i| members.contains(i));
+    give(&tx, identity, local, conversation, peer, &waiting, now, giving)?;
+    push_store::withdraw_again(&tx, conversation)?;
+    finish(tx, fault)
+}
+
 fn drop_deliveries_to(
     tx: &Transaction<'_>,
     conversation: ConversationId,
@@ -801,6 +851,7 @@ pub(super) fn group_op(
             peer,
             sender_peer,
             key_package,
+            waits,
             now,
             giving,
         } => GroupReply::Committed(join_request(
@@ -816,14 +867,20 @@ pub(super) fn group_op(
                 wall: now,
             },
             &key_package,
+            waits,
             &giving,
             fault,
         )?),
+        GroupOp::GiveAgain { peer, now, giving } => {
+            give_again(c, identity, local, conversation, peer, now, &giving, fault)?;
+            GroupReply::Done
+        }
         GroupOp::Plan { peer } => GroupReply::Plan(plan(c, identity, local, conversation, peer)?),
         GroupOp::Commit {
             peer,
             add,
             remove,
+            waits,
             now,
             giving,
         } => GroupReply::Committed(own_commit(
@@ -834,12 +891,13 @@ pub(super) fn group_op(
             peer,
             &add,
             &remove,
-            false,
+            None,
+            waits,
             now,
             &giving,
             fault,
         )?),
-        GroupOp::Update { peer, now } => GroupReply::Committed(own_commit(
+        GroupOp::Update { peer, confirmed, now } => GroupReply::Committed(own_commit(
             c,
             identity,
             local,
@@ -847,6 +905,7 @@ pub(super) fn group_op(
             peer,
             &[],
             &[],
+            Some(confirmed),
             true,
             now,
             &Giving::default(),
@@ -1575,6 +1634,27 @@ fn settle_applied(
     )
 }
 
+/// Whether the group of `provider` still has a device that is in neither account's list. Nothing may be
+/// sealed for it: it goes first (`plan`).
+pub(super) fn someone_has_to_go(
+    c: &Connection,
+    identity: Identity,
+    local: &LocalAccount,
+    conversation: ConversationId,
+    provider: &MlsProvider,
+    group_id: &[u8],
+) -> R<bool> {
+    let peer: [u8; 32] = c
+        .query_row("SELECT peer FROM conversation WHERE id=?1", params![conversation.0.as_slice()], |r| {
+            bytes(r, 0)
+        })
+        .map_err(sql)?;
+    let records = records(local, PeerId(peer))?;
+    let leaves = membership::group_installations(provider, group_id)?;
+    let diff = membership::diff_members(&leaves, &records.own, &records.remote);
+    Ok(diff.remove.iter().any(|installation| *installation != identity.installation))
+}
+
 fn plan(
     c: &mut Connection,
     identity: Identity,
@@ -1587,24 +1667,22 @@ fn plan(
     let Some(row) = load_row(c, conversation)? else {
         return Ok(None);
     };
-    if row.unacked {
-        return Ok(Some(Plan {
-            unacked: true,
-            add: Vec::new(),
-            remove: Vec::new(),
-        }));
-    }
     let provider = MlsProvider::new(KvStore::load(c, conversation.0)?);
     let leaves = membership::group_installations(&provider, &row.group_id)?;
     let diff = membership::diff_members(&leaves, &records.own, &records.remote);
+    let mut remove = diff.remove;
+    remove.retain(|installation| *installation != identity.installation);
+    let mut theirs = membership::peer_installations(&provider, &row.group_id, peer)?;
+    if remove.iter().all(|installation| theirs.contains(installation)) {
+        theirs.retain(|installation| !remove.contains(installation));
+    } else {
+        theirs.clear();
+    }
     Ok(Some(Plan {
         unacked: row.unacked,
         add: diff.add,
-        remove: diff
-            .remove
-            .into_iter()
-            .filter(|installation| *installation != identity.installation)
-            .collect(),
+        theirs,
+        remove,
     }))
 }
 
@@ -1656,6 +1734,16 @@ fn give(
     Ok(())
 }
 
+/// Whether an own Commit is still on its way to a device other than `but`.
+fn somebody_can_answer(c: &Connection, conversation: ConversationId, but: InstallationId) -> R<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mls_delivery WHERE conversation=?1 AND recipient_install<>?2 AND kind=?3)",
+        params![conversation.0.as_slice(), but.0.as_slice(), DELIVER_COMMIT],
+        |r| r.get(0),
+    )
+    .map_err(sql)
+}
+
 /// A `JoinRequest`: the asking installation (named by its KeyPackage) is added, replacing its
 /// old leaf if it has one. When its account's record does not list it yet, the request is held
 /// like a Commit and the record looked up again (spec 4.2).
@@ -1667,10 +1755,19 @@ fn join_request(
     conversation: ConversationId,
     arrival: Arrival,
     key_package: &[u8],
+    waits: bool,
     giving: &Giving,
     fault: Fault,
 ) -> R<Committed> {
     let asker = key_package_installation(key_package)?;
+    // The asker has no group and never answers this device's last Commit.
+    let waits = waits && somebody_can_answer(c, conversation, asker)?;
+    // The asker refuses a group with a device that is on neither list.
+    let plan = plan(c, identity, local, conversation, arrival.peer)?;
+    let mut remove = plan.map_or_else(Vec::new, |plan| plan.remove);
+    if !remove.contains(&asker) {
+        remove.push(asker);
+    }
     let committed = own_commit(
         c,
         identity,
@@ -1678,8 +1775,9 @@ fn join_request(
         conversation,
         arrival.peer,
         &[key_package.to_vec()],
-        &[asker],
-        false,
+        &remove,
+        None,
+        waits,
         arrival.now,
         giving,
         fault,
@@ -1709,7 +1807,8 @@ fn own_commit(
     peer: PeerId,
     add: &[Vec<u8>],
     remove: &[InstallationId],
-    update: bool,
+    update: Option<bool>,
+    waits: bool,
     now: u64,
     giving: &Giving,
     fault: Fault,
@@ -1725,7 +1824,7 @@ fn own_commit(
     let Some(row) = load_row(&tx, conversation)? else {
         return Ok(Committed::Busy);
     };
-    if row.unacked {
+    if row.unacked && waits {
         return Ok(Committed::Busy);
     }
     let provider = MlsProvider::new(KvStore::load(&tx, conversation.0)?);
@@ -1738,7 +1837,7 @@ fn own_commit(
         .filter(|i| before.contains(i) && *i != identity.installation)
         .collect();
     let empty = add.is_empty() && remove.is_empty();
-    if empty && !update {
+    if empty && update.is_none() {
         return Ok(Committed::Done { epoch: row.epoch });
     }
     let remove = remove.as_slice();
@@ -1812,7 +1911,7 @@ fn own_commit(
             previous: Some(committed.previous),
             last_commit_hash: Some(hash),
             // Only members that were in the group before can fork it.
-            unacked: !members.is_empty(),
+            unacked: !members.is_empty() && update != Some(false),
             rejoin: row.rejoin,
             peer_mls: row.peer_mls,
         },
@@ -1952,7 +2051,7 @@ fn delivered(
         epoch_value
     ];
     match outcome {
-        Delivery::Acked | Delivery::Settled => {
+        Delivery::Acked | Delivery::Settled | Delivery::Lost => {
             tx.execute(
                 "DELETE FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?3 AND epoch=?4",
                 key,
@@ -2133,7 +2232,10 @@ fn reprocess_one(
                 conversation: id,
                 key_package,
             },
-        ) if id == conversation => {
+        ) if id == conversation
+            // No Commit for a contact that was deleted meanwhile: its device asks again.
+            && local.contacts.iter().any(|contact| contact.peer == arrival.peer) =>
+        {
             Ok(
                 match join_request(
                     c,
@@ -2142,6 +2244,7 @@ fn reprocess_one(
                     conversation,
                     arrival,
                     &key_package,
+                    true,
                     giving,
                     NO_FAULT,
                 )? {

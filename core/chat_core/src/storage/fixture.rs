@@ -149,7 +149,7 @@ impl Messages {
         remove: Vec<crate::account::InstallationId>,
         now: u64,
     ) -> Result<Option<u64>, CoreError> {
-        let op = MessageDbOp::MlsGroupOp(conversation, GroupOp::Commit { peer, add, remove, now, giving: Giving::default() });
+        let op = MessageDbOp::MlsGroupOp(conversation, GroupOp::Commit { peer, add, remove, waits: true, now, giving: Giving::default() });
         match self.mls(op).await? {
             MessageDbReply::Group(GroupReply::Committed(Committed::Done { epoch })) => Ok(Some(epoch)),
             MessageDbReply::Group(GroupReply::Committed(_)) => Ok(None),
@@ -188,7 +188,7 @@ impl Messages {
     ) -> Result<&'static str, CoreError> {
         let op = MessageDbOp::MlsGroupOp(
             conversation,
-            GroupOp::JoinRequest { peer, sender_peer, key_package, now, giving: Giving::default() },
+            GroupOp::JoinRequest { peer, sender_peer, key_package, waits: true, now, giving: Giving::default() },
         );
         match self.mls(op).await? {
             MessageDbReply::Group(GroupReply::Committed(Committed::Done { .. })) => Ok("done"),
@@ -199,7 +199,7 @@ impl Messages {
     }
     /// An empty own Commit (path update, C1); `None` while an own Commit is unacknowledged.
     pub async fn mls_update(&self, conversation: ConversationId, peer: crate::account::PeerId, now: u64) -> Result<Option<u64>, CoreError> {
-        match self.mls(MessageDbOp::MlsGroupOp(conversation, GroupOp::Update { peer, now })).await? {
+        match self.mls(MessageDbOp::MlsGroupOp(conversation, GroupOp::Update { peer, confirmed: true, now })).await? {
             MessageDbReply::Group(GroupReply::Committed(Committed::Done { epoch })) => Ok(Some(epoch)),
             MessageDbReply::Group(GroupReply::Committed(_)) => Ok(None),
             _ => unreachable!(),

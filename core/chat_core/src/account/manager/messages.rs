@@ -23,6 +23,9 @@ use crate::message::scheduler::Dispatch;
 /// A device that answered a text with `ContactRequired` is asked to take one again after this
 /// long: nothing tells this device when another device of this account was added back there.
 const REFUSED_MS: u64 = 300_000;
+/// Refusals of a text that count towards `Failed` are at least this far apart. Meanwhile it goes again once a
+/// second. A fork is usually over within a second or two, and until then every ciphertext is refused.
+const REFUSAL_GAP_MS: u64 = 5_000;
 /// A contact whose record is over is looked up after 1 s, and then each time after twice as long, up to this.
 const MAX_LOOKUP_REST_MS: u64 = 3_600_000;
 #[derive(Clone)]
@@ -147,6 +150,8 @@ pub(super) struct Runtime {
     /// The epoch each message was last sealed again in without counting (at most once per
     /// epoch, so a recipient cannot make this device re-encrypt without end).
     epoch_resealed: BTreeMap<MessageKey, u64>,
+    /// When a refusal of each message was last counted, for `REFUSAL_GAP_MS`.
+    counted: BTreeMap<MessageKey, u64>,
     /// The recipient epoch each message was last answered class 2 from behind (M2): a repeat at
     /// the same epoch means the Commit carried ahead did not help, and it is counted.
     behind: BTreeMap<MessageKey, u64>,
@@ -494,11 +499,13 @@ impl NetworkAttempt {
                 }
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 self.frames.lock().unwrap().push(delivery.body.clone());
-                let outcome = super::mls::delivery_outcome(
+                let outcome = super::mls::group_delivery_outcome(
+                    delivery.kind,
+                    delivery.epoch,
                     &super::mls::exchange(&lease.session, &delivery.body).await,
                 );
                 ahead.push((delivery, outcome));
-                if outcome == Delivery::Retry {
+                if matches!(outcome, Delivery::Retry | Delivery::Lost) {
                     return Err(ErrorCode::Busy);
                 }
             }
@@ -1205,7 +1212,7 @@ impl Manager {
                     #[cfg(all(feature = "test-hooks", debug_assertions))]
                     self.message_db(MessageDbOp::M4Encode(key), request).await?;
                 } else if let MessageDbReply::NeedGroup(conversation) = self
-                    .seal(key, request)
+                    .seal(key, peer, request)
                     .await?
                 {
                     self.wait_for_group(key, false, conversation, peer, request)
@@ -1615,9 +1622,10 @@ impl Manager {
                     self.messages.epoch_resealed.remove(&result.key);
                     self.messages.epoch_waits.remove(&result.key);
                     self.messages.behind.remove(&result.key);
+                    self.lacks_nothing(result.key.conversation, recipient);
                     MessageDbOp::MlsAcked(
                         result.key,
-                        result.lease.session.grant.installation,
+                        recipient,
                         self.services.clock.wall_ms(),
                     )
                 }
@@ -1626,14 +1634,21 @@ impl Manager {
                     MessageDbOp::Applied(pending.receipt.clone().unwrap(), pending.peer)
                 }
                 AttemptOutcome::DecryptFailed(class, epoch) => {
+                    let conversation = result.key.conversation;
+                    let waits = class == CLASS_FUTURE_EPOCH
+                        && self
+                            .lacks_commit(conversation, pending.peer, recipient, epoch, request)
+                            .await?;
                     if pending.receipt.is_none() {
                         self.message_db(
                             MessageDbOp::AttemptOutcome(result.key, None, None, false),
                             request,
                         )
                         .await?;
-                        self.after_decrypt_failed(result.key, pending.peer, class, epoch, request)
-                            .await?;
+                        if !waits {
+                            self.after_decrypt_failed(result.key, pending.peer, class, epoch, request)
+                                .await?;
+                        }
                     } else {
                         // The sealed receipt is not resent as is: its next attempt seals again.
                         self.message_db(MessageDbOp::ResealReceipt(result.key), request)
@@ -1795,6 +1810,8 @@ impl Manager {
     /// * Any other class from a recipient already past this device's epoch: this device lacks
     ///   a Commit; a new ciphertext cannot help yet (budget not spent).
     /// * Otherwise it is sealed again in the current epoch, counted, and is due at once.
+    ///
+    /// Counted is at most one refusal in `REFUSAL_GAP_MS`: a text that nobody can open is `Failed` after 10 s.
     pub(super) async fn after_decrypt_failed(
         &mut self,
         key: MessageKey,
@@ -1853,6 +1870,9 @@ impl Manager {
     /// Messages waiting for this device to reach a recipient's newer epoch (C1) are sealed again
     /// once the group is there; a group left meanwhile seals them afresh anyway.
     async fn poll_epoch_waits(&mut self) {
+        // However a message ended, delivered, failed or cancelled, nothing of it stays.
+        let now = self.schedule_now();
+        self.messages.counted.retain(|_, at| now < at.saturating_add(REFUSAL_GAP_MS));
         if self.messages.epoch_waits.is_empty() {
             return;
         }
@@ -1893,13 +1913,12 @@ impl Manager {
     async fn seal(
         &mut self,
         key: MessageKey,
+        peer: PeerId,
         request: Request,
     ) -> Result<MessageDbReply, CoreError> {
+        let wall = self.services.clock.wall_ms();
         match self
-            .message_db(
-                MessageDbOp::Seal(key, self.services.clock.wall_ms()),
-                request,
-            )
+            .seal_in_group(key.conversation, peer, || MessageDbOp::Seal(key, wall), request)
             .await
         {
             Err(error) if error.code == ErrorCode::StorageFull => {
@@ -1922,15 +1941,24 @@ impl Manager {
         request: Request,
     ) -> Result<(), CoreError> {
         let now = self.schedule_now();
+        let last = self.messages.counted.get(&key);
+        let soon = counted && last.is_some_and(|at| now < at.saturating_add(REFUSAL_GAP_MS));
+        let due = if soon { now.saturating_add(1_000) } else { now };
+        let op = || MessageDbOp::Reencrypt(key, due, counted && !soon);
         match self
-            .message_db(MessageDbOp::Reencrypt(key, now, counted), request)
+            .seal_in_group(key.conversation, peer, op, request)
             .await
         {
             Ok(MessageDbReply::NeedGroup(conversation)) => {
                 self.ensure_group(conversation, peer).await?;
                 Ok(())
             }
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if counted && !soon {
+                    self.messages.counted.insert(key, now);
+                }
+                Ok(())
+            }
             Err(error) if error.code == ErrorCode::Busy => {
                 self.messages.reencrypt_after.insert(key, counted);
                 Ok(())
@@ -2469,12 +2497,17 @@ impl Manager {
             return None;
         }
         let wall = self.services.clock.wall_ms();
-        let seal = if receipt {
-            MessageDbOp::SealReceipt(key, wall)
-        } else {
-            MessageDbOp::Seal(key, wall)
+        let seal = || {
+            if receipt {
+                MessageDbOp::SealReceipt(key, wall)
+            } else {
+                MessageDbOp::Seal(key, wall)
+            }
         };
-        let sealed = match self.message_db(seal, request).await {
+        // No Commit of the contact comes in while none of its devices is connected. If this device is the one
+        // that is offline, they may have one all the same, and the removal can cost a rejoin.
+        self.take_out(key.conversation, peer, Some(super::mls::Wait::Connected), request).await;
+        let sealed = match self.seal_in_group(key.conversation, peer, seal, request).await {
             Ok(MessageDbReply::Sealed { .. }) => !receipt,
             Ok(MessageDbReply::Done) => receipt,
             _ => false,

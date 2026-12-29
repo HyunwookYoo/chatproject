@@ -79,7 +79,7 @@ use crate::message::{
     store::{MessageDbOp, MessageDbReply, conversation_id},
     types::{ConversationId, MessageId, MessageKey},
 };
-use crate::mls::group::CLASS_NO_GROUP;
+use crate::mls::group::{CLASS_FUTURE_EPOCH, CLASS_NO_GROUP};
 use crate::mls::wire::{MlsFrame, MlsReply};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1247,17 +1247,20 @@ impl Manager {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
         let now = self.schedule_now();
+        let own = self.local()?.keys.peer_id();
         for conversation in unsealed {
             // Without a group (or room in the queue) a row stays unsealed and is not handed over.
-            let _ = self
-                .message_db(MessageDbOp::SealPending(conversation, now), request)
-                .await;
+            let Some(peer) = self.conversation_peer(conversation, own) else { continue };
+            let seal = || MessageDbOp::SealPending(conversation, now);
+            let _ = self.seal_in_group(conversation, peer, seal, request).await;
         }
         let MailboxDbReply::Handoff(mut entries) =
             self.mailbox_db(MailboxDbOp::HandoffRows, request).await?
         else {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
+        // The mailbox may have a contact that this device deleted, and would give it all of this.
+        entries.retain(|entry| self.may_give(entry.peer));
         // M7: a text handed over before its first attempt had a result is pushed now; the
         // mailbox never pushes (spec 6.1).
         self.push_handed_off(&entries, request).await;
@@ -1271,7 +1274,7 @@ impl Manager {
             )
             .await?
         {
-            entries.extend(push);
+            entries.extend(push.into_iter().filter(|entry| self.may_give(entry.peer)));
         }
         let batches = handoff_batches(entries);
         let handed: usize = batches.iter().map(Vec::len).sum();
@@ -1921,10 +1924,13 @@ impl Manager {
     }
 
     /// Dials the devices of `peer` (as its record here lists them) that have no session, unless
-    /// that was done within `HANDOFF_DIAL_GAP_MS`; a session that comes up makes what was
-    /// handed over for the peer due. As in `poll_handoffs`, not one that refuses texts while there
-    /// is another.
+    /// that was done within `HANDOFF_DIAL_GAP_MS` or `peer` is no contact; a session that comes up
+    /// makes what was handed over for the peer due. As in `poll_handoffs`, not one that refuses
+    /// texts while there is another.
     fn dial_peer(&mut self, peer: PeerId, now: u64, request: Request) {
+        if !self.may_give(peer) {
+            return;
+        }
         let dialed = &mut self.messages.mailbox.dialed;
         if dialed
             .get(&peer)
@@ -1995,7 +2001,17 @@ impl Manager {
                 self.handoff_refused((origin, conversation, msg_id), ct_hash)
             }
             Ok(MlsReply::DecryptFailed { class, epoch }) if self.grant_authorized(grant) => {
-                HandoffOutcome::Stop { class, epoch }
+                // The device lacks a Commit, and the ciphertext opens once it has it.
+                let behind = class == CLASS_FUTURE_EPOCH
+                    && self.is_behind(conversation, epoch, request).await;
+                if behind {
+                    let (peer, device) = (grant.peer, grant.installation);
+                    let _ = self.lacks_commit(conversation, peer, device, epoch, request).await;
+                    no_group = true;
+                    HandoffOutcome::Retry
+                } else {
+                    HandoffOutcome::Stop { class, epoch }
+                }
             }
             Ok(MlsReply::ContactRequired)
                 if self.grant_authorized(grant) && !self.intro_pending(grant.peer) =>

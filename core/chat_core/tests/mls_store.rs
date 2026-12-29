@@ -495,6 +495,26 @@ async fn seal_without_a_group_asks_for_one() {
     assert_eq!((facts.codec, facts.wire.len()), (Some(3), 0));
 }
 
+/// B's list has another device now, and B's old one is still in the group: nothing is sealed for it, at
+/// none of the three places.
+#[tokio::test]
+async fn nothing_is_sealed_while_a_revoked_device_is_in_the_group() {
+    let (a, b, conversation) = linked().await;
+    let sealed = send(&a, &b, 1, "before").await;
+    a.m.mls_seal(sealed, NOW).await.unwrap().unwrap();
+    let before = ciphertext(&a, sealed).await;
+    let waiting = send(&a, &b, 2, "after").await;
+    let revoked = mls_account(A, (B.0, B.1 + 1));
+    assert_eq!(b.peer, mls_account((B.0, B.1 + 1), A).peer);
+    a.f.handle.commit_account(revoked.state).await.unwrap();
+    assert_eq!(a.m.mls_seal(waiting, NOW).await.unwrap(), None);
+    assert_eq!(a.m.mls_seal_pending(conversation, NOW).await.unwrap(), None);
+    assert_eq!(a.f.mls_outbox(waiting).await.unwrap().codec, Some(3));
+    let again = a.m.mls_reencrypt(sealed, NOW + 1).await;
+    assert_eq!(again.unwrap_err().code, ErrorCode::NotAvailable);
+    assert_eq!(ciphertext(&a, sealed).await, before);
+}
+
 #[tokio::test]
 async fn seal_pending_seals_waiting_rows_in_lamport_order() {
     let (a, b, conversation) = linked().await;
