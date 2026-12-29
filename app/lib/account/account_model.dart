@@ -402,6 +402,7 @@ account.AccountView lockedAccountView(
       previous?.pendingImportRequiresRemoteRevoke ?? false,
   publication: account.PublicationView(
     canRepublishAccepted: false,
+    canReplaceConflict: false,
     state: account.PublicationState.localBlocked,
     observedSeq: BigInt.zero,
     allocatedSeq: BigInt.zero,

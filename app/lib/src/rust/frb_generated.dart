@@ -3750,22 +3750,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PublicationView dco_decode_publication_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 13)
-      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    if (arr.length != 14)
+      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
     return PublicationView(
       canRepublishAccepted: dco_decode_bool(arr[0]),
-      state: dco_decode_publication_state(arr[1]),
-      generation: dco_decode_opt_list_prim_u_8_strict(arr[2]),
-      observedSeq: dco_decode_u_64(arr[3]),
-      allocatedSeq: dco_decode_u_64(arr[4]),
-      acceptedHash: dco_decode_opt_list_prim_u_8_strict(arr[5]),
-      accepted: dco_decode_opt_box_autoadd_record_view(arr[6]),
-      conflictHash: dco_decode_opt_list_prim_u_8_strict(arr[7]),
-      conflict: dco_decode_opt_box_autoadd_record_view(arr[8]),
-      tombstones: dco_decode_list_revocation_view(arr[9]),
-      pendingCount: dco_decode_u_32(arr[10]),
-      pendingNotifications: dco_decode_list_revocation_view(arr[11]),
-      progress: dco_decode_opt_box_autoadd_publish_progress(arr[12]),
+      canReplaceConflict: dco_decode_bool(arr[1]),
+      state: dco_decode_publication_state(arr[2]),
+      generation: dco_decode_opt_list_prim_u_8_strict(arr[3]),
+      observedSeq: dco_decode_u_64(arr[4]),
+      allocatedSeq: dco_decode_u_64(arr[5]),
+      acceptedHash: dco_decode_opt_list_prim_u_8_strict(arr[6]),
+      accepted: dco_decode_opt_box_autoadd_record_view(arr[7]),
+      conflictHash: dco_decode_opt_list_prim_u_8_strict(arr[8]),
+      conflict: dco_decode_opt_box_autoadd_record_view(arr[9]),
+      tombstones: dco_decode_list_revocation_view(arr[10]),
+      pendingCount: dco_decode_u_32(arr[11]),
+      pendingNotifications: dco_decode_list_revocation_view(arr[12]),
+      progress: dco_decode_opt_box_autoadd_publish_progress(arr[13]),
     );
   }
 
@@ -5154,6 +5155,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PublicationView sse_decode_publication_view(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_canRepublishAccepted = sse_decode_bool(deserializer);
+    var var_canReplaceConflict = sse_decode_bool(deserializer);
     var var_state = sse_decode_publication_state(deserializer);
     var var_generation = sse_decode_opt_list_prim_u_8_strict(deserializer);
     var var_observedSeq = sse_decode_u_64(deserializer);
@@ -5172,6 +5174,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     );
     return PublicationView(
       canRepublishAccepted: var_canRepublishAccepted,
+      canReplaceConflict: var_canReplaceConflict,
       state: var_state,
       generation: var_generation,
       observedSeq: var_observedSeq,
@@ -6445,6 +6448,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bool(self.canRepublishAccepted, serializer);
+    sse_encode_bool(self.canReplaceConflict, serializer);
     sse_encode_publication_state(self.state, serializer);
     sse_encode_opt_list_prim_u_8_strict(self.generation, serializer);
     sse_encode_u_64(self.observedSeq, serializer);

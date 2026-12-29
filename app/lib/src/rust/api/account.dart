@@ -498,6 +498,9 @@ enum PublicationState { localBlocked, pending, observed, conflict }
 
 class PublicationView {
   final bool canRepublishAccepted;
+
+  /// A confirm of the conflict makes my waiting recovery replace that list too.
+  final bool canReplaceConflict;
   final PublicationState state;
   final Uint8List? generation;
   final BigInt observedSeq;
@@ -515,6 +518,7 @@ class PublicationView {
 
   const PublicationView({
     required this.canRepublishAccepted,
+    required this.canReplaceConflict,
     required this.state,
     this.generation,
     required this.observedSeq,
@@ -532,6 +536,7 @@ class PublicationView {
   @override
   int get hashCode =>
       canRepublishAccepted.hashCode ^
+      canReplaceConflict.hashCode ^
       state.hashCode ^
       generation.hashCode ^
       observedSeq.hashCode ^
@@ -551,6 +556,7 @@ class PublicationView {
       other is PublicationView &&
           runtimeType == other.runtimeType &&
           canRepublishAccepted == other.canRepublishAccepted &&
+          canReplaceConflict == other.canReplaceConflict &&
           state == other.state &&
           generation == other.generation &&
           observedSeq == other.observedSeq &&

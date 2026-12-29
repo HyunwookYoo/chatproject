@@ -73,6 +73,8 @@ pub struct RevocationView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicationView {
     pub can_republish_accepted: bool,
+    /// A confirm of the conflict makes my waiting recovery replace that list too.
+    pub can_replace_conflict: bool,
     pub state: PublicationState,
     pub generation: Option<Vec<u8>>,
     pub observed_seq: u64,
@@ -613,12 +615,16 @@ mod retained_republish_bridge_tests {
     }
 
     #[test]
-    fn retained_republish_bridge_preserves_actor_eligibility_and_false_default() {
+    fn conflict_hints_of_the_actor_are_kept_and_false_by_default() {
         let mut source = chat_core::account::PublicationView::default();
         let projected: PublicationView = source.clone().into();
-        assert!(!projected.can_republish_accepted);
+        assert!(!projected.can_republish_accepted && !projected.can_replace_conflict);
         source.can_republish_accepted = true;
+        let projected: PublicationView = source.clone().into();
+        assert!(projected.can_republish_accepted && !projected.can_replace_conflict);
+        source.can_republish_accepted = false;
+        source.can_replace_conflict = true;
         let projected: PublicationView = source.into();
-        assert!(projected.can_republish_accepted);
+        assert!(!projected.can_republish_accepted && projected.can_replace_conflict);
     }
 }

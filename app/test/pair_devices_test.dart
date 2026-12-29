@@ -359,6 +359,7 @@ a.PublicationView retainedPublication({
   );
   return a.PublicationView(
     canRepublishAccepted: eligible,
+    canReplaceConflict: false,
     state: a.PublicationState.conflict,
     generation: accepted.generation,
     observedSeq: BigInt.one,
@@ -595,6 +596,7 @@ void expandedTests() {
       );
       a.PublicationView publication(Uint8List h) => a.PublicationView(
         canRepublishAccepted: false,
+        canReplaceConflict: false,
         state: a.PublicationState.conflict,
         observedSeq: BigInt.one,
         allocatedSeq: BigInt.one,
@@ -683,6 +685,73 @@ void expandedTests() {
       expect(t.takeException(), isNull);
     },
   );
+  testWidgets(
+    'a list that a recovery found late can be replaced after naming its devices',
+    (t) async {
+      t.view.physicalSize = const Size(360, 640);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      final hash = Uint8List.fromList(List.filled(32, 19));
+      final record = a.RecordView(
+        generation: Uint8List.fromList(List.filled(16, 3)),
+        issuedAt: BigInt.one,
+        expiresAt: BigInt.from(9999999999),
+        devices: [
+          for (final (id, kind) in [
+            (8, a.DeviceKind.desktop),
+            (9, a.DeviceKind.mobile),
+          ])
+            a.DeviceView(
+              installationId: Uint8List.fromList(List.filled(32, id)),
+              transportPublicKey: Uint8List(32),
+              kind: kind,
+            ),
+        ],
+      );
+      final c = UiPairClient()
+        ..phase = a.AccountPhase.conflict
+        ..publication = a.PublicationView(
+          canRepublishAccepted: false,
+          canReplaceConflict: true,
+          state: a.PublicationState.conflict,
+          generation: Uint8List.fromList(List.filled(16, 4)),
+          observedSeq: BigInt.one,
+          allocatedSeq: BigInt.one,
+          conflictHash: hash,
+          conflict: record,
+          tombstones: [],
+          pendingCount: 1,
+          pendingNotifications: [],
+        );
+      await mountPair(t, c, devices: true, scale: 2);
+      expect(find.textContaining('신뢰하는 기기를 통해 다시 연결'), findsNothing);
+      expect(find.textContaining('복구 방법을 확인'), findsNothing);
+      expect(find.textContaining('계정 세대가 바뀌었어요'), findsNothing);
+      expect(find.text('이 목록 확인'), findsNothing);
+      expect(find.textContaining('다시 복구한 목록일 수도 있어요'), findsOneWidget);
+
+      final dialog = find.byType(AlertDialog);
+      for (final answer in ['취소', '목록 바꾸기']) {
+        await hit(t, '이 목록도 바꾸기');
+        for (final text in [
+          '데스크톱 · ${publicId(List.filled(32, 8))}',
+          '모바일 · ${publicId(List.filled(32, 9))}',
+          publicId(hash),
+          '다시 복구한 목록일 수도 있어요',
+        ]) {
+          expect(
+            find.descendant(of: dialog, matching: find.textContaining(text)),
+            findsOneWidget,
+          );
+        }
+        expect(c.confirmedHashes, isEmpty);
+        await hit(t, answer);
+      }
+      expect(c.confirmedHashes, [hash]);
+      expect(t.takeException(), isNull);
+    },
+  );
   for (final excluded in [false, true]) {
     testWidgets(
       'own conflict displays exact competing membership excluded=$excluded',
@@ -707,6 +776,7 @@ void expandedTests() {
           ..phase = a.AccountPhase.conflict
           ..publication = a.PublicationView(
             canRepublishAccepted: false,
+            canReplaceConflict: false,
             state: a.PublicationState.conflict,
             observedSeq: BigInt.one,
             allocatedSeq: BigInt.one,
@@ -722,6 +792,7 @@ void expandedTests() {
         expect(find.textContaining(publicId(hash)), findsOneWidget);
         if (excluded) {
           expect(find.textContaining('이 기기가 현재 목록에 없어요'), findsOneWidget);
+          expect(find.text('이 목록도 바꾸기'), findsNothing);
           expect(
             t
                 .widget<FilledButton>(
@@ -1531,6 +1602,7 @@ void expandedTests() {
     c.publication = retainedPublication();
     c.publication = a.PublicationView(
       canRepublishAccepted: false,
+      canReplaceConflict: false,
       state: a.PublicationState.localBlocked,
       observedSeq: BigInt.one,
       allocatedSeq: BigInt.zero,
@@ -1548,6 +1620,7 @@ void expandedTests() {
   /// The list a new device was linked with, as the core keeps it with the keys.
   a.PublicationView storedImport() => a.PublicationView(
     canRepublishAccepted: false,
+    canReplaceConflict: false,
     state: a.PublicationState.localBlocked,
     observedSeq: BigInt.one,
     allocatedSeq: BigInt.zero,
@@ -1955,6 +2028,7 @@ void expandedTests() {
       ..localPeer = Uint8List.fromList(List.filled(32, 6))
       ..publication = a.PublicationView(
         canRepublishAccepted: false,
+        canReplaceConflict: false,
         state: a.PublicationState.localBlocked,
         observedSeq: BigInt.zero,
         allocatedSeq: BigInt.one,

@@ -4366,6 +4366,7 @@ impl SseDecode for crate::api::account::PublicationView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_canRepublishAccepted = <bool>::sse_decode(deserializer);
+        let mut var_canReplaceConflict = <bool>::sse_decode(deserializer);
         let mut var_state = <crate::api::account::PublicationState>::sse_decode(deserializer);
         let mut var_generation = <Option<Vec<u8>>>::sse_decode(deserializer);
         let mut var_observedSeq = <u64>::sse_decode(deserializer);
@@ -4383,6 +4384,7 @@ impl SseDecode for crate::api::account::PublicationView {
             <Option<crate::api::account::PublishProgress>>::sse_decode(deserializer);
         return crate::api::account::PublicationView {
             can_republish_accepted: var_canRepublishAccepted,
+            can_replace_conflict: var_canReplaceConflict,
             state: var_state,
             generation: var_generation,
             observed_seq: var_observedSeq,
@@ -5945,6 +5947,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::account::PublicationView {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.can_republish_accepted.into_into_dart().into_dart(),
+            self.can_replace_conflict.into_into_dart().into_dart(),
             self.state.into_into_dart().into_dart(),
             self.generation.into_into_dart().into_dart(),
             self.observed_seq.into_into_dart().into_dart(),
@@ -7377,6 +7380,7 @@ impl SseEncode for crate::api::account::PublicationView {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <bool>::sse_encode(self.can_republish_accepted, serializer);
+        <bool>::sse_encode(self.can_replace_conflict, serializer);
         <crate::api::account::PublicationState>::sse_encode(self.state, serializer);
         <Option<Vec<u8>>>::sse_encode(self.generation, serializer);
         <u64>::sse_encode(self.observed_seq, serializer);
