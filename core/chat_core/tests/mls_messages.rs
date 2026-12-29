@@ -898,11 +898,13 @@ async fn revoked_or_foreign_leaf_via_mailbox_is_rejected() {
             false
         }
     );
-    // Then A1 has a new session with B1 (B1 dropped A's sessions when it took the record).
+    // Then B1 answers A1 again. It refuses the first request on the session from before, as that was
+    // proven under the old record, which A1 learns only from that. So a connect that is fine says nothing.
     settle!(
         all,
         (!state(&b1, conv).await.members.contains(&ia3)
-            && a1.account.connect_account(b1.peer).await.is_ok())
+            && a1.account.connect_account(b1.peer).await.is_ok()
+            && !a1.account.mls_test_query(b1.peer).await.unwrap().is_empty())
             || {
                 let renewed = net.packets.lock().unwrap()[&a1.peer].clone();
                 if b1.account.refresh_record(a1.peer).await.is_err() {
