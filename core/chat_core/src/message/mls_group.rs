@@ -281,6 +281,8 @@ pub(crate) struct Plan {
     pub unacked: bool,
     pub add: Vec<InstallationId>,
     pub remove: Vec<InstallationId>,
+    /// If all in `remove` are devices of the contact: its other devices in the group, which can remove them.
+    pub theirs: Vec<InstallationId>,
 }
 
 pub(crate) struct DueDelivery {
@@ -1668,14 +1670,19 @@ fn plan(
     let provider = MlsProvider::new(KvStore::load(c, conversation.0)?);
     let leaves = membership::group_installations(&provider, &row.group_id)?;
     let diff = membership::diff_members(&leaves, &records.own, &records.remote);
+    let mut remove = diff.remove;
+    remove.retain(|installation| *installation != identity.installation);
+    let mut theirs = membership::peer_installations(&provider, &row.group_id, peer)?;
+    if remove.iter().all(|installation| theirs.contains(installation)) {
+        theirs.retain(|installation| !remove.contains(installation));
+    } else {
+        theirs.clear();
+    }
     Ok(Some(Plan {
         unacked: row.unacked,
         add: diff.add,
-        remove: diff
-            .remove
-            .into_iter()
-            .filter(|installation| *installation != identity.installation)
-            .collect(),
+        theirs,
+        remove,
     }))
 }
 

@@ -311,3 +311,88 @@ async fn a_text_waits_ten_seconds_at_most_for_a_removal() {
     settle!([&a2, &b1], message(&b1, key).await.is_some());
     goes_on(90, &a1, &a2, &b1, conv).await;
 }
+
+/// The PC made two Commits that nobody answered. B comes back, knows that the phone is revoked, and writes.
+/// It leaves the removal to the PC's Commits. One of its own would be a fork of two steps and cost a rejoin.
+#[tokio::test]
+async fn a_contact_takes_two_unanswered_commits_without_a_rejoin() {
+    let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    off(&b1, &[&a1, &a2]).await;
+    off(&a1, &[&a2]).await;
+    let epoch = commits_once(&a2, b1.peer, conv).await;
+    a2.account.revoke_device(id_of(A1)).await.unwrap();
+    settle!([&a2], epoch_of(&a2, conv).await == Some(epoch + 1));
+    online(&b1).await;
+    link(&a2, &b1).await;
+    let key = send(&b1, &a2, 1, "1").await.key;
+    // Slower than `settle!`: how long a connection takes counts here.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while message(&a2, key).await.is_none() {
+        assert!(tokio::time::Instant::now() < deadline);
+        let _ = a2.account.connect_account(b1.peer).await;
+        for f in [&a2, &b1] {
+            f.clock.advance_monotonic_ms(20);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    goes_on(30, &a1, &a2, &b1, conv).await;
+    for f in [&a2, &b1] {
+        assert_eq!(f.account.mls_test_rejoin_total().await.unwrap(), 0);
+    }
+}
+
+/// The PC never delivers its Commit. B1 and B2 wait for it 2 s, then both take the phone out, and one of the
+/// two Commits stays.
+#[tokio::test]
+async fn a_contact_takes_the_phone_out_if_the_pc_does_not() {
+    let ([a1, a2, b1, b2], _net, conv) = four().await;
+    link(&a2, &b2).await;
+    settle!([&a1, &a2, &b1, &b2], { let _ = a2.account.connect_account(b2.peer).await; reaches(&a2, B2).await || reaches(&b2, A2).await });
+    off(&a1, &[&a2, &b1, &b2]).await;
+    a2.account.mls_test_hold_delivery(true).await.unwrap();
+    let before = epoch_of(&b1, conv).await.unwrap();
+    a2.account.revoke_device(id_of(A1)).await.unwrap();
+    for f in [&b1, &b2] {
+        let _ = f.account.refresh_record(a2.peer).await;
+    }
+    let start = b1.clock.monotonic_ms();
+    let key = send(&b1, &a2, 1, "1").await.key;
+    settle!([&a2, &b1, &b2], !is_in(&b1, conv, A1).await);
+    let took = b1.clock.monotonic_ms() - start;
+    assert!(took <= 5_000, "took {took} ms");
+    settle!([&a2, &b1, &b2], !is_in(&b2, conv, A1).await && agreed(&b1, &b2, conv).await);
+    assert_eq!(epoch_of(&b1, conv).await, Some(before + 1));
+    a2.account.mls_test_hold_delivery(false).await.unwrap();
+    settle!([&a2, &b1, &b2], message(&a2, key).await.is_some() && message(&b2, key).await.is_some());
+    text(&a2, &b1, 2, &[&b2]).await;
+    cannot_open(&a1, &b1, conv).await;
+    cannot_open(&a1, &a2, conv).await;
+}
+
+/// Both accounts lose a device at the same time. Each side takes its own one out at once and does not wait
+/// for the other.
+#[tokio::test]
+async fn both_accounts_revoke_a_device_at_once() {
+    let ([a1, a2, b1, b2], _net, conv) = four().await;
+    off(&a1, &[&a2, &b1, &b2]).await;
+    off(&b2, &[&a2, &b1]).await;
+    let (one, other) = tokio::join!(
+        a2.account.revoke_device(id_of(A1)),
+        b1.account.revoke_device(id_of(B2))
+    );
+    one.unwrap();
+    other.unwrap();
+    text(&a2, &b1, 1, &[]).await;
+    text(&b1, &a2, 2, &[]).await;
+    settle!([&a2, &b1], {
+        let mut gone = agreed(&a2, &b1, conv).await;
+        for f in [&a2, &b1] {
+            gone = gone && !is_in(f, conv, A1).await && !is_in(f, conv, B2).await;
+        }
+        gone
+    });
+    for f in [&a2, &b1] {
+        assert_eq!(f.account.mls_test_rejoin_total().await.unwrap(), 0);
+    }
+}
