@@ -2238,12 +2238,17 @@ impl Manager {
 
     /// The device refused a frame because this one's proof is too old. It gets a new one at once, but only
     /// one in `DIAL_RETRY_MS`: a device that goes on refusing is dialed at the pace of what is due for it.
+    /// Nobody else than my devices and those of a contact brings a dial by that.
     pub(in crate::account::manager) async fn prove_again(
         &mut self,
         peer: PeerId,
         installation: InstallationId,
     ) {
         let Ok(request) = self.ready() else { return };
+        let own = self.local().is_ok_and(|local| local.keys.peer_id() == peer);
+        if !own && !self.is_contact(peer) {
+            return;
+        }
         let now = self.schedule_now();
         let proving = &mut self.messages.mls.proving;
         proving.retain(|_, at| now < at.saturating_add(DIAL_RETRY_MS));
