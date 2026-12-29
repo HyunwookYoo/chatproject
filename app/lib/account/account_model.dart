@@ -21,8 +21,14 @@ class AccountModel extends ChangeNotifier {
   account.PairDisplay? pairDisplay;
   rust.ErrorCode? errorCode;
   bool busy = false;
-  String? get error =>
-      errorCode == null ? null : accountErrorMessage(errorCode!);
+  String? get error => switch (errorCode) {
+    null => null,
+    // The list that a recovery may replace is shown, and the lookup did not find it again.
+    rust.ErrorCode.recordUnavailable
+        when snapshot?.publication.canReplaceConflict == true =>
+      '기기 목록을 찾지 못했어요. 잠시 뒤 다시 눌러 주세요.',
+    final code => accountErrorMessage(code),
+  };
 
   Future<void> open() async {
     final generation = ++_generation;

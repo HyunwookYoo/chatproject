@@ -129,7 +129,7 @@ class UiPairClient extends ScreenClient {
   }
 
   final confirmedHashes = <List<int>>[];
-  bool staleConflict = false;
+  bool staleConflict = false, conflictNotFound = false;
   @override
   Future<void> confirmRecordConflict(List<int> hash) async {
     confirmedHashes.add(List.of(hash));
@@ -137,6 +137,12 @@ class UiPairClient extends ScreenClient {
       throw const r.CoreError(
         code: r.ErrorCode.recordConflict,
         detail: 'changed fixture',
+      );
+    }
+    if (conflictNotFound) {
+      throw const r.CoreError(
+        code: r.ErrorCode.recordUnavailable,
+        detail: 'absent fixture',
       );
     }
   }
@@ -695,7 +701,9 @@ void expandedTests() {
       final hash = Uint8List.fromList(List.filled(32, 19));
       final record = a.RecordView(
         generation: Uint8List.fromList(List.filled(16, 3)),
-        issuedAt: BigInt.one,
+        issuedAt: BigInt.from(
+          DateTime(2026, 12, 20, 14, 3).millisecondsSinceEpoch ~/ 1000,
+        ),
         expiresAt: BigInt.from(9999999999),
         devices: [
           for (final (id, kind) in [
@@ -729,7 +737,8 @@ void expandedTests() {
       expect(find.textContaining('복구 방법을 확인'), findsNothing);
       expect(find.textContaining('계정 세대가 바뀌었어요'), findsNothing);
       expect(find.text('이 목록 확인'), findsNothing);
-      expect(find.textContaining('다시 복구한 목록일 수도 있어요'), findsOneWidget);
+      expect(find.textContaining('다시 복구한 목록일 수도 있으니'), findsOneWidget);
+      expect(find.text('마지막 갱신: 2026.12.20 14:03'), findsOneWidget);
 
       final dialog = find.byType(AlertDialog);
       for (final answer in ['취소', '목록 바꾸기']) {
@@ -738,7 +747,10 @@ void expandedTests() {
           '데스크톱 · ${publicId(List.filled(32, 8))}',
           '모바일 · ${publicId(List.filled(32, 9))}',
           publicId(hash),
-          '다시 복구한 목록일 수도 있어요',
+          '마지막 갱신: 2026.12.20 14:03',
+          '아직 전달하지 못한 글은 전달되지 않을 수 있고, 대화 기록도 넘겨받을 수 없어요',
+          '다시 복구한 목록일 수도 있으니',
+          '그 기기에서 이 기기를 연결해 주세요',
         ]) {
           expect(
             find.descendant(of: dialog, matching: find.textContaining(text)),
@@ -746,9 +758,12 @@ void expandedTests() {
           );
         }
         expect(c.confirmedHashes, isEmpty);
+        c.conflictNotFound = true;
         await hit(t, answer);
       }
       expect(c.confirmedHashes, [hash]);
+      expect(find.text('기기 목록을 찾지 못했어요. 잠시 뒤 다시 눌러 주세요.'), findsOneWidget);
+      expect(find.text('이 목록도 바꾸기'), findsOneWidget);
       expect(t.takeException(), isNull);
     },
   );
