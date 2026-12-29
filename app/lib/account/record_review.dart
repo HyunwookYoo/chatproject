@@ -27,8 +27,9 @@ class RecordReview extends StatelessWidget {
   final Future<bool> Function(List<int>) onConfirm;
 
   static const _ifInUse =
-      '다른 곳에서 이 계정을 다시 복구한 목록일 수도 있으니, 지금 쓰는 기기가 들어 있으면 바꾸지 마세요. '
-      '대신 이 앱의 데이터를 지우고 그 기기에서 이 기기를 연결해 주세요.';
+      '다른 곳에서 이 계정을 다시 복구한 목록일 수도 있으니, 지금 쓰는 기기가 들어 있으면 그 기기에서 내 기기 화면을 먼저 보세요. '
+      '거기에도 목록 충돌이 나오면 여기서 이 목록도 바꿔 주세요. '
+      '나오지 않으면 바꾸지 말고, 이 앱의 데이터를 지운 뒤 그 기기에서 이 기기를 연결해 주세요.';
 
   /// A device in use renews its list about once a day, so this tells an old list from such a one.
   String get _renewed =>
