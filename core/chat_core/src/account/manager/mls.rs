@@ -2270,8 +2270,10 @@ impl Manager {
         peer: PeerId,
         installation: InstallationId,
     ) {
+        let now = self.schedule_now();
         let mls = &mut self.messages.mls;
-        if mls.proving.contains_key(&installation) {
+        let refused_at = mls.proving.get(&installation);
+        if refused_at.is_some_and(|at| now < at.saturating_add(DIAL_RETRY_MS)) {
             let wanted = &mls.wanted;
             mls.phases.retain(|conversation, phase| {
                 !matches!(phase, Phase::Idle { .. }) || wanted.get(conversation) != Some(&peer)

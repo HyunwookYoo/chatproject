@@ -364,6 +364,61 @@ async fn a_refused_proof_brings_one_dial_in_30_seconds() {
     }
 }
 
+/// The session that comes after a refused proof brings a waiting text at once. One that comes later than
+/// that is as any other: the question for the group keeps its pause.
+#[tokio::test]
+async fn only_the_session_after_a_refused_proof_skips_the_pause() {
+    for (seconds, at_once) in [(0, true), (30, false)] {
+        let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+        let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+        let a1 = device(A, A1, &ra, &net).await;
+        let b1 = device(B, B1, &rb, &net).await;
+        link(&a1, &b1).await;
+        for f in [&a1, &b1] {
+            f.account.intro_test_hold(true).await.unwrap();
+        }
+        befriend(&a1, &b1).await;
+        befriend(&b1, &a1).await;
+        a1.account.connect_account(b1.peer).await.unwrap();
+        let both = async || has_session(&a1, &b1).await && has_session(&b1, &a1).await;
+        settle!([&a1, &b1], both().await);
+        publish(&net, A, &record(A, &[A1], 1));
+        old_proof(&a1, &b1).await;
+        assert!(a1.account.mls_test_query(b1.peer).await.unwrap().is_empty());
+        until_now(both).await;
+        for _ in 0..seconds {
+            for f in [&a1, &b1] {
+                f.clock.advance_monotonic_ms(1_000);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // The session ends while the question for the group is out, so that has its pause.
+        let asked = async || a1.account.mls_test_sent_frames().await.unwrap().len();
+        let before = asked().await;
+        a1.account.mls_test_hold_answers(true).await.unwrap();
+        let sent = send(&a1, &b1, 1, "a text").await;
+        until_now(async || asked().await > before).await;
+        let before = asked().await;
+        b1.account.mls_test_close_session(installation(&a1).await).await.unwrap();
+        until_now(async || !has_session(&a1, &b1).await).await;
+        a1.account.mls_test_hold_answers(false).await.unwrap();
+        a1.account.connect_account(b1.peer).await.unwrap();
+        until_now(both).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(asked().await > before, at_once, "{seconds}");
+        settle!([&a1, &b1], delivery(&a1, sent.key).await == DeliveryState::Delivered);
+    }
+}
+/// Waits for this while no clock moves.
+async fn until_now(mut done: impl AsyncFnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !done().await {
+        assert!(tokio::time::Instant::now() < deadline, "it needs a clock that moves");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// The contact saw another list of my account and has to look at it first, so the two go by different
 /// lists all the time. A text brings no more dials than its own pace.
 #[tokio::test]
