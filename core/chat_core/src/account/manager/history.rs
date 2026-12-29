@@ -495,10 +495,14 @@ impl Manager {
             texts,
             now: self.services.clock.wall_ms(),
         };
+        // The other device offers until it is asked for a page, so the same offer may come after that.
+        let takes = self.load_history(request).await?.takes.clone();
+        let mut known = takes.iter().filter(|take| (take.from, take.id) == (from, id));
+        let goes_on = known.any(|take| self.messages.history.takes(take));
         self.history_db(op, request).await?;
         self.take_changed(from);
         if let Some(link) = self.messages.history.links.get_mut(&from) {
-            link.answers = false;
+            link.answers &= goes_on;
         }
         Ok(())
     }

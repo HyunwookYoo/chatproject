@@ -472,10 +472,14 @@ async fn an_older_device_is_waited_for() {
 async fn done_is_shown_only_when_told() {
     let (a1, a2, net) = two().await;
     past(&a1, 21..22, 20).await;
-    // Heads, texts, and nothing in the last step.
-    let at = give_pages(&a1, &a2, 3).await;
-    assert!(is(&a2, HistoryRole::Take, &a1, HistoryState::Done).await);
-    assert!(is(&a1, HistoryRole::Give, &a2, HistoryState::Finishing).await);
+    // Heads, texts, and nothing in the last step. The clocks stand still for that one: a giver that is
+    // not asked for a minute shows `Waiting`.
+    let at = give_pages(&a1, &a2, 2).await;
+    let held = pause(&a2, HistoryPoint::AfterStore).await;
+    drop(at);
+    at_once(async || is(&a2, HistoryRole::Take, &a1, HistoryState::Done).await).await;
+    at_once(async || is(&a1, HistoryRole::Give, &a2, HistoryState::Finishing).await).await;
+    let at = held.await.unwrap();
     let off = stop(a2);
     drop(at);
     quiet(&[&a1]).await;
@@ -805,6 +809,31 @@ async fn unsent_texts_are_counted_after_the_end() {
     let _off = stop(b1);
     send(2).await;
     settle!([&a1, &a2], unsent().await == 1);
+}
+
+/// A giver that is back has given nothing yet over the new session, also if it offers the same once more.
+#[tokio::test]
+async fn a_giver_that_went_away_is_waited_for() {
+    let (a1, a2, net) = two().await;
+    past(&a1, 21..23, 400).await;
+    let at = give_pages(&a1, &a2, 2).await;
+    settle!([&a1, &a2], is(&a2, HistoryRole::Take, &a1, HistoryState::Running).await);
+    let id = id_of(&a1).await;
+    cut(&a1, &a2).await;
+    at_once(async || is(&a2, HistoryRole::Take, &a1, HistoryState::Waiting).await).await;
+    let off = stop(a1);
+    let held = pause(&a2, HistoryPoint::BeforeStore).await;
+    drop(at);
+    let a1 = on(off, &net, &[&a2]).await;
+    let at = reached(held, &[&a1, &a2]).await;
+    let (texts, conversations) = (2 * (400 - 57), 2);
+    let offer = MailboxFrame::History(HistoryFrame::Offer { id, texts, conversations });
+    let reply = a1.account.mailbox_test_exchange(installation(&a2).await, offer).await;
+    assert!(reply.unwrap() == MailboxReply::Ok);
+    assert!(is(&a2, HistoryRole::Take, &a1, HistoryState::Waiting).await);
+    drop(at);
+    settle!([&a1, &a2], both(&a1, &a2, HistoryState::Done).await);
+    same_history(&a1, &a2).await;
 }
 
 /// It runs once its first page is here, not because an earlier one did.
