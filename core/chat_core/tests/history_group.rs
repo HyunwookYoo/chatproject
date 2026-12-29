@@ -221,6 +221,54 @@ async fn a_text_written_right_after_the_end_is_on_the_new_device() {
     same_history(net.core(OLD), net.core(NEW)).await;
 }
 
+/// The person gives before the devices meet. The new one hears that the group exists some time before it has
+/// the group's changes, which say who is in. It may not take itself for one that waits for no group then.
+#[tokio::test]
+async fn it_does_not_end_while_the_group_is_only_known_by_name() {
+    let (net, group) = GroupNet::with_past(true).await;
+    let slow = Duration::from_millis(500);
+    net.core(NEW).account.group_test_slow(slow).await.unwrap();
+    give(net.core(OLD), net.core(NEW)).await;
+    net.links_new().await;
+    net.until(async || {
+        let given = is(net.core(OLD), HistoryRole::Give, net.core(NEW), HistoryState::Done).await;
+        let taken = is(net.core(NEW), HistoryRole::Take, net.core(OLD), HistoryState::Done).await;
+        if !given && !taken {
+            net.turn(20).await;
+        }
+        given || taken
+    })
+    .await;
+    assert!(net.is_in(NEW, group).await);
+    let key = net.text(MINA, group, 50, "right after").await;
+    net.pass_until(async || net.shows(NEW, key).await).await;
+    same_history(net.core(OLD), net.core(NEW)).await;
+}
+
+/// The person left the group, or was removed, before the new device was linked. Nobody lets that one in any
+/// more, so it does not wait for it.
+#[tokio::test]
+async fn a_group_that_the_person_is_out_of_holds_up_nothing() {
+    for removed in [false, true] {
+        let (net, group) = GroupNet::with_past(false).await;
+        let by = if removed { MINA } else { OLD };
+        let groups = net.core(by).account.groups();
+        if removed {
+            groups.remove(group, net.id(OLD).peer).await.unwrap();
+        } else {
+            groups.leave(group).await.unwrap();
+        }
+        net.pass_until(async || net.phase(OLD, group).await == Some(GroupPhase::Left)).await;
+        net.settle_after(500).await;
+        give(net.core(OLD), net.core(NEW)).await;
+        net.links_new().await;
+        let since = net.passed.get();
+        net.is_over(OLD, NEW, HistoryState::Done).await;
+        assert!(net.passed.get() - since < 30_000, "{removed}");
+        assert_eq!(net.phase(NEW, group).await, Some(GroupPhase::Left));
+    }
+}
+
 /// Nobody lets the new device in, so it does not wait for that without an end.
 #[tokio::test]
 async fn it_ends_when_nobody_lets_the_device_in() {

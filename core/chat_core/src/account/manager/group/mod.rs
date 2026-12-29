@@ -144,7 +144,8 @@ struct Known {
     members: BTreeSet<DeviceId>,
     /// Those of them that belong to a member now.
     allowed: BTreeSet<DeviceId>,
-    /// This device belongs to a member now, in the group or not yet.
+    /// This device belongs to a member now, in the group or not yet. While it is `Joining` that counts as so:
+    /// it may not have the changes yet that say who is in.
     belongs: bool,
     /// The members' account records as the group has them.
     records: BTreeMap<PeerId, SignedRecord>,
@@ -277,7 +278,7 @@ impl Known {
         self.people = people(&status.roster, status);
         self.placed = placed(&self.people, status);
         self.allowed = status.roster.devices().into_iter().collect();
-        self.belongs = self.allowed.remove(&me);
+        self.belongs = self.allowed.remove(&me) || status.phase == GroupPhase::Joining;
         self.members = self.allowed.clone();
         self.members.extend(status.tip.leaves.iter().copied());
         self.members.remove(&me);
