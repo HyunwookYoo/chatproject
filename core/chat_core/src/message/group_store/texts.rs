@@ -43,25 +43,76 @@ use crate::mls::payload::{ChatMessage, Content};
 /// history. The time this device came in at bounds that, for a clock that was set back. A text of another
 /// device may come here long after it was written, so there only the times tell.
 pub(super) fn alone(g: &Group<'_>, maker: InstallationId, id: MessageId) -> R<bool> {
-    let lines = rows(
+    let text = one(
         g.tx,
-        "SELECT l.sender_peer,l.kind FROM message t JOIN group_chat c USING(conversation) JOIN message l USING(conversation) WHERE t.conversation=?1 AND t.sender_peer=?2 AND t.sender_install=?3 AND t.msg_id=?4 AND l.sender_install=zeroblob(32) AND l.kind IN (?6,?7,?8) AND iif(?3=?5,l.rowid>t.rowid AND l.recv_at_ms>=min(t.sent_at_ms,c.joined_at_ms),l.recv_at_ms>=t.sent_at_ms) ORDER BY l.rowid DESC",
+        "SELECT rowid,sent_at_ms FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
         params![
             g.id.0.as_slice(),
             g.me.peer.0.as_slice(),
             maker.0.as_slice(),
-            id.0.as_slice(),
-            g.me.installation.0.as_slice(),
-            JOINED_LINE,
-            LEFT_LINE,
-            REMOVED_LINE
+            id.0.as_slice()
         ],
-        |r| Ok((PeerId(bytes(r, 0)?), r.get::<_, u8>(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    // The last one that goes in here is the first line.
-    let first: BTreeMap<_, _> = lines.into_iter().collect();
-    let mut people = g.now.people.keys().chain(first.keys());
-    Ok(!people.any(|person| *person != g.me.peer && first.get(person) != Some(&JOINED_LINE)))
+    let text = text.ok_or_else(corrupt)?;
+    Ok(Lines::read(g)?.alone(g, maker == g.me.installation, text))
+}
+/// What `alone` goes by. To find it takes a look at each message of the group, so whoever asks about many
+/// texts reads it once.
+struct Lines {
+    /// When this device came in.
+    joined_at: Option<i64>,
+    /// The lines about people, oldest first: the row, when it was stored, the person and what it says.
+    lines: Vec<(i64, i64, PeerId, u8)>,
+}
+impl Lines {
+    fn read(g: &Group<'_>) -> R<Self> {
+        let joined_at = one(
+            g.tx,
+            "SELECT joined_at_ms FROM group_chat WHERE conversation=?1",
+            params![g.id.0.as_slice()],
+            |r| r.get(0),
+        )?;
+        let lines = rows(
+            g.tx,
+            "SELECT rowid,recv_at_ms,sender_peer,kind FROM message WHERE conversation=?1 AND sender_install=zeroblob(32) AND kind IN (?2,?3,?4) ORDER BY rowid",
+            params![g.id.0.as_slice(), JOINED_LINE, LEFT_LINE, REMOVED_LINE],
+            |r| Ok((r.get(0)?, r.get(1)?, PeerId(bytes(r, 2)?), r.get(3)?)),
+        )?;
+        Ok(Self {
+            joined_at: joined_at.flatten(),
+            lines,
+        })
+    }
+    /// All own texts up to this row are `alone`: nobody else was in before the first line about somebody. 0 if
+    /// that does not show at once.
+    fn alone_until(&self, g: &Group<'_>) -> i64 {
+        let mut others = self.lines.iter().filter(|line| line.2 != g.me.peer);
+        let first = others.clone().next().map_or(0, |line| line.0);
+        let all_count = others.all(|line| self.joined_at.is_some_and(|at| line.1 >= at));
+        if all_count && self.alone(g, true, (0, i64::MAX)) {
+            first
+        } else {
+            0
+        }
+    }
+    /// `own`: this device wrote the text. `text` is its row, and when it was written.
+    fn alone(&self, g: &Group<'_>, own: bool, (row, sent_at): (i64, i64)) -> bool {
+        let since = self.joined_at.map(|joined_at| joined_at.min(sent_at));
+        let mut first = BTreeMap::new();
+        for (line, at, person, kind) in &self.lines {
+            let after = if own {
+                *line > row && since.is_some_and(|since| *at >= since)
+            } else {
+                *at >= sent_at
+            };
+            if after {
+                first.entry(person).or_insert(*kind);
+            }
+        }
+        let mut people = g.now.people.keys().chain(first.keys().copied());
+        !people.any(|person| *person != g.me.peer && first.get(person) != Some(&JOINED_LINE))
+    }
 }
 /// The first epoch that whoever is in this state still has keys of (`states::trim`).
 fn keys_from(state: &State) -> u64 {
@@ -511,22 +562,20 @@ pub(super) fn waiting(g: &Group<'_>, leaves: &[Leaf]) -> R<Waiting> {
 }
 /// Whether a text is sealed and not sent, and was not written `alone`: that one never goes to anybody else.
 fn has_open(g: &Group<'_>) -> R<bool> {
+    let lines = Lines::read(g)?;
+    // CROSS JOIN keeps the order: what was written before anybody came is left out first.
     let open = rows(
         g.tx,
-        "SELECT t.msg_id FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NOT NULL AND m.outcome=0",
+        "SELECT m.rowid,m.sent_at_ms FROM message m CROSS JOIN group_text t ON t.conversation=m.conversation AND t.msg_id=m.msg_id WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.rowid>?4 AND t.hash IS NOT NULL AND m.outcome=0",
         params![
             g.id.0.as_slice(),
             g.me.peer.0.as_slice(),
-            g.me.installation.0.as_slice()
+            g.me.installation.0.as_slice(),
+            lines.alone_until(g)
         ],
-        |r| Ok(MessageId(bytes(r, 0)?)),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    for id in open {
-        if !alone(g, g.me.installation, id)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(open.into_iter().any(|text| !lines.alone(g, true, text)))
 }
 /// Entries whose text every member's device is asked for. One that says it is a read position is not
 /// among them: whoever changed what an entry says made another entry, which its maker does not know.
