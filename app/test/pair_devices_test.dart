@@ -1861,6 +1861,13 @@ void expandedTests() {
       await t.pumpAndSettle();
       expect(c.revokes, 0);
       expect(find.textContaining('해제할 기기:'), findsOneWidget);
+      expect(
+        find.text(
+          '해제하면 그 기기가 아직 전달하지 못한 글은 전달되지 않을 수 있어요. '
+          '그 기기에서 아직 받지 못한 대화 기록도 받을 수 없어요.',
+        ),
+        findsOneWidget,
+      );
       await hit(t, '기기 해제');
       expect(c.revokes, 1);
       c.devices = [

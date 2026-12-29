@@ -133,9 +133,20 @@ class _DevicesScreenState extends State<DevicesScreen>
       builder: (context) => AlertDialog(
         title: const Text('이 기기를 해제할까요?'),
         content: SingleChildScrollView(
-          child: DeviceWarningScreen(
-            disclosurePossible: true,
-            target: publicId(target),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DeviceWarningScreen(
+                disclosurePossible: true,
+                target: publicId(target),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '해제하면 그 기기가 아직 전달하지 못한 글은 전달되지 않을 수 있어요. '
+                '그 기기에서 아직 받지 못한 대화 기록도 받을 수 없어요.',
+              ),
+            ],
           ),
         ),
         actions: [
