@@ -185,3 +185,139 @@ fn not_ready(f: &Fixture, peer: PeerId, installation: InstallationId) -> usize {
     });
     ended.count()
 }
+
+/// Some time on the clocks of `devices`, as fast as real time.
+async fn go_on(devices: &[&Fixture], ms: u64) {
+    for _ in 0..ms / 50 {
+        for device in devices {
+            device.clock.advance_monotonic_ms(50);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The list of `me` is another one. Waits until `contact` has it, so the session between them does not
+/// count there any more. No clock moves.
+async fn old_proof(me: &Fixture, contact: &Fixture) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while has_session(contact, me).await {
+        assert!(tokio::time::Instant::now() < deadline, "the list did not arrive");
+        let _ = me.account.refresh_record(me.peer).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// My list changes, and so the contact takes nothing more on the session that was proven under the old
+/// one. The first text to that contact proves a new one and goes. Before, the end of the old session
+/// looked like an app that knows no MLS, and after a restart the text waited 5 minutes for its update.
+#[tokio::test]
+async fn the_first_text_after_my_list_changed_goes_at_once() {
+    for revoke in [false, true] {
+        let (ra, rb) = (record(A, &[A1, A2], 0), record(B, &[B1], 0));
+        let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+        let a1 = device(A, A1, &ra, &net).await;
+        let b1 = device(B, B1, &rb, &net).await;
+        link(&a1, &b1).await;
+        befriend(&a1, &b1).await;
+        befriend(&b1, &a1).await;
+        a1.account.connect_account(b1.peer).await.unwrap();
+        let told = async |f: &Fixture| f.account.mls_test_sent_frames().await.unwrap().len();
+        settle!([&a1, &b1], told(&a1).await == 1 && told(&b1).await == 1);
+        go_on(&[&a1, &b1], 5_000).await;
+        // The app of A1 starts again and knows nothing more of what B1 answered.
+        let a1 = start(stop(a1), net.clone()).await;
+        link(&a1, &b1).await;
+        a1.account.connect_account(b1.peer).await.unwrap();
+        settle!([&a1, &b1], has_session(&b1, &a1).await);
+
+        if revoke {
+            let me = installation(&a1).await;
+            let devices = a1.view().await.devices;
+            let other = devices.iter().find(|d| d.installation_id != me).unwrap();
+            a1.account.revoke_device(other.installation_id).await.unwrap();
+        } else {
+            publish(&net, A, &record(A, &[A1, A2], 1));
+        }
+        old_proof(&a1, &b1).await;
+        assert!(has_session(&a1, &b1).await, "A1 was told nothing");
+
+        let sent = send(&a1, &b1, 1, "the first text").await;
+        let mut ms = 0;
+        while delivery(&a1, sent.key).await != DeliveryState::Delivered {
+            assert!(!outbox(&a1, sent.key).await.waiting_peer_update, "revoke {revoke}, {ms} ms");
+            assert!(ms < 10_000, "revoke {revoke}");
+            go_on(&[&a1, &b1], 50).await;
+            ms += 50;
+        }
+    }
+}
+
+/// A refused frame brings a new session at once, but only one in 30 s: a contact that refuses again and
+/// again is not dialed without end.
+#[tokio::test]
+async fn a_refused_proof_brings_one_dial_in_30_seconds() {
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    link(&a1, &b1).await;
+    for f in [&a1, &b1] {
+        f.account.intro_test_hold(true).await.unwrap();
+    }
+    befriend(&a1, &b1).await;
+    befriend(&b1, &a1).await;
+    a1.account.connect_account(b1.peer).await.unwrap();
+    let to = installation(&b1).await;
+    for (step, dials) in [(1, true), (2, false), (3, true)] {
+        publish(&net, A, &record(A, &[A1], step));
+        old_proof(&a1, &b1).await;
+        assert!(a1.account.mls_test_query(b1.peer).await.unwrap().is_empty(), "{step}");
+        // No clock moves, so nothing else is due.
+        let until = tokio::time::Instant::now() + Duration::from_secs(if dials { 20 } else { 1 });
+        let mut dialed = false;
+        while !dialed && tokio::time::Instant::now() < until {
+            dialed = a1.account.mls_test_is_dialing(to).await.unwrap()
+                || has_session(&a1, &b1).await && has_session(&b1, &a1).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(dialed, dials, "{step}");
+        if step == 2 {
+            go_on(&[&a1, &b1], 30_000).await;
+        }
+        a1.account.connect_account(b1.peer).await.unwrap();
+        settle!([&a1, &b1], has_session(&a1, &b1).await && has_session(&b1, &a1).await);
+    }
+}
+
+/// The contact saw another list of my account and has to look at it first, so the two go by different
+/// lists all the time. A text brings no more dials than its own pace.
+#[tokio::test]
+async fn lists_that_stay_different_bring_no_loop_of_dials() {
+    let (ra, rb) = (record(A, &[A1], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let seen_by_b = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let b1 = device(B, B1, &rb, &seen_by_b).await;
+    link(&a1, &b1).await;
+    befriend(&a1, &b1).await;
+    befriend(&b1, &a1).await;
+    a1.account.connect_account(b1.peer).await.unwrap();
+    settle!([&a1, &b1], has_session(&a1, &b1).await && has_session(&b1, &a1).await);
+
+    let other = packet(A, &[A1], 77, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+    publish(&seen_by_b, A, &other);
+    assert!(b1.account.refresh_record(a1.peer).await.is_err());
+    assert!(asks(&b1).await);
+
+    let before = b1.account.mls_test_sessions().await.unwrap().0;
+    let sent = send(&a1, &b1, 1, "waits for the question").await;
+    for _ in 0..300 {
+        for f in [&a1, &b1] {
+            f.clock.advance_monotonic_ms(1_000);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let dials = b1.account.mls_test_sessions().await.unwrap().0 - before;
+    assert!(dials <= 30, "{dials} dials in 300 s");
+    assert_ne!(delivery(&a1, sent.key).await, DeliveryState::Delivered);
+}
