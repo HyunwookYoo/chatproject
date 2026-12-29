@@ -350,7 +350,22 @@ async fn retained_republish_ack_stays_conflicted_until_lookup_and_explicit_confi
     assert_eq!(h.backend.published.load(Ordering::SeqCst), 1);
     no_authority(&h);
     // A signed backend fixture supplies the subsequent lookup; this is not a physical network trial.
-    *h.backend.lookup.lock().unwrap() = Some(accepted.packet);
+    // The held packet is only an older copy, so that lookup ends the conflict by itself.
+    *h.backend.lookup.lock().unwrap() = Some(accepted.packet.clone());
+    h.manager.publication(Action::Refresh).await.unwrap();
+    let records = &h.manager.local().unwrap().records;
+    assert!(records.conflict.is_none());
+    assert_eq!(records.state, PublicationState::Observed);
+    assert_eq!(h.backend.published.load(Ordering::SeqCst), 1);
+    assert!(h.manager.local_authorized());
+
+    // Another list is a real conflict: finding the accepted record still needs the explicit Confirm.
+    let mut local = retained_fixture();
+    let accepted = local.records.accepted.as_ref().unwrap().clone();
+    let mut other = accepted.record.clone();
+    other.devices[0].kind = DeviceKind::Mobile;
+    local.records.conflict = Some(signed(&local.keys, &other, ACCEPTED_SEQ));
+    let mut h = Harness::new(local, Some(accepted.packet.clone())).await;
     assert_eq!(
         h.manager
             .publication(Action::Refresh)
@@ -359,7 +374,7 @@ async fn retained_republish_ack_stays_conflicted_until_lookup_and_explicit_confi
             .code,
         ErrorCode::RecordConflict
     );
-    assert_eq!(h.backend.published.load(Ordering::SeqCst), 1);
+    h.no_effects();
     assert!(
         h.manager
             .local()
@@ -374,7 +389,7 @@ async fn retained_republish_ack_stays_conflicted_until_lookup_and_explicit_confi
         .publication(Action::Confirm(accepted.hash))
         .await
         .unwrap();
-    assert_eq!(h.backend.published.load(Ordering::SeqCst), 2);
+    assert_eq!(h.backend.published.load(Ordering::SeqCst), 1);
     assert!(h.manager.local().unwrap().records.conflict.is_none());
     assert!(!h.manager.view().publication.can_republish_accepted);
     let records = &h.manager.local().unwrap().records;
@@ -422,14 +437,10 @@ async fn retained_republish_new_lookup_evidence_disables_resend() {
         }
         let evidence = signed(&local.keys, &record, ACCEPTED_SEQ + 1);
         let mut h = Harness::new(local, Some(evidence.packet)).await;
-        assert_eq!(
-            h.manager
-                .publication(Action::Refresh)
-                .await
-                .unwrap_err()
-                .code,
-            ErrorCode::RecordConflict
-        );
+        let refreshed = h.manager.publication(Action::Refresh).await.map_err(|e| e.code);
+        // The held older copy is dropped, and then the same list at a higher seq is a renewal.
+        let renewal = case == "higher";
+        assert_eq!(refreshed, if renewal { Ok(()) } else { Err(ErrorCode::RecordConflict) });
         let before = h.bytes();
         assert!(!h.manager.view().publication.can_republish_accepted);
         assert_eq!(
@@ -438,11 +449,16 @@ async fn retained_republish_new_lookup_evidence_disables_resend() {
                 .await
                 .unwrap_err()
                 .code,
-            ErrorCode::AccountRestricted
+            // The displayed record is no longer the accepted one after a renewal.
+            if renewal { ErrorCode::RecordConflict } else { ErrorCode::AccountRestricted }
         );
         h.no_effects();
         assert!(h.bytes() == before);
-        no_authority(&h);
+        if renewal {
+            assert!(h.manager.local_authorized());
+        } else {
+            no_authority(&h);
+        }
         h.reload().await;
         assert!(h.bytes() == before);
     }

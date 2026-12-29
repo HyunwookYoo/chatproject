@@ -491,6 +491,168 @@ async fn a_text_that_is_sealed_again_is_pushed_once() {
     assert_eq!(to(&proxy), [2]);
 }
 
+/// 1 was off while 3 came in, and has pushed its text to 2 before it hears of that. The text goes out
+/// again when 1 is where the others are, also in a state that only a Welcome brings it to. Now the phone
+/// of 3 shows it too, and that of 2 does not show it twice.
+#[tokio::test]
+async fn a_text_that_is_sealed_again_is_pushed_to_whoever_came_in_between() {
+    for (apart, name) in [((0, 0), "behind"), ((1, 3), "switch"), ((7, 12), "rejoin")] {
+        let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+        let proxy = proxy(&net.backend);
+        let group = net.found(&[0, 1, 2]).await;
+        net.desktops(&[0, 1]);
+        net.phones(&[2]).await;
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            net.link(a, b).await;
+        }
+        net.know_phones(group, &[0, 1], &[2]).await;
+        net.go_on(6).await;
+        net.asleep(2).await;
+        net.cut(0, 1).await;
+        let commits = async |n: usize, commits: usize| {
+            for _ in 0..commits {
+                let store = net.store(n);
+                let made = store.group_make(group, None, &[], &[], &[], WALL).await;
+                made.unwrap();
+            }
+            net.reread(group, &[n]).await;
+        };
+        commits(1, apart.0).await;
+        net.text(1, group, 1, "for all").await;
+        net.pass_until(async || pushed(&proxy).len() == 1).await;
+        assert_eq!(to(&proxy), [2], "{name}");
+
+        net.admit(group, 0, &[3]).await;
+        commits(0, apart.1).await;
+        net.reread(group, &[3]).await;
+        net.link(0, 3).await;
+        net.phones(&[3]).await;
+        net.know_phones(group, &[0], &[3]).await;
+        net.asleep(3).await;
+        net.link(0, 1).await;
+        let sealed = async || net.store(1).group_look(group).await.unwrap().own_texts;
+        net.pass_until(async || sealed().await == 2).await;
+        net.go_on(30).await;
+        assert_eq!(net.texts(0, group).await, ["for all"], "{name}");
+        assert_eq!(to(&proxy), [2, 3], "{name}");
+        net.awake(3).await;
+        let last = pushed(&proxy).pop().unwrap();
+        net.receive(3, &last).await;
+        // The Commit that let 1 in again is not here yet.
+        if name == "rejoin" {
+            net.link(0, 3).await;
+            net.go_on(12).await;
+        }
+        assert_eq!(net.texts(3, group).await, ["for all"], "{name}");
+        assert_eq!(net.alerts(3, group), 1, "{name}");
+    }
+}
+
+/// 3 is in and has no leaf yet when 1 writes. The phone of 2 is off, and shows the text that is pushed at
+/// once. It is told nothing of the one that is sealed again for 3. Nobody has the handle of 3 by then, so 3
+/// gets no push either: the text is there as soon as its app is on and the others are.
+#[tokio::test]
+async fn a_text_that_waits_for_a_newcomer_is_pushed_once() {
+    for asleep in [false, true] {
+        let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+        let proxy = proxy(&net.backend);
+        let group = net.found(&[0, 1, 2]).await;
+        net.desktops(&[0, 1]);
+        net.phones(&[2, 3]).await;
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            net.link(a, b).await;
+        }
+        net.know_phones(group, &[0, 1], &[2]).await;
+        net.go_on(6).await;
+        net.asleep(2).await;
+        for n in [0, 1] {
+            net.never_commit(n, true).await;
+        }
+        net.come(group, 0, &[3]).await;
+        net.text(1, group, 1, "welcome").await;
+        net.pass_until(async || !pushed(&proxy).is_empty()).await;
+        net.go_on(30).await;
+        assert_eq!(to(&proxy), [2], "3 is asleep: {asleep}");
+
+        if asleep {
+            net.asleep(3).await;
+        } else {
+            net.link(0, 3).await;
+            net.link(1, 3).await;
+        }
+        let sealed = async || net.store(1).group_look(group).await.unwrap().own_texts;
+        assert_eq!(sealed().await, 1);
+        net.never_commit(0, false).await;
+        net.pass_until(async || sealed().await == 2).await;
+        net.go_on(30).await;
+        assert_eq!(to(&proxy), [2], "3 is asleep: {asleep}");
+        if asleep {
+            net.awake(3).await;
+            net.link(0, 3).await;
+            net.go_on(12).await;
+        }
+        let texts = net.texts(3, group).await;
+        assert_eq!(texts, ["welcome"], "3 is asleep: {asleep}");
+        assert_eq!(net.alerts(3, group), 1, "3 is asleep: {asleep}");
+
+        net.awake(2).await;
+        net.receive(2, &pushed(&proxy)[0]).await;
+        assert_eq!(net.alerts(2, group), 1);
+        net.link(0, 2).await;
+        net.go_on(12).await;
+        assert_eq!(net.texts(2, group).await, ["welcome"]);
+        assert_eq!(net.alerts(2, group), 1);
+        assert_eq!(to(&proxy), [2], "3 is asleep: {asleep}");
+    }
+}
+
+/// 0 and 1 each let 2 in, on branches of their own. 0 has pushed its text to 2 when its branch loses. On
+/// the other one the leaf of 2 is new to 0, but 2 has shown the text.
+#[tokio::test]
+async fn a_text_is_pushed_once_to_whoever_came_in_on_both_branches() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2]]).await;
+    let proxy = proxy(&net.backend);
+    let group = net.found(&[0, 1]).await;
+    net.desktops(&[0, 1]);
+    let (guest, first) = (net.person(2), StayId(group.0));
+    let accept = guest.accept(group, "person 2", &net.person(0), first, &[]);
+    let record = guest.published(&net.records[&net.cores[2].account]);
+    let ask = net.store(2).group_ask(group, WALL).await.unwrap();
+    for n in [0, 1] {
+        let store = net.store(n);
+        for entry in [&accept.entry, &record.entry, &ask] {
+            let taken = store.group_take(group, net.id(n), entry, WALL).await;
+            taken.unwrap();
+        }
+        let made = store.group_commit(group, false, WALL).await;
+        let made = made.unwrap().unwrap();
+        if n == 0 {
+            carry(group, &store, &net.store(2), WALL).await.unwrap();
+            let first = &made.entries[..1];
+            store.group_handed(group, first, net.id(2)).await.unwrap();
+        }
+    }
+    for _ in 0..3 {
+        let made = net.store(1).group_make(group, None, &[], &[], &[], WALL).await;
+        made.unwrap();
+    }
+    net.reread(group, &[0, 1, 2]).await;
+    net.phones(&[2]).await;
+    net.settle().await;
+    net.link(0, 2).await;
+    net.know_phones(group, &[0], &[2]).await;
+    net.asleep(2).await;
+    net.text(0, group, 1, "once").await;
+    net.pass_until(async || pushed(&proxy).len() == 1).await;
+    let look = async || net.store(0).group_look(group).await.unwrap();
+
+    net.link(0, 1).await;
+    net.pass_until(async || look().await.own_texts == 2).await;
+    net.go_on(30).await;
+    assert_eq!(net.texts(1, group).await, ["once"]);
+    assert_eq!(to(&proxy), [2]);
+}
+
 /// The phone never answers, and before that shows the text goes to it sealed anew.
 #[tokio::test]
 async fn a_text_that_is_sealed_again_before_the_phone_is_given_up_is_pushed_once() {

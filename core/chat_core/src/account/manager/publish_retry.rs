@@ -6,6 +6,8 @@ use crate::{CoreError, ErrorCode};
 use std::time::Duration;
 
 pub(super) const FAST_DELAYS_S: [u64; 5] = [3, 5, 10, 20, 40];
+/// A new device looks sooner for the list that finishes its link: a person waits for it.
+pub(super) const IMPORT_DELAYS_S: [u64; 7] = [1, 2, 3, 5, 10, 20, 40];
 pub(super) const STEADY_DELAY_S: u64 = 60;
 /// A resume nudge waits this long after the last attempt ended: the soonest the schedule itself
 /// tries again.
@@ -32,6 +34,7 @@ pub(super) enum Attempt {
     /// My record is in conflict. `reconcile` holds every lookup while it is, so only the user's
     /// `Resolve` or `RepublishAccepted` ends it, or, after a refused renewal with no signed
     /// record behind it (`PublishRetry::recheck`), a lookup that finds another device's renewal.
+    /// Any lookup ends one that is none by M3 5.1 (`drop_old_conflict`).
     Conflict,
     Published,
     Observed,
@@ -49,6 +52,8 @@ struct Streak {
     since: u64,
     attempts: u32,
     step: PublishStep,
+    /// A put got through.
+    put: bool,
 }
 
 #[derive(Default)]
@@ -63,6 +68,10 @@ pub(super) struct PublishRetry {
     kept: Option<Kept>,
     /// The attempt that ends next follows a refused renewal (`recheck`).
     recheck: bool,
+    /// The attempts look for the list of a pending import.
+    pub(super) import: bool,
+    /// The put that ends next is looked up at once (`confirm_at_once`).
+    at_once: bool,
 }
 impl PublishRetry {
     pub(super) fn start(&mut self, now: u64) {
@@ -81,6 +90,7 @@ impl PublishRetry {
     ) -> Option<Duration> {
         self.ended = Some(ended);
         let recheck = std::mem::take(&mut self.recheck);
+        let at_once = std::mem::take(&mut self.at_once);
         let step = match attempt {
             Attempt::Observed | Attempt::Blocked | Attempt::Conflict => {
                 self.streak = None;
@@ -97,10 +107,31 @@ impl PublishRetry {
         };
         let streak = self.open(now);
         streak.attempts = streak.attempts.saturating_add(1);
+        // The servers are back: the delays start fast again, so the put is soon looked for. Once in a
+        // streak, so that servers that come and go are not asked more.
+        let back = attempt == Attempt::Published && !streak.put && streak.step == PublishStep::NoAnswer;
+        streak.put |= attempt == Attempt::Published;
         streak.step = step;
+        if back {
+            self.done = 0;
+        }
+        if at_once && attempt == Attempt::Published {
+            return Some(Duration::ZERO);
+        }
+        let delays = if self.import { IMPORT_DELAYS_S.as_slice() } else { &FAST_DELAYS_S };
+        let delay = delays.get(self.done as usize).copied().unwrap_or(STEADY_DELAY_S);
         self.done = self.done.saturating_add(1);
-        let delay = FAST_DELAYS_S.get(self.done as usize - 1).copied().unwrap_or(STEADY_DELAY_S);
         Some(Duration::from_secs(delay))
+    }
+    /// The wait before the first look of a pending import; the next ones follow on from it.
+    pub(super) fn first_import_delay(&mut self) -> Duration {
+        self.done = 1;
+        Duration::from_secs(IMPORT_DELAYS_S[0])
+    }
+    /// The next attempt puts a new list. The one after it, which looks for that list, does not
+    /// wait, but for a put that failed.
+    pub(super) fn confirm_at_once(&mut self) {
+        self.at_once = true;
     }
     /// The next delays start fast again; the streak keeps its start and count.
     pub(super) fn reset(&mut self) {
@@ -151,6 +182,7 @@ impl PublishRetry {
             since: now,
             attempts: 0,
             step: PublishStep::Trying,
+            put: false,
         })
     }
 }
@@ -203,6 +235,41 @@ mod tests {
         );
         assert_eq!(end(&mut r, Attempt::Observed, 1004), None);
         assert_eq!(r.progress(1064), None);
+    }
+
+    #[test]
+    fn the_first_put_after_an_outage_is_looked_for_soon() {
+        let mut r = PublishRetry::default();
+        r.start(1000);
+        for _ in 0..7 {
+            end(&mut r, Attempt::Unanswered, 1000);
+        }
+        // Servers that come and go start the fast delays only once.
+        let answers = [Attempt::Published, Attempt::Unanswered].repeat(4);
+        let got: Vec<Option<u64>> = answers.into_iter().map(|a| end(&mut r, a, 1000)).collect();
+        assert_eq!(got, [3, 5, 10, 20, 40, 60, 60, 60].map(Some));
+    }
+
+    #[test]
+    fn a_pending_import_looks_after_1_2_3_and_5_seconds_and_then_as_the_rest() {
+        let mut r = PublishRetry { import: true, ..Default::default() };
+        r.start(1000);
+        assert_eq!(r.first_import_delay().as_secs(), 1);
+        let got: Vec<Option<u64>> = (0..8).map(|_| end(&mut r, Attempt::Published, 1000)).collect();
+        assert_eq!(got, [2, 3, 5, 10, 20, 40, 60, 60].map(Some));
+    }
+
+    #[test]
+    fn a_new_list_is_looked_up_at_once_after_its_put_and_only_then() {
+        let mut r = PublishRetry::default();
+        r.start(1000);
+        r.confirm_at_once();
+        assert_eq!(end(&mut r, Attempt::Published, 1000), Some(0));
+        assert_eq!(end(&mut r, Attempt::Published, 1000), Some(3));
+        r.reset();
+        r.confirm_at_once();
+        assert_eq!(end(&mut r, Attempt::Unanswered, 1000), Some(3));
+        assert_eq!(end(&mut r, Attempt::Published, 1000), Some(5));
     }
 
     #[test]

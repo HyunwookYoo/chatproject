@@ -463,13 +463,21 @@ impl MailboxDbOp {
 pub(crate) enum HandoffOutcome {
     /// The recipient `receiver` stored it: the row goes, and a `Delivered` note tells the origin.
     Acked { receiver: InstallationId },
-    /// The recipient could not open it: it is not tried again, and a `HandoffStop` note tells
-    /// the origin, which alone re-encrypts.
+    /// The recipient has the group and could not open it: it is not tried again, and a
+    /// `HandoffStop` note tells the origin, which alone re-encrypts.
     Stop { class: u8, epoch: u64 },
-    /// No answer, `Busy`, no session: tried again after the back-off (capped at 30 s).
+    /// No answer, `Busy`, no session, or not in the group yet: tried again after the back-off
+    /// (capped at 30 s).
     Retry,
+    /// Not in the group, or without this contact, after many tries: a message is tried again as
+    /// before, and anything else after `REFUSED_RETRY_MS`. That is a push handle or queue address, or a
+    /// text whose message did not come from the origin's log yet. This device cannot tell which.
+    Refused,
 }
 
+/// How long a ciphertext waits that a device without its group or this contact refused many times, while
+/// its message is not here. It ends with the row, which is pruned.
+const REFUSED_RETRY_MS: u64 = 3_600_000;
 /// Most handed-off ciphertexts one `HandoffDue` returns.
 pub(crate) const HANDOFF_DUE_MAX: usize = 32;
 /// `mailbox_handoff.next_retry_at_ms` of a ciphertext the recipient could not open: never due
@@ -1329,9 +1337,16 @@ fn handoff_result(
             })?;
             Ok(1)
         }
-        HandoffOutcome::Retry => {
+        HandoffOutcome::Retry | HandoffOutcome::Refused => {
             let attempts = attempts.saturating_add(1).min(u64::from(u32::MAX));
-            let next = now.saturating_add(retry_delay_capped(attempts, MAILBOX_MAX_DELAY_MS));
+            let rare = matches!(outcome, HandoffOutcome::Refused)
+                && !has_message(tx, identity, origin, conversation, msg_id)?;
+            let wait = if rare {
+                REFUSED_RETRY_MS
+            } else {
+                retry_delay_capped(attempts, MAILBOX_MAX_DELAY_MS)
+            };
+            let next = now.saturating_add(wait);
             tx.execute(
                 "UPDATE mailbox_handoff SET attempts=?4,next_retry_at_ms=?5 WHERE origin_install=?1 AND conversation=?2 AND msg_id=?3",
                 params![
@@ -1470,6 +1485,27 @@ fn serve_page(
         next_seq,
         more,
     })
+}
+
+/// Whether message `msg_id` that `origin` of this account sent is here.
+fn has_message(
+    tx: &Transaction,
+    identity: Identity,
+    origin: InstallationId,
+    conversation: ConversationId,
+    msg_id: MessageId,
+) -> R<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4)",
+        params![
+            conversation.0.as_slice(),
+            identity.peer.0.as_slice(),
+            origin.0.as_slice(),
+            msg_id.0.as_slice()
+        ],
+        |r| r.get(0),
+    )
+    .map_err(sql)
 }
 
 /// A note pulled from another own device's log (spec 6.4, 7). `Delivered`: the message of this
@@ -1985,6 +2021,45 @@ mod tests {
         };
         assert_eq!(left(), [[1; 16]]);
         assert!(left().is_empty());
+    }
+
+    /// Refused many times, a ciphertext whose message is not here is tried once an hour, as it may be a
+    /// text. With the message here, it is tried as often as before. It ends when it is pruned.
+    #[test]
+    fn refused_ciphertext_is_tried_each_hour_until_its_message_is_here() {
+        let mut c = fresh();
+        let me = Identity {
+            peer: PeerId([1; 32]),
+            installation: InstallationId([2; 32]),
+        };
+        let row = (InstallationId([3; 32]), ConversationId([4; 32]), MessageId([5; 16]));
+        c.execute(
+            "INSERT INTO mailbox_handoff VALUES(?1,?2,?3,zeroblob(32),x'01',300,0,5)",
+            params![row.0.0.as_slice(), row.1.0.as_slice(), row.2.0.as_slice()],
+        )
+        .unwrap();
+        let tx = c.transaction().unwrap();
+        let refused = |now: u64| -> u64 {
+            let hash = Sha256::digest([1]).into();
+            handoff_result(&tx, me, row, hash, HandoffOutcome::Refused, now, 0).unwrap();
+            let next = "SELECT next_retry_at_ms FROM mailbox_handoff";
+            tx.query_row(next, [], |r| uint(r, 0)).unwrap() - now
+        };
+        assert_eq!(refused(10), 3_600_000);
+        assert_eq!(refused(4_000_000), 3_600_000);
+        tx.execute(
+            "INSERT INTO conversation VALUES(?1,zeroblob(32),0,zeroblob(32),0,0,1)",
+            params![row.1.0.as_slice()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO message(conversation,sender_peer,sender_install,msg_id,lamport,prev_hash,payload_hash,sent_at_ms,recv_at_ms,body,outgoing,outcome,seen_local,cancel_requested,attempted_receivers) VALUES(?1,?2,?3,?4,1,zeroblob(32),zeroblob(32),1,1,'text',1,0,1,0,x'')",
+            params![row.1.0.as_slice(), me.peer.0.as_slice(), row.0.0.as_slice(), row.2.0.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(refused(8_000_000), MAILBOX_MAX_DELAY_MS);
+        prune(&tx, MAILBOX_RETENTION_MS + 6).unwrap();
+        assert_eq!(tx.query_row("SELECT count(*) FROM mailbox_handoff", [], |r| uint(r, 0)).unwrap(), 0);
     }
 
     #[test]

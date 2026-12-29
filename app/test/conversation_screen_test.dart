@@ -573,6 +573,69 @@ void main() {
   );
 
   testWidgets(
+    'a new device of the contact is one line that goes when it is put away',
+    (t) async {
+      await f.open();
+      f.newDevice(3, shown: false);
+      await show(t);
+      expect(find.text('상대에게 새 기기가 있어요'), findsNothing, reason: 'that is 3');
+
+      f.newDevice(4, shown: true);
+      await t.pumpAndSettle();
+      expect(find.text('상대에게 새 기기가 있어요'), findsOneWidget);
+      expect(find.byType(TextField), findsOneWidget, reason: 'can be sent');
+      f.accountClient.commandError = const rust.CoreError(
+        code: rust.ErrorCode.storageFull,
+        detail: 'private',
+      );
+      await t.tap(find.text('닫기'));
+      await t.pumpAndSettle();
+      expect(find.text('상대에게 새 기기가 있어요'), findsOneWidget);
+      expect(find.text('닫지 못했어요. 다시 시도해 주세요.'), findsOneWidget);
+
+      // Another new device, that this one tap puts away.
+      f.newDevice(5, shown: true, list: 8);
+      await t.pumpAndSettle();
+      expect(find.text('상대에게 새 기기가 있어요'), findsOneWidget);
+      expect(find.text('닫지 못했어요. 다시 시도해 주세요.'), findsNothing);
+      f.accountClient.commandError = null;
+      await t.tap(find.text('닫기'));
+      f.newDevice(6, shown: false, list: 8);
+      await t.pumpAndSettle();
+      expect(f.accountClient.dismissed.map((d) => d.$1), [bytes(2), bytes(2)]);
+      expect(f.accountClient.dismissed.map((d) => d.$2), [bytes(9), bytes(8)]);
+      expect(find.text('상대에게 새 기기가 있어요'), findsNothing);
+
+      f.newDevice(7, shown: true);
+      await t.pumpAndSettle();
+      expect(find.text('상대에게 새 기기가 있어요'), findsOneWidget);
+      expect(find.text('닫지 못했어요. 다시 시도해 주세요.'), findsNothing);
+    },
+  );
+
+  testWidgets('the new device line fits large type and is read out', (t) async {
+    await f.open();
+    t.view.physicalSize = const Size(720, 1280);
+    t.view.devicePixelRatio = 2;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    final semantics = t.ensureSemantics();
+    f.newDevice(3, shown: true);
+    f.accountClient.commandError = StateError('no');
+    await show(t, scale: 2);
+    await t.tap(find.bySemanticsLabel('새 기기 알림 닫기'));
+    await t.pumpAndSettle();
+    expect(t.takeException(), isNull);
+    for (final text in ['상대에게 새 기기가 있어요', '닫지 못했어요. 다시 시도해 주세요.']) {
+      expect(
+        t.getSemantics(find.text(text)),
+        isSemantics(label: text, isLiveRegion: true),
+      );
+    }
+    semantics.dispose();
+  });
+
+  testWidgets(
     'conversation with a deleted contact keeps history without a composer',
     (t) async {
       await t.binding.setSurfaceSize(const Size(800, 1600));

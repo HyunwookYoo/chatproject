@@ -6,8 +6,9 @@
 //!   group has a tag of its own; a conversation without a handle, or with one issued
 //!   `RENEW_AFTER_MS` ago, gets a new one from `/handle`. So does the own-device handle of an
 //!   Android device with another own device (it rides the kind 18 `Announce`). Checked right
-//!   after `push_configure` and `push_set_token`, on `push_renew_due`, and every
-//!   `RENEW_CHECK_MS` while the core runs.
+//!   after `push_configure` and `push_set_token`, when a conversation gets a group, on
+//!   `push_renew_due`, and every `RENEW_CHECK_MS` while the core runs. When the proxy could not be
+//!   reached, the next check comes sooner: 1 s later, doubling up to `RENEW_CHECK_MS`.
 //! * The `/handle` requests run in a spawned task, one after another, and stop at the first
 //!   failure; nothing waits on them inside a transaction or an actor turn. Their result is
 //!   stored by one short transaction, and only if push did not go off and the token did not
@@ -61,11 +62,11 @@ use crate::message::{
     group_store::entries::REFUSED,
     mls_group::Delivery,
     push_store::{
-        CopyLeft, FirstAttempt, FrameKind, Issued, PushBatch, PushDbOp, PushDbReply, PushDue,
-        PushTo, RenewPlan, Tagged, TaggedOf,
+        CopyLeft, DIAL_TRIES, FirstAttempt, FrameKind, Issued, PushBatch, PushDbOp, PushDbReply,
+        PushDue, PushTo, RenewPlan, Tagged, TaggedOf,
     },
     store::{MessageDbOp, MessageDbReply},
-    types::{ConversationId, MessageId, MessageKey},
+    types::{ConversationId, MessageKey},
 };
 use crate::mls::{
     group::{CLASS_NO_GROUP, MAX_MLS_MESSAGE_BYTES},
@@ -88,6 +89,9 @@ const RENEW_CHECK_MS: u64 = 3_600_000;
 const HANDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A recipient of a queued frame without a session is dialed at most this often.
 const DIAL_RETRY_MS: u64 = 30_000;
+/// A routing frame that its recipient has refused for want of the group is given up at this try
+/// over a session: about a day of connection (`message::scheduler::retry_delay`).
+pub(super) const REFUSED_TRIES: u64 = 300;
 /// The queue is looked through for recipients to dial at most this often.
 const DIAL_CHECK_MS: u64 = 1_000;
 /// Outer bound of one `/push` request, whatever the proxy implementation bounds itself to.
@@ -176,6 +180,8 @@ pub(crate) struct Runtime {
     waiters: Vec<oneshot::Sender<Result<RenewSummary, CoreError>>>,
     /// Scheduler time of the next renewal check.
     check_at: u64,
+    /// The renewals in a row that did not reach the proxy.
+    misses: u64,
     /// Some conversation may have a state not sealed yet.
     seal_due: bool,
     /// `push_local` was read (`own_handle` is what it holds).
@@ -233,13 +239,15 @@ pub(crate) enum PushEvent {
         ticket: u64,
         generation: u64,
         issued: Box<Issued>,
+        /// The proxy could not be reached (`is_down`), so something is still due.
+        down: bool,
     },
     Delivered {
         ticket: u64,
         conversation: ConversationId,
         recipient: InstallationId,
         kind: FrameKind,
-        msg_id: MessageId,
+        wire: Vec<u8>,
         outcome: Delivery,
     },
     /// The proxy answered `gone` for these handles of a `/push` (see `PushBatch`).
@@ -554,6 +562,16 @@ async fn issue(
     BASE64URL_NOPAD
         .decode(response.handle.as_bytes())
         .map_err(|_| PushError::Malformed)
+}
+
+/// Whether the proxy, or the server in front of it, could not take the request. Any other answer is a
+/// refusal, which would come again.
+fn is_down(error: &PushError) -> bool {
+    match error {
+        PushError::Network | PushError::Timeout => true,
+        PushError::Status(status) => *status >= 500,
+        PushError::Malformed => false,
+    }
 }
 
 #[cfg(feature = "push-http")]
@@ -1184,6 +1202,11 @@ impl Manager {
         self.start_renewal(now_ms, request).await;
     }
 
+    /// A handle or a withdrawal may have to be sealed for a conversation.
+    pub(super) fn push_seal_soon(&mut self) {
+        self.messages.push.seal_due = true;
+    }
+
     /// Something has a tag without a handle.
     pub(super) fn push_renew_soon(&mut self) {
         self.messages.push.check_at = 0;
@@ -1251,7 +1274,7 @@ impl Manager {
             } = plan;
             let live = || current.load(Ordering::SeqCst) == generation;
             let mut handles = Vec::new();
-            let mut failed = false;
+            let (mut failed, mut down) = (false, false);
             for (conversation, tag) in due {
                 if !live() {
                     failed = true;
@@ -1260,8 +1283,9 @@ impl Manager {
                 match issue(&*proxy, platform, &token, tag).await {
                     Ok(handle) => handles.push((conversation, tag, handle)),
                     // The rest stays due for the next check.
-                    Err(_) => {
+                    Err(error) => {
                         failed = true;
+                        down = is_down(&error);
                         break;
                     }
                 }
@@ -1270,9 +1294,11 @@ impl Manager {
             if let Some(tag) = own
                 && !failed
                 && live()
-                && let Ok(handle) = issue(&*proxy, platform, &token, tag).await
             {
-                own_handle = Some((tag, handle));
+                match issue(&*proxy, platform, &token, tag).await {
+                    Ok(handle) => own_handle = Some((tag, handle)),
+                    Err(error) => down = is_down(&error),
+                }
             }
             let issued = Box::new(Issued {
                 platform,
@@ -1286,6 +1312,7 @@ impl Manager {
                     ticket,
                     generation,
                     issued,
+                    down,
                 }))
                 .await;
         });
@@ -1308,13 +1335,17 @@ impl Manager {
                 ticket,
                 generation,
                 issued,
-            } => self.push_issued(ticket, generation, issued).await,
+                down,
+            } => {
+                self.push_missed(down);
+                self.push_issued(ticket, generation, issued).await;
+            }
             PushEvent::Delivered {
                 ticket,
                 conversation,
                 recipient,
                 kind,
-                msg_id,
+                wire,
                 outcome,
             } => {
                 let push = &mut self.messages.push;
@@ -1327,7 +1358,7 @@ impl Manager {
                     conversation,
                     recipient,
                     kind,
-                    msg_id,
+                    wire,
                     outcome,
                     now: self.schedule_now(),
                 };
@@ -1379,6 +1410,18 @@ impl Manager {
                     self.push_full_sync(request).await;
                 }
             }
+        }
+    }
+
+    /// A renewal ended. One that did not reach the proxy is followed by another one soon, but later each
+    /// time, so that a proxy in trouble is not asked too often.
+    fn push_missed(&mut self, down: bool) {
+        let now = self.schedule_now();
+        let push = &mut self.messages.push;
+        push.misses = if down { push.misses.saturating_add(1) } else { 0 };
+        if down {
+            let wait = crate::message::scheduler::retry_delay_capped(push.misses, RENEW_CHECK_MS);
+            push.check_at = push.check_at.min(now.saturating_add(wait));
         }
     }
 
@@ -1462,7 +1505,8 @@ impl Manager {
         }
     }
 
-    /// Hash of this account's device list (without revoked devices) and the peers' records.
+    /// Hash of this account's device list (without revoked devices), the peers' records and which
+    /// of their devices are out.
     fn push_fingerprint(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         if let Ok(local) = self.local() {
@@ -1475,6 +1519,9 @@ impl Manager {
             for remote in &local.remote {
                 hash.update(remote.peer.0);
                 hash.update(remote.accepted.hash);
+            }
+            for out in local.contacts.iter().flat_map(|c| &c.left) {
+                hash.update(out.0);
             }
         }
         hash.finalize().into()
@@ -2031,16 +2078,24 @@ impl Drop for NetworkUse {
 }
 
 /// What a routing frame's (`PushHandle`, `QueueRef`) delivery attempt's answer means for its
-/// queued row: a Commit's (`delivery_outcome`), except that a recipient without the group yet is
-/// tried again. Unlike a text, the frame goes with no `Welcome` ahead of it, and the group's own
-/// delivery may not have brought one yet (E2E m8: a slow phone); dropped, it would be lost until
-/// the next frame, a queue's 7 days on.
-fn routing_outcome(result: &Result<MlsReply, ErrorCode>) -> Delivery {
+/// queued row: a Commit's (`delivery_outcome`), except that a recipient without the group yet, or
+/// with another one, is tried again. Unlike a text, the frame goes with no `Welcome` ahead of it,
+/// and the group's own delivery may not have brought one yet (E2E m8: a slow phone); dropped, it
+/// would be lost until the next frame, a queue's 7 days on. If this device is the one that changes
+/// groups, it seals the frame again there (`mls_group::give`). Two devices may also stay in
+/// different groups for good, so that ends after `REFUSED_TRIES`. `attempts`: the tries before this
+/// one, counted from the start again when the recipient takes its `Welcome` (`push_joined`) or a
+/// newer frame takes the row.
+///
+/// A recipient that has deleted this contact may add it again, so the frame stays. It is not dialed for
+/// the frame after `DIAL_TRIES`.
+fn routing_outcome(result: &Result<MlsReply, ErrorCode>, attempts: u64) -> Delivery {
     match result {
         Ok(MlsReply::DecryptFailed {
             class: CLASS_NO_GROUP,
             ..
-        }) => Delivery::Retry,
+        }) if attempts.saturating_add(1) < REFUSED_TRIES => Delivery::Refused,
+        Ok(MlsReply::ContactRequired) if attempts < DIAL_TRIES => Delivery::Refused,
         result => super::mls::delivery_outcome(result),
     }
 }
@@ -2063,14 +2118,14 @@ fn push_launch(
     ticket: u64,
 ) {
     tokio::spawn(async move {
-        let outcome = routing_outcome(&super::mls::exchange(&session, &row.wire).await);
+        let outcome = routing_outcome(&super::mls::exchange(&session, &row.wire).await, row.attempts);
         let _ = mailbox
             .send(Input::Push(PushEvent::Delivered {
                 ticket,
                 conversation: row.conversation,
                 recipient: row.recipient,
                 kind: row.kind,
-                msg_id: row.msg_id,
+                wire: row.wire,
                 outcome,
             }))
             .await;
@@ -2089,5 +2144,24 @@ mod tests {
         assert!(!stops(ErrorCode::AccountRestricted, REFUSED));
         assert!(!stops(ErrorCode::InvalidMessage, ""));
         assert!(!stops(ErrorCode::StorageCorrupt, ""));
+    }
+
+    /// A device without a group, or with another one, is worth another try: it may still join this
+    /// one. Not for ever: it may also stay as it is. No answer is not a refusal.
+    #[test]
+    fn routing_frame_waits_for_a_device_to_join_the_group() {
+        for epoch in [0, 1] {
+            let class = CLASS_NO_GROUP;
+            let refused = Ok(MlsReply::DecryptFailed { class, epoch });
+            assert_eq!(routing_outcome(&refused, 0), Delivery::Refused);
+            assert_eq!(routing_outcome(&refused, REFUSED_TRIES - 2), Delivery::Refused);
+            assert_eq!(routing_outcome(&refused, REFUSED_TRIES - 1), Delivery::Settled);
+        }
+        let deleted = Ok(MlsReply::ContactRequired);
+        assert_eq!(routing_outcome(&deleted, DIAL_TRIES - 1), Delivery::Refused);
+        assert_eq!(routing_outcome(&deleted, DIAL_TRIES), Delivery::Retry);
+        assert_eq!(routing_outcome(&deleted, REFUSED_TRIES), Delivery::Retry);
+        let silent = Err(ErrorCode::NetworkTimeout);
+        assert_eq!(routing_outcome(&silent, REFUSED_TRIES), Delivery::Retry);
     }
 }

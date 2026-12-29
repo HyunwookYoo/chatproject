@@ -246,6 +246,17 @@ async fn offline_peer_does_not_starve_other_peer() {
             .all(|m| m.state != DeliveryState::Delivered)
     );
 }
+/// A record that is over holds the text back for 20 s of the clock, and does not block it.
+async fn still_queued(f: &Fixture, key: chat_core::storage_fixture::MessageKey) {
+    let messages = f.account.storage_test_fixture().messages().await.unwrap();
+    for _ in 0..20 {
+        f.clock.advance_monotonic_ms(1_000);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let rows = messages.load_messages(key.conversation, None, 50).await.unwrap();
+        let text = rows.items.iter().find(|m| m.key == key).unwrap();
+        assert_eq!(text.state, DeliveryState::Queued);
+    }
+}
 #[tokio::test]
 async fn ninety_days_preserves_jobs_but_not_auth() {
     let (a, b, _) = pair().await;
@@ -257,7 +268,7 @@ async fn ninety_days_preserves_jobs_but_not_auth() {
     a.clock.advance_monotonic_ms(90 * 86400 * 1000);
     b.clock.advance_monotonic_ms(90 * 86400 * 1000);
     let m = enqueue(&a, &b).await;
-    wait_state(&a, m.key, DeliveryState::Blocked).await;
+    still_queued(&a, m.key).await;
     assert_eq!(
         a.account
             .storage_test_fixture()
@@ -269,11 +280,10 @@ async fn ninety_days_preserves_jobs_but_not_auth() {
     );
     assert_eq!(a.account.message_test_write_starts().await.unwrap().0, 0);
     // Normal owners publish new records; old clock/grant state alone cannot resume.
-    a.account.refresh_record(a.peer).await.unwrap();
-    a.account.refresh_record(a.peer).await.unwrap();
     b.account.refresh_record(b.peer).await.unwrap();
     b.account.refresh_record(b.peer).await.unwrap();
-    a.account.connect_account(b.peer).await.unwrap();
+    a.account.refresh_record(a.peer).await.unwrap();
+    a.account.refresh_record(a.peer).await.unwrap();
     wait_state(&a, m.key, DeliveryState::Delivered).await;
 }
 
@@ -421,6 +431,8 @@ async fn same_wire_after_lost_ack_and_crash() {
         .unwrap()
         .receipt_retry;
     assert_eq!(progress, Some((2, NOW * 1000 + 2000)));
+    // The new session makes the receipt due. It stays here to be looked at.
+    b.account.message_test_hold_scheduler(true).await.unwrap();
     let a = tokio::time::timeout(Duration::from_secs(5), reopen(a, backend, NOW))
         .await
         .unwrap();
@@ -445,8 +457,8 @@ async fn same_wire_after_lost_ack_and_crash() {
             .await
             .unwrap()
             .receipt_retry,
-        progress,
-        "duplicate text must preserve the existing obligation's retry progress"
+        Some((2, NOW * 1000)),
+        "duplicate text must preserve the existing obligation's tries, and the new session makes it due"
     );
     let rows = b
         .account
@@ -1050,14 +1062,20 @@ async fn expired_acquisition_cannot_enter_signature_write() {
     tokio::time::timeout(Duration::from_secs(5), pause.wait_entered())
         .await
         .unwrap();
-    a.clock.set_unix_seconds(NOW + 601);
+    a.clock.set_unix_seconds(NOW + 8 * 86_400);
     pause.release();
-    wait_state(&a, m.key, DeliveryState::Blocked).await;
+    still_queued(&a, m.key).await;
     assert_eq!(
         a.account.message_test_proof_write_starts().await.unwrap(),
         0
     );
     assert_eq!(a.account.message_test_write_starts().await.unwrap().0, 0);
+    b.clock.set_unix_seconds(NOW + 8 * 86_400);
+    for f in [&b, &a] {
+        f.account.refresh_record(f.peer).await.unwrap();
+        f.account.refresh_record(f.peer).await.unwrap();
+    }
+    wait_state(&a, m.key, DeliveryState::Delivered).await;
 }
 #[tokio::test]
 async fn lifecycle_cancels_before_signature_and_current_proof_can_resume() {
@@ -1501,7 +1519,7 @@ fn hold_lookups(backend: &Backend, peer: PeerId) -> Arc<tokio::sync::Notify> {
 
 /// A text to a peer whose record this device holds goes out under that record at once (spec
 /// 2.5, 14.1): A's lookup of B's record is held, and the text is delivered meanwhile. When the
-/// held lookup then returns a newer record of B without the device the session was made with,
+/// held lookup then returns the record of B's recovery, without the device the session was made with,
 /// A takes it as it takes that record from any lookup: held as a conflict, the session with
 /// that device ended, and the next text to B blocked.
 #[tokio::test]
@@ -1515,7 +1533,7 @@ async fn held_lookup_leaves_a_text_under_the_stored_record_delivered() {
         "A did not look B's record up beside the dial"
     );
     // B's other device took the place of the one A's session is with.
-    let removed = packet(2, &[13], 2, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+    let removed = packet(2, &[13], 9, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
     backend.packets.lock().unwrap().insert(b.peer, removed);
     let ended = not_ready(&a, b.peer, ib);
     backend.lookup_holds.lock().unwrap().clear();
@@ -1559,6 +1577,54 @@ async fn held_lookup_leaves_a_text_under_the_stored_record_delivered() {
     })
     .await
     .expect("a text to the account in conflict was not blocked");
+}
+
+/// B replaced its device while a text of A is on its way there: the text dials that device
+/// (`dialing`), or went to it over a session. A's lookup says so meanwhile. The text is not blocked, as
+/// there is nothing for A's user to look at, and goes to the new device once that is on.
+#[tokio::test]
+async fn a_text_goes_on_when_the_device_it_goes_to_leaves_the_list() {
+    for dialing in [true, false] {
+        let (a, b, backend, ib) = stored_records().await;
+        let point = if dialing {
+            chat_core::account::MessagePoint::Proof
+        } else {
+            a.account.connect_account(b.peer).await.unwrap();
+            chat_core::account::MessagePoint::FirstByte
+        };
+        let mut pause = a.account.message_test_pause(point).await.unwrap();
+        let text = enqueue_id(&a, &b, 10).await;
+        tokio::time::timeout(Duration::from_secs(5), pause.wait_entered()).await.unwrap();
+        let replaced = packet(2, &[13], 2, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
+        backend.packets.lock().unwrap().insert(b.peer, replaced.clone());
+        a.account.refresh_record(b.peer).await.unwrap();
+        pause.release();
+        let state = async || {
+            let messages = a.account.storage_test_fixture().messages().await.unwrap();
+            let rows = messages.load_messages(text.key.conversation, None, 50).await.unwrap();
+            rows.items.into_iter().find(|m| m.key == text.key).unwrap().state
+        };
+        for _ in 0..40 {
+            a.clock.advance_monotonic_ms(1_000);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_ne!(state().await, DeliveryState::Blocked, "{dialing}");
+        }
+        assert_eq!(not_ready(&a, b.peer, ib), 1 + usize::from(!dialing));
+        assert_ne!(state().await, DeliveryState::Delivered, "{dialing}");
+
+        let new = Fixture::new(2, 13, &replaced, backend.clone()).await;
+        new.account.message_test_m4_peer(true).await.unwrap();
+        contacts(&new, &a).await;
+        a.route(&new).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while state().await != DeliveryState::Delivered {
+                a.clock.advance_monotonic_ms(1_000);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the new device did not get it, {dialing}"));
+    }
 }
 
 /// The record A holds for B is older than the one B shows: B renewed it since (each device

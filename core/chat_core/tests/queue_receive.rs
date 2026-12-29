@@ -716,6 +716,27 @@ async fn text_ahead_of_its_commit_is_held_until_the_commit_comes() {
     assert_eq!(texts_from(&a1, conv, b_peer).await.len(), 1);
 }
 
+/// A text of a group B1 made for itself, in the queue of A1, which has another one: that group
+/// may never come. A1 acknowledges the entry and does not hold it.
+#[tokio::test]
+async fn text_of_another_group_is_acknowledged_not_held() {
+    let (a1, b1, _net, conv, server) = announced().await;
+    let queue = active(&a1).await.remove(0);
+    let member = a1.account.storage_test_fixture().messages().await.unwrap().mls_key_package().await.unwrap();
+    off(&a1, &[&b1]).await;
+    b1.account.mls_test_hold_delivery(true).await.unwrap();
+    b1.account.message_test_hold_scheduler(true).await.unwrap();
+    let groups = b1.account.storage_test_fixture().messages().await.unwrap();
+    groups.mls_drop_group(conv).await.unwrap();
+    groups.mls_create_group(conv, a1.peer, vec![member], NOW * 1000).await.unwrap();
+    let key = put_text(&b1, &a1, &server, &queue, 1).await;
+    let _b1 = stop(b1);
+
+    online(&a1).await;
+    settle!([&a1], held(&server, &queue).await == 0);
+    assert!(message(&a1, key).await.is_none());
+}
+
 /// Review I1: A1 rejoins the group (it asked B1, and learned the group's first-Commit hash
 /// from it) while B1 holds back its deliveries: the Welcome that adds A1 comes only through
 /// the queue, and A1 joins the group with it.

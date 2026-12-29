@@ -132,6 +132,7 @@ impl Payload {
                 known_installation: None,
                 new_device: false,
                 intro: None,
+                left: Vec::new(),
             });
         }
         wire::canonical(
@@ -146,6 +147,15 @@ impl Payload {
             ),
         )?;
         Ok(payload)
+    }
+    /// The base list of an encoded payload, without decoding the rest.
+    pub(crate) fn base_of(input: &[u8]) -> Option<[u8; 32]> {
+        let mut d = Decoder::new(input);
+        d.array().ok()?;
+        for _ in 0..5 {
+            d.skip().ok()?;
+        }
+        wire::bytes(&mut d).ok()
     }
     pub(crate) fn matches_device(&self, device: &DeviceKeys) -> bool {
         self.cert.installation_id == device.installation_id()
@@ -365,6 +375,7 @@ mod tests {
             known_installation: None,
             new_device: false,
             intro: None,
+            left: Vec::new(),
         }];
         (
             device,
@@ -446,6 +457,7 @@ mod tests {
                             known_installation: None,
                             new_device: false,
                             intro: None,
+                            left: Vec::new(),
                         }
                     })
                     .collect();

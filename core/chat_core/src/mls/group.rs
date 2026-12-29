@@ -410,7 +410,7 @@ pub(crate) fn open(
         .map_err(|_| fail(CLASS_OTHER))?
         .ok_or(fail(CLASS_NO_GROUP))?;
     if protocol.group_id() != group.group_id() {
-        return Err(fail(CLASS_OTHER));
+        return Err(fail(CLASS_NO_GROUP));
     }
     let (message_epoch, current) = (protocol.epoch().as_u64(), group.epoch().as_u64());
     let processed = group.process_message(p, protocol).map_err(|error| {

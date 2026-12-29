@@ -122,6 +122,7 @@ pub fn migration_states() -> Vec<Option<StoredPlaintext>> {
         known_installation: Some(other.installation_id()),
         new_device: true,
         intro: None,
+        left: Vec::new(),
     };
     let mut pairs = crate::account::pair::transaction::PairState::default();
     for (index, stage) in [
@@ -306,6 +307,7 @@ pub fn mls_account(own: (u8, u8), other: (u8, u8)) -> MlsAccount {
         known_installation: Some(remote_device.installation_id()),
         new_device: false,
         intro: None,
+        left: Vec::new(),
     };
     let state = AccountState::Active(Box::new(LocalAccount {
         keys,
@@ -420,6 +422,7 @@ pub fn with_contacts(stored: &StoredPlaintext, n: u32, issued_at: u64) -> Stored
             known_installation: Some(device.installation_id()),
             new_device: false,
             intro: None,
+            left: Vec::new(),
         });
     }
     local.remote.sort_by_key(|r| r.peer);

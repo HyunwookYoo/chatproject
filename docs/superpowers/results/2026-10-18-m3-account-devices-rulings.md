@@ -194,9 +194,13 @@ Ruling: Add narrow private certificate.rs sign_cert_public(keys,installation,tra
 
 Ruling: B6 keeps unpinned Candidate37B; adds canonical CandidatePinned tag2 array8 [1,2,device_seed,revision,Epin,tx,payload_hash,total_bytes], committed after approved E envelope but before accepting first chunk; PendingImport tag3 array8 [1,3,device_seed,revision,Epin,exactpayload,verifiedreceipt,recordstate] commits validated import+receipt atomically. Active pair-state [1,Etx_list,origin|null], Origin [1,tx,Epin,Ncert,generation,base_hash,payload_hash,receipt]. Reject unknown/old unshipped layouts without mutation/defaults — spec requires N durable E/tx pin separate from candidate before import, and real never-active marker plus completed provenance — cost if wrong: more private codec states need exact canonical/own-key/size/failure/restart tests, CandidatePinned counts pending and blocks ordinary setup until proven discard; E and N persisted hashes never restore local approval.
 
+**Narrowed 2026-12-28:** a stored receipt counts after a restart: E adds the device and publishes without a new approval (M3 design 7.3). It is bound to the device, flow, handshake and list that the person approved, or a renewal of that list with the same devices. Everything else still needs a new approval: a resume, a link whose receipt was not stored, a list with other devices.
+
 ### B-33
 
 Ruling: No new publication-status wire. PendingImport uses bounded fresh-backend refresh while live pair and explicit refresh_record after restart; only latest durable current accepted membership activates N — exact B wire table has no status object and a notification would not establish authority — cost if wrong: pending display can wait for another bounded lookup/explicit refresh; unavailable/conflict/time rollback must remain pending/restricted rather than spin or imply success. All final acceptance time checks sample Clock after awaits.
+
+**Superseded 2026-12-28:** a PendingImport looks for its list after 1, 2, 3 and 5 s and then on the publication retry's delays, without a live pair and after a restart (M3 design 7.3). What activates N is unchanged.
 
 ### B-34
 

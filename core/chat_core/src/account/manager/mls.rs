@@ -930,7 +930,9 @@ impl Manager {
     ) -> Result<GroupReply, CoreError> {
         let gives = matches!(
             op,
-            GroupOp::ApplyCommit { .. }
+            GroupOp::Create { .. }
+                | GroupOp::Join { .. }
+                | GroupOp::ApplyCommit { .. }
                 | GroupOp::JoinRequest { .. }
                 | GroupOp::Commit { .. }
                 | GroupOp::Reprocess { .. }
@@ -1317,6 +1319,7 @@ impl Manager {
                 known_installation: None,
                 new_device: false,
                 intro: None,
+                left: Vec::new(),
             };
             self.add_contact(contact, None, request).await?;
         }
@@ -1690,6 +1693,7 @@ impl Manager {
             members: key_packages,
             rejoin,
             now,
+            giving: self.giving(),
         };
         match self.group_db(conversation, op, request).await {
             Ok(_) => self.after_group(conversation, peer, request).await,
@@ -1712,6 +1716,10 @@ impl Manager {
         mls.sync.insert(conversation, (peer, 0));
         // A conversation with a group gets its queue at the next poll (spec 6.3).
         self.queue_changed();
+        self.push_seal_soon();
+        // The last check of the push handles found no group here, and the next one is up to an hour
+        // away. It asks only for a handle that is missing or old.
+        self.push_renew_soon();
         // Rows that backed off while waiting for the group become due at this time.
         let now = self.schedule_now();
         let _ = self
@@ -1997,8 +2005,8 @@ impl Manager {
 
     /// A lookup for holds came back. A fresh list (found and accepted unchanged or newer; for
     /// this account, found and equal to the accepted record) settles the holds: what is still
-    /// unknown is dropped. A failed lookup, an absent record, a conflict, or a newer own record
-    /// not accepted yet keeps them for the next try or record change.
+    /// unknown is dropped. A failed lookup, an absent record, an older copy, a conflict, or a
+    /// newer own record not accepted yet keeps them for the next try or record change.
     async fn looked_up(
         &mut self,
         peer: PeerId,
@@ -2020,6 +2028,7 @@ impl Manager {
                 .await
                 .is_ok()
                 && found
+                && !self.auth.cached_lookups.contains(&peer)
         };
         self.reprocess(peer, fresh, request).await;
     }
@@ -2239,7 +2248,7 @@ impl Manager {
         }
         let follow = matches!(what, DialFor::Group);
         let record = if follow { self.member_record(peer) } else { self.held_record(peer) };
-        let Some(record) = record else {
+        let Some(record) = record.filter(|_| follow || !self.is_out(peer, installation)) else {
             return false;
         };
         let Some(id) = self
@@ -2285,12 +2294,12 @@ impl Manager {
                 if !super::messages::acquisition_current(&shared, ticket) {
                     return Err(unavailable(ErrorCode::StorageLocked));
                 }
-                // A device presenting another record than this one fails the handshake. The
+                // A device presenting a newer record than this one fails the handshake. The
                 // record it showed is not observed here: record changes belong to the lookup
-                // and record-review flows (a lagging device must not raise a conflict). One
-                // exception (Ruling R35): my other device's renewal of my record, which the
-                // grant was made on; the actor takes it only as a renewal (`dialed`). A
-                // connect observes what it showed, as it always did (`connect_dialed`).
+                // and record-review flows. One exception (Ruling R35): my other device's
+                // renewal of my record, which the grant was made on; the actor takes it only
+                // as a renewal (`dialed`). A connect observes what it showed, as it always did
+                // (`connect_dialed`).
                 let grant = auth::authenticate(
                     connected.clone(),
                     peer,
@@ -2454,7 +2463,8 @@ impl Manager {
     }
 
     /// The account to dial `recipient` under: this one if its record lists the device (none if
-    /// this account revoked it), else the conversation's `peer` if its record lists it.
+    /// this account revoked it), else the conversation's `peer` if its record lists it (none if it
+    /// is out).
     pub(super) fn recipient_account(
         &self,
         peer: PeerId,
@@ -2480,13 +2490,13 @@ impl Manager {
             .remote
             .iter()
             .find(|r| r.peer == peer)
-            .filter(|r| lists(&r.accepted))
+            .filter(|r| lists(&r.accepted) && !self.is_out(peer, recipient))
             .map(|_| peer)
     }
 
     /// The current devices of `peer` as this device holds its record: those its accepted
-    /// record lists, and for this account without the ones it revoked (by installation or
-    /// transport key, as the group's leaf vetting drops them).
+    /// record lists, without the ones of a contact that are out, and for this account without the ones it
+    /// revoked (by installation or transport key, as the group's leaf vetting drops them).
     pub(super) fn current_installations(&self, peer: PeerId) -> Vec<InstallationId> {
         let Ok(local) = self.local() else {
             return Vec::new();
@@ -2515,6 +2525,7 @@ impl Manager {
                 })
             })
             .map(|d| d.installation_id)
+            .filter(|installation| !self.is_out(peer, *installation))
             .collect()
     }
 
@@ -2530,6 +2541,9 @@ impl Manager {
             for remote in &local.remote {
                 hash.update(remote.peer.0);
                 hash.update(remote.accepted.hash);
+            }
+            for out in local.contacts.iter().flat_map(|c| &c.left) {
+                hash.update(out.0);
             }
         }
         let mut sessions: Vec<([u8; 32], [u8; 32])> = self
@@ -3141,7 +3155,7 @@ impl Manager {
                     rejoin: self.messages.mls.rejoins.get(&conversation).copied(),
                     joined_with: self.messages.mls.joined_with.get(&conversation).copied(),
                     now,
-                    wall: self.services.clock.wall_ms(),
+                    giving: self.giving(),
                 };
                 let GroupReply::Outcome(outcome) = self.group_db(conversation, op, request).await?
                 else {
@@ -3331,7 +3345,9 @@ impl Manager {
         }
         match result {
             Ok(MessageDbReply::Opened(reply)) => {
-                let outside = matches!(reply, MlsReply::DecryptFailed { class: CLASS_NO_GROUP, .. });
+                // With another group (epoch 1 or later) the smaller first Commit decides who joins.
+                let outside =
+                    matches!(reply, MlsReply::DecryptFailed { class: CLASS_NO_GROUP, epoch: 0 });
                 // A log may be older than this device, and may bring the `Welcome` further on.
                 if outside && matches!(via, Via::Direct(_)) {
                     let ask_at = self.schedule_now().saturating_add(WELCOME_WAIT_MS);

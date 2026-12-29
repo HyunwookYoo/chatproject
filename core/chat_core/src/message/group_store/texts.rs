@@ -6,34 +6,121 @@
 //! | an own text | `message` | `group_text` |
 //! |---|---|---|
 //! | is written, and waits to be sealed | `outcome` 0 | `hash` NULL |
-//! | is sealed, and only here | `outcome` 0 | `hash` and the state it was sealed in |
-//! | is sent: another device has it (`entries::handed`) | `outcome` 1 | the same |
-//! | its branch lost (`states::lost_texts`), or it is `LATE` | as it was | `hash` NULL |
+//! | is sealed, and nobody else has it | `outcome` 0 | `hash` and the state it was sealed in, `sealed` 1 |
+//! | somebody else has it, and this device knows of a reason why they may not open it, or somebody is `still_to_come` | `outcome` 0 | `sealed` 2 |
+//! | the same, and it knows of none: the text is sent | `outcome` 1 | `sealed` 1 |
+//! | is sent, and they can open it | `outcome` 1 | `sealed` 2 |
+//! | its branch lost (`states::lost_texts`), or they cannot open it (`settle`) | `outcome` 0 | `hash` NULL, `sealed` 1 |
+//! | was written `alone`, and somebody came before it was sealed (again) | `outcome` 0 | `hash` NULL, `sealed` 2 |
 //! | will not go any more (`cancel`) | `cancel_requested` 1 | no row |
+//! | lost its branch before the app was updated to this table: it waits to be sealed again | `outcome` 1 | `hash` NULL |
+//!
+//! A text is for whoever is in when it goes out. As long as the others cannot open what was sealed, it has
+//! not gone out, and is sealed again for everybody who is in by then. But what was written while nobody
+//! else was in never goes to anybody else.
 //!
 //! On the person's other devices it is one sent text, without a `group_text` row. How many have read
 //! it is counted from `group_read`, which has one position for each time a person was in.
 use super::super::mls_group::signer_of;
 use super::super::mls_store::TEXT_LIMIT;
 use super::super::store::{bytes, find, integer, invalid, notify_items, uint};
-use super::entries::{self, DONE, LAMPORT_LEAD};
+use super::entries::{self, DONE, JOINED_LINE, LAMPORT_LEAD, LEFT_LINE, REMOVED_LINE};
 use super::states::{self, State};
 use super::*;
-use crate::account::random_secret;
+use crate::account::{InstallationId, random_secret};
 use crate::event::NotifyItem;
 use crate::group::KEEP_BACK;
 use crate::group::mls::{self, Mark};
+use crate::group::work::work;
 use crate::mls::MAX_PAST_EPOCHS;
 use crate::mls::payload::{ChatMessage, Content};
 
-/// A text of this device that the others may not have been able to open when they got it: they keep no key
-/// of a state that is further back than this from theirs (`states::trim`), which is this device's state
-/// now. That holds only once it has met them, or it would seal the text at each stop on its way there.
-const LATE: &str = "conversation=?1 AND sealed=1 AND EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=?1 AND e.hash=group_text.hash AND e.epoch<?2)";
-/// The first epoch that whoever is in this state still has keys of.
+/// Whether nobody else was in the group when an own device wrote this text, as far as that shows here. The
+/// first line about a person after the text says whether they were in before it, and without one they were
+/// in as they are now.
+///
+/// What this device stored after its own text is such a line, unless its time is older: then it came with a
+/// history. The time this device came in at bounds that, for a clock that was set back. A text of another
+/// device may come here long after it was written, so there only the times tell.
+pub(super) fn alone(g: &Group<'_>, maker: InstallationId, id: MessageId) -> R<bool> {
+    let text = one(
+        g.tx,
+        "SELECT rowid,sent_at_ms FROM message WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            maker.0.as_slice(),
+            id.0.as_slice()
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let text = text.ok_or_else(corrupt)?;
+    Ok(Lines::read(g)?.alone(g, maker == g.me.installation, text))
+}
+/// What `alone` goes by. To find it takes a look at each message of the group, so whoever asks about many
+/// texts reads it once.
+struct Lines {
+    /// When this device came in.
+    joined_at: Option<i64>,
+    /// The lines about people, oldest first: the row, when it was stored, the person and what it says.
+    lines: Vec<(i64, i64, PeerId, u8)>,
+}
+impl Lines {
+    fn read(g: &Group<'_>) -> R<Self> {
+        let joined_at = one(
+            g.tx,
+            "SELECT joined_at_ms FROM group_chat WHERE conversation=?1",
+            params![g.id.0.as_slice()],
+            |r| r.get(0),
+        )?;
+        let lines = rows(
+            g.tx,
+            "SELECT rowid,recv_at_ms,sender_peer,kind FROM message WHERE conversation=?1 AND sender_install=zeroblob(32) AND kind IN (?2,?3,?4) ORDER BY rowid",
+            params![g.id.0.as_slice(), JOINED_LINE, LEFT_LINE, REMOVED_LINE],
+            |r| Ok((r.get(0)?, r.get(1)?, PeerId(bytes(r, 2)?), r.get(3)?)),
+        )?;
+        Ok(Self {
+            joined_at: joined_at.flatten(),
+            lines,
+        })
+    }
+    /// All own texts up to this row are `alone`: nobody else was in before the first line about somebody. 0 if
+    /// that does not show at once.
+    fn alone_until(&self, g: &Group<'_>) -> i64 {
+        let mut others = self.lines.iter().filter(|line| line.2 != g.me.peer);
+        let first = others.clone().next().map_or(0, |line| line.0);
+        let all_count = others.all(|line| self.joined_at.is_some_and(|at| line.1 >= at));
+        if all_count && self.alone(g, true, (0, i64::MAX)) {
+            first
+        } else {
+            0
+        }
+    }
+    /// `own`: this device wrote the text. `text` is its row, and when it was written.
+    fn alone(&self, g: &Group<'_>, own: bool, (row, sent_at): (i64, i64)) -> bool {
+        let since = self.joined_at.map(|joined_at| joined_at.min(sent_at));
+        let mut first = BTreeMap::new();
+        for (line, at, person, kind) in &self.lines {
+            let after = if own {
+                *line > row && since.is_some_and(|since| *at >= since)
+            } else {
+                *at >= sent_at
+            };
+            if after {
+                first.entry(person).or_insert(*kind);
+            }
+        }
+        let mut people = g.now.people.keys().chain(first.keys().copied());
+        !people.any(|person| *person != g.me.peer && first.get(person) != Some(&JOINED_LINE))
+    }
+}
+/// The first epoch that whoever is in this state still has keys of (`states::trim`).
 fn keys_from(state: &State) -> u64 {
     state.epoch.saturating_sub(MAX_PAST_EPOCHS as u64 + KEEP_BACK)
 }
+
+/// The own texts (`t`, `m`) that wait to be sealed.
+const TO_SEAL: &str = "group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NULL AND (t.sealed<2 OR m.outcome=1)";
 
 /// What this device seals next in a group.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,21 +218,24 @@ pub(super) fn seal(
     let Some(state) = states::current(g)?.filter(|_| may_seal(g)) else {
         return Ok(nothing);
     };
+    let leaves = entries::leaves(g)?;
+    let others = others(g, &leaves);
     if met {
-        write(
-            g.tx,
-            &format!("UPDATE group_text SET hash=NULL,commit_hash=NULL WHERE {LATE}"),
-            params![g.id.0.as_slice(), integer(keys_from(&state))?],
-        )?;
+        settle(g, &state, &leaves)?;
     }
     let message = match due {
-        Due::Text => next_text(g)?,
+        Due::Text => match next_text(g)? {
+            Some(first) if others && alone(g, g.me.installation, first.msg_id)? => {
+                pass_alone(g)?;
+                next_text(g)?
+            }
+            first => first,
+        },
         Due::Read => next_read(g, wall)?,
     };
     let Some(message) = message else {
         return Ok(nothing);
     };
-    let leaves = entries::leaves(g)?;
     if leaves.iter().any(|leaf| !g.now.allows(leaf.device)) {
         return Ok(GroupDbReply::Busy);
     }
@@ -172,14 +262,15 @@ pub(super) fn seal(
         _ => {
             queue::add(g, &[hash], &queue::with_queue(g)?, wall)?;
             entries::carries(g, hash, g.me, message.msg_id)?;
-            // The devices that a push told of the text need no other one when it is sealed again.
             let first = write(
                 g.tx,
                 "UPDATE group_text SET sealed=1 WHERE conversation=?1 AND msg_id=?2 AND sealed=0",
                 params![g.id.0.as_slice(), message.msg_id.0.as_slice()],
             )?;
-            if first > 0 && push {
+            if push && first > 0 {
                 super::push::wait_for(g, message.msg_id, wall)?;
+            } else if push {
+                super::push::wait_for_newcomers(g, message.msg_id, hash, &leaves, wall)?;
             }
             write(
                 g.tx,
@@ -191,6 +282,10 @@ pub(super) fn seal(
                     sealed_in
                 ],
             )?;
+            // Nobody has this entry yet, whatever a version before said of the last one.
+            if set_sent(g, message.msg_id, false)? {
+                g.changed()?;
+            }
         }
     }
     let more = due == Due::Text && next_text(g)?.is_some();
@@ -199,17 +294,175 @@ pub(super) fn seal(
         more,
     })
 }
-/// The others have got this entry. If it is not `LATE` by now they can open it, and it never will be.
-pub(super) fn landed(g: &Group<'_>, hash: EntryHash) -> R<()> {
-    let Some(state) = states::current(g)? else {
-        return Ok(());
-    };
+/// The texts up to the first that was not written `alone` are not sealed any more. There may be thousands.
+fn pass_alone(g: &Group<'_>) -> R<()> {
+    let lines = Lines::read(g)?;
+    let texts = rows(
+        g.tx,
+        &format!("SELECT m.rowid,m.sent_at_ms,m.msg_id FROM {TO_SEAL} ORDER BY m.lamport"),
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice()
+        ],
+        |r| Ok(((r.get(0)?, r.get(1)?), MessageId(bytes(r, 2)?))),
+    )?;
+    let mut news = false;
+    for (_, id) in texts.iter().take_while(|text| lines.alone(g, true, text.0)) {
+        set_sealed(g, *id, 2)?;
+        news |= set_sent(g, *id, false)?;
+    }
+    if news {
+        g.changed()?;
+    }
+    Ok(())
+}
+fn others(g: &Group<'_>, leaves: &[Leaf]) -> bool {
+    leaves.iter().any(|leaf| leaf.device.peer != g.me.peer)
+}
+/// The sealed texts of which it only shows where the others are whether they can open them, and whether
+/// they can if this device is there now. One that nobody else has is among them only if not: it is still to
+/// be handed on.
+///
+/// Whoever came after a text was sealed cannot open it. That does not count for one that is sent by all
+/// that this device knew: the others may have read it long before. While somebody is `still_to_come`, a
+/// text that the others can open is not among them: it is sealed again when that one has a leaf, and not
+/// before.
+fn unsure(g: &Group<'_>, state: &State, leaves: &[Leaf]) -> R<Vec<(MessageId, bool)>> {
+    if !others(g, leaves) {
+        return Ok(Vec::new());
+    }
+    let texts = rows(
+        g.tx,
+        "SELECT t.msg_id,t.sealed=2,m.outcome=1,e.epoch FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id JOIN group_entry e ON e.conversation=t.conversation AND e.hash=t.hash WHERE t.conversation=?1 AND NOT(t.sealed=2 AND m.outcome=1)",
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice()
+        ],
+        |r| {
+            let (had, sent) = (r.get::<_, bool>(1)?, r.get::<_, bool>(2)?);
+            Ok((MessageId(bytes(r, 0)?), had, sent, uint(r, 3)?))
+        },
+    )?;
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let oldest = texts.iter().map(|text| text.3).min().unwrap_or(0);
+    let (keys, all_in) = (keys_from(state), all_in_since(g, state, oldest)?);
+    let to_come = still_to_come(g, leaves)?;
+    let open = texts.into_iter().filter_map(|(id, had, sent, epoch)| {
+        let opens = epoch >= keys && (sent || epoch >= all_in);
+        (sent || !opens || had && !to_come).then_some((id, opens))
+    });
+    Ok(open.collect())
+}
+/// Whether somebody is in who has no leaf, and whom the next Commit gives one. Nothing that is sealed before
+/// that is for them. Another device of somebody who has a leaf does not count.
+fn still_to_come(g: &Group<'_>, leaves: &[Leaf]) -> R<bool> {
+    let has_leaf = |person: &PeerId| leaves.iter().any(|leaf| leaf.device.peer == *person);
+    if g.now.people.keys().all(has_leaf) {
+        return Ok(false);
+    }
+    let asking = entries::asking(g, leaves)?.into_iter();
+    let joins = asking.map(|(device, join)| (device, join.join_at));
+    let have: Vec<_> = leaves
+        .iter()
+        .map(|leaf| (leaf.device, leaf.join_at))
+        .collect();
+    let next = work(&g.now, g.me, &have, &joins.collect());
+    Ok(next.add.iter().any(|device| !has_leaf(&device.peer)))
+}
+/// `serve::all_in_since`, which only has to be known for a text from before this state.
+fn all_in_since(g: &Group<'_>, state: &State, epoch: u64) -> R<u64> {
+    if epoch < state.epoch {
+        serve::all_in_since(g)
+    } else {
+        Ok(0)
+    }
+}
+/// This device is where the others are: what is `unsure` is sent, or waits to be sealed again.
+fn settle(g: &Group<'_>, state: &State, leaves: &[Leaf]) -> R<()> {
+    let texts = unsure(g, state, leaves)?;
+    for (id, opens) in &texts {
+        if *opens {
+            set_sealed(g, *id, 2)?;
+            set_sent(g, *id, true)?;
+        } else {
+            unseal(g, *id)?;
+        }
+    }
+    if !texts.is_empty() {
+        g.changed()?;
+    }
+    Ok(())
+}
+/// The text waits to be sealed again. Whoever has the entry may not open it.
+pub(super) fn unseal(g: &Group<'_>, id: MessageId) -> R<()> {
     write(
         g.tx,
-        "UPDATE group_text SET sealed=2 WHERE conversation=?1 AND hash=?2 AND sealed=1 AND EXISTS(SELECT 1 FROM group_entry e WHERE e.conversation=?1 AND e.hash=?2 AND e.epoch>=?3)",
-        params![g.id.0.as_slice(), hash.0.as_slice(), integer(keys_from(&state))?],
+        "UPDATE group_text SET hash=NULL,commit_hash=NULL,sealed=1 WHERE conversation=?1 AND msg_id=?2",
+        params![g.id.0.as_slice(), id.0.as_slice()],
+    )?;
+    set_sent(g, id, false).map(|_| ())
+}
+/// Whether that is news.
+fn set_sent(g: &Group<'_>, id: MessageId, sent: bool) -> R<bool> {
+    let changed = write(
+        g.tx,
+        "UPDATE message SET outcome=?5 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4 AND outcome=1-?5",
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice(),
+            id.0.as_slice(),
+            sent
+        ],
+    )?;
+    Ok(changed > 0)
+}
+fn set_sealed(g: &Group<'_>, id: MessageId, sealed: u8) -> R<()> {
+    write(
+        g.tx,
+        "UPDATE group_text SET sealed=?3 WHERE conversation=?1 AND msg_id=?2",
+        params![g.id.0.as_slice(), id.0.as_slice(), sealed],
     )?;
     Ok(())
+}
+/// A device of somebody else has this entry, or its queue, and it carries this text. Returns whether the
+/// text is sent now. If this device may not be where the others are, `settle` tells for good.
+pub(super) fn landed(g: &Group<'_>, id: MessageId, hash: EntryHash, met: Met) -> R<bool> {
+    let now = one(
+        g.tx,
+        "SELECT t.sealed=2,m.outcome=1,e.epoch FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id JOIN group_entry e ON e.conversation=t.conversation AND e.hash=t.hash WHERE t.conversation=?1 AND t.msg_id=?4 AND t.hash=?5",
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice(),
+            id.0.as_slice(),
+            hash.0.as_slice()
+        ],
+        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?, uint(r, 2)?)),
+    )?;
+    let Some((had, sent, epoch)) = now else {
+        return Ok(false);
+    };
+    let opens = match states::current(g)? {
+        Some(state) if epoch >= keys_from(&state) => {
+            sent || epoch >= all_in_since(g, &state, epoch)?
+                && !still_to_come(g, &entries::leaves(g)?)?
+        }
+        _ => false,
+    };
+    match met {
+        Met::Yes if opens => {
+            set_sealed(g, id, 2)?;
+            set_sent(g, id, true)
+        }
+        Met::Unknown if opens && !had => set_sent(g, id, true),
+        _ if !sent => set_sealed(g, id, 2).map(|()| false),
+        _ => Ok(false),
+    }
 }
 fn may_seal(g: &Group<'_>) -> bool {
     g.phase == GroupPhase::Member && g.now.allows(g.me)
@@ -235,7 +488,9 @@ pub(super) fn seal_app(
 fn next_text(g: &Group<'_>) -> R<Option<ChatMessage>> {
     one(
         g.tx,
-        "SELECT m.msg_id,m.lamport,m.sent_at_ms,m.body FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NULL ORDER BY m.lamport LIMIT 1",
+        &format!(
+            "SELECT m.msg_id,m.lamport,m.sent_at_ms,m.body FROM {TO_SEAL} ORDER BY m.lamport LIMIT 1"
+        ),
         params![
             g.id.0.as_slice(),
             g.me.peer.0.as_slice(),
@@ -280,31 +535,32 @@ fn next_read(g: &Group<'_>, wall: u64) -> R<Option<ChatMessage>> {
 /// can do nothing about it.
 #[derive(Clone, Default)]
 pub struct Waiting {
-    /// When the oldest text was written that is not sealed (scheduler time).
+    /// When the oldest text was written that can be sealed (scheduler time).
     pub text_since: Option<u64>,
-    /// There is one that has to be sealed again (`LATE`) as soon as this device has met the others.
-    pub late: bool,
+    /// There is one that is known to be sent, or has to be sealed again, once this device has met the others.
+    pub unsure: bool,
+    /// There is one that is sealed, and somebody is `still_to_come` whom it is for too.
+    pub owes: bool,
     /// When the last read position was sealed (scheduler time), if there is a newer one.
     pub read_after: Option<u64>,
     /// The place in the log of the newest entry with a text that no state here opens, 0 if there is
     /// none.
     pub unopened: u64,
 }
-pub(super) fn waiting(g: &Group<'_>) -> R<Waiting> {
+/// `leaves` are the current state's.
+pub(super) fn waiting(g: &Group<'_>, leaves: &[Leaf]) -> R<Waiting> {
     let Some(state) = states::current(g)?.filter(|_| may_seal(g)) else {
         return Ok(Waiting::default());
     };
     let id = params![g.id.0.as_slice()];
-    let late = one(
-        g.tx,
-        &format!("SELECT 1 FROM group_text WHERE {LATE} LIMIT 1"),
-        params![g.id.0.as_slice(), integer(keys_from(&state))?],
-        |_| Ok(()),
-    )?;
     let since = one(
         g.tx,
-        "SELECT min(written_at_ms) FROM group_text WHERE conversation=?1 AND hash IS NULL",
-        id,
+        &format!("SELECT min(t.written_at_ms) FROM {TO_SEAL}"),
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice()
+        ],
         |r| Ok(r.get::<_, Option<i64>>(0)?.map(i64::unsigned_abs)),
     )?;
     let newest = one(
@@ -315,10 +571,28 @@ pub(super) fn waiting(g: &Group<'_>) -> R<Waiting> {
     )?;
     Ok(Waiting {
         text_since: since.flatten(),
-        late: late.is_some(),
+        unsure: !unsure(g, &state, leaves)?.is_empty(),
+        owes: still_to_come(g, leaves)? && has_open(g)?,
         read_after: untold_read(g)?.map(|read| read.1),
         unopened: newest.unwrap_or(0).max(missed::newest(g)?),
     })
+}
+/// Whether a text is sealed and not sent, and was not written `alone`: that one never goes to anybody else.
+fn has_open(g: &Group<'_>) -> R<bool> {
+    let lines = Lines::read(g)?;
+    // CROSS JOIN keeps the order: what was written before anybody came is left out first.
+    let open = rows(
+        g.tx,
+        "SELECT m.rowid,m.sent_at_ms FROM message m CROSS JOIN group_text t ON t.conversation=m.conversation AND t.msg_id=m.msg_id WHERE m.conversation=?1 AND m.sender_peer=?2 AND m.sender_install=?3 AND m.rowid>?4 AND t.hash IS NOT NULL AND m.outcome=0",
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice(),
+            lines.alone_until(g)
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(open.into_iter().any(|text| !lines.alone(g, true, text)))
 }
 /// Entries whose text every member's device is asked for. One that says it is a read position is not
 /// among them: whoever changed what an entry says made another entry, which its maker does not know.
@@ -408,7 +682,7 @@ pub(super) fn end_reads(tx: &Transaction<'_>, group: GroupId, person: Option<Pee
     )?;
     Ok(())
 }
-/// After a change: the reads of whoever went end, and whoever is back reads what comes from now on.
+/// After a change: the reads of whoever went end, and whoever came reads what comes from now on.
 /// This person's own position stays one: it is told to the others, who would take a new one for a read.
 pub(super) fn follow_people(g: &Group<'_>, before: &Roster) -> R<()> {
     let went = |person: &&PeerId| !g.now.people.contains_key(person);
@@ -417,12 +691,10 @@ pub(super) fn follow_people(g: &Group<'_>, before: &Roster) -> R<()> {
     }
     let came = |person: &&PeerId| **person != g.me.peer && !before.people.contains_key(person);
     for person in g.now.people.keys().filter(came) {
-        // The stay before may count no more. Whoever has read here was in.
-        let was_in = !g.facts.stays_of(*person).over.is_empty();
         write(
             g.tx,
-            "INSERT INTO group_read SELECT id,?2,lamport_max,lamport_max FROM conversation WHERE id=?1 AND (?3 OR EXISTS(SELECT 1 FROM group_read WHERE conversation=?1 AND person=?2)) ON CONFLICT DO NOTHING",
-            params![g.id.0.as_slice(), person.0.as_slice(), was_in],
+            "INSERT INTO group_read SELECT id,?2,lamport_max,lamport_max FROM conversation WHERE id=?1 ON CONFLICT DO NOTHING",
+            params![g.id.0.as_slice(), person.0.as_slice()],
         )?;
     }
     Ok(())
@@ -455,6 +727,28 @@ pub(super) fn take_read(g: &Group<'_>, maker: DeviceId, lamport: u64) -> R<bool>
         )?;
     }
     see(g, lamport)
+}
+/// Whether the person read texts on another device that are not known to have come here.
+pub(super) fn is_read_ahead(tx: &Transaction<'_>, group: GroupId) -> R<bool> {
+    let ahead = one(
+        tx,
+        "SELECT ahead_from<ahead_to FROM group_chat WHERE conversation=?1",
+        params![group.0.as_slice()],
+        |r| r.get(0),
+    )?;
+    Ok(ahead.unwrap_or(false))
+}
+/// A device gave everything it has. What was read elsewhere is here now, or never comes: it is from before
+/// this device's time. A text that comes later was not read, whatever lamport it has.
+pub(super) fn end_read_ahead(tx: &Transaction<'_>, group: GroupId) -> R<()> {
+    if is_read_ahead(tx, group)? {
+        write(
+            tx,
+            "UPDATE group_chat SET ahead_from=ahead_to WHERE conversation=?1",
+            params![group.0.as_slice()],
+        )?;
+    }
+    Ok(())
 }
 /// Whether the person read a text on another device before it came here. A text that is older than what
 /// was here then is new to that device too, if it was not there yet: somebody wrote it offline.

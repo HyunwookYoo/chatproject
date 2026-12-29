@@ -176,8 +176,8 @@ CREATE TABLE group_name (
 ) STRICT;
 -- This device's own texts. hash is the entry that carries the text (NULL: not sealed yet),
 -- commit_hash the state it was sealed in. sealed: 1 it was at least once, which chose the devices in
--- group_unpushed, 2 the others got this entry while they had its keys. written_at_ms is the scheduler's
--- time.
+-- group_unpushed, 2 a device of somebody else has this entry, or with hash NULL it goes to nobody.
+-- written_at_ms is the scheduler's time.
 CREATE TABLE group_text (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),
@@ -190,7 +190,7 @@ CREATE TABLE group_text (
 CREATE INDEX group_text_hash ON group_text(conversation,hash);
 -- The devices that do not have an own text yet as far as this device knows, and were not pushed to for it:
 -- of a group those of other people, of a 1:1 text those that were sent a copy and have not answered.
--- made_at_ms is when it was sealed first, or the copy sent (wall time).
+-- made_at_ms is when it was first sealed for that device, or the copy sent (wall time).
 CREATE TABLE group_unpushed (
     conversation BLOB NOT NULL CHECK(length(conversation)=32),
     msg_id BLOB NOT NULL CHECK(length(msg_id)=16),

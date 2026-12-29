@@ -8,7 +8,8 @@
 use super::*;
 use crate::account::InstallationId;
 use crate::account::auth::AuthGrant;
-use crate::account::connection::{Input, MAX_REMOTE, RemoteRecord, Session};
+use crate::account::connection::{Input, MAX_REMOTE, Out, RemoteRecord, Session};
+use crate::account::contacts::Contact;
 use crate::account::publication::SignedRecord;
 use crate::group::roster::{Revoked, Roster, newest_revokes, rank, revoked};
 use crate::group::wire::{Entry, GroupFrame, GroupHello, GroupReply};
@@ -36,6 +37,7 @@ mod refusal;
 mod send;
 pub(super) mod sync;
 use commit::Plan;
+pub(super) use connect::Try;
 use connect::{Dialing, QUIET_MS};
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub use connect::{GroupWant, targets as group_targets};
@@ -304,6 +306,7 @@ impl Known {
     /// makes it whole again. An own device may have been away as long as this one.
     #[must_use]
     fn took_all(&mut self, device: DeviceId, ahead: bool, wall: u64) -> bool {
+        let had_met = self.has_met_others();
         let stand = self.stands.entry(device).or_default();
         let first = !stand.gave;
         self.stale |= stand.ahead != ahead;
@@ -315,6 +318,7 @@ impl Known {
         if met {
             self.queue_met = Some(wall);
         }
+        self.has_met_since(had_met);
         met && first && self.queue_read && self.queue_whole.is_none()
     }
 }
@@ -406,6 +410,47 @@ impl Manager {
         let revoked = groups.filter_map(|known| known.revoked.get(&peer));
         revoked.flatten().copied().collect()
     }
+    /// Whether `peer`, a contact, revoked that device, as the groups know.
+    pub(super) fn is_revoked(&self, peer: PeerId, installation: InstallationId) -> bool {
+        self.is_contact(peer) && self.revoked_of(peer).contains(&installation)
+    }
+    /// Whether this app knows that a device of `peer`, a contact, is out. The accepted list may still
+    /// name it, as the device can sign a newer one. It gets nothing 1:1 all the same.
+    pub(super) fn is_out(&self, peer: PeerId, installation: InstallationId) -> bool {
+        let contacts = self.local().map_or(&[][..], |local| &local.contacts);
+        let mut contacts = contacts.iter().filter(|c| c.peer == peer);
+        contacts.any(|c| c.left.contains(&installation)) || self.is_revoked(peer, installation)
+    }
+    /// Keeps in the contacts which of their devices a group says are revoked, as that has to outlive
+    /// the group.
+    async fn keep_revoked(&mut self, revoked: &Revoked, request: Request) -> Result<(), CoreError> {
+        let local = self.local()?;
+        let news = |c: &Contact| {
+            revoked
+                .get(&c.peer)
+                .is_some_and(|devices| devices.iter().any(|d| !c.left.contains(d)))
+        };
+        if !local.contacts.iter().any(news) {
+            return Ok(());
+        }
+        let mut contacts = local.contacts.clone();
+        for contact in contacts.iter_mut().filter(|c| news(c)) {
+            let held = local.remote.iter().find(|r| r.peer == contact.peer);
+            let revoked = revoked[&contact.peer].iter().copied();
+            contact.keep_out(revoked, held.map(|r| &r.accepted.record));
+        }
+        self.commit_contacts(contacts, request).await
+    }
+    /// Which devices no list of `peer` brings back by itself. The groups do not go by `left`: all
+    /// members agree on who is in, and only this app saw that.
+    pub(super) fn out_of(&self, peer: PeerId) -> Out {
+        let contacts = self.local().map_or(&[][..], |local| &local.contacts);
+        let contact = contacts.iter().find(|c| c.peer == peer);
+        Out {
+            revoked: self.revoked_of(peer),
+            left: contact.into_iter().flat_map(|c| &c.left).copied().collect(),
+        }
+    }
     /// Whether the account record of `peer` is kept for a group, and whether for a leaf there.
     pub(super) fn placed(&self, peer: PeerId) -> Option<bool> {
         let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
@@ -493,6 +538,16 @@ impl Manager {
             }
         }
         self.messages.group.loading = false;
+        if read.is_ok() {
+            let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
+            let records = groups.flat_map(|known| known.records.values());
+            let contacts = records.filter(|record| self.is_contact(signer(record)));
+            let contacts = contacts.cloned().collect();
+            read = self.keep_member_records(contacts, request).await;
+            if read.is_err() {
+                self.messages.group.groups = None;
+            }
+        }
         read
     }
 
@@ -599,7 +654,11 @@ impl Manager {
         if queues_change {
             self.queue_changed();
         }
-        let mut kept = self.mend_records(group, &status, request).await;
+        // As soon as they are read: the store keeps nothing of a group that is over.
+        let mut kept = self.keep_revoked(&revoked(&status.revokes), request).await;
+        if kept.is_ok() {
+            kept = self.mend_records(group, &status, request).await;
+        }
         if kept.is_ok() {
             kept = self.keep_member_records(status.records, request).await;
         }
@@ -623,10 +682,11 @@ impl Manager {
     }
 
     /// Keeps the account records of members in the account state, so that this device can reach
-    /// people it does not have as contacts. Anybody can make up people, so only those have a place who
-    /// have a leaf or ask for one (`placed`). Whoever does not any more loses it, or others would take all
-    /// places in turns; at a start `prune_remote` sees to that. When that is full, a new one has none: the
-    /// group goes on, and that member is heard through the others.
+    /// people it does not have as contacts, and takes a contact's newer list. Anybody can make up
+    /// people, so only those have a place who have a leaf or ask for one (`placed`). Whoever does not
+    /// any more loses it, or others would take all places in turns; at a start `prune_remote` sees to
+    /// that. When that is full, a new one has none: the group goes on, and that member is heard through
+    /// the others.
     pub(super) async fn keep_member_records(
         &mut self,
         records: Vec<SignedRecord>,
@@ -642,13 +702,30 @@ impl Manager {
             left.retain(|r| !talks.contains(&r.peer));
             remote.retain(|r| left.iter().all(|gone| gone.peer != r.peer));
         }
+        let now = self.services.clock.unix_seconds();
         let (mut met, mut changed) = (Vec::new(), !left.is_empty());
         for record in records {
             let peer = signer(&record);
-            if peer == self.local()?.keys.peer_id() || !self.follows_group_record(peer) {
+            if peer == self.local()?.keys.peer_id() || !self.group_shared(peer) {
                 continue;
             }
-            match remote.binary_search_by_key(&peer, |r| r.peer) {
+            let held = remote.binary_search_by_key(&peer, |r| r.peer);
+            if self.is_contact(peer) {
+                // By the rule for contacts. What the user has to look at comes from a lookup or from
+                // that person's devices. At a start a group that is not read yet may know that a
+                // device in the list is revoked, so that `load_groups` gives these again after it.
+                let out = self.out_of(peer);
+                if let Ok(at) = held
+                    && all
+                    && !record.record.is_expired(now)
+                    && remote[at].takes(&record, now, &out)
+                {
+                    let _ = remote[at].observe(record, now, &out);
+                    changed = true;
+                }
+                continue;
+            }
+            match held {
                 Ok(at) => changed |= remote[at].follow(record, &self.revoked_of(peer)),
                 Err(_) if self.placed(peer).is_none() => {}
                 Err(_) => {
@@ -1191,6 +1268,39 @@ mod tests {
             (known.queue_read, known.queue_whole) = (true, Some((0, 0)));
             assert_eq!(known.has_met_others(), !lost);
         }
+    }
+
+    /// What others took before that is final now, or has to be sealed again. Only the store knows.
+    #[test]
+    fn a_group_is_read_again_once_this_device_is_where_the_others_are() {
+        let status = GroupStatus {
+            lost: false,
+            ..member_status()
+        };
+        let group = crate::message::ConversationId([3; 32]);
+        let mut known = Known::new(group, &status, device(1));
+        let mut reads = |step: &dyn Fn(&mut Known)| {
+            known.stale = false;
+            step(&mut known);
+            known.stale
+        };
+        let gives = |known: &mut Known, from| {
+            let _ = known.took_all(device(from), false, 7);
+        };
+        // It is in no group with this one.
+        assert!(!reads(&|known| gives(known, 4)));
+        assert!(reads(&|known| gives(known, 2)));
+        assert!(!reads(&|known| gives(known, 2)));
+        assert!(!reads(&|known| known.queue_ended(Some((0, 0)))));
+        // The session ended, and the queue was started again.
+        let alone = |known: &mut Known| {
+            known.stands.clear();
+            known.queue_read = false;
+        };
+        assert!(!reads(&alone));
+        assert!(!reads(&|known| known.queue_ended(None)));
+        assert!(reads(&|known| known.queue_ended(Some((0, 0)))));
+        assert!(!reads(&|known| gives(known, 2)));
     }
 
     #[test]

@@ -23,6 +23,7 @@ abstract interface class AccountClient {
   );
   Future<List<account.ContactView>> contacts();
   Future<void> confirmSafety(List<int> peer, List<int> digest);
+  Future<void> dismissNewDevice(List<int> peer, List<int> shown);
   Future<void> deleteContact(List<int> peer);
   Future<void> connectAccount(List<int> peer);
   Future<void> refreshRecord(List<int> peer);
@@ -87,6 +88,9 @@ class FrbAccountClient implements AccountClient {
   @override
   Future<void> confirmSafety(List<int> peer, List<int> digest) =>
       account.confirmSafety(peer: peer, digest: digest);
+  @override
+  Future<void> dismissNewDevice(List<int> peer, List<int> shown) =>
+      account.dismissNewDevice(peer: peer, shown: shown);
   @override
   Future<void> deleteContact(List<int> peer) =>
       account.deleteContact(peer: peer);

@@ -1,12 +1,14 @@
 //! Canonical durable local contacts. Invite hints do not authorize devices.
 use super::{
-    ContactView, InstallationId, PeerId, intro::PendingIntro, invite::validate_name,
+    ContactView, IdentityRecord, InstallationId, PeerId, intro::PendingIntro, invite::validate_name,
     safety_digest, wire,
 };
 use crate::CoreError;
 use minicbor::{Decoder, Encoder, data::Type};
 use zeroize::{Zeroize, Zeroizing};
 pub(crate) const MAX_CONTACTS: usize = 1000;
+/// Of a contact, the devices that are out since last. A list has at most 5.
+const MAX_LEFT: usize = 16;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Contact {
     pub peer: PeerId,
@@ -15,6 +17,11 @@ pub(crate) struct Contact {
     pub known_installation: Option<InstallationId>,
     pub new_device: bool,
     pub intro: Option<PendingIntro>,
+    /// The devices that this app knows are out, the last one last: it saw them leave the accepted list,
+    /// or a group said that the contact revoked them (`keep_out`). The accepted list may still name one
+    /// of those. Only the user lets one in again. The groups do not go by this: they agree on what
+    /// everybody there can see.
+    pub left: Vec<InstallationId>,
 }
 impl Zeroize for Contact {
     fn zeroize(&mut self) {
@@ -26,6 +33,9 @@ impl Zeroize for Contact {
         }
         self.new_device.zeroize();
         self.intro.zeroize();
+        for id in &mut self.left {
+            id.0.zeroize();
+        }
     }
 }
 impl Drop for Contact {
@@ -34,6 +44,43 @@ impl Drop for Contact {
     }
 }
 impl Contact {
+    /// Shows that there is a new device if `after`, the list that is accepted now, names one that
+    /// `before` did not and that was not out (`left`), and keeps which ones leave with it. Only the user
+    /// takes a list that names one that is out (`RemoteRecord::weigh`), so that it is in from now on.
+    pub(crate) fn list_changed(&mut self, before: &IdentityRecord, after: &IdentityRecord) {
+        let lists = |list: &IdentityRecord, id| list.devices.iter().any(|d| d.installation_id == id);
+        let known = |id| lists(before, id) || self.left.contains(&id);
+        let added = after.devices.iter().find(|d| !known(d.installation_id));
+        self.left.retain(|id| !lists(after, *id));
+        let gone = before.devices.iter().map(|d| d.installation_id);
+        self.keep_out(gone.filter(|id| !lists(after, *id)), Some(after));
+        let Some(added) = added else {
+            return;
+        };
+        self.new_device = true;
+        // Stored together (`decode`).
+        let known = before.devices.first().unwrap_or(added);
+        self.known_installation.get_or_insert(known.installation_id);
+    }
+    /// These devices are out. If there are too many, the first one gives way that `accepted` does not
+    /// name: it is in no list that counts.
+    pub(crate) fn keep_out(
+        &mut self,
+        devices: impl IntoIterator<Item = InstallationId>,
+        accepted: Option<&IdentityRecord>,
+    ) {
+        for id in devices {
+            if !self.left.contains(&id) {
+                self.left.push(id);
+            }
+        }
+        let named =
+            |id| accepted.is_some_and(|list| list.devices.iter().any(|d| d.installation_id == id));
+        while self.left.len() > MAX_LEFT {
+            let first = self.left.iter().position(|id| !named(*id));
+            self.left.remove(first.unwrap_or(0));
+        }
+    }
     pub(crate) fn view(&self, device_verified: bool) -> ContactView {
         ContactView {
             peer_id: self.peer,
@@ -55,6 +102,7 @@ fn encoded_capacity(contacts: &[Contact]) -> usize {
                 + c.intro.as_ref().map_or(0, |i| {
                     1 + 34 + 17 + 9 + 9 + i.name.as_ref().map_or(0, String::len)
                 })
+                + 1 + 9 + 34 * c.left.len()
         })
         .sum::<usize>()
 }
@@ -63,7 +111,11 @@ pub(crate) fn encode(contacts: &[Contact]) -> Zeroizing<Vec<u8>> {
     let mut e = Encoder::new(&mut *bytes);
     e.array(contacts.len() as u64).unwrap();
     for c in contacts {
-        e.array(if c.intro.is_some() { 7 } else { 6 })
+        e.array(match (&c.intro, c.left.is_empty()) {
+            (None, true) => 6,
+            (Some(_), true) => 7,
+            _ => 8,
+        })
             .unwrap()
             .bytes(&c.peer.0)
             .unwrap()
@@ -96,6 +148,14 @@ pub(crate) fn encode(contacts: &[Contact]) -> Zeroizing<Vec<u8>> {
             } else {
                 e.null().unwrap();
             }
+        } else if !c.left.is_empty() {
+            e.null().unwrap();
+        }
+        if !c.left.is_empty() {
+            e.array(c.left.len() as u64).unwrap();
+            for id in &c.left {
+                e.bytes(&id.0).unwrap();
+            }
         }
     }
     bytes
@@ -112,7 +172,7 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
     let mut contacts = Vec::with_capacity(n as usize);
     for _ in 0..n {
         let fields = d.array().map_err(|_| wire::invalid())?;
-        if !matches!(fields, Some(6 | 7)) {
+        if !matches!(fields, Some(6..=8)) {
             return Err(wire::invalid());
         }
         let mut contact = Contact {
@@ -122,6 +182,7 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
             known_installation: None,
             new_device: false,
             intro: None,
+            left: Vec::new(),
         };
         let alias = d.str().map_err(|_| wire::invalid())?;
         validate_name(alias)?;
@@ -144,7 +205,9 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
             1 => true,
             _ => return Err(wire::invalid()),
         };
-        if fields == Some(7) {
+        if fields == Some(8) && d.datatype().map_err(|_| wire::invalid())? == Type::Null {
+            d.null().map_err(|_| wire::invalid())?;
+        } else if fields >= Some(7) {
             wire::array(&mut d, 4)?;
             let intro = contact.intro.insert(PendingIntro {
                 to: InstallationId(wire::bytes(&mut d)?),
@@ -162,6 +225,13 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
                     return Err(wire::invalid());
                 }
                 intro.name = Some(name.into());
+            }
+        }
+        if fields == Some(8) {
+            let left = d.array().map_err(|_| wire::invalid())?;
+            let left = left.filter(|n| (1..=MAX_LEFT as u64).contains(n));
+            for _ in 0..left.ok_or_else(wire::invalid)? {
+                contact.left.push(InstallationId(wire::bytes(&mut d)?));
             }
         }
         if contact.peer == own
@@ -194,6 +264,7 @@ mod tests {
             known_installation: None,
             new_device: false,
             intro: None,
+            left: Vec::new(),
         }
     }
     fn intro(name: Option<&str>) -> PendingIntro {
@@ -230,6 +301,62 @@ mod tests {
         assert!(decode(&encode(&[named]), own).is_err());
     }
     #[test]
+    fn devices_that_left_are_an_8th_field() {
+        let own = PeerId([255; 32]);
+        let mut all: Vec<_> = (1..=2).map(contact).collect();
+        all[1].intro = Some(intro(None));
+        for n in 1..=16 {
+            for c in &mut all {
+                c.left.push(InstallationId([n; 32]));
+            }
+            let bytes = encode(&all);
+            assert_eq!(bytes[1], 0x88);
+            let decoded = decode(&bytes, own).unwrap();
+            assert!(decoded == all);
+            assert!(!decoded[0].view(false).introducing && decoded[1].view(false).introducing);
+        }
+        all[0].left.push(InstallationId([17; 32]));
+        assert!(decode(&encode(&all), own).is_err());
+    }
+    #[test]
+    fn the_devices_that_left_last_are_kept() {
+        let device = |n| super::super::RecordDevice {
+            installation_id: InstallationId([n; 32]),
+            transport_public_key: [n; 32],
+            kind: super::super::DeviceKind::Mobile,
+        };
+        let list = |ids: &[u8]| IdentityRecord {
+            generation: super::super::Generation([1; 16]),
+            issued_at: 1,
+            expires_at: 2,
+            devices: ids.iter().map(|n| device(*n)).collect(),
+        };
+        let mut c = contact(1);
+        for n in 1..=20 {
+            c.list_changed(&list(&[n, 100]), &list(&[n + 1, 100]));
+        }
+        let left: Vec<_> = c.left.iter().map(|id| id.0[0]).collect();
+        assert_eq!(left, Vec::from_iter(5..=20));
+        assert!(c.new_device);
+        // One that the user let in again is in, and no new device.
+        c.new_device = false;
+        c.list_changed(&list(&[100]), &list(&[7, 100]));
+        assert!(!c.new_device && !c.left.contains(&InstallationId([7; 32])));
+
+        // Whoever has the account key can revoke as many as it likes. The one in the list stays out.
+        let mut c = contact(1);
+        for n in 1..=40 {
+            c.keep_out(
+                [n, n].map(|n| InstallationId([n; 32])),
+                Some(&list(&[3, 100])),
+            );
+        }
+        let left: Vec<_> = c.left.iter().map(|id| id.0[0]).collect();
+        assert_eq!(left, Vec::from_iter([3].into_iter().chain(26..=40)));
+        c.list_changed(&list(&[3, 100]), &list(&[100]));
+        assert_eq!(c.left.len(), 16, "3 twice");
+    }
+    #[test]
     fn private_contact_owner_and_complete_encoding_reserve() {
         assert!(std::mem::needs_drop::<Contact>());
         let mut contacts: Vec<_> = (0..1000).map(contact).collect();
@@ -238,6 +365,7 @@ mod tests {
             c.verified_digest = Some([7; 32]);
             c.known_installation = Some(InstallationId([8; 32]));
             c.intro = Some(intro(Some(&"y".repeat(64))));
+            c.left = vec![InstallationId([9; 32]); 16];
         }
         let encoded: Zeroizing<Vec<u8>> = encode(&contacts);
         assert_eq!(encoded.capacity(), encoded_capacity(&contacts));
@@ -252,6 +380,7 @@ mod tests {
                 .is_none_or(|d| d.0 == [0; 32])
         );
         assert!(contacts[0].intro.is_none());
+        assert!(contacts[0].left.iter().all(|d| d.0 == [0; 32]));
         // A valid first entry followed by a malformed entry exercises partial
         // decode: every constructed Contact owns its own zeroizing Drop.
         let mut partial = encode(&[contact(1), contact(2)]);
