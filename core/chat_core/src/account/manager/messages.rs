@@ -23,6 +23,9 @@ use crate::message::scheduler::Dispatch;
 /// A device that answered a text with `ContactRequired` is asked to take one again after this
 /// long: nothing tells this device when another device of this account was added back there.
 const REFUSED_MS: u64 = 300_000;
+/// Refusals of a text that count towards `Failed` are at least this far apart. Meanwhile it goes again once a
+/// second. A fork is usually over within a second or two, and until then every ciphertext is refused.
+const REFUSAL_GAP_MS: u64 = 5_000;
 /// A contact whose record is over is looked up after 1 s, and then each time after twice as long, up to this.
 const MAX_LOOKUP_REST_MS: u64 = 3_600_000;
 #[derive(Clone)]
@@ -147,6 +150,8 @@ pub(super) struct Runtime {
     /// The epoch each message was last sealed again in without counting (at most once per
     /// epoch, so a recipient cannot make this device re-encrypt without end).
     epoch_resealed: BTreeMap<MessageKey, u64>,
+    /// When a refusal of each message was last counted (`REFUSAL_GAP_MS`).
+    counted: BTreeMap<MessageKey, u64>,
     /// The recipient epoch each message was last answered class 2 from behind (M2): a repeat at
     /// the same epoch means the Commit carried ahead did not help, and it is counted.
     behind: BTreeMap<MessageKey, u64>,
@@ -1615,6 +1620,7 @@ impl Manager {
                 // The recipient stored the sealed text: delivered.
                 AttemptOutcome::Acked if pending.receipt.is_none() => {
                     self.messages.epoch_resealed.remove(&result.key);
+                    self.messages.counted.remove(&result.key);
                     self.messages.epoch_waits.remove(&result.key);
                     self.messages.behind.remove(&result.key);
                     self.lacks_nothing(result.key.conversation, recipient);
@@ -1805,6 +1811,8 @@ impl Manager {
     /// * Any other class from a recipient already past this device's epoch: this device lacks
     ///   a Commit; a new ciphertext cannot help yet (budget not spent).
     /// * Otherwise it is sealed again in the current epoch, counted, and is due at once.
+    ///
+    /// Counted is at most one refusal in `REFUSAL_GAP_MS`: a text that nobody can open is `Failed` after 10 s.
     pub(super) async fn after_decrypt_failed(
         &mut self,
         key: MessageKey,
@@ -1931,7 +1939,10 @@ impl Manager {
         request: Request,
     ) -> Result<(), CoreError> {
         let now = self.schedule_now();
-        let op = || MessageDbOp::Reencrypt(key, now, counted);
+        let last = self.messages.counted.get(&key);
+        let soon = counted && last.is_some_and(|at| now < at.saturating_add(REFUSAL_GAP_MS));
+        let due = if soon { now.saturating_add(1_000) } else { now };
+        let op = || MessageDbOp::Reencrypt(key, due, counted && !soon);
         match self
             .seal_in_group(key.conversation, peer, op, request)
             .await
@@ -1940,7 +1951,12 @@ impl Manager {
                 self.ensure_group(conversation, peer).await?;
                 Ok(())
             }
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if counted && !soon {
+                    self.messages.counted.insert(key, now);
+                }
+                Ok(())
+            }
             Err(error) if error.code == ErrorCode::Busy => {
                 self.messages.reencrypt_after.insert(key, counted);
                 Ok(())

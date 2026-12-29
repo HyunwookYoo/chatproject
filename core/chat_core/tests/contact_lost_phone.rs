@@ -549,3 +549,53 @@ async fn many_join_requests_cause_few_lookups() {
     let caused = lookups() - before;
     assert!((1..=4).contains(&caused), "{caused} lookups in 90 s");
 }
+
+/// A1 and A2 each made a Commit for the same epoch. B took A1's, and A2 hears of neither for `seconds`. So
+/// long B cannot open the text that A2 wrote.
+async fn text_in_a_fork(seconds: u64) -> ([Fixture; 3], MessageKey) {
+    let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    settle!([&a1, &a2, &b1], state(&b1, conv).await.deliveries.is_empty());
+    settle!([&a1, &a2, &b1], agreed(&a1, &a2, conv).await && agreed(&a2, &b1, conv).await);
+    a1.account.mls_test_bar(id_of(A2), true).await.unwrap();
+    a2.account.mls_test_bar(id_of(A1), true).await.unwrap();
+    a2.account.mls_test_close_session(id_of(A1)).await.unwrap();
+    settle!([&a1, &a2], !reaches(&a1, A2).await && !reaches(&a2, A1).await);
+    a2.account.mls_test_hold_delivery(true).await.unwrap();
+    let epoch = commits_once(&a2, b1.peer, conv).await;
+    assert_eq!(commits_once(&a1, b1.peer, conv).await, epoch);
+    settle!([&a1, &b1], epoch_of(&b1, conv).await == Some(epoch));
+    let key = send(&a2, &b1, 1, "1").await.key;
+    for _ in 0..seconds * 10 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        a2.clock.advance_monotonic_ms(100);
+    }
+    assert!(message(&b1, key).await.is_none());
+    ([a1, a2, b1], key)
+}
+
+#[tokio::test]
+async fn a_text_outlasts_a_fork_of_five_seconds() {
+    let ([a1, a2, b1], key) = text_in_a_fork(5).await;
+    assert_eq!(delivery(&a2, key).await, DeliveryState::Queued);
+    a1.account.mls_test_bar(id_of(A2), false).await.unwrap();
+    a2.account.mls_test_bar(id_of(A1), false).await.unwrap();
+    a2.account.mls_test_hold_delivery(false).await.unwrap();
+    meet(&a1, &a2).await;
+    // The clocks run in real time here: `settle!` would use up the text's 10 s while the devices connect.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while delivery(&a2, key).await != DeliveryState::Delivered {
+        assert!(tokio::time::Instant::now() < deadline, "the text does not arrive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for f in [&a1, &a2, &b1] {
+            f.clock.advance_monotonic_ms(20);
+        }
+    }
+}
+
+/// A text that B can never open does not stay `Queued`.
+#[tokio::test]
+async fn a_text_in_a_fork_that_stays_fails_after_ten_seconds() {
+    let (devices, key) = text_in_a_fork(14).await;
+    assert_eq!(delivery(&devices[1], key).await, DeliveryState::Failed);
+}
