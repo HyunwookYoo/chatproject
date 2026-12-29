@@ -350,10 +350,13 @@ async fn new_queue_and_push_handle_wait_for_the_contact() {
     );
     a1.account.delete_contact(b1.peer).await.unwrap();
     let before = given(&a1).await;
-    // A queue is replaced each week.
+    // A queue is replaced each week. All clocks move: B would hold a record of A's from the future back,
+    // and have no session with A until then.
     let old = active(&a1).await.remove(0);
     let week_later = (old.created_at_ms + ROTATE_MS) / 1_000 + 1;
-    a1.clock.set_unix_seconds(week_later);
+    for f in all {
+        f.clock.set_unix_seconds(week_later);
+    }
     android(&a1, "token-a1").await;
     let to_b1 = async || {
         let sent = push_state(&a1).await.deliveries;
@@ -377,7 +380,6 @@ async fn new_queue_and_push_handle_wait_for_the_contact() {
         assert_eq!(server.held(queue.queue_id), 0);
     }
 
-    b1.clock.set_unix_seconds(week_later);
     online(&b1).await;
     link(&a1, &b1).await;
     befriend(&a1, &b1).await;
