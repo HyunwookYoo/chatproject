@@ -652,3 +652,40 @@ async fn the_answer_to_a_join_request_takes_the_phone_out() {
     assert!(asks_to_join(&a2, &b1, conv).await == MlsReply::Accepted);
     assert!(!is_in(&b1, conv, A1).await);
 }
+
+/// A text of the PC waits for the removal of the phone. A Commit of B for the same epoch wins and has the
+/// removal in it. The text is sealed at once, while the PC's clock stands still.
+#[tokio::test]
+async fn a_text_goes_on_as_soon_as_a_won_fork_took_the_phone_out() {
+    // Which hash is smaller is chance.
+    let (a2, b1, conv, key, epoch) = loop {
+        let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
+        let (a1, a2) = (a.remove(0), a.remove(0));
+        settle!([&a1, &a2, &b1], state(&b1, conv).await.deliveries.is_empty());
+        off(&a1, &[&a2, &b1]).await;
+        for f in [&a2, &b1] {
+            f.account.mls_test_hold_delivery(true).await.unwrap();
+        }
+        let epoch = commits_once(&a2, b1.peer, conv).await;
+        a2.account.revoke_device(id_of(A1)).await.unwrap();
+        let key = send(&a2, &b1, 1, "1").await.key;
+        b1.account.refresh_record(a2.peer).await.unwrap();
+        settle!([&b1], !is_in(&b1, conv, A1).await);
+        assert_eq!(epoch_of(&b1, conv).await, Some(epoch));
+        let hash = async |f| state(f, conv).await.last_commit_hash.unwrap();
+        if hash(&b1).await < hash(&a2).await {
+            break (a2, b1, conv, key, epoch);
+        }
+    };
+    assert_eq!(outbox(&a2, key).await.codec, Some(3), "sealed for the phone");
+    let id = installation(&a2).await;
+    let queued = b1.account.storage_test_fixture();
+    let wire = queued.mls_delivery_frame(conv, id, 1, epoch).await.unwrap().expect("a queued Commit");
+    let (_, _, commit) = mls_commit_from_wire(&wire).unwrap();
+    let frame = MlsFrame::Commit { conversation: conv, epoch, commit };
+    assert!(matches!(exchange(&b1, &a2, frame).await, MlsReply::Ack { .. }));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!is_in(&a2, conv, A1).await);
+    // Sealed, or sent already.
+    assert_ne!(outbox(&a2, key).await.codec, Some(3), "the text waits");
+}

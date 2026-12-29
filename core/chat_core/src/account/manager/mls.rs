@@ -2289,8 +2289,10 @@ impl Manager {
         match outcome {
             Outcome::Joined => self.after_group(conversation, peer, request).await,
             // A lost fork: the changes the losing Commit carried may still be needed.
+            // The winning one may have taken out a device that a text waits for, as in `Ack`.
             Outcome::Adopted => {
                 self.messages.mls.sync.insert(conversation, (peer, 0));
+                self.seal_waiting(conversation, request).await;
             }
             Outcome::Rejoin { .. } => {
                 let _ = self.rejoin(conversation, peer, request).await;
