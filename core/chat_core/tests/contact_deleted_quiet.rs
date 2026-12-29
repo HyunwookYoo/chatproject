@@ -114,6 +114,13 @@ async fn off(f: &Fixture, others: &[&Fixture]) {
     });
 }
 
+/// `f` has a session with the device derived from `seed`. How long a connection takes in real time says
+/// nothing about the product while a test's clock runs ahead, so the tests that measure start here.
+async fn reaches(f: &Fixture, seed: u8) -> bool {
+    let (_, sessions) = f.account.mls_test_sessions().await.unwrap();
+    sessions.contains(&(id_of(seed), true))
+}
+
 /// `f` starts again on its data and may dial `others`.
 async fn restarted(account: u8, f: Fixture, net: &Arc<Backend>, others: &[&Fixture]) -> Fixture {
     let f = start_as(account, stop(f), net.clone()).await;
@@ -290,8 +297,7 @@ async fn commit_held_back(deletes: bool, a1_off: bool, days: u64) {
     // After weeks each looks the other's record up first.
     settle!([&a1, &a2, &b1], {
         let _ = a2.account.connect_account(b1.peer).await;
-        let (_, sessions) = a2.account.mls_test_sessions().await.unwrap();
-        sessions.contains(&(id_of(B1), true))
+        reaches(&a2, B1).await
     });
     text_within(90, &a2, &b1, 1, &[]).await;
     text(&b1, &a2, 2, &[]).await;
@@ -340,10 +346,11 @@ async fn an_old_text_to_a_contact_that_lacks_a_commit_is_as_soon() {
     pass(&[&a1, &a2], 900).await;
     online(&b1).await;
     link(&a2, &b1).await;
+    settle!([&a1, &a2, &b1], reaches(&a2, B1).await);
     let start = a2.clock.monotonic_ms();
     settle!([&a1, &a2, &b1], message(&b1, key).await.is_some());
     let took = a2.clock.monotonic_ms() - start;
-    assert!(took <= 110_000, "took {took} ms");
+    assert!(took <= 80_000, "took {took} ms");
 }
 
 /// A2 cannot reach B, and hands its text to A3, a mailbox. A1, which deleted B, holds back the Commit
@@ -508,24 +515,46 @@ async fn meet(one: &Fixture, other: &Fixture) {
 }
 
 /// A2 makes up for the Commit, and each of the two joins A2's group once. Neither lets the other into the
-/// group that lacks the Commit.
+/// group that lacks the Commit: B2 comes back with B1, or a little later and still has that one when B1
+/// drops it.
 #[tokio::test]
 async fn two_devices_that_lack_a_commit_each_join_anew_once() {
-    let ([_a1, a2, b1, b2], _net, conv) = both_lack_a_commit().await;
-    online(&b1).await;
-    online(&b2).await;
-    meet(&b1, &b2).await;
-    link(&a2, &b1).await;
-    link(&a2, &b2).await;
-    text_within(150, &a2, &b1, 1, &[&b2]).await;
-    settle!([&a2, &b1, &b2], agreed(&a2, &b1, conv).await && agreed(&a2, &b2, conv).await);
-    text(&b1, &a2, 2, &[&b2]).await;
-    text(&b2, &a2, 3, &[&b1]).await;
-    let mut rejoins = Vec::new();
-    for f in [&a2, &b1, &b2] {
-        rejoins.push(f.account.mls_test_rejoin_total().await.unwrap());
+    for later in [false, true] {
+        let ([_a1, a2, b1, b2], _net, conv) = both_lack_a_commit().await;
+        let all = [&a2, &b1, &b2];
+        let connected = async |seed| {
+            let _ = a2.account.connect_account(b1.peer).await;
+            reaches(&a2, seed).await
+        };
+        online(&b1).await;
+        online(&b2).await;
+        meet(&b1, &b2).await;
+        link(&a2, &b1).await;
+        settle!(all, connected(B1).await);
+        if !later {
+            link(&a2, &b2).await;
+            settle!(all, connected(B2).await);
+        }
+        let key = send(&a2, &b1, 1, "1").await.key;
+        let start = a2.clock.monotonic_ms();
+        if later {
+            settle!(all, frames_to(&a2, B1).await.contains(&"commit:commit".into()));
+            pass(&all, 10).await;
+            link(&a2, &b2).await;
+            settle!(all, connected(B2).await);
+        }
+        settle!(all, message(&b1, key).await.is_some() && message(&b2, key).await.is_some());
+        let took = a2.clock.monotonic_ms() - start;
+        assert!(took <= 150_000, "took {took} ms");
+        settle!(all, agreed(&a2, &b1, conv).await && agreed(&a2, &b2, conv).await);
+        text(&b1, &a2, 2, &[&b2]).await;
+        text(&b2, &a2, 3, &[&b1]).await;
+        let mut rejoins = Vec::new();
+        for f in all {
+            rejoins.push(f.account.mls_test_rejoin_total().await.unwrap());
+        }
+        assert_eq!(rejoins, [0, 1, 1]);
     }
-    assert_eq!(rejoins, [0, 1, 1]);
 }
 
 /// B1 dropped its group for a Commit it lacks, and only B2 is left, which lacks it too. B2 lets B1 in all
