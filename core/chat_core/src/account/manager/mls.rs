@@ -1444,15 +1444,7 @@ impl Manager {
             OwnWelcome::Held(lookup) => {
                 // The record is looked up in a spawned task; the sender's next attempt is vetted
                 // with it.
-                let now = self.schedule_now();
-                let mls = &mut self.messages.mls;
-                if mls.lookups.get(&lookup).is_none_or(|at| now >= *at)
-                    && !mls.looking.contains(&lookup)
-                {
-                    mls.lookups
-                        .insert(lookup, now.saturating_add(LOOKUP_RETRY_MS));
-                    self.start_lookup(lookup, request);
-                }
+                self.look_up(lookup, request);
                 return Ok(Err(MlsReply::Busy));
             }
             OwnWelcome::Peer(peer) => peer,
@@ -2310,6 +2302,16 @@ impl Manager {
         }
     }
 
+    /// Looks up `peer`'s record, once in `LOOKUP_RETRY_MS` at most.
+    fn look_up(&mut self, peer: PeerId, request: Request) {
+        let now = self.schedule_now();
+        let mls = &mut self.messages.mls;
+        if mls.lookups.get(&peer).is_none_or(|at| now >= *at) && !mls.looking.contains(&peer) {
+            mls.lookups.insert(peer, now.saturating_add(LOOKUP_RETRY_MS));
+            self.start_lookup(peer, request);
+        }
+    }
+
     /// Starts a lookup of `peer`'s record in a spawned task (the actor never waits on the
     /// network); the answer comes back as `Task::Lookup`.
     pub(super) fn start_lookup(&mut self, peer: PeerId, request: Request) {
@@ -2395,20 +2397,7 @@ impl Manager {
             return;
         }
         for peer in peers {
-            if self
-                .messages
-                .mls
-                .lookups
-                .get(&peer)
-                .is_none_or(|at| now >= *at)
-                && !self.messages.mls.looking.contains(&peer)
-            {
-                self.messages
-                    .mls
-                    .lookups
-                    .insert(peer, now.saturating_add(LOOKUP_RETRY_MS));
-                self.start_lookup(peer, request);
-            }
+            self.look_up(peer, request);
             if recheck {
                 self.reprocess(peer, false, request).await;
             }
@@ -3378,6 +3367,11 @@ impl Manager {
                     credential.peer == sender && credential.installation == from.installation
                 }) {
                     return Ok(MlsReply::Busy);
+                }
+                // A device of the contact that asks may have done so because of a list that is not here yet:
+                // it refuses a Welcome to a group with a device that its account revoked.
+                if sender == peer {
+                    self.look_up(peer, request);
                 }
                 // A Commit is missing here too, and the asker would be let in on a branch that this
                 // device is about to leave.

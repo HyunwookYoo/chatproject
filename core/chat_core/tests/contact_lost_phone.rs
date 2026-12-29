@@ -514,3 +514,38 @@ async fn both_accounts_revoke_a_device_at_once() {
         assert_eq!(f.account.mls_test_rejoin_total().await.unwrap(), 0);
     }
 }
+
+/// B's sessions stay open while the phone is revoked, so B still has the old list. The PC lost the group and
+/// asks to join. B's answer has the phone in it, and the PC refuses that.
+#[tokio::test]
+async fn a_contact_with_the_old_list_lets_the_pc_back_in() {
+    let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    off(&a1, &[&a2, &b1]).await;
+    a2.account.mls_test_hold_delivery(true).await.unwrap();
+    a2.account.revoke_device(id_of(A1)).await.unwrap();
+    store(&a2).await.mls_drop_group(conv).await.unwrap();
+    a2.account.mls_test_hold_delivery(false).await.unwrap();
+    assert!(is_in(&b1, conv, A1).await, "B knows of the revocation");
+    goes_on(60, &a1, &a2, &b1, conv).await;
+}
+
+/// However often a device asks to join, its account is looked up once in 30 s.
+#[tokio::test]
+async fn many_join_requests_cause_few_lookups() {
+    let (mut a, b1, net, conv) = accounts(&[A1], &[B1]).await;
+    let a1 = a.remove(0);
+    settle!([&a1, &b1], state(&a1, conv).await.deliveries.is_empty());
+    let lookups = || net.looked_up.lock().unwrap().iter().filter(|peer| **peer == a1.peer).count();
+    let before = lookups();
+    for _ in 0..90 {
+        let ask = MlsFrame::JoinRequest {
+            conversation: conv,
+            key_package: store(&a1).await.mls_key_package().await.unwrap(),
+        };
+        a1.account.mls_test_exchange(id_of(B1), ask).await.unwrap();
+        pass(&[&a1, &b1], 1).await;
+    }
+    let caused = lookups() - before;
+    assert!((1..=4).contains(&caused), "{caused} lookups in 90 s");
+}
