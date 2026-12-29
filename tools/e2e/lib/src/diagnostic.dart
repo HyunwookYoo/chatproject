@@ -369,6 +369,7 @@ const _closes = {
   'reset',
   'peer_simultaneous_dial',
   'peer_stream_ended',
+  'peer_stale_proof',
   'peer_new_proof',
   'peer_restricted',
   'peer_auth_failed',
