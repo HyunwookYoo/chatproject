@@ -3561,10 +3561,11 @@ impl SseDecode for crate::api::history::HistoryState {
         return match inner {
             0 => crate::api::history::HistoryState::Waiting,
             1 => crate::api::history::HistoryState::Running,
-            2 => crate::api::history::HistoryState::Partial,
-            3 => crate::api::history::HistoryState::Done,
-            4 => crate::api::history::HistoryState::Full,
-            5 => crate::api::history::HistoryState::Outdated,
+            2 => crate::api::history::HistoryState::Finishing,
+            3 => crate::api::history::HistoryState::Partial,
+            4 => crate::api::history::HistoryState::Done,
+            5 => crate::api::history::HistoryState::Full,
+            6 => crate::api::history::HistoryState::Outdated,
             _ => unreachable!("Invalid variant for HistoryState: {}", inner),
         };
     }
@@ -5375,10 +5376,11 @@ impl flutter_rust_bridge::IntoDart for crate::api::history::HistoryState {
         match self {
             Self::Waiting => 0.into_dart(),
             Self::Running => 1.into_dart(),
-            Self::Partial => 2.into_dart(),
-            Self::Done => 3.into_dart(),
-            Self::Full => 4.into_dart(),
-            Self::Outdated => 5.into_dart(),
+            Self::Finishing => 2.into_dart(),
+            Self::Partial => 3.into_dart(),
+            Self::Done => 4.into_dart(),
+            Self::Full => 5.into_dart(),
+            Self::Outdated => 6.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -6705,10 +6707,11 @@ impl SseEncode for crate::api::history::HistoryState {
             match self {
                 crate::api::history::HistoryState::Waiting => 0,
                 crate::api::history::HistoryState::Running => 1,
-                crate::api::history::HistoryState::Partial => 2,
-                crate::api::history::HistoryState::Done => 3,
-                crate::api::history::HistoryState::Full => 4,
-                crate::api::history::HistoryState::Outdated => 5,
+                crate::api::history::HistoryState::Finishing => 2,
+                crate::api::history::HistoryState::Partial => 3,
+                crate::api::history::HistoryState::Done => 4,
+                crate::api::history::HistoryState::Full => 5,
+                crate::api::history::HistoryState::Outdated => 6,
                 _ => {
                     unimplemented!("");
                 }

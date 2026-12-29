@@ -25,6 +25,8 @@ pub enum HistoryState {
     /// It goes on when the other device is here and answers.
     Waiting,
     Running,
+    /// What is left are the last texts. The device that takes asks for them once it is in its groups.
+    Finishing,
     /// It ended before everything was there.
     Partial,
     Done,

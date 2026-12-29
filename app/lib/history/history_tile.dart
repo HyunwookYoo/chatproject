@@ -46,6 +46,7 @@ class HistoryTile extends StatelessWidget {
         switch (view.state) {
           HistoryState.waiting ||
           HistoryState.running ||
+          HistoryState.finishing ||
           HistoryState.outdated => ('그만두기', '$what 그만두기', model.stop),
           HistoryState.full => ('다시 시도', '$what 다시 시도', model.retry),
           HistoryState.partial || HistoryState.done

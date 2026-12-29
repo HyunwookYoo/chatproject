@@ -1583,6 +1583,11 @@ impl Manager {
         };
         groups.is_empty() || runtime.links.contains_key(device) && self.gave_all(device)
     }
+    /// Whether this device can open what is written from now on, in each group that it belongs to.
+    pub(in crate::account::manager) fn is_in_its_groups(&self) -> bool {
+        let mut groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
+        groups.all(|known| !known.belongs || known.state && !known.lost)
+    }
 
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) fn group_idle(&self) -> bool {

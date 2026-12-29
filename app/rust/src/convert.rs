@@ -661,6 +661,7 @@ mod tests {
         let states = [
             (S::Waiting, f::HistoryState::Waiting),
             (S::Running, f::HistoryState::Running),
+            (S::Finishing, f::HistoryState::Finishing),
             (S::Partial, f::HistoryState::Partial),
             (S::Done, f::HistoryState::Done),
             (S::Full, f::HistoryState::Full),
@@ -989,6 +990,7 @@ impl From<chat_core::HistoryView> for crate::api::history::HistoryView {
             state: match v.state {
                 S::Waiting => HistoryState::Waiting,
                 S::Running => HistoryState::Running,
+                S::Finishing => HistoryState::Finishing,
                 S::Partial => HistoryState::Partial,
                 S::Done => HistoryState::Done,
                 S::Full => HistoryState::Full,

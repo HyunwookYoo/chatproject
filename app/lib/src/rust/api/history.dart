@@ -41,6 +41,9 @@ enum HistoryState {
   waiting,
   running,
 
+  /// What is left are the last texts. The device that takes asks for them once it is in its groups.
+  finishing,
+
   /// It ended before everything was there.
   partial,
   done,

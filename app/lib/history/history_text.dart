@@ -21,12 +21,16 @@ String _day(HistoryView view) {
 String historyLine(HistoryView view) => switch ((view.role, view.state)) {
   (HistoryRole.give, HistoryState.waiting) => historyWaiting,
   (HistoryRole.give, HistoryState.running) => '넘기는 중 · ${_progress(view)}',
+  (HistoryRole.give, HistoryState.finishing) =>
+    '넘기기를 마무리하는 중 · ${_progress(view)}',
   (HistoryRole.give, HistoryState.partial) => '일부만 넘겼어요 · ${_progress(view)}',
   (HistoryRole.give, HistoryState.done) when view.lost > 0 => _lost(view),
   (HistoryRole.give, HistoryState.done) => '모두 넘겼어요 · ${_day(view)}',
   // It may be either device that is full.
   (HistoryRole.give, HistoryState.full) => '저장 공간이 부족해서 멈췄어요. 두 기기의 저장 공간을 확인해 주세요',
   (HistoryRole.take, HistoryState.running) => '받는 중 · ${_progress(view)}',
+  (HistoryRole.take, HistoryState.finishing) =>
+    '받기를 마무리하는 중 · ${_progress(view)}',
   (HistoryRole.take, HistoryState.partial) => '일부만 받았어요 · ${_progress(view)}',
   (HistoryRole.take, HistoryState.done) when view.lost > 0 => _lost(view),
   (HistoryRole.take, HistoryState.done) => '대화 기록을 모두 받았어요 · ${_day(view)}',

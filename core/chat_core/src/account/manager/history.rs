@@ -58,13 +58,17 @@ struct Link {
     untold_since: Option<u64>,
     /// Since when it has something of a group that this device lacks.
     lacking_since: Option<u64>,
-    /// The usual pull over this session got to its end.
-    pulled: bool,
+    /// Since when the usual pull over this session is not at its end.
+    pulling_since: Option<u64>,
+    /// Since when the last step waits for this device to be in its groups.
+    out_since: Option<u64>,
     /// What this device gives, and what it takes.
     give: Ask,
     take: Ask,
     /// When it last got a page of what this device gives, unless that is `ASKS_MS` ago.
     asked_at: Option<u64>,
+    /// That page was the last one before the last step, or one of that step.
+    finishes: bool,
     /// Its last answer was a page of what this device takes.
     answers: bool,
     unreadable: u32,
@@ -75,17 +79,19 @@ impl Link {
             conn,
             untold_since: Some(now),
             lacking_since: Some(now),
-            pulled: false,
+            pulling_since: Some(now),
+            out_since: None,
             give: Ask::default(),
             take: Ask::default(),
             asked_at: None,
+            finishes: false,
             answers: false,
             unreadable: 0,
         }
     }
 }
 
-/// Whether something of a group still holds up a hand-over that waits `since` then.
+/// Whether something still holds up a hand-over that waits for it `since` then.
 fn holds_up(since: Option<u64>, now: u64) -> bool {
     since.is_some_and(|since| now < since.saturating_add(SYNC_WAIT_MS))
 }
@@ -170,6 +176,13 @@ fn is_due(last: Option<Instant>, gap_ms: u64) -> bool {
 fn is_open(state: u8) -> bool {
     matches!(state, OFFERED | RUNNING | FULL)
 }
+fn going(finishes: bool) -> HistoryState {
+    if finishes {
+        HistoryState::Finishing
+    } else {
+        HistoryState::Running
+    }
+}
 
 impl Runtime {
     /// `None`: there is another session by now.
@@ -205,12 +218,10 @@ impl Runtime {
                 DONE => HistoryState::Done,
                 STOPPED => HistoryState::Partial,
                 _ if self.no_room.contains(&give.to) => HistoryState::Full,
-                RUNNING
-                    if self.links.get(&give.to).is_some_and(|link| link.asked_at.is_some()) =>
-                {
-                    HistoryState::Running
-                }
-                RUNNING => HistoryState::Waiting,
+                RUNNING => match self.links.get(&give.to) {
+                    Some(link) if link.asked_at.is_some() => going(link.finishes),
+                    _ => HistoryState::Waiting,
+                },
                 _ if !self.offers(give) => HistoryState::Full,
                 _ if self.busy.get(&give.to).is_some_and(|n| *n >= OLD_AFTER) => {
                     HistoryState::Outdated
@@ -231,7 +242,7 @@ impl Runtime {
                 STOPPED => HistoryState::Partial,
                 _ if !self.takes(take) => HistoryState::Full,
                 _ if self.links.get(&take.from).is_some_and(|link| link.answers) => {
-                    HistoryState::Running
+                    going(matches!(take.at, Some(HistoryAt::Last { .. })))
                 }
                 _ => HistoryState::Waiting,
             },
@@ -672,14 +683,23 @@ impl Manager {
         request: Request,
     ) -> bool {
         let (from, id, got) = (take.from, take.id, take.got);
-        let history = &self.messages.history;
-        let Some(link) = history.links.get(&from).filter(|l| l.take.is_due(now)) else {
+        // What somebody writes before this device is in the group does not come to it. The pages that are
+        // asked for after that have it.
+        let is_out =
+            take.at == Some(HistoryAt::Last { after: 0 }) && !self.is_in_its_groups();
+        let history = &mut self.messages.history;
+        let link = history.links.get_mut(&from);
+        let Some(link) = link.filter(|link| link.take.is_due(now)) else {
             return false;
         };
+        link.out_since = is_out.then(|| link.out_since.unwrap_or(now));
+        let holds_up = [link.pulling_since, link.lacking_since, link.out_since]
+            .into_iter()
+            .any(|since| holds_up(since, now));
         let goes_on = history.takes(take);
         let frame = match take.at {
             Some(at) if goes_on => {
-                if waits || !link.pulled || holds_up(link.lacking_since, now) {
+                if waits || holds_up {
                     return false;
                 }
                 HistoryFrame::Req { id, at, got }
@@ -782,7 +802,7 @@ impl Manager {
     pub(super) fn history_pulled(&mut self, from: InstallationId, conn: usize) {
         let now = self.schedule_now();
         if let Some(link) = self.messages.history.link(from, conn, now) {
-            link.pulled = true;
+            link.pulling_since = None;
         }
     }
 
@@ -860,6 +880,8 @@ impl Manager {
                     return Ok(MailboxReply::History(HistoryReply::Later));
                 };
                 link.asked_at = Some(at_ms);
+                let last = |at: &HistoryAt| matches!(at, HistoryAt::Last { .. });
+                link.finishes = last(&at) || page.next.as_ref().is_some_and(last);
                 return Ok(MailboxReply::History(HistoryReply::Page(page)));
             }
             HistoryFrame::Done {

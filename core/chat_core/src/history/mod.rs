@@ -22,7 +22,8 @@ pub(crate) const RETRY_MAX_MS: u64 = 30_000;
 /// and the wait grows up to `OLD_MAX_MS`.
 pub(crate) const OLD_AFTER: u32 = 3;
 pub(crate) const OLD_MAX_MS: u64 = 300_000;
-/// A device that does not get on with the groups for so long does not hold up a hand-over.
+/// A device that does not get on with the usual sync or the groups for so long does not hold up a
+/// hand-over.
 pub(crate) const SYNC_WAIT_MS: u64 = 30_000;
 /// How long a page may be on its way. It has up to 61 KB, and a link can be slow.
 pub(crate) const PAGE_LIMIT: Duration = Duration::from_secs(30);

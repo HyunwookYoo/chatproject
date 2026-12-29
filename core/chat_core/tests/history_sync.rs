@@ -387,6 +387,23 @@ async fn a_full_device_stops_and_goes_on() {
     }
 }
 
+/// The person gives it up instead, on either device.
+#[tokio::test]
+async fn a_full_device_can_be_given_up() {
+    for giver_stops in [false, true] {
+        let (a1, a2, _net) = two().await;
+        past(&a1, 21..22, 20).await;
+        let full = ErrorCode::StorageFull;
+        a2.account.history_test_fail_store(full).await.unwrap();
+        give(&a1, &a2).await;
+        settle!([&a1, &a2], both(&a1, &a2, HistoryState::Full).await);
+        let (f, other) = if giver_stops { (&a1, &a2) } else { (&a2, &a1) };
+        let other = installation(other).await;
+        f.account.history().stop(other).await.unwrap();
+        settle!([&a1, &a2], both(&a1, &a2, HistoryState::Partial).await);
+    }
+}
+
 /// Not even that the device is full fits on the disk.
 #[tokio::test]
 async fn full_is_shown_when_it_cannot_be_stored() {
@@ -458,7 +475,7 @@ async fn done_is_shown_only_when_told() {
     // Heads, texts, and nothing in the last step.
     let at = give_pages(&a1, &a2, 3).await;
     assert!(is(&a2, HistoryRole::Take, &a1, HistoryState::Done).await);
-    assert!(is(&a1, HistoryRole::Give, &a2, HistoryState::Running).await);
+    assert!(is(&a1, HistoryRole::Give, &a2, HistoryState::Finishing).await);
     let off = stop(a2);
     drop(at);
     quiet(&[&a1]).await;
@@ -498,7 +515,8 @@ async fn two_receivers_and_two_givers() {
     assert_eq!(texts(a3).await, 4 * (400 - 57));
     // One after the other.
     for views in changes(a3) {
-        let running = views.iter().filter(|v| v.state == HistoryState::Running);
+        let runs = [HistoryState::Running, HistoryState::Finishing];
+        let running = views.iter().filter(|v| runs.contains(&v.state));
         assert!(running.count() <= 1);
     }
 }
@@ -632,6 +650,25 @@ async fn a_new_text_that_comes_so_is_notified_once() {
     let items = notify_events(a2).split_off(notified);
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].new_messages, 1);
+}
+
+/// The usual sync never gets to its end. If that is because the disk is full, the person is told so.
+#[tokio::test]
+async fn a_sync_that_fails_does_not_hold_it_up() {
+    for (fails, state) in [
+        (None, HistoryState::Done),
+        (Some(ErrorCode::StorageFull), HistoryState::Full),
+    ] {
+        let (a, _net) = apart(&[A1, A2]).await;
+        let (a1, a2) = (&a[0], &a[1]);
+        past(a1, 21..22, 20).await;
+        a2.account.mailbox_test_fail_pulls(1000).await.unwrap();
+        if let Some(code) = fails {
+            a2.account.history_test_fail_store(code).await.unwrap();
+        }
+        give(a1, a2).await;
+        settle!([a1, a2], both(a1, a2, state).await);
+    }
 }
 
 /// The disk of A2 takes everything but that the take is over.

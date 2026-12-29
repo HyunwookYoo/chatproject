@@ -144,6 +144,8 @@ struct Known {
     members: BTreeSet<DeviceId>,
     /// Those of them that belong to a member now.
     allowed: BTreeSet<DeviceId>,
+    /// This device belongs to a member now, in the group or not yet.
+    belongs: bool,
     /// The members' account records as the group has them.
     records: BTreeMap<PeerId, SignedRecord>,
     revoked: Revoked,
@@ -220,6 +222,7 @@ impl Known {
             me: me.peer,
             members: BTreeSet::new(),
             allowed: BTreeSet::new(),
+            belongs: false,
             records: BTreeMap::new(),
             revoked: BTreeMap::new(),
             waits: 0,
@@ -274,7 +277,7 @@ impl Known {
         self.people = people(&status.roster, status);
         self.placed = placed(&self.people, status);
         self.allowed = status.roster.devices().into_iter().collect();
-        self.allowed.remove(&me);
+        self.belongs = self.allowed.remove(&me);
         self.members = self.allowed.clone();
         self.members.extend(status.tip.leaves.iter().copied());
         self.members.remove(&me);

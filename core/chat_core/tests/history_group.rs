@@ -184,6 +184,55 @@ async fn group_history_comes_in_whenever_the_device_joins() {
     }
 }
 
+/// The new device cannot open what somebody writes before it is in the group, and the old one gives nothing
+/// after the end. So it does not end before.
+#[tokio::test]
+async fn what_is_written_before_the_device_is_in_comes_with_the_end() {
+    let (net, group) = GroupNet::with_past(true).await;
+    net.door(false).await;
+    net.links_new().await;
+    give(net.core(OLD), net.core(NEW)).await;
+    net.settle().await;
+    let key = net.text(MINA, group, 50, "not in yet").await;
+    net.settle().await;
+    assert!(net.shows(OLD, key).await);
+    net.door(true).await;
+    net.is_over(OLD, NEW, HistoryState::Done).await;
+    net.all_in(group, &[NEW]).await;
+    net.settle_after(500).await;
+    same_history(net.core(OLD), net.core(NEW)).await;
+    assert_eq!(net.alerts(NEW, group), 1);
+}
+
+/// The person gives right after the link, and Mina writes as soon as both devices say that it is over.
+#[tokio::test]
+async fn a_text_written_right_after_the_end_is_on_the_new_device() {
+    let (net, group) = GroupNet::with_past(true).await;
+    net.links_new().await;
+    give(net.core(OLD), net.core(NEW)).await;
+    net.until(async || {
+        net.turn(20).await;
+        both(net.core(OLD), net.core(NEW), HistoryState::Done).await
+    })
+    .await;
+    let key = net.text(MINA, group, 50, "right after").await;
+    net.pass_until(async || net.shows(OLD, key).await).await;
+    net.go_on(12).await;
+    same_history(net.core(OLD), net.core(NEW)).await;
+}
+
+/// Nobody lets the new device in, so it does not wait for that without an end.
+#[tokio::test]
+async fn it_ends_when_nobody_lets_the_device_in() {
+    let (net, _) = GroupNet::with_past(true).await;
+    net.door(false).await;
+    net.links_new().await;
+    give(net.core(OLD), net.core(NEW)).await;
+    net.is_over(OLD, NEW, HistoryState::Finishing).await;
+    net.is_over(OLD, NEW, HistoryState::Done).await;
+    all_is_there(net.core(OLD), net.core(NEW)).await;
+}
+
 /// Whoever founded the group has no such line, and whoever came in later has one.
 #[tokio::test]
 async fn the_start_line_goes_where_the_giver_has_it() {
