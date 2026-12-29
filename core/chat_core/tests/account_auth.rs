@@ -1054,8 +1054,16 @@ async fn an_own_record_with_a_revoked_device_is_no_conflict() {
     pc.account.connect_account(peer).await.unwrap();
     pc.account.revoke_device(target.installation_id()).await.unwrap();
     pc.account.refresh_record(peer).await.unwrap();
-    pc.account.connect_account(peer).await.unwrap();
     let before = pc.view().await.publication;
+    // The PC sends the new list on the session. A tablet that still shows the old one is refused.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tablet.view().await.publication.accepted_hash != before.accepted_hash {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    pc.account.connect_account(peer).await.unwrap();
     let tablet_id = tablet.view().await.installation.unwrap();
     let sessions = async || {
         let (_, sessions) = pc.account.mls_test_sessions().await.unwrap();

@@ -548,6 +548,64 @@ async fn a_text_that_is_sealed_again_is_pushed_to_whoever_came_in_between() {
     }
 }
 
+/// 3 is in and has no leaf yet when 1 writes. The phone of 2 is off, and shows the text that is pushed at
+/// once. It is told nothing of the one that is sealed again for 3. Nobody has the handle of 3 by then, so 3
+/// gets no push either: the text is there as soon as its app is on and the others are.
+#[tokio::test]
+async fn a_text_that_waits_for_a_newcomer_is_pushed_once() {
+    for asleep in [false, true] {
+        let mut net = GroupNet::new(&[&[0], &[1], &[2], &[3]]).await;
+        let proxy = proxy(&net.backend);
+        let group = net.found(&[0, 1, 2]).await;
+        net.desktops(&[0, 1]);
+        net.phones(&[2, 3]).await;
+        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+            net.link(a, b).await;
+        }
+        net.know_phones(group, &[0, 1], &[2]).await;
+        net.go_on(6).await;
+        net.asleep(2).await;
+        for n in [0, 1] {
+            net.never_commit(n, true).await;
+        }
+        net.come(group, 0, &[3]).await;
+        net.text(1, group, 1, "welcome").await;
+        net.pass_until(async || !pushed(&proxy).is_empty()).await;
+        net.go_on(30).await;
+        assert_eq!(to(&proxy), [2], "3 is asleep: {asleep}");
+
+        if asleep {
+            net.asleep(3).await;
+        } else {
+            net.link(0, 3).await;
+            net.link(1, 3).await;
+        }
+        let sealed = async || net.store(1).group_look(group).await.unwrap().own_texts;
+        assert_eq!(sealed().await, 1);
+        net.never_commit(0, false).await;
+        net.pass_until(async || sealed().await == 2).await;
+        net.go_on(30).await;
+        assert_eq!(to(&proxy), [2], "3 is asleep: {asleep}");
+        if asleep {
+            net.awake(3).await;
+            net.link(0, 3).await;
+            net.go_on(12).await;
+        }
+        let texts = net.texts(3, group).await;
+        assert_eq!(texts, ["welcome"], "3 is asleep: {asleep}");
+        assert_eq!(net.alerts(3, group), 1, "3 is asleep: {asleep}");
+
+        net.awake(2).await;
+        net.receive(2, &pushed(&proxy)[0]).await;
+        assert_eq!(net.alerts(2, group), 1);
+        net.link(0, 2).await;
+        net.go_on(12).await;
+        assert_eq!(net.texts(2, group).await, ["welcome"]);
+        assert_eq!(net.alerts(2, group), 1);
+        assert_eq!(to(&proxy), [2], "3 is asleep: {asleep}");
+    }
+}
+
 /// 0 and 1 each let 2 in, on branches of their own. 0 has pushed its text to 2 when its branch loses. On
 /// the other one the leaf of 2 is new to 0, but 2 has shown the text.
 #[tokio::test]
