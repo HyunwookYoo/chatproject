@@ -19,6 +19,25 @@ async fn is_in(f: &Fixture, conv: ConversationId, seed: u8) -> bool {
     state(f, conv).await.members.contains(&id_of(seed))
 }
 
+async fn asks_to_join(from: &Fixture, to: &Fixture, conv: ConversationId) -> MlsReply {
+    let key_package = store(from).await.mls_key_package().await.unwrap();
+    exchange(from, to, MlsFrame::JoinRequest { conversation: conv, key_package }).await
+}
+
+/// `to` answers `frame`, over a new connection if a revocation closed the last one. No clock moves.
+async fn exchange(from: &Fixture, to: &Fixture, frame: MlsFrame) -> MlsReply {
+    let id = installation(to).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(reply) = from.account.mls_test_exchange(id, frame.clone()).await {
+            return reply;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no session");
+        let _ = from.account.connect_account(to.peer).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Texts go both ways between A2 and B1, the first one within `seconds`. They are in one group, which
 /// A1 is not in, and A1 opens no text that A2 sent.
 async fn goes_on(seconds: u64, a1: &Fixture, a2: &Fixture, b1: &Fixture, conv: ConversationId) {
@@ -598,4 +617,23 @@ async fn a_text_outlasts_a_fork_of_five_seconds() {
 async fn a_text_in_a_fork_that_stays_fails_after_ten_seconds() {
     let (devices, key) = text_in_a_fork(14).await;
     assert_eq!(delivery(&devices[1], key).await, DeliveryState::Failed);
+}
+
+/// B1 lost its group and asks to join while A1's last Commit is unanswered. B1 will never answer that. Only
+/// somebody else who still could is waited for.
+#[tokio::test]
+async fn a_device_that_asks_to_join_is_not_waited_for() {
+    for somebody_else in [false, true] {
+        let (mut a, b1, _net, conv) = accounts(&[A1], &[B1, B2]).await;
+        let a1 = a.remove(0);
+        if somebody_else {
+            let epoch = adds_b2(&a1, b1.peer, conv).await;
+            settle!([&a1, &b1], epoch_of(&b1, conv).await == Some(epoch));
+        }
+        settle!([&a1, &b1], state(&a1, conv).await.own_commit_unacked != Some(true));
+        a1.account.mls_test_hold_delivery(true).await.unwrap();
+        commits_once(&a1, b1.peer, conv).await;
+        let reply = asks_to_join(&b1, &a1, conv).await;
+        assert!(reply == if somebody_else { MlsReply::Busy } else { MlsReply::Accepted });
+    }
 }

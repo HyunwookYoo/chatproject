@@ -1734,6 +1734,16 @@ fn give(
     Ok(())
 }
 
+/// Whether an own Commit is still on its way to a device other than `but`.
+fn somebody_can_answer(c: &Connection, conversation: ConversationId, but: InstallationId) -> R<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mls_delivery WHERE conversation=?1 AND recipient_install<>?2 AND kind=?3)",
+        params![conversation.0.as_slice(), but.0.as_slice(), DELIVER_COMMIT],
+        |r| r.get(0),
+    )
+    .map_err(sql)
+}
+
 /// A `JoinRequest`: the asking installation (named by its KeyPackage) is added, replacing its
 /// old leaf if it has one. When its account's record does not list it yet, the request is held
 /// like a Commit and the record looked up again (spec 4.2).
@@ -1750,6 +1760,8 @@ fn join_request(
     fault: Fault,
 ) -> R<Committed> {
     let asker = key_package_installation(key_package)?;
+    // The asker has no group and never answers this device's last Commit.
+    let waits = waits && somebody_can_answer(c, conversation, asker)?;
     let committed = own_commit(
         c,
         identity,
