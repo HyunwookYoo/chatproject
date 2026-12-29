@@ -327,6 +327,25 @@ async fn my_other_device_reaches_it_with_the_first_one_off() {
     commit_held_back(true, true, 0).await;
 }
 
+/// The text was written long before B is back, so its next attempts are minutes apart.
+#[tokio::test]
+async fn an_old_text_to_a_contact_that_lacks_a_commit_is_as_soon() {
+    let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1, B2]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    off(&b1, &[&a1, &a2]).await;
+    let epoch = adds_b2(&a1, b1.peer, conv).await;
+    settle!([&a1, &a2], state(&a2, conv).await.group_epoch == Some(epoch));
+    a1.account.delete_contact(b1.peer).await.unwrap();
+    let key = send(&a2, &b1, 1, "1").await.key;
+    pass(&[&a1, &a2], 900).await;
+    online(&b1).await;
+    link(&a2, &b1).await;
+    let start = a2.clock.monotonic_ms();
+    settle!([&a1, &a2, &b1], message(&b1, key).await.is_some());
+    let took = a2.clock.monotonic_ms() - start;
+    assert!(took <= 110_000, "took {took} ms");
+}
+
 /// A2 cannot reach B, and hands its text to A3, a mailbox. A1, which deleted B, holds back the Commit
 /// that B lacks. A3 makes up for it. The text, sealed again, reaches B with a later hand-over.
 #[tokio::test]
@@ -596,7 +615,8 @@ async fn new_queue_and_push_handle_wait_for_the_contact() {
     assert_eq!(given(&a1).await, before, "dials, frames");
     assert_eq!(peer_handle(&b1, conv, id_of(A1)).await, None);
     assert!(message(&b1, refused).await.is_none());
-    for queue in active(&b1).await {
+    // A1 knows B's queue of the week before.
+    for queue in tables(&b1).await.own {
         assert_eq!(server.held(queue.queue_id), 0);
     }
 
