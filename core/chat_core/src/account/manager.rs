@@ -2539,6 +2539,8 @@ impl Manager {
                 view.publication = local.records.view();
                 view.publication.can_republish_accepted = local.records.accepted.as_ref()
                     .is_some_and(|accepted| self.accepted_republish_packet(accepted.hash).is_ok());
+                view.publication.can_replace_conflict = local.records.conflict.as_ref()
+                    .is_some_and(|c| local.records.can_replace(c, self.services.clock.unix_seconds()));
                 match local.records.state {
                     PublicationState::Observed if self.local_authorized() => view.phase = AccountPhase::Active,
                     PublicationState::Observed => view.publication.state = PublicationState::LocalBlocked,

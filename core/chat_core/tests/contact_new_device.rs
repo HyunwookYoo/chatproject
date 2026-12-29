@@ -175,6 +175,52 @@ async fn an_older_list_from_one_device_leaves_the_others_connected() {
     }
 }
 
+/// A contact recovers the account on a new phone, whose first lookup does not find the old list, and
+/// replaces that list later by a press. This person confirms the recovery, as any other: the new phone
+/// writes and gets texts, and the old one has no session any more.
+#[tokio::test]
+async fn a_contact_that_replaced_its_old_list_late_is_taken_and_the_old_device_is_out() {
+    let (a1, b1, net, _) = setup(&[B1]).await;
+    settle!([&a1, &b1], has_session(&b1, &a1).await);
+    let old = net.packets.lock().unwrap().remove(&a1.peer).unwrap();
+    let phone = start_as(A, tempfile::tempdir().unwrap(), net.clone()).await;
+    let words = chat_core::account::encode_recovery(&Secret32::from([A; 32])).unwrap();
+    phone.account.recover(words, true).await.unwrap();
+    online(&phone).await;
+    net.packets.lock().unwrap().insert(a1.peer, old.clone());
+    let refused = phone.account.refresh_record(phone.peer).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::RecordConflict);
+    phone.account.confirm_record_conflict(chat_core::account::record_hash(&old)).await.unwrap();
+    phone.account.refresh_record(phone.peer).await.unwrap();
+    assert_eq!(phone.view().await.phase, AccountPhase::Active);
+
+    // Another generation needs a word of this person (contact design of 2026-12-28).
+    assert_eq!(
+        b1.account.refresh_record(a1.peer).await.unwrap_err().code,
+        ErrorCode::RecordConflict
+    );
+    let hash = b1.view().await.remote_records[0].conflict_hash.unwrap();
+    b1.account.confirm_remote_record(a1.peer, hash).await.unwrap();
+    b1.account.refresh_record(a1.peer).await.unwrap();
+    assert!(!asks(&b1).await);
+
+    link(&phone, &b1).await;
+    befriend(&phone, &b1).await;
+    phone.account.connect_account(b1.peer).await.unwrap();
+    for (n, from, to) in [(1, &phone, &b1), (2, &b1, &phone)] {
+        let sent = send(from, to, n, "after the recovery").await;
+        settle!([&phone, &b1], delivery(from, sent.key).await == DeliveryState::Delivered);
+        assert!(message(to, sent.key).await.is_some());
+    }
+
+    // The old device still dials with the list that was replaced.
+    let _ = a1.account.connect_account(b1.peer).await;
+    b1.account.snapshot().await.unwrap();
+    assert!(!has_session(&b1, &a1).await);
+    assert!(has_session(&b1, &phone).await);
+    assert!(!asks(&b1).await);
+}
+
 /// How often `f` told that its session with this device ended.
 fn not_ready(f: &Fixture, peer: PeerId, installation: InstallationId) -> usize {
     let (peer, installation) = (peer.to_string(), installation.to_string());

@@ -2062,6 +2062,46 @@ async fn list(f: &Fixture) -> (PublicationState, usize) {
     (list.state, list.accepted.unwrap().devices.len())
 }
 
+/// The person recovers the account while the network does not give the old list, which it does
+/// later. Every way out was refused then. The press replaces that list too, also over a restart, and
+/// the old device sees that it is out.
+#[tokio::test]
+async fn a_recovery_that_found_the_old_list_too_late_gets_out_by_a_press() {
+    let net = Arc::new(Backend::default());
+    let words = || chat_core::account::encode_recovery(&Secret32::from([23; 32])).unwrap();
+    let old = Fixture::new(false, net.clone()).await;
+    old.a.recover(words(), true).await.unwrap();
+    refresh(&old).await.unwrap();
+    let installation = old.a.snapshot().await.unwrap().installation.unwrap();
+    let peer = old.a.snapshot().await.unwrap().public_peer_id.unwrap();
+    let old_list = net.packets.lock().unwrap().remove(&peer).unwrap();
+
+    let new = Fixture::new(false, net.clone()).await;
+    new.a.recover(words(), true).await.unwrap();
+    net.packets.lock().unwrap().insert(peer, old_list);
+    assert_eq!(refresh(&new).await, Err(ErrorCode::RecordConflict));
+    let view = new.a.snapshot().await.unwrap();
+    assert_eq!(view.phase, AccountPhase::Conflict);
+    assert!(view.publication.can_replace_conflict);
+    assert_eq!(new.a.recover(words(), true).await.unwrap_err().code, ErrorCode::AccountExists);
+    assert!(new.a.pair_begin(PairDirection::NewDisplays, None).await.is_err());
+
+    let shown = view.publication.conflict_hash.unwrap();
+    new.a.confirm_record_conflict(shown).await.unwrap();
+    let new = new.restart().await;
+    refresh(&new).await.unwrap();
+    let view = new.a.snapshot().await.unwrap();
+    assert_eq!(view.phase, AccountPhase::Active);
+    assert_eq!(list(&new).await, (PublicationState::Observed, 1));
+    let revoked: Vec<_> = view.publication.tombstones.iter().map(|t| t.target_installation).collect();
+    assert_eq!(revoked, [installation]);
+
+    assert_eq!(refresh(&old).await, Err(ErrorCode::RecordConflict));
+    let view = old.a.snapshot().await.unwrap();
+    assert_eq!(view.phase, AccountPhase::Conflict);
+    assert!(!view.publication.can_replace_conflict);
+}
+
 /// Only this device was in the list, so nobody revoked anything: the add is signed again, and the
 /// new device, which was active all the time, stays in the list.
 #[tokio::test]
