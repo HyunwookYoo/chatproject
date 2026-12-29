@@ -595,8 +595,8 @@ async fn a_press_for_a_list_that_changed_is_refused_and_shows_the_new_one() {
         *h.backend.lookup.lock().unwrap() = (answer == "renewed").then(|| renewed.packet.clone());
         h.backend.unavailable.store(answer == "no answer", Ordering::SeqCst);
         let refused = match answer {
-            "no answer" => ErrorCode::RecordUnavailable,
-            _ => ErrorCode::RecordConflict,
+            "renewed" => ErrorCode::RecordConflict,
+            _ => ErrorCode::RecordUnavailable,
         };
         assert_eq!(confirm(&mut h, &old).await, Err(refused), "{answer}");
         h.reload().await;
@@ -707,6 +707,102 @@ async fn the_first_replacement_found_after_the_press_can_be_confirmed() {
     assert_eq!(refresh(&mut h).await, Ok(()));
     assert!(h.manager.local_authorized());
     assert_eq!(revoked(&h), ids([50, 51]));
+}
+
+/// A list of the generation of `old` that names the transport key of this device under another
+/// installation. Any device that has the account key can sign one.
+fn naming_my_key(local: &LocalAccount, old: &SignedRecord) -> SignedRecord {
+    let mut other = device(70);
+    other.transport_public_key = local.device.transport_public_key();
+    signed(&local.keys, &listing(&old.record, vec![device(50), other]), OLD_SEQ + 10)
+}
+
+/// This device never revokes itself: such a revoke has no end and locks the account for good.
+#[tokio::test]
+async fn a_press_for_a_list_that_names_this_devices_key_does_not_revoke_it() {
+    let (local, [old, ..]) = recovery_fixture();
+    let list = naming_my_key(&local, &old);
+    let mut h = late_find(local, &list).await;
+    assert_eq!(confirm(&mut h, &list).await, Ok(()));
+    h.reload().await;
+    assert_eq!(revoked(&h), ids([50]));
+    let mine = last_sent(&h);
+    is_good(&mut h, &mine).await;
+}
+
+/// The same for a recovery that knew its list, and takes a later copy of it without a question.
+#[tokio::test]
+async fn a_later_copy_that_names_this_devices_key_does_not_revoke_it() {
+    let (local, [old, ..]) = recovery_fixture();
+    let list = naming_my_key(&local, &old);
+    let mut h = Harness::new(local, Some(old.packet.clone())).await;
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    finds(&h, &list);
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    h.reload().await;
+    assert_eq!(revoked(&h), ids([50, 51]));
+    let mine = last_sent(&h);
+    is_good(&mut h, &mine).await;
+}
+
+/// The person agreed to one list. A week later the replacement has expired, and it is signed again
+/// above all that happened meanwhile, whether the lookup finds nothing or a stale copy of that list.
+/// A later list of the same generation is a new question then: it may be the answer of another
+/// recovery to mine.
+#[tokio::test]
+async fn an_expired_replacement_asks_again_about_a_later_list() {
+    for (pressed, stale) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("pressed={pressed}, stale={stale}");
+        let (local, [old, ..]) = recovery_fixture();
+        let mut h = if pressed {
+            let mut h = late_find(local, &old).await;
+            assert_eq!(confirm(&mut h, &old).await, Ok(()));
+            h
+        } else {
+            let mut h = Harness::new(local, Some(old.packet.clone())).await;
+            assert_eq!(refresh(&mut h).await, Ok(()));
+            h
+        };
+        let day_3 = NOW + 3 * 86_400;
+        let later = IdentityRecord {
+            issued_at: day_3,
+            expires_at: day_3 + crate::account::RECORD_LIFETIME_SECONDS,
+            ..listing(&old.record, vec![device(50), device(61)])
+        };
+        let later = signed(&h.manager.local().unwrap().keys, &later, day_3 * 1_000_000);
+        h.clock.set_unix_seconds(NOW + crate::account::RECORD_LIFETIME_SECONDS + 1);
+        h.reload().await;
+        *h.backend.lookup.lock().unwrap() = stale.then(|| old.packet.clone());
+        assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+        let again = last_sent(&h);
+        assert!(again.seq > later.seq);
+        assert_eq!(revoked(&h), ids([50, 51]), "the revokes stay");
+
+        finds(&h, &later);
+        assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict), "{case}");
+        only_shows(&mut h, &later, true).await;
+        assert_eq!(revoked(&h), ids([50, 51]), "{case}");
+        assert_eq!(confirm(&mut h, &later).await, Ok(()));
+        assert_eq!(revoked(&h), ids([50, 51, 61]));
+        let mine = last_sent(&h);
+        is_good(&mut h, &mine).await;
+    }
+}
+
+/// Nothing to ask when the replacement that was signed again is what the next lookup finds.
+#[tokio::test]
+async fn an_expired_replacement_goes_on_without_a_question_once_it_is_found() {
+    for stale in [false, true] {
+        let (local, [old, ..]) = recovery_fixture();
+        let mut h = Harness::new(local, Some(old.packet.clone())).await;
+        assert_eq!(refresh(&mut h).await, Ok(()));
+        h.clock.set_unix_seconds(NOW + crate::account::RECORD_LIFETIME_SECONDS + 1);
+        *h.backend.lookup.lock().unwrap() = stale.then(|| old.packet.clone());
+        assert_eq!(refresh(&mut h).await, Ok(()));
+        let mine = last_sent(&h);
+        is_good(&mut h, &mine).await;
+        assert_eq!(revoked(&h), ids([50, 51]));
+    }
 }
 
 /// Two devices recover the account at once, neither finds the other's list at first, and the second

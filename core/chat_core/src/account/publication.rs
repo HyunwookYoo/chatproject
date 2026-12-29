@@ -529,7 +529,9 @@ impl RecordState {
         signed
     }
     /// The person confirmed that the devices of the accepted record, which a recovery replaces,
-    /// are out. This device is never one of them.
+    /// are out. This device is never one of them, by its installation or by its transport key: a
+    /// list may name that key under any installation, and a revoke of it would lock this device
+    /// out for good (`removed`).
     fn revoke_replaced(&mut self, local: &LocalAccount, now: u64) -> Result<(), CoreError> {
         let Some(old) = &self.accepted else {
             return Ok(());
@@ -537,6 +539,7 @@ impl RecordState {
         for device in &old.record.devices {
             let id = device.installation_id;
             if id != local.device.installation_id()
+                && device.transport_public_key != local.device.transport_public_key()
                 && !self.tombstones.iter().any(|t| t.target_installation == id)
             {
                 let generation = old.record.generation;
@@ -798,7 +801,14 @@ impl RecordState {
                 return Err(conflict());
             }
             let Some(found) = found else {
-                return Err(conflict());
+                return Err(if self.conflict.as_ref().is_some_and(|c| self.can_replace(c, now)) {
+                    CoreError::new(
+                        ErrorCode::RecordUnavailable,
+                        "The lookup did not find the list to replace",
+                    )
+                } else {
+                    conflict()
+                });
             };
             if found.hash != hash {
                 return Err(self.hold(found, now));
@@ -941,6 +951,13 @@ impl RecordState {
                 let drop_add = self.confirmed_base().is_err()
                     && self.accepted.as_ref().is_some_and(|a| a.record.devices.len() > 1);
                 let pending = std::mem::take(&mut self.pending);
+                if pending.iter().any(|p| p.operation == PacketOperation::Replacement) {
+                    // Signed again above whatever happened meanwhile, the replacement would pass for
+                    // newer than a list that the person was not asked about, such as the answer of
+                    // another recovery. That one is a new question (`can_replace`). A lookup that found
+                    // the base says nothing either: the base is as old as this packet, so expired.
+                    self.accepted = None;
+                }
                 for intent in pending {
                     if intent.operation == PacketOperation::Add && drop_add {
                         // A new signature is a new add. The accepted list goes on below, and the

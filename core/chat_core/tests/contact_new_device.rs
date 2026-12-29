@@ -180,6 +180,17 @@ async fn an_older_list_from_one_device_leaves_the_others_connected() {
 /// writes and gets texts, and the old one has no session any more.
 #[tokio::test]
 async fn a_contact_that_replaced_its_old_list_late_is_taken_and_the_old_device_is_out() {
+    replaced_late(false).await;
+}
+
+/// The same when the old list also names the key of the new phone under another installation, as any
+/// device with the account key can sign it. The contact takes the phone under its own installation.
+#[tokio::test]
+async fn a_replaced_list_that_named_the_key_of_the_new_phone_does_not_shut_it_out() {
+    replaced_late(true).await;
+}
+
+async fn replaced_late(names_the_phone: bool) {
     let (a1, b1, net, _) = setup(&[B1]).await;
     settle!([&a1, &b1], has_session(&b1, &a1).await);
     let old = net.packets.lock().unwrap().remove(&a1.peer).unwrap();
@@ -187,6 +198,24 @@ async fn a_contact_that_replaced_its_old_list_late_is_taken_and_the_old_device_i
     let words = chat_core::account::encode_recovery(&Secret32::from([A; 32])).unwrap();
     phone.account.recover(words, true).await.unwrap();
     online(&phone).await;
+    let old = if names_the_phone {
+        let keys = derive_account(&Secret32::from([A; 32])).unwrap();
+        let mine = net.packets.lock().unwrap()[&a1.peer].clone();
+        let mine = chat_core::account::parse_record(&mine, a1.peer, NOW).unwrap();
+        let mut list = chat_core::account::parse_record(&old, a1.peer, NOW).unwrap();
+        list.devices.push(RecordDevice {
+            installation_id: derive_device(Secret32::from([99; 32])).unwrap().installation_id(),
+            ..mine.devices[0].clone()
+        });
+        list.devices.sort_by_key(|d| d.installation_id);
+        let list = record_packet(&keys, &list, NOW * 1_000_000 + 10).unwrap();
+        net.packets.lock().unwrap().insert(a1.peer, list.clone());
+        // The contact goes by that list before the phone replaces it.
+        b1.account.refresh_record(a1.peer).await.unwrap();
+        list
+    } else {
+        old
+    };
     net.packets.lock().unwrap().insert(a1.peer, old.clone());
     let refused = phone.account.refresh_record(phone.peer).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::RecordConflict);
