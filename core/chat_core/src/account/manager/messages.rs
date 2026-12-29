@@ -834,7 +834,7 @@ impl Manager {
         }
         Ok(())
     }
-    async fn wake_peer(&mut self, peer: PeerId, request: Request) -> Result<(), CoreError> {
+    pub(super) async fn wake_peer(&mut self, peer: PeerId, request: Request) -> Result<(), CoreError> {
         let now = self.schedule_now();
         self.message_db(MessageDbOp::Wake(peer, now), request).await.map(drop)
     }

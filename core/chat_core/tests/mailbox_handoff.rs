@@ -640,3 +640,32 @@ async fn an_old_text_from_the_log_does_not_end_a_refusal() {
     let frames = app_ciphertexts(&a1).await.len() - before;
     assert_eq!(frames, 3, "B2, and the copies for B1 and A2");
 }
+
+/// The list of my account changed while A2 has a session with B1, so B1 refuses the text that A2 hands
+/// over there. A2 proves a new session, and the text goes over that one at once.
+#[tokio::test]
+async fn a_text_handed_over_on_a_stale_session_goes_over_the_next_one() {
+    let (mut a, b1, net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let a2 = a.pop().unwrap();
+    let a1 = a.pop().unwrap();
+    mark_mailbox(&a1, &a2).await;
+    publish(&net, A, &record(A, &[A1, A2], 1));
+    until!({
+        for f in [&a1, &a2] {
+            let _ = f.account.refresh_record(f.peer).await;
+        }
+        !connected(&b1, &a2).await
+    });
+    assert!(connected(&a2, &b1).await, "A2 was told nothing");
+    a1.account.connect_account(a1.peer).await.unwrap();
+    let (key, _a1) = hand_over(a1, &a2, b1.peer, 1).await;
+    let mut ms = 0;
+    while message(&b1, key).await.is_none() {
+        assert!(ms < 1_000, "it waited for its next try");
+        for f in [&a2, &b1] {
+            f.clock.advance_monotonic_ms(50);
+        }
+        ms += 50;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
