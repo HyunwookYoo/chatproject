@@ -461,6 +461,80 @@ async fn an_unread_text_outlives_the_joining_anew() {
     settle!([&a2, &b1, &b2], message(&b1, unread).await.is_some());
 }
 
+/// A1 made a Commit that B1 and B2 lack, both off, and is off itself. A2 has it.
+async fn both_lack_a_commit() -> ([Fixture; 4], Arc<Backend>, ConversationId) {
+    let (ra, rb) = (record(A, &[A1, A2], 0), record(B, &[B1, B2], 0));
+    let (mut a, b1, net, conv) = accounts_with(&[A1, A2], ra, rb.clone()).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let b2 = device(B, B2, &rb, &net).await;
+    link(&b2, &b1).await;
+    link(&b2, &a1).await;
+    befriend(&b2, &a1).await;
+    settle!([&a1, &a2, &b1, &b2], agreed(&b2, &a1, conv).await && agreed(&b1, &a1, conv).await);
+    settle!([&a1, &a2, &b1, &b2], state(&a1, conv).await.deliveries.is_empty());
+    off(&b1, &[&a1, &a2, &b2]).await;
+    off(&b2, &[&a1, &a2]).await;
+    let made = store(&a1).await.mls_update(conv, b1.peer, NOW * 1000).await;
+    let epoch = made.unwrap().expect("an own Commit");
+    settle!([&a1, &a2], state(&a2, conv).await.group_epoch == Some(epoch));
+    off(&a1, &[&a2]).await;
+    ([a1, a2, b1, b2], net, conv)
+}
+
+/// Two devices of one account get a session.
+async fn meet(one: &Fixture, other: &Fixture) {
+    link(one, other).await;
+    one.account.mailbox_sync_now().await.unwrap();
+    settle!([one, other], own_session(one, other).await);
+}
+
+/// A2 makes up for the Commit, and each of the two joins A2's group once. Neither lets the other into the
+/// group that lacks the Commit.
+#[tokio::test]
+async fn two_devices_that_lack_a_commit_each_join_anew_once() {
+    let ([_a1, a2, b1, b2], _net, conv) = both_lack_a_commit().await;
+    online(&b1).await;
+    online(&b2).await;
+    meet(&b1, &b2).await;
+    link(&a2, &b1).await;
+    link(&a2, &b2).await;
+    text_within(150, &a2, &b1, 1, &[&b2]).await;
+    settle!([&a2, &b1, &b2], agreed(&a2, &b1, conv).await && agreed(&a2, &b2, conv).await);
+    text(&b1, &a2, 2, &[&b2]).await;
+    text(&b2, &a2, 3, &[&b1]).await;
+    let mut rejoins = Vec::new();
+    for f in [&a2, &b1, &b2] {
+        rejoins.push(f.account.mls_test_rejoin_total().await.unwrap());
+    }
+    assert_eq!(rejoins, [0, 1, 1]);
+}
+
+/// B1 dropped its group for a Commit it lacks, and only B2 is left, which lacks it too. B2 lets B1 in all
+/// the same, a little later, or at once after a restart.
+#[tokio::test]
+async fn the_last_device_left_lets_the_other_one_in() {
+    for restart in [false, true] {
+        let ([_a1, a2, b1, b2], net, conv) = both_lack_a_commit().await;
+        // It is not answered, so A2 lets nobody in.
+        let made = store(&a2).await.mls_update(conv, b1.peer, NOW * 1000).await;
+        assert!(made.unwrap().is_some());
+        online(&b1).await;
+        link(&a2, &b1).await;
+        settle!([&a2, &b1], state(&b1, conv).await.group_epoch.is_none());
+        online(&b2).await;
+        link(&a2, &b2).await;
+        settle!([&a2, &b1, &b2], frames_to(&a2, B2).await.contains(&"commit:commit".into()));
+        pass(&[&b2], 1).await;
+        off(&a2, &[&b1, &b2]).await;
+        let b2 = if restart { restarted(B, b2, &net, &[]).await } else { b2 };
+        meet(&b1, &b2).await;
+        let start = b1.clock.monotonic_ms();
+        settle!([&b1, &b2], agreed(&b1, &b2, conv).await);
+        let took = b1.clock.monotonic_ms() - start;
+        assert!(took <= if restart { 30_000 } else { 120_000 }, "took {took} ms");
+    }
+}
+
 /// A1 loses the group while B is deleted. It asks nobody for it until B is back, and then has it soon.
 #[tokio::test]
 async fn a_lost_group_is_asked_for_afterwards() {

@@ -68,6 +68,9 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const HOLD_CHECK_MS: u64 = 30_000;
 /// A conversation that keeps answering class 2 (a Commit it will never get) this long rejoins.
 const MISSING_REJOIN_MS: u64 = 30_000;
+/// It lets nobody into its group meanwhile, for this long at most: the attempt of the Commit that makes it
+/// rejoin comes 31 to 63 s after the first one.
+const MISSING_BUSY_MS: u64 = 90_000;
 /// A contact's device that lacks a Commit has this long to get it from the device that made it. Then
 /// this device makes another one, which tells it to rejoin (`lacks_commit`).
 const COMMIT_WAIT_MS: u64 = 30_000;
@@ -3243,6 +3246,12 @@ impl Manager {
                 if !asker.is_some_and(|credential| {
                     credential.peer == sender && credential.installation == from.installation
                 }) {
+                    return Ok(MlsReply::Busy);
+                }
+                // A Commit is missing here too, and the asker would be let in on a branch that this
+                // device is about to leave. Only for a while: the Commit's sender may be gone.
+                let missing = self.messages.mls.missing.get(&conversation);
+                if missing.is_some_and(|(since, _)| now.saturating_sub(*since) < MISSING_BUSY_MS) {
                     return Ok(MlsReply::Busy);
                 }
                 // A device that rejoins still has its old leaf: it is replaced in one Commit. A
