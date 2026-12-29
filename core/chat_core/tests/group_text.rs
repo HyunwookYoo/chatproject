@@ -1146,6 +1146,26 @@ async fn whoever_wrote_to_a_newcomer_waits_for_nobody_in_front() {
     assert_eq!(net.state_of(writer, key).await, DeliveryState::SentDirect);
 }
 
+/// 0 and 1 are one person's. What 0 wrote before 2 came never goes to 2, so 0 has no reason to hurry.
+#[tokio::test]
+async fn a_text_written_alone_does_not_wait_for_a_newcomer() {
+    let net = GroupNet::new(&[&[0, 1], &[2]]).await;
+    let group = net.found(&[0, 1]).await;
+    for n in [0, 1] {
+        net.never_commit(n, true).await;
+    }
+    net.link(0, 1).await;
+    net.text(0, group, 1, "note").await;
+    net.settle().await;
+    assert_eq!(net.sealed(0, group).await.0, 1);
+    net.come(group, 0, &[2]).await;
+    let owes = async || net.store(0).group_status(group).await.unwrap().waiting.owes;
+    assert!(!owes().await);
+    net.text(0, group, 2, "welcome").await;
+    net.settle().await;
+    assert!(owes().await);
+}
+
 /// The first in turn and the writer let 2 in at the same moment, so there are two branches.
 #[tokio::test]
 async fn a_text_for_a_newcomer_shows_once_when_two_commits_meet() {

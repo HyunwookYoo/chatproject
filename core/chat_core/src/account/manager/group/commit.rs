@@ -11,8 +11,9 @@ use crate::message::group_store::CommitWhy;
 /// New keys wait for no turn. But several devices whose keys are old may meet at once, so each takes
 /// a moment of its own.
 const KEYS_SPREAD_MS: u64 = 30_000;
-/// How long a device whose text waits for the Commit leaves it to those in front. All of them have begun by
-/// then, so two Commits meet only where the way between the devices takes about as long as this.
+/// How long a device whose text waits for the Commit leaves it to those in front. The first of them has begun
+/// by then, so its Commit and this one meet only where the way between the devices takes about as long as
+/// this. If it does not commit, this one may meet that of the next in turn.
 const FRONT_MS: u64 = 1_000;
 /// The wait after a try that came to nothing, doubling up to `RETRY_MAX_MS`.
 const RETRY_MS: u64 = 5_000;
@@ -112,12 +113,13 @@ impl Plan {
         };
         let turn = self.turn.get_or_insert_default();
         let at = *turn.at.get_or_insert_with(|| {
-            let wait = if why == CommitWhy::Keys {
-                random_to(KEYS_SPREAD_MS)
+            let (front, wait) = if why == CommitWhy::Keys {
+                (0, random_to(KEYS_SPREAD_MS))
             } else {
-                turn.front = turn_wait_ms(me, &online, &self.work.remove, 0);
-                WAIT_MS + random_to(WAIT_SPREAD_MS)
+                let front = turn_wait_ms(me, &online, &self.work.remove, 0);
+                (front, WAIT_MS + random_to(WAIT_SPREAD_MS))
             };
+            turn.front = front;
             now.saturating_add(wait)
         });
         let most = if owes { FRONT_MS } else { u64::MAX };
@@ -222,5 +224,45 @@ impl Manager {
         self.group_work_soon(group);
         self.group_spread(group, made.entries, request).await;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::InstallationId;
+
+    /// The time of its own is over at 1500, and three devices are in front.
+    #[test]
+    fn a_device_whose_text_waits_gives_all_in_front_one_second() {
+        let guest = DeviceId {
+            peer: PeerId([9; 32]),
+            installation: InstallationId([9; 32]),
+        };
+        let mut plan = Plan {
+            work: Work {
+                add: vec![guest],
+                ..Work::default()
+            },
+            keys_at: 0,
+            others: BTreeSet::new(),
+            turn: Some(Turn {
+                at: Some(1_500),
+                front: 3 * TURN_MS,
+                ..Turn::default()
+            }),
+        };
+        for (catching_up, owes, from) in [
+            (false, true, 2_500),
+            (true, true, 12_500),
+            (false, false, 31_500),
+        ] {
+            let mut is_due = |now| {
+                let waits = (catching_up, owes);
+                plan.due(guest, &BTreeMap::new(), (now, 0), waits).is_some()
+            };
+            assert!(!is_due(from - 1), "{catching_up} {owes}");
+            assert!(is_due(from), "{catching_up} {owes}");
+        }
     }
 }

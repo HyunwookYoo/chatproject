@@ -509,19 +509,24 @@ pub(super) fn waiting(g: &Group<'_>, leaves: &[Leaf]) -> R<Waiting> {
         unopened: newest.unwrap_or(0).max(missed::newest(g)?),
     })
 }
-/// Whether a text is sealed and not sent.
+/// Whether a text is sealed and not sent, and was not written `alone`: that one never goes to anybody else.
 fn has_open(g: &Group<'_>) -> R<bool> {
-    let open = one(
+    let open = rows(
         g.tx,
-        "SELECT 1 FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NOT NULL AND m.outcome=0 LIMIT 1",
+        "SELECT t.msg_id FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NOT NULL AND m.outcome=0",
         params![
             g.id.0.as_slice(),
             g.me.peer.0.as_slice(),
             g.me.installation.0.as_slice()
         ],
-        |_| Ok(()),
+        |r| Ok(MessageId(bytes(r, 0)?)),
     )?;
-    Ok(open.is_some())
+    for id in open {
+        if !alone(g, g.me.installation, id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 /// Entries whose text every member's device is asked for. One that says it is a read position is not
 /// among them: whoever changed what an entry says made another entry, which its maker does not know.
