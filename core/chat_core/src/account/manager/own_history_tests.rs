@@ -416,9 +416,6 @@ async fn an_old_unfinished_recovery_shows_a_newer_one_as_a_conflict() {
     finds(&h, &newer);
     assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict));
     assert_eq!(h.manager.view().publication.conflict_hash, Some(newer.hash));
-    // That list does not name this device, so a confirm gives it no authority.
-    let confirm = h.manager.publication(Action::Confirm(newer.hash)).await;
-    assert_eq!(confirm.unwrap_err().code, ErrorCode::AccountRestricted);
     assert!(h.manager.local().unwrap().records.tombstones.is_empty());
     assert_eq!(h.backend.published.load(Ordering::SeqCst), sent);
 }
@@ -512,4 +509,376 @@ async fn a_recovery_still_meets_a_newer_list_and_another_recovery() {
         assert!(records.conflict.as_ref().unwrap().hash == other.hash, "{other_recovery}");
         assert_eq!(records.tombstones.len(), 2, "{other_recovery}");
     }
+}
+
+fn can_replace(h: &Harness) -> bool {
+    h.manager.view().publication.can_replace_conflict
+}
+async fn confirm(h: &mut Harness, shown: &SignedRecord) -> Result<(), ErrorCode> {
+    h.manager.publication(Action::Confirm(shown.hash)).await.map_err(|e| e.code)
+}
+fn revoked(h: &Harness) -> Vec<InstallationId> {
+    let tombstones = &h.manager.local().unwrap().records.tombstones;
+    let mut revoked: Vec<_> = tombstones.iter().map(|t| t.target_installation).collect();
+    revoked.sort();
+    revoked
+}
+fn ids<const N: usize>(seeds: [u8; N]) -> Vec<InstallationId> {
+    let mut ids = seeds.map(|seed| device(seed).installation_id).to_vec();
+    ids.sort();
+    ids
+}
+fn sent(h: &Harness) -> usize {
+    h.backend.published.load(Ordering::SeqCst)
+}
+/// A recovery whose first lookup found nothing and signed its replacement, and that then found
+/// `list`.
+async fn late_find(local: LocalAccount, list: &SignedRecord) -> Harness {
+    let mut h = Harness::new(local, None).await;
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    finds(&h, list);
+    assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict));
+    h
+}
+
+/// The way out of a recovery that found the list it replaces too late: the person presses, the
+/// devices of that list are out, and the account is good once the new replacement is found.
+#[tokio::test]
+async fn a_recovery_replaces_a_list_that_it_found_late_when_the_person_says_so() {
+    for expired in [false, true] {
+        let (local, [old, ..]) = recovery_fixture();
+        let mut h = late_find(local, &old).await;
+        let first = last_sent(&h);
+        h.clock.set_unix_seconds(if expired { 2001 } else { NOW });
+        h.reload().await;
+        assert!(can_replace(&h), "expired={expired}");
+        for _ in 0..2 {
+            assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict), "expired={expired}");
+        }
+        assert_eq!((sent(&h), revoked(&h)), (1, vec![]), "nothing without the press");
+
+        assert_eq!(confirm(&mut h, &old).await, Ok(()), "expired={expired}");
+        h.reload().await;
+        let second = last_sent(&h);
+        assert_eq!(sent(&h), 2);
+        assert!(second.seq > first.seq && second.seq > old.seq);
+        let local = h.manager.local().unwrap();
+        let me: Vec<_> = second.record.devices.iter().map(|d| d.installation_id).collect();
+        assert_eq!(me, [local.device.installation_id()]);
+        assert_eq!(second.record.generation, local.records.generation);
+        assert_eq!(revoked(&h), ids([50, 51]));
+        assert!(!can_replace(&h));
+        assert!(!h.manager.local_authorized(), "no authority before it is found");
+
+        // A node that still has the old list is no news.
+        for _ in 0..2 {
+            assert_eq!(refresh(&mut h).await, Ok(()), "expired={expired}");
+            assert!(last_sent(&h).hash == second.hash);
+            assert!(!h.manager.local_authorized());
+        }
+        finds(&h, &second);
+        assert_eq!(refresh(&mut h).await, Ok(()));
+        assert!(h.manager.local_authorized());
+        finds(&h, &old);
+        assert_eq!(refresh(&mut h).await, Ok(()));
+        assert!(h.manager.local_authorized());
+        assert_eq!(revoked(&h), ids([50, 51]));
+    }
+}
+
+/// The person agreed to the list on the screen, not to what the lookup finds at the press.
+#[tokio::test]
+async fn a_press_for_a_list_that_changed_is_refused_and_shows_the_new_one() {
+    let (local, [old, renewed, _]) = recovery_fixture();
+    let mut h = late_find(local, &old).await;
+    for answer in ["nothing", "no answer", "renewed"] {
+        *h.backend.lookup.lock().unwrap() = (answer == "renewed").then(|| renewed.packet.clone());
+        h.backend.unavailable.store(answer == "no answer", Ordering::SeqCst);
+        let refused = match answer {
+            "renewed" => ErrorCode::RecordConflict,
+            _ => ErrorCode::RecordUnavailable,
+        };
+        assert_eq!(confirm(&mut h, &old).await, Err(refused), "{answer}");
+        h.reload().await;
+        assert_eq!((sent(&h), revoked(&h)), (1, vec![]), "{answer}");
+        let shown = if answer == "renewed" { &renewed } else { &old };
+        assert_eq!(h.manager.view().publication.conflict_hash, Some(shown.hash), "{answer}");
+        assert!(can_replace(&h), "{answer}");
+    }
+    assert_eq!(confirm(&mut h, &old).await, Err(ErrorCode::RecordConflict));
+    assert_eq!(confirm(&mut h, &renewed).await, Ok(()));
+    assert_eq!(revoked(&h), ids([50, 51, 52]));
+}
+
+/// With a clock that is behind, no packet above my first one can be signed, and a list may look
+/// like one from the future: nothing changes.
+#[tokio::test]
+async fn a_press_with_a_wrong_clock_changes_nothing() {
+    for (now, shown) in [(NOW - 400, true), (NOW - 500, false)] {
+        let (local, [old, ..]) = recovery_fixture();
+        let mut h = late_find(local, &old).await;
+        h.clock.set_unix_seconds(now);
+        assert_eq!(can_replace(&h), shown);
+        assert_eq!(confirm(&mut h, &old).await, Err(ErrorCode::AccountRestricted));
+        h.reload().await;
+        assert_eq!((sent(&h), revoked(&h)), (1, vec![]));
+        h.clock.set_unix_seconds(NOW);
+        assert!(can_replace(&h));
+        assert_eq!(confirm(&mut h, &old).await, Ok(()));
+    }
+}
+
+/// Every other conflict is as it was: the person cannot replace the list.
+#[tokio::test]
+async fn no_other_conflict_can_be_replaced() {
+    // Lists of the account that this device is in, or was.
+    for case in ["another own device", "same seq", "another recovery", "an add waits", "a renewal waits"] {
+        let mut local = linked_fixture();
+        let accepted = local.records.accepted.clone().unwrap();
+        let mut record = accepted.record.clone();
+        let mut seq = ACCEPTED_SEQ + 30;
+        match case {
+            "same seq" => (record.issued_at, seq) = (901, ACCEPTED_SEQ),
+            "another recovery" => {
+                record = IdentityRecord { generation: Generation([8; 16]), devices: vec![device(60)], ..record }
+            }
+            _ => record.devices.retain(|d| *d != device(41)),
+        }
+        match case {
+            "an add waits" => wait_for(&mut local, "add"),
+            "a renewal waits" => wait_for(&mut local, "renewal"),
+            _ => {}
+        }
+        let found = signed(&local.keys, &record, seq);
+        let mut h = Harness::new(local, Some(found.packet.clone())).await;
+        assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict), "{case}");
+        assert!(!can_replace(&h), "{case}");
+        if case == "another recovery" {
+            assert_eq!(confirm(&mut h, &found).await, Err(ErrorCode::AccountRestricted), "{case}");
+        }
+        assert_eq!(revoked(&h), ids([43]), "{case}");
+    }
+
+    // A new account, not a recovery, meets another list before its first packet was found.
+    let (mut local, [old, ..]) = recovery_fixture();
+    local.intent = PublishIntent::LocalCreate;
+    let mut h = late_find(local, &old).await;
+    assert!(!can_replace(&h));
+    assert_eq!(confirm(&mut h, &old).await, Err(ErrorCode::AccountRestricted));
+
+    // A recovery that found its list at once, and then another recovery.
+    let (local, [old, ..]) = recovery_fixture();
+    let mut h = Harness::new(local, Some(old.packet.clone())).await;
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    let other = IdentityRecord { generation: Generation([8; 16]), devices: vec![device(60)], ..old.record.clone() };
+    let other = signed(&h.manager.local().unwrap().keys, &other, OLD_SEQ + 1);
+    finds(&h, &other);
+    assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict));
+    assert!(!can_replace(&h));
+    assert_eq!(confirm(&mut h, &other).await, Err(ErrorCode::AccountRestricted));
+    assert_eq!(revoked(&h), ids([50, 51]));
+
+    // My own first packet, found after I signed again.
+    let (local, _) = recovery_fixture();
+    let mut h = Harness::new(local, None).await;
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    let first = last_sent(&h);
+    h.clock.set_unix_seconds(NOW + crate::account::RECORD_LIFETIME_SECONDS + 1);
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    finds(&h, &first);
+    assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict));
+    assert!(!can_replace(&h));
+}
+
+/// My first replacement did reach a node: found after the press, it is a normal conflict that the
+/// person confirms. The devices of the replaced list stay out.
+#[tokio::test]
+async fn the_first_replacement_found_after_the_press_can_be_confirmed() {
+    let (local, [old, ..]) = recovery_fixture();
+    let mut h = late_find(local, &old).await;
+    let first = last_sent(&h);
+    assert_eq!(confirm(&mut h, &old).await, Ok(()));
+    finds(&h, &first);
+    assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict));
+    assert!(!can_replace(&h));
+    assert_eq!(confirm(&mut h, &first).await, Ok(()));
+    let resolved = last_sent(&h);
+    finds(&h, &resolved);
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    assert!(h.manager.local_authorized());
+    assert_eq!(revoked(&h), ids([50, 51]));
+}
+
+/// A list of the generation of `old` that names the transport key of this device under another
+/// installation. Any device that has the account key can sign one.
+fn naming_my_key(local: &LocalAccount, old: &SignedRecord) -> SignedRecord {
+    let mut other = device(70);
+    other.transport_public_key = local.device.transport_public_key();
+    signed(&local.keys, &listing(&old.record, vec![device(50), other]), OLD_SEQ + 10)
+}
+
+/// This device never revokes itself: such a revoke has no end and locks the account for good.
+#[tokio::test]
+async fn a_press_for_a_list_that_names_this_devices_key_does_not_revoke_it() {
+    let (local, [old, ..]) = recovery_fixture();
+    let list = naming_my_key(&local, &old);
+    let mut h = late_find(local, &list).await;
+    assert_eq!(confirm(&mut h, &list).await, Ok(()));
+    h.reload().await;
+    assert_eq!(revoked(&h), ids([50]));
+    let mine = last_sent(&h);
+    is_good(&mut h, &mine).await;
+}
+
+/// The same for a recovery that knew its list, and takes a later copy of it without a question.
+#[tokio::test]
+async fn a_later_copy_that_names_this_devices_key_does_not_revoke_it() {
+    let (local, [old, ..]) = recovery_fixture();
+    let list = naming_my_key(&local, &old);
+    let mut h = Harness::new(local, Some(old.packet.clone())).await;
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    finds(&h, &list);
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    h.reload().await;
+    assert_eq!(revoked(&h), ids([50, 51]));
+    let mine = last_sent(&h);
+    is_good(&mut h, &mine).await;
+}
+
+/// The person agreed to one list. A week later the replacement has expired, and it is signed again
+/// above all that happened meanwhile, whether the lookup finds nothing or a stale copy of that list.
+/// A later list of the same generation is a new question then: it may be the answer of another
+/// recovery to mine.
+#[tokio::test]
+async fn an_expired_replacement_asks_again_about_a_later_list() {
+    for (pressed, stale) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("pressed={pressed}, stale={stale}");
+        let (local, [old, ..]) = recovery_fixture();
+        let mut h = if pressed {
+            let mut h = late_find(local, &old).await;
+            assert_eq!(confirm(&mut h, &old).await, Ok(()));
+            h
+        } else {
+            let mut h = Harness::new(local, Some(old.packet.clone())).await;
+            assert_eq!(refresh(&mut h).await, Ok(()));
+            h
+        };
+        let day_3 = NOW + 3 * 86_400;
+        let later = IdentityRecord {
+            issued_at: day_3,
+            expires_at: day_3 + crate::account::RECORD_LIFETIME_SECONDS,
+            ..listing(&old.record, vec![device(50), device(61)])
+        };
+        let later = signed(&h.manager.local().unwrap().keys, &later, day_3 * 1_000_000);
+        h.clock.set_unix_seconds(NOW + crate::account::RECORD_LIFETIME_SECONDS + 1);
+        h.reload().await;
+        *h.backend.lookup.lock().unwrap() = stale.then(|| old.packet.clone());
+        assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+        let again = last_sent(&h);
+        assert!(again.seq > later.seq);
+        assert_eq!(revoked(&h), ids([50, 51]), "the revokes stay");
+
+        finds(&h, &later);
+        assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict), "{case}");
+        only_shows(&mut h, &later, true).await;
+        assert_eq!(revoked(&h), ids([50, 51]), "{case}");
+        assert_eq!(confirm(&mut h, &later).await, Ok(()));
+        assert_eq!(revoked(&h), ids([50, 51, 61]));
+        let mine = last_sent(&h);
+        is_good(&mut h, &mine).await;
+    }
+}
+
+/// Nothing to ask when the replacement that was signed again is what the next lookup finds.
+#[tokio::test]
+async fn an_expired_replacement_goes_on_without_a_question_once_it_is_found() {
+    for stale in [false, true] {
+        let (local, [old, ..]) = recovery_fixture();
+        let mut h = Harness::new(local, Some(old.packet.clone())).await;
+        assert_eq!(refresh(&mut h).await, Ok(()));
+        h.clock.set_unix_seconds(NOW + crate::account::RECORD_LIFETIME_SECONDS + 1);
+        *h.backend.lookup.lock().unwrap() = stale.then(|| old.packet.clone());
+        assert_eq!(refresh(&mut h).await, Ok(()));
+        let mine = last_sent(&h);
+        is_good(&mut h, &mine).await;
+        assert_eq!(revoked(&h), ids([50, 51]));
+    }
+}
+
+/// Two devices recover the account at once, neither finds the other's list at first, and the second
+/// one has the higher seq. The network keeps that one.
+async fn two_recoveries() -> (Harness, Harness, SignedRecord) {
+    let (a, b) = (recovery_fixture().0, recovery_fixture().0);
+    let (mut a, mut b) = (Harness::new(a, None).await, Harness::new(b, None).await);
+    b.clock.set_unix_seconds(NOW + 1);
+    assert_eq!(refresh(&mut a).await, Ok(()));
+    assert_eq!(refresh(&mut b).await, Ok(()));
+    let from_b = last_sent(&b);
+    finds(&a, &from_b);
+    assert_eq!(refresh(&mut a).await, Err(ErrorCode::RecordConflict));
+    assert!(can_replace(&a));
+    (a, b, from_b)
+}
+/// `h` meets `list` as a conflict, and by itself it sends nothing, however often it looks.
+async fn only_shows(h: &mut Harness, list: &SignedRecord, button: bool) {
+    let before = sent(h);
+    finds(h, list);
+    for _ in 0..3 {
+        assert_eq!(refresh(h).await, Err(ErrorCode::RecordConflict));
+    }
+    assert_eq!(sent(h), before);
+    assert_eq!(can_replace(h), button);
+    assert_eq!(h.manager.view().publication.conflict_hash, Some(list.hash));
+    assert!(!h.manager.local_authorized());
+}
+async fn is_good(h: &mut Harness, list: &SignedRecord) {
+    finds(h, list);
+    assert_eq!(refresh(h).await, Ok(()));
+    assert!(h.manager.local_authorized());
+}
+
+/// The recovery that was good already is replaced: it sees the conflict, without the button.
+#[tokio::test]
+async fn a_finished_recovery_that_another_replaces_only_shows_it() {
+    let (mut a, mut b, from_b) = two_recoveries().await;
+    is_good(&mut b, &from_b).await;
+    assert_eq!(confirm(&mut a, &from_b).await, Ok(()));
+    let from_a = last_sent(&a);
+    is_good(&mut a, &from_a).await;
+    only_shows(&mut b, &from_a, false).await;
+    assert_eq!(confirm(&mut b, &from_a).await, Err(ErrorCode::AccountRestricted));
+}
+
+/// Two unfinished recoveries: each can replace the other once, and every step needs a press. The
+/// last press wins and the other device has no button any more.
+#[tokio::test]
+async fn two_recoveries_replace_each_other_only_by_a_press_and_not_for_ever() {
+    let (mut a, mut b, from_b) = two_recoveries().await;
+    assert_eq!(confirm(&mut a, &from_b).await, Ok(()));
+    let from_a = last_sent(&a);
+    only_shows(&mut b, &from_a, true).await;
+    assert_eq!(confirm(&mut b, &from_a).await, Ok(()));
+    let again = last_sent(&b);
+    assert!(again.seq > from_a.seq && from_a.seq > from_b.seq);
+    only_shows(&mut a, &again, false).await;
+    assert_eq!(confirm(&mut a, &again).await, Err(ErrorCode::AccountRestricted));
+    is_good(&mut b, &again).await;
+}
+
+/// Both press at the same time, each for the other's first list. The higher seq goes on, and the
+/// other one shows it, without the button.
+#[tokio::test]
+async fn of_two_recoveries_that_press_at_once_one_goes_on() {
+    let (mut a, mut b, from_b) = two_recoveries().await;
+    let first_a = last_sent(&a);
+    only_shows(&mut b, &first_a, true).await;
+    assert_eq!(confirm(&mut a, &from_b).await, Ok(()));
+    b.clock.set_unix_seconds(NOW + 2);
+    assert_eq!(confirm(&mut b, &first_a).await, Ok(()));
+    let (from_a, from_b) = (last_sent(&a), last_sent(&b));
+    assert!(from_b.seq > from_a.seq);
+    only_shows(&mut a, &from_b, false).await;
+    finds(&b, &from_a);
+    assert_eq!(refresh(&mut b).await, Ok(()));
+    is_good(&mut b, &from_b).await;
 }

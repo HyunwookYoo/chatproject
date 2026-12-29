@@ -111,6 +111,7 @@ class ScreenClient implements AccountClient {
     publishIntents: [],
     publication: a.PublicationView(
       canRepublishAccepted: false,
+      canReplaceConflict: false,
       state: a.PublicationState.pending,
       observedSeq: BigInt.zero,
       allocatedSeq: BigInt.one,

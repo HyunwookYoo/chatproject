@@ -170,6 +170,8 @@ pub(crate) struct Runtime {
     /// When each recipient of a queued delivery without a session was last dialed (or found not
     /// to be dialed), within `DIAL_RETRY_MS`.
     dials: BTreeMap<InstallationId, u64>,
+    /// When each device last refused a frame under an old proof (`prove_again`), within `DIAL_RETRY_MS`.
+    proving: BTreeMap<InstallationId, u64>,
     /// Lifecycle, account and device of each outstanding dial, once per attempt.
     pub(super) dialing: Vec<(u64, PeerId, InstallationId)>,
     /// Scheduler time from which `dial_unreachable` may read the queue again.
@@ -2232,6 +2234,51 @@ impl Manager {
             return false;
         }
         self.spawn_dial(peer, installation, request, DialFor::Other, None)
+    }
+
+    /// The device refused a frame because this one's proof is too old. It gets a new one at once, but only
+    /// one in `DIAL_RETRY_MS`: a device that goes on refusing is dialed at the pace of what is due for it.
+    /// Nobody else than my devices and those of a contact brings a dial by that.
+    pub(in crate::account::manager) async fn prove_again(
+        &mut self,
+        peer: PeerId,
+        installation: InstallationId,
+    ) {
+        let Ok(request) = self.ready() else { return };
+        let own = self.local().is_ok_and(|local| local.keys.peer_id() == peer);
+        if !own && !self.is_contact(peer) {
+            return;
+        }
+        let now = self.schedule_now();
+        let proving = &mut self.messages.mls.proving;
+        proving.retain(|_, at| now < at.saturating_add(DIAL_RETRY_MS));
+        if proving.contains_key(&installation) {
+            return;
+        }
+        proving.insert(installation, now);
+        if self.mls_session_for(installation).is_some() {
+            self.proven_again(peer, installation);
+            let _ = self.wake_peer(peer, request).await;
+        } else {
+            self.start_dial(peer, installation, request);
+        }
+    }
+    /// A session with the device is up. If an old proof ended the last one (`prove_again`), the group that
+    /// a text to `peer` waits for is asked for again without the pause after a failure.
+    pub(in crate::account::manager) fn proven_again(
+        &mut self,
+        peer: PeerId,
+        installation: InstallationId,
+    ) {
+        let now = self.schedule_now();
+        let mls = &mut self.messages.mls;
+        let refused_at = mls.proving.get(&installation);
+        if refused_at.is_some_and(|at| now < at.saturating_add(DIAL_RETRY_MS)) {
+            let wanted = &mls.wanted;
+            mls.phases.retain(|conversation, phase| {
+                !matches!(phase, Phase::Idle { .. }) || wanted.get(conversation) != Some(&peer)
+            });
+        }
     }
 
     /// `start_dial`, whatever the dial is for, and by `relay` if there is one.

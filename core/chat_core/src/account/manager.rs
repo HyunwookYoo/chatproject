@@ -2539,6 +2539,8 @@ impl Manager {
                 view.publication = local.records.view();
                 view.publication.can_republish_accepted = local.records.accepted.as_ref()
                     .is_some_and(|accepted| self.accepted_republish_packet(accepted.hash).is_ok());
+                view.publication.can_replace_conflict = local.records.conflict.as_ref()
+                    .is_some_and(|c| local.records.can_replace(c, self.services.clock.unix_seconds()));
                 match local.records.state {
                     PublicationState::Observed if self.local_authorized() => view.phase = AccountPhase::Active,
                     PublicationState::Observed => view.publication.state = PublicationState::LocalBlocked,
@@ -4000,6 +4002,14 @@ impl Manager {
                 && self.grant_authorized(&s.grant)
         })
     }
+    /// Whether the session on `conn` was 1:1 and its proof does not count any more.
+    fn is_stale(&self, conn: &iroh::endpoint::Connection) -> bool {
+        self.auth.registry.0.lock().unwrap().iter().any(|s| {
+            s.conn.stable_id() == conn.stable_id()
+                && !s.group
+                && !(s.ready && self.grant_authorized(&s.grant))
+        })
+    }
     /// The transport key of the device `installation` in `record` (`peer`'s), unless it is this
     /// device or a device that is revoked.
     fn dial_target(
@@ -4152,6 +4162,7 @@ impl Manager {
         }
         super::connection::reader(
             conn,
+            (grant.peer, grant.installation),
             self.auth.send.clone(),
             self.auth.cancel.child_token(),
             #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -4163,6 +4174,7 @@ impl Manager {
             // Either side of a session with another own device pulls the other's log (M6).
             self.mailbox_session_ready(&grant);
             self.intro_session_up(grant.peer, grant.installation);
+            self.proven_again(grant.peer, grant.installation);
         }
         self.group_soon();
         Ok(())
@@ -4198,6 +4210,9 @@ impl Manager {
                 reply,
             } => {
                 let result = self.receive_control(&connection, &body).await;
+                if result.is_err() && self.is_stale(&connection) {
+                    connection.close(0u32.into(), super::connection::STALE_PROOF);
+                }
                 let result=result.and_then(|body| {
                     let direct=super::auth::payload(&body,16).is_ok() || super::auth::payload(&body,17).is_ok();
                     let gate=if direct && !self.is_for_groups_only(&connection) {Some(self.message_response_gate(&connection, #[cfg(all(feature="test-hooks",debug_assertions))] &body)?)} else {None};
@@ -4205,6 +4220,7 @@ impl Manager {
                 });
                 let _ = reply.send(result);
             }
+            Input::StaleProof(peer, installation) => self.prove_again(peer, installation).await,
             Input::Closed(id) => {
                 let mut sessions = self.auth.registry.0.lock().unwrap();
                 if let Some(at) = sessions.iter().position(|s| s.conn.stable_id() == id) {
@@ -4547,7 +4563,7 @@ impl Manager {
             ));
         }
         if body == [0x83, 1, 4, 0xf6] {
-            conn.close(0u32.into(), b"fresh account proof required");
+            conn.close(0u32.into(), super::connection::STALE_PROOF);
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
         // Kind 18: own-device sync (manager/mailbox.rs). A session that is not with a current

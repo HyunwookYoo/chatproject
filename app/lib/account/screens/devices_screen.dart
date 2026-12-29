@@ -223,9 +223,10 @@ class _DevicesScreenState extends State<DevicesScreen>
                   const Text('로컬에서 버려도 공개 목록은 바뀌지 않아요. 기존 기기에서 해제해 주세요.'),
                 if (view.publication.conflict
                     case final a.RecordView conflict) ...[
-                  if (!conflict.devices.any(
-                    (d) => listEquals(d.installationId, view.installation),
-                  ))
+                  if (!view.publication.canReplaceConflict &&
+                      !conflict.devices.any(
+                        (d) => listEquals(d.installationId, view.installation),
+                      ))
                     const Text(
                       '이 기기가 현재 목록에 없어요. 목록 확인으로 권한을 되찾을 수 없어요. 신뢰하는 기기를 통해 다시 연결하거나 복구 방법을 확인해 주세요.',
                     ),
@@ -235,10 +236,14 @@ class _DevicesScreenState extends State<DevicesScreen>
                       hash: hash,
                       enabled:
                           !model.busy &&
-                          conflict.devices.any(
-                            (d) =>
-                                listEquals(d.installationId, view.installation),
-                          ),
+                          (view.publication.canReplaceConflict ||
+                              conflict.devices.any(
+                                (d) => listEquals(
+                                  d.installationId,
+                                  view.installation,
+                                ),
+                              )),
+                      replaces: view.publication.canReplaceConflict,
                       generationChanged: !listEquals(
                         conflict.generation,
                         view.publication.generation,

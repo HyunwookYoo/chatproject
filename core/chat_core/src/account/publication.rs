@@ -130,6 +130,9 @@ pub struct PublishProgress {
 pub struct PublicationView {
     /// Actor-computed presentation hint; the command rechecks every guard.
     pub can_republish_accepted: bool,
+    /// The same kind of hint: a confirm of the conflict makes my waiting recovery replace that
+    /// list too (`RecordState::can_replace`).
+    pub can_replace_conflict: bool,
     pub state: PublicationState,
     pub generation: Option<Generation>,
     pub observed_seq: u64,
@@ -148,6 +151,7 @@ impl Default for PublicationView {
     fn default() -> Self {
         Self {
             can_republish_accepted: false,
+            can_replace_conflict: false,
             state: PublicationState::LocalBlocked,
             generation: None,
             observed_seq: 0,
@@ -362,6 +366,7 @@ impl RecordState {
     pub(crate) fn view(&self) -> PublicationView {
         PublicationView {
             can_republish_accepted: false,
+            can_replace_conflict: false,
             state: self.state,
             generation: Some(self.generation),
             observed_seq: self.observed_seq,
@@ -493,8 +498,40 @@ impl RecordState {
         self.accepted = Some(found);
         self.revoke_replaced(local, now)
     }
+    /// The person can have my waiting recovery replace the conflicting list `found` too: the
+    /// recovery signed its replacement before it found a list to replace. `found` may as well be
+    /// another recovery of the account, so nothing but a confirm does this (M3 5.1).
+    pub(crate) fn can_replace(&self, found: &SignedRecord, now: u64) -> bool {
+        matches!(self.pending.as_slice(), [p] if p.operation == PacketOperation::Replacement)
+            && self.accepted.is_none()
+            && found.record.generation != self.generation
+            && found.current(now)
+    }
+    /// Takes `found` (`can_replace`) as the list that my recovery replaces, and signs the
+    /// replacement again above every seq seen.
+    fn replace_too(
+        &mut self,
+        found: SignedRecord,
+        local: &LocalAccount,
+        now: u64,
+    ) -> Result<(), CoreError> {
+        let old = self.clone();
+        self.accepted = Some(found);
+        self.conflict = None;
+        self.pending.clear();
+        let record = self.first_record(local);
+        let signed = self
+            .allocate(local, record, PacketOperation::Replacement, None, now)
+            .and_then(|()| self.revoke_replaced(local, now));
+        if signed.is_err() {
+            *self = old;
+        }
+        signed
+    }
     /// The person confirmed that the devices of the accepted record, which a recovery replaces,
-    /// are out. This device is never one of them.
+    /// are out. This device is never one of them, by its installation or by its transport key: a
+    /// list may name that key under any installation, and a revoke of it would lock this device
+    /// out for good (`removed`).
     fn revoke_replaced(&mut self, local: &LocalAccount, now: u64) -> Result<(), CoreError> {
         let Some(old) = &self.accepted else {
             return Ok(());
@@ -502,6 +539,7 @@ impl RecordState {
         for device in &old.record.devices {
             let id = device.installation_id;
             if id != local.device.installation_id()
+                && device.transport_public_key != local.device.transport_public_key()
                 && !self.tombstones.iter().any(|t| t.target_installation == id)
             {
                 let generation = old.record.generation;
@@ -763,10 +801,20 @@ impl RecordState {
                 return Err(conflict());
             }
             let Some(found) = found else {
-                return Err(conflict());
+                return Err(if self.conflict.as_ref().is_some_and(|c| self.can_replace(c, now)) {
+                    CoreError::new(
+                        ErrorCode::RecordUnavailable,
+                        "The lookup did not find the list to replace",
+                    )
+                } else {
+                    conflict()
+                });
             };
             if found.hash != hash {
                 return Err(self.hold(found, now));
+            }
+            if self.can_replace(&found, now) {
+                return self.replace_too(found, local, now);
             }
             if !self.owns(&found.record, local)
                 || found.record.is_expired(now)
@@ -903,6 +951,13 @@ impl RecordState {
                 let drop_add = self.confirmed_base().is_err()
                     && self.accepted.as_ref().is_some_and(|a| a.record.devices.len() > 1);
                 let pending = std::mem::take(&mut self.pending);
+                if pending.iter().any(|p| p.operation == PacketOperation::Replacement) {
+                    // Signed again above whatever happened meanwhile, the replacement would pass for
+                    // newer than a list that the person was not asked about, such as the answer of
+                    // another recovery. That one is a new question (`can_replace`). A lookup that found
+                    // the base says nothing either: the base is as old as this packet, so expired.
+                    self.accepted = None;
+                }
                 for intent in pending {
                     if intent.operation == PacketOperation::Add && drop_add {
                         // A new signature is a new add. The accepted list goes on below, and the

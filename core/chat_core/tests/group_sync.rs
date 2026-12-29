@@ -389,6 +389,81 @@ async fn an_m8_peer_is_asked_once_and_never_sent_kind_19() {
     assert!(trace.sent.is_empty());
 }
 
+/// The list of 0 changes while it has a session with 2, a device of the member 1 that is not in the group.
+/// 0 asks over that session whether 2 knows groups, and 2 refuses it because the proof is of the old
+/// list. That says nothing about the app of 2, which gets the group over the next session.
+#[tokio::test]
+async fn a_question_on_a_stale_session_does_not_make_the_app_an_older_one() {
+    let net = GroupNet::new(&[&[0], &[1, 2]]).await;
+    for (n, other) in [(0, 2), (2, 0)] {
+        // No introduction, so 0 never heard of the app of 2.
+        net.core(n).account.intro_test_hold(true).await.unwrap();
+        befriend(net.core(n), net.core(other)).await;
+        let peer = net.id(other).peer;
+        net.core(n).account.refresh_record(peer).await.unwrap();
+    }
+    net.link(0, 2).await;
+    net.settle().await;
+    let (own, account) = (net.id(0).peer, &net.core(0).account);
+    publish(&net.backend, 1, &record(1, &[100], 1));
+    net.until(async || {
+        let _ = account.refresh_record(own).await;
+        !net.sees(2, 0).await
+    })
+    .await;
+    assert!(net.sees(0, 2).await, "0 was told nothing");
+    assert!(net.trace(0).await.queries.is_empty());
+
+    net.found(&[0, 1]).await;
+    net.until(async || !net.trace(0).await.queries.is_empty()).await;
+    net.settle().await;
+    net.connected(0, 2).await;
+    net.until(async || !net.asked(0, 2).await.is_empty()).await;
+}
+
+/// The person deleted 1, and the two are still in a group. 1 refuses a frame of 0 because its proof is of
+/// the old list. 0 does not dial it over that, as it does with a contact.
+#[tokio::test]
+async fn a_refused_proof_brings_no_dial_to_a_deleted_contact() {
+    for deleted in [false, true] {
+        let net = GroupNet::new(&[&[0], &[1]]).await;
+        for (n, other) in [(0, 1), (1, 0)] {
+            let (account, peer) = (&net.core(n).account, net.id(other).peer);
+            account.contact_test_add(peer).await.unwrap();
+            account.refresh_record(peer).await.unwrap();
+        }
+        let group = net.found(&[0, 1]).await;
+        net.link(0, 1).await;
+        net.settle().await;
+        let (own, account) = (net.id(0).peer, &net.core(0).account);
+        if deleted {
+            account.delete_contact(net.id(1).peer).await.unwrap();
+        }
+        publish(&net.backend, 1, &record(1, &[100], 1));
+        net.until(async || {
+            let _ = account.refresh_record(own).await;
+            let _ = net.core(1).account.refresh_record(own).await;
+            !net.sees(1, 0).await
+        })
+        .await;
+        assert!(net.sees(0, 1).await, "0 was told nothing");
+
+        net.say(0, group, "one").await;
+        // No clock moves, so nothing else is due.
+        let mut dialed = false;
+        let mut ended = None;
+        net.until(async || {
+            dialed |= net.is_dialing(0, 1).await || net.linked(0, 1).await;
+            if !net.sees(0, 1).await {
+                ended.get_or_insert_with(std::time::Instant::now);
+            }
+            dialed || ended.is_some_and(|at| at.elapsed() > Duration::from_secs(1))
+        })
+        .await;
+        assert_eq!(dialed, !deleted);
+    }
+}
+
 #[tokio::test]
 async fn a_lost_link_resumes_at_the_cursor() {
     let net = GroupNet::new(&[&[0], &[1]]).await;

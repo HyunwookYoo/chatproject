@@ -191,6 +191,7 @@ class ActiveAccountClient implements AccountClient {
     publishIntents: [],
     publication: a.PublicationView(
       canRepublishAccepted: false,
+      canReplaceConflict: false,
       state: a.PublicationState.observed,
       observedSeq: BigInt.one,
       allocatedSeq: BigInt.one,

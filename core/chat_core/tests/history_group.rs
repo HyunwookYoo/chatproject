@@ -7,6 +7,7 @@ include!("support/group_people.rs");
 include!("support/history.rs");
 
 use chat_core::account::HistoryPoint;
+use chat_core::storage_fixture::MailboxReply;
 use tokio::sync::oneshot;
 
 /// The person's old device, which gives, and the new one. The others are other people.
@@ -267,6 +268,21 @@ async fn a_group_that_the_person_is_out_of_holds_up_nothing() {
         assert!(net.passed.get() - since < 30_000, "{removed}");
         assert_eq!(net.phase(NEW, group).await, Some(GroupPhase::Left));
     }
+}
+
+/// The old device offers until it is asked for a page, so an offer may come right after the pages began.
+#[tokio::test]
+async fn a_late_offer_does_not_set_it_back() {
+    let (net, _) = GroupNet::with_past(true).await;
+    net.door(false).await;
+    net.links_new().await;
+    give(net.core(OLD), net.core(NEW)).await;
+    net.is_over(OLD, NEW, HistoryState::Finishing).await;
+    // The last request of the old device was the offer.
+    let reply = net.core(NEW).account.history_test_again().await.unwrap();
+    assert!(reply == MailboxReply::Ok);
+    net.settle().await;
+    assert!(both(net.core(OLD), net.core(NEW), HistoryState::Finishing).await);
 }
 
 /// Nobody lets the new device in, so it does not wait for that without an end.

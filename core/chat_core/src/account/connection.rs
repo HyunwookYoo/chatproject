@@ -320,6 +320,8 @@ pub(crate) enum Input {
         Option<SignedRecord>,
         Result<AuthGrant, CoreError>,
     ),
+    /// The device ended its session over a frame of this one (`STALE_PROOF`).
+    StaleProof(PeerId, InstallationId),
     Control {
         connection: Connection,
         body: Vec<u8>,
@@ -401,13 +403,21 @@ fn close_once(conn: &Connection, reason: &[u8]) {
 const STREAM_ENDED: &[u8] = b"account stream ended";
 /// What a request that was sent and got no answer means. `PeerNotConnected` if the other app ended
 /// the connection as a released M4 app does over a request that it does not know, else
-/// `TransportFailed`: a connection that was replaced or got lost says nothing of the other app.
+/// `TransportFailed`: a connection that was replaced or got lost, or whose proof was too old
+/// (`STALE_PROOF`), says nothing of the other app.
 pub(crate) fn unanswered(conn: &Connection) -> ErrorCode {
     use iroh::endpoint::ConnectionError::ApplicationClosed;
     match conn.close_reason() {
         Some(ApplicationClosed(close)) if close.reason == STREAM_ENDED => ErrorCode::PeerNotConnected,
         _ => ErrorCode::TransportFailed,
     }
+}
+/// Why a connection ends over a frame when its proof does not count any more, mostly because one of the
+/// two accounts has a newer list. The other device may still take the session for a good one.
+pub(crate) const STALE_PROOF: &[u8] = b"fresh account proof required";
+fn is_refused_as_stale(conn: &Connection) -> bool {
+    use iroh::endpoint::ConnectionError::ApplicationClosed;
+    matches!(conn.close_reason(), Some(ApplicationClosed(close)) if close.reason == STALE_PROOF)
 }
 /// Why a connection ends that this device has no place for.
 pub(crate) const NO_PLACE: &[u8] = b"account capacity";
@@ -491,9 +501,10 @@ impl SessionEnds {
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) fn close_name(conn: &Connection) -> &'static str {
     use iroh::endpoint::ConnectionError as E;
-    const PEER: [(&[u8], &str); 7] = [
+    const PEER: [(&[u8], &str); 8] = [
         (b"simultaneous dial", "peer_simultaneous_dial"),
         (STREAM_ENDED, "peer_stream_ended"),
+        (STALE_PROOF, "peer_stale_proof"),
         (b"new account proof", "peer_new_proof"),
         (b"account restricted", "peer_restricted"),
         (b"account authentication failed", "peer_auth_failed"),
@@ -670,6 +681,7 @@ impl RevocationNotifier for Notifier {
 }
 pub(crate) fn reader(
     conn: Connection,
+    (peer, installation): (PeerId, InstallationId),
     input: mpsc::Sender<Input>,
     cancel: CancellationToken,
     #[cfg(all(feature = "test-hooks", debug_assertions))] trace: Arc<Mutex<SessionTrace>>,
@@ -721,7 +733,8 @@ pub(crate) fn reader(
                 Err(_) => break "timeout",
             }
         };
-        close_once(&conn, STREAM_ENDED);
+        // The response gate closes when the session lost its authority before the answer was written.
+        close_once(&conn, if end == "gate" { STALE_PROOF } else { STREAM_ENDED });
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
             let mut trace = trace.lock().unwrap();
@@ -729,9 +742,10 @@ pub(crate) fn reader(
             ends.reader_ends += 1;
             ends.reader_end = Some(end);
         }
-        #[cfg(not(all(feature = "test-hooks", debug_assertions)))]
-        let _ = end;
         let _ = input.send(Input::Closed(conn.stable_id())).await;
+        if is_refused_as_stale(&conn) {
+            let _ = input.send(Input::StaleProof(peer, installation)).await;
+        }
     });
 }
 /// An incoming handshake out, from `Manager::incoming` until `Manager::incoming_ended`.
