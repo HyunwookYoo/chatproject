@@ -426,6 +426,59 @@ async fn a_text_to_a_contact_who_is_off_is_in_the_queue_without_a_wait() {
     assert!(!is_in(&a1, conv, B2).await);
 }
 
+/// B2 deleted the contact and revokes B3, and B1 is off. A text of A1 reaches none of them, as B2 refuses it.
+/// But B2 is connected, and a Commit could come from it: the 2 s for that stay. A1's clock hardly moves.
+#[tokio::test]
+async fn a_failed_attempt_does_not_shorten_the_wait_for_a_connected_device() {
+    const B3: u8 = 26;
+    let rb = record(B, &[B1, B2, B3], 0);
+    let (mut a, b1, net, conv) = accounts_with(&[A1], record(A, &[A1], 0), rb.clone()).await;
+    let a1 = a.remove(0);
+    let b2 = device(B, B2, &rb, &net).await;
+    link(&b2, &b1).await;
+    link(&b2, &a1).await;
+    befriend(&b2, &a1).await;
+    let all = [&a1, &b1, &b2];
+    settle!(all, agreed(&b2, &a1, conv).await && agreed(&b1, &a1, conv).await);
+    settle!(all, state(&a1, conv).await.own_commit_unacked != Some(true));
+    let _server = queue_server(&net);
+    configure(&a1, QUEUE_URL);
+    let b3 = vec![mls_detached_key_package(peer_of(B), [B3; 32])];
+    let made = store(&a1).await.mls_commit(conv, b1.peer, b3, vec![], NOW * 1000).await;
+    let epoch = made.unwrap().expect("an own Commit");
+    settle!(all, epoch_of(&b1, conv).await == Some(epoch) && epoch_of(&b2, conv).await == Some(epoch));
+    settle!(all, state(&a1, conv).await.own_commit_unacked == Some(false));
+    b2.account.delete_contact(a1.peer).await.unwrap();
+    off(&b1, &[&a1, &b2]).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let a_moment = async || {
+        assert!(tokio::time::Instant::now() < deadline, "it takes too long");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        a1.clock.advance_monotonic_ms(1);
+    };
+    // B2 refuses the text, and then B1 cannot be reached. Once before the revocation, once after it.
+    let key = send(&a1, &b1, 1, "1").await.key;
+    while a1.account.message_test_outbox(key).await.unwrap().attempt != Some("deferred_proof") {
+        a_moment().await;
+    }
+    a1.account.message_test_hold_scheduler(true).await.unwrap();
+    let before = outbox(&a1, key).await.attempts;
+    b2.account.revoke_device(id_of(B3)).await.unwrap();
+    a1.account.refresh_record(b1.peer).await.unwrap();
+    while !reaches(&a1, B2).await {
+        let _ = a1.account.connect_account(b1.peer).await;
+        a_moment().await;
+    }
+    a1.account.message_test_hold_scheduler(false).await.unwrap();
+    while outbox(&a1, key).await.attempts < before + 2 {
+        a_moment().await;
+    }
+    assert!(reaches(&a1, B2).await);
+    assert!(is_in(&a1, conv, B3).await, "the wait was cut short");
+    settle!([&a1, &b2], !is_in(&a1, conv, B3).await);
+}
+
 /// The 10 s for the answer to A1's own last Commit stay, also when the attempt to connect has failed.
 #[tokio::test]
 async fn a_failed_attempt_does_not_shorten_the_wait_for_an_answer() {

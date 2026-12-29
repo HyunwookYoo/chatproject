@@ -2502,8 +2502,9 @@ impl Manager {
                 MessageDbOp::Seal(key, wall)
             }
         };
-        // None of the contact's Commits comes from a device that is off.
-        self.take_out(key.conversation, peer, false, request).await;
+        // No Commit of the contact comes in while none of its devices is connected. If this device is the one
+        // that is offline, they may have one all the same, and the removal can cost a rejoin.
+        self.take_out(key.conversation, peer, Some(super::mls::Wait::Connected), request).await;
         let sealed = match self.seal_in_group(key.conversation, peer, seal, request).await {
             Ok(MessageDbReply::Sealed { .. }) => !receipt,
             Ok(MessageDbReply::Done) => receipt,

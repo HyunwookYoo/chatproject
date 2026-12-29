@@ -158,7 +158,7 @@ struct Collect {
 
 /// What this device's next Commit in a conversation waits for (`held_up`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Wait {
+pub(super) enum Wait {
     /// The acknowledgement of its last one.
     Answer,
     /// The contact's own Commits.
@@ -2060,13 +2060,13 @@ impl Manager {
     }
 
     /// Takes the devices that are in no list out of the group, without waiting for the KeyPackages of those
-    /// that are to come in. False if there is none, or it still waits (`plan_waits`). Only `patient` leaves
-    /// it to the contact first.
+    /// that are to come in. False if there is none, or it still waits (`plan_waits`). `wait` leaves it to the
+    /// contact first: `Contact` always, `Connected` if one of its devices is connected.
     pub(super) async fn take_out(
         &mut self,
         conversation: ConversationId,
         peer: PeerId,
-        patient: bool,
+        wait: Option<Wait>,
         request: Request,
     ) -> bool {
         let Ok(GroupReply::Plan(Some(mut plan))) =
@@ -2074,7 +2074,8 @@ impl Manager {
         else {
             return false;
         };
-        if !patient {
+        let connected = || plan.theirs.iter().any(|device| self.mls_session_for(*device).is_some());
+        if wait.is_none() || wait == Some(Wait::Connected) && !connected() {
             plan.theirs.clear();
         }
         if plan.remove.is_empty() || self.plan_waits(conversation, &plan, request).await {
@@ -2095,7 +2096,9 @@ impl Manager {
         request: Request,
     ) -> Result<MessageDbReply, CoreError> {
         let reply = self.message_db(op(), request).await?;
-        if matches!(reply, MessageDbReply::NeedGroup(_)) && self.take_out(conversation, peer, true, request).await {
+        if matches!(reply, MessageDbReply::NeedGroup(_))
+            && self.take_out(conversation, peer, Some(Wait::Contact), request).await
+        {
             return self.message_db(op(), request).await;
         }
         Ok(reply)
@@ -2113,7 +2116,7 @@ impl Manager {
             return;
         };
         self.messages.mls.sync.insert(conversation, (peer, 0));
-        self.take_out(conversation, peer, false, request).await;
+        self.take_out(conversation, peer, None, request).await;
         let op = GroupOp::GiveAgain {
             peer,
             now: self.schedule_now(),
