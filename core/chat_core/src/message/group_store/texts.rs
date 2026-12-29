@@ -144,8 +144,7 @@ pub(in crate::message) fn unsent_groups(
         bytes(r, 0).map(ConversationId)
     })
 }
-/// How many texts of this device nobody else has, and somebody else may still get. What was written `alone`
-/// stays unsent for good, so there can be many such texts, and none of them is looked at one by one.
+/// How many texts of this device nobody else has, and somebody else may still get.
 pub(in crate::message) fn unsent(g: &Group<'_>) -> R<u32> {
     let unsealed: Option<u32> = one(
         g.tx,
@@ -157,11 +156,16 @@ pub(in crate::message) fn unsent(g: &Group<'_>) -> R<u32> {
         ],
         |r| r.get(0),
     )?;
-    let mut count = unsealed.unwrap_or(0);
+    Ok(unsealed.unwrap_or(0) + owed(g)?)
+}
+/// How many of them are sealed. What was written `alone` never goes to anybody else, so it is none of them.
+/// It stays unsent for good, so there can be many such texts, and none of them is looked at one by one.
+fn owed(g: &Group<'_>) -> R<u32> {
     let company = Company::read(g)?;
     if company.now.is_empty() && company.lines.is_empty() {
-        return Ok(count);
+        return Ok(0);
     }
+    let mut count = 0;
     let texts = rows(
         g.tx,
         &unsent_sql(),
@@ -629,29 +633,10 @@ pub(super) fn waiting(g: &Group<'_>, leaves: &[Leaf]) -> R<Waiting> {
     Ok(Waiting {
         text_since: since.flatten(),
         unsure: !unsure(g, &state, leaves)?.is_empty(),
-        owes: still_to_come(g, leaves)? && has_open(g)?,
+        owes: still_to_come(g, leaves)? && owed(g)? > 0,
         read_after: untold_read(g)?.map(|read| read.1),
         unopened: newest.unwrap_or(0).max(missed::newest(g)?),
     })
-}
-/// Whether a text is sealed and not sent, and was not written `alone`: that one never goes to anybody else.
-fn has_open(g: &Group<'_>) -> R<bool> {
-    let open = rows(
-        g.tx,
-        "SELECT t.msg_id FROM group_text t JOIN message m ON m.conversation=t.conversation AND m.sender_peer=?2 AND m.sender_install=?3 AND m.msg_id=t.msg_id WHERE t.conversation=?1 AND t.hash IS NOT NULL AND m.outcome=0",
-        params![
-            g.id.0.as_slice(),
-            g.me.peer.0.as_slice(),
-            g.me.installation.0.as_slice()
-        ],
-        |r| Ok(MessageId(bytes(r, 0)?)),
-    )?;
-    for id in open {
-        if !alone(g, g.me.installation, id)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 /// Entries whose text every member's device is asked for. One that says it is a read position is not
 /// among them: whoever changed what an entry says made another entry, which its maker does not know.
