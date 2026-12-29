@@ -88,7 +88,8 @@ impl Company {
     }
     fn alone(&self, (lines, since): (&[Line], i64)) -> bool {
         let lines = lines.iter().rev().filter(|line| line.at >= since);
-        // The last one that goes in here is the first line.
+        // The last one that goes in here is the first line. The rows tell which one that is, also for lines
+        // of a history, which come newest first: the clock may have been set back between two others.
         let first: BTreeMap<_, _> = lines.map(|line| (&line.person, line.kind)).collect();
         let mut people = self.now.iter().chain(first.keys().copied());
         people.all(|person| first.get(person) == Some(&JOINED_LINE))

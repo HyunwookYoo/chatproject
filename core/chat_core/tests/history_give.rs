@@ -1456,3 +1456,35 @@ async fn unsent_leaves_out_what_was_written_alone() {
     // 3 and 4, which friend(1) was in for, 8 and 10.
     assert_eq!(store.row().await.unsent, 4);
 }
+
+/// Somebody came after the text, the clock was set back, and they left. So the times of the two lines are
+/// not in the order in which it happened, and only the order of the rows tells that the text was written
+/// alone.
+#[tokio::test]
+async fn unsent_goes_by_the_order_of_the_lines_and_not_by_their_times() {
+    let store = store().await;
+    let group = store.group_create("hike", "me", 1_000).await.unwrap();
+    let line = |n, kind, sent_at| {
+        let from = DeviceId {
+            installation: InstallationId([0; 32]),
+            ..friend(1)
+        };
+        Text {
+            kind,
+            sent_at,
+            ..Text::from(from, group, n)
+        }
+    };
+    let text = Text::sent(store.me, group, 1, 0);
+    let put = [text, line(12, JOINED, 12), line(13, LEFT, 11)];
+    store.put(&put).await;
+    store.run("UPDATE message SET recv_at_ms=sent_at_ms").await;
+    let (group, text) = (hex(&group.0), hex(&put[0].key.id.0));
+    let row = format!(
+        "INSERT INTO group_text VALUES({group},{text},{},NULL,1,0)",
+        hex(&[1; 32])
+    );
+    store.run(&row).await;
+    store.give().await;
+    assert_eq!(store.row().await.unsent, 0);
+}
