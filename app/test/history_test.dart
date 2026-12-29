@@ -35,7 +35,12 @@ const _question = '대화 기록도 넘길까요?';
 const _counts = '1:1 12개 · 그룹 3개 · 글 8,214개';
 const _later = '내 기기에서 언제든 넘길 수 있어요';
 const _failed = '지금은 할 수 없어요. 잠시 뒤 다시 시도해 주세요.';
-const _hint = '쓰던 기기에서 대화 기록을 넘길 수 있어요. 쓰던 기기의 내 기기 화면에서 시작하세요.';
+const _hint =
+    '쓰던 기기에서 대화 기록을 넘길 수 있어요. 쓰던 기기의 내 기기 화면에서 시작하세요. '
+    '버튼이 보이지 않으면 쓰던 기기의 앱을 업데이트해 주세요.';
+const _goOn = '쓰던 기기의 내 기기 화면에서 다시 넘길 수 있어요.';
+const _some = '대화 기록을 일부만 받았어요 · 5,120 / 8,214. $_goOn';
+const _lacks = '대화 기록을 받았어요. 글 3개는 받지 못했어요. $_goOn';
 const _waiting = '상대 기기를 기다리는 중이에요. 두 기기의 앱을 열어 두세요';
 const _end = '모두 넘겼어요. 새 기기에서 대화를 확인한 뒤 이 기기를 정리하세요.';
 const _notification = '새 메시지를 알림으로 알려 드릴까요?';
@@ -620,10 +625,13 @@ void main() {
     client.changed([handOver(HistoryRole.take, HistoryState.waiting)]);
     await t.pumpAndSettle();
     expect(find.text(_hint), findsNothing);
-    expect(find.text('이어받기를 기다리는 중이에요'), findsOneWidget);
+    expect(find.text('대화 기록 이어받기를 기다리는 중이에요'), findsOneWidget);
     client.changed([handOver(HistoryRole.take, HistoryState.running)]);
     await t.pumpAndSettle();
     expect(find.text('대화 기록을 받는 중 · 5,120 / 8,214'), findsOneWidget);
+    client.changed([handOver(HistoryRole.take, HistoryState.finishing)]);
+    await t.pumpAndSettle();
+    expect(find.text('대화 기록 받기를 마무리하는 중 · 5,120 / 8,214'), findsOneWidget);
     expect(close, findsNothing);
     final soon = DateTime.now().add(const Duration(seconds: 1));
     client.changed([
@@ -665,12 +673,9 @@ void main() {
       (handOver(HistoryRole.take, HistoryState.done, ended: _noon), '모두 받았어요'),
       (
         handOver(HistoryRole.take, HistoryState.done, ended: _noon, lost: 3),
-        '받았어요. 글 3개는 받지 못했어요',
+        _lacks,
       ),
-      (
-        handOver(HistoryRole.take, HistoryState.partial, ended: _noon),
-        '일부만 받았어요 · 5,120 / 8,214',
-      ),
+      (handOver(HistoryRole.take, HistoryState.partial, ended: _noon), _some),
     ]) {
       now = DateTime(2026, 12, 28, 9);
       model.dismiss();
@@ -687,7 +692,13 @@ void main() {
     // What needs the person stays. What this device gives is not said here.
     client.changed([handOver(HistoryRole.take, HistoryState.full)]);
     await t.pumpAndSettle();
-    expect(find.text('저장 공간이 부족해서 멈췄어요'), findsOneWidget);
+    expect(
+      find.text(
+        '대화 기록을 받다가 저장 공간이 부족해서 멈췄어요. '
+        '공간을 비운 뒤 내 기기 화면에서 다시 시도해 주세요.',
+      ),
+      findsOneWidget,
+    );
     expect(find.byTooltip('닫기'), findsNothing);
     client.changed([handOver(HistoryRole.give, HistoryState.running)]);
     await t.pumpAndSettle();
@@ -702,7 +713,7 @@ void main() {
     ]);
     await t.pumpAndSettle();
     expect(
-      t.getTopLeft(find.text('일부만 받았어요 · 5,120 / 8,214')).dy,
+      t.getTopLeft(find.text(_some)).dy,
       lessThan(t.getTopLeft(find.text('모두 받았어요')).dy),
     );
     client.changed([
@@ -724,12 +735,62 @@ void main() {
     expect(find.text('대화 기록을 받는 중 · 7 / 8,214'), findsOneWidget);
   });
 
+  testWidgets('an end that lacks something is told again after a restart', (
+    t,
+  ) async {
+    final client = FakeHistoryClient();
+    // The app starts at this time.
+    Future<HistoryModel> start(DateTime now) async {
+      final model = HistoryModel(client, now: () => now);
+      addTearDown(model.dispose);
+      await model.start();
+      await t.pumpWidget(testApp(Scaffold(body: HistoryBanner(model: model))));
+      await t.pumpAndSettle();
+      return model;
+    }
+
+    for (final (state, lost, line) in [
+      (HistoryState.partial, 0, _some),
+      (HistoryState.done, 3, _lacks),
+    ]) {
+      client.all = [
+        handOver(HistoryRole.take, state, lost: lost, ended: _noon),
+      ];
+      await start(_noon.add(const Duration(days: 6)));
+      expect(find.text(line), findsOneWidget);
+      await t.tap(find.byTooltip('닫기'));
+      await t.pumpAndSettle();
+      expect(find.byType(Text), findsNothing);
+      await start(_noon.add(const Duration(days: 8)));
+      expect(find.byType(Text), findsNothing);
+    }
+    client.all = [handOver(HistoryRole.take, HistoryState.done, ended: _noon)];
+    await start(_noon.add(const Duration(hours: 1)));
+    expect(find.byType(Text), findsNothing);
+  });
+
   const give = HistoryRole.give, take = HistoryRole.take;
   for (final (role, state, lost, line, button, call) in [
     (give, HistoryState.waiting, 0, _waiting, '그만두기', 'stop'),
     (take, HistoryState.waiting, 0, '이어받기를 기다리는 중이에요', '그만두기', 'stop'),
     (give, HistoryState.running, 0, '넘기는 중 · 5,120 / 8,214', '그만두기', 'stop'),
     (take, HistoryState.running, 0, '받는 중 · 5,120 / 8,214', '그만두기', 'stop'),
+    (
+      give,
+      HistoryState.finishing,
+      0,
+      '넘기기를 마무리하는 중 · 5,120 / 8,214',
+      '그만두기',
+      'stop',
+    ),
+    (
+      take,
+      HistoryState.finishing,
+      0,
+      '받기를 마무리하는 중 · 5,120 / 8,214',
+      '그만두기',
+      'stop',
+    ),
     (
       give,
       HistoryState.partial,
@@ -741,7 +802,7 @@ void main() {
     (take, HistoryState.partial, 0, '일부만 받았어요 · 5,120 / 8,214', null, null),
     (give, HistoryState.done, 0, '모두 넘겼어요 · 12월 28일', '다시 넘기기', 'give'),
     (take, HistoryState.done, 0, '대화 기록을 모두 받았어요 · 12월 28일', null, null),
-    (give, HistoryState.done, 3, '넘겼어요. 글 3개는 넘기지 못했어요', null, null),
+    (give, HistoryState.done, 3, '넘겼어요. 글 3개는 넘기지 못했어요', '다시 넘기기', 'give'),
     (take, HistoryState.done, 3, '받았어요. 글 3개는 받지 못했어요', null, null),
     (
       give,
@@ -778,11 +839,14 @@ void main() {
         find.text('대화 기록 넘기기'),
         role == take && ended ? findsOneWidget : findsNothing,
       );
+      final full = state == HistoryState.full;
       const buttons = ['그만두기', '다시 넘기기', '다시 시도'];
       for (final other in buttons) {
         expect(
           find.text(other),
-          other == button ? findsOneWidget : findsNothing,
+          other == button || full && other == '그만두기'
+              ? findsOneWidget
+              : findsNothing,
         );
       }
       if (button == null) return;
@@ -798,6 +862,11 @@ void main() {
       client.fails = true;
       await hit(t, button);
       expect(find.text(_failed), findsOneWidget);
+      if (!full) return;
+      // The person may also give up what does not fit.
+      client.fails = false;
+      await hit(t, '그만두기');
+      expect(client.calls.last, 'stop:7');
     });
   }
 
@@ -952,7 +1021,7 @@ void main() {
     await t.pumpAndSettle();
     expect(find.textContaining('모두 넘겼어요'), findsNothing);
     expect(
-      find.text('넘겼어요. 글 3개는 넘기지 못했어요. 새 기기에서 대화를 확인한 뒤 이 기기를 정리하세요.'),
+      find.text('넘겼어요. 글 3개는 넘기지 못했어요. 이 기기를 정리하면 그 글은 사라질 수 있어요.'),
       findsOneWidget,
     );
     await hit(t, '닫기');

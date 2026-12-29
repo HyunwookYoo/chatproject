@@ -28,7 +28,8 @@ class HistoryBanner extends StatelessWidget {
               child: views.isEmpty
                   ? const Text(
                       '쓰던 기기에서 대화 기록을 넘길 수 있어요. '
-                      '쓰던 기기의 내 기기 화면에서 시작하세요.',
+                      '쓰던 기기의 내 기기 화면에서 시작하세요. '
+                      '버튼이 보이지 않으면 쓰던 기기의 앱을 업데이트해 주세요.',
                     )
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.start,

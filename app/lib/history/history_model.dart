@@ -8,7 +8,8 @@ import 'history_client.dart';
 /// The hand-overs of past conversations with the other devices of the account (M9b spec 5).
 class HistoryModel extends ChangeNotifier {
   HistoryModel(this.client, {this.now = DateTime.now})
-    : _seenUntil = now().millisecondsSinceEpoch {
+    : _seenUntil = now().millisecondsSinceEpoch,
+      _lackSeenUntil = now().subtract(_lackShows).millisecondsSinceEpoch {
     _subscription = client.events().listen((event) {
       if (event case rust.ChatEvent_HistoryChanged(:final views)) {
         ++_events;
@@ -38,24 +39,30 @@ class HistoryModel extends ChangeNotifier {
   /// Whom to ask about the history after linking.
   late final questions = HistoryQuestions(this);
 
-  /// What ended before this is old news in [taking].
+  /// What ended before this is old news in [taking]. An end that lacks something is told again after the
+  /// app was started anew, but not for good: the person may never get the rest.
   int _seenUntil;
+  int _lackSeenUntil;
+  static const _lackShows = Duration(days: 7);
 
   /// This device was just linked, and no other one has begun to give yet.
   bool get hint => _new && !views.any((view) => view.role == HistoryRole.take);
 
   /// What to say of taking above the conversations: the one that goes on, or else all that ended
-  /// since the app started and were not dismissed, first those that lack something.
+  /// since the app started, or not long ago if they lack something, and were not dismissed. Those that lack
+  /// something come first.
   List<HistoryView> get taking {
     final takes = views.where((view) => view.role == HistoryRole.take);
     final going =
-        takes.where((view) => view.state == HistoryState.running).firstOrNull ??
+        takes.where((view) => view.moves).firstOrNull ??
         takes.where((view) => !view.ended).firstOrNull;
     if (going != null) return [going];
-    final news = takes.where((view) => view._endedAt > _seenUntil);
     bool all(HistoryView view) =>
         view.state == HistoryState.done && view.lost == 0;
-    return [...news.where((view) => !all(view)), ...news.where(all)];
+    return [
+      ...takes.where((view) => !all(view) && view._endedAt > _lackSeenUntil),
+      ...takes.where((view) => all(view) && view._endedAt > _seenUntil),
+    ];
   }
 
   /// The hand-over with a device that goes on, or else the last one.
@@ -151,7 +158,7 @@ class HistoryModel extends ChangeNotifier {
   /// Closes what stands above the conversations.
   void dismiss() {
     _new = false;
-    _seenUntil = now().millisecondsSinceEpoch;
+    _lackSeenUntil = _seenUntil = now().millisecondsSinceEpoch;
     _changed();
   }
 
@@ -222,7 +229,11 @@ class HistoryQuestions {
   }
 }
 
-extension HistoryEnded on HistoryView {
+extension HistoryStands on HistoryView {
+  /// Texts are on their way.
+  bool get moves =>
+      state == HistoryState.running || state == HistoryState.finishing;
+
   /// `HistoryState.full` goes on after a retry.
   bool get ended => state == HistoryState.partial || state == HistoryState.done;
   int get _endedAt => endedAtMs?.toInt() ?? 0;

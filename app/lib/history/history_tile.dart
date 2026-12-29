@@ -42,19 +42,12 @@ class HistoryTile extends StatelessWidget {
   Widget _standing(BuildContext context, HistoryView view) {
     final gives = view.role == HistoryRole.give;
     final what = gives ? '대화 기록 넘기기' : '대화 기록 받기';
-    final (String, String, Future<bool?> Function(List<int>))? action =
-        switch (view.state) {
-          HistoryState.waiting ||
-          HistoryState.running ||
-          HistoryState.finishing ||
-          HistoryState.outdated => ('그만두기', '$what 그만두기', model.stop),
-          HistoryState.full => ('다시 시도', '$what 다시 시도', model.retry),
-          HistoryState.partial || HistoryState.done
-              when gives &&
-                  (view.lost == 0 || view.state == HistoryState.partial) =>
-            ('다시 넘기기', '대화 기록 다시 넘기기', model.give),
-          HistoryState.partial || HistoryState.done => null,
-        };
+    final actions = [
+      if (view.state == HistoryState.full)
+        ('다시 시도', '$what 다시 시도', model.retry),
+      if (!view.ended) ('그만두기', '$what 그만두기', model.stop),
+      if (view.ended && gives) ('다시 넘기기', '대화 기록 다시 넘기기', model.give),
+    ];
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: Column(
@@ -65,17 +58,20 @@ class HistoryTile extends StatelessWidget {
             historyLine(view),
             unsent: model.unsentAfterGiving(installation),
           ),
-          if (action case (final label, final spoken, final call))
-            TextButton(
-              onPressed: model.busy
-                  ? null
-                  : () => unawaited(
-                      orSayFailed(context, call(view.installation)),
-                    ),
-              child: Text(label, semanticsLabel: spoken),
-            )
-          else if (!gives && onStart != null)
-            _start(),
+          Wrap(
+            children: [
+              for (final (label, spoken, call) in actions)
+                TextButton(
+                  onPressed: model.busy
+                      ? null
+                      : () => unawaited(
+                          orSayFailed(context, call(view.installation)),
+                        ),
+                  child: Text(label, semanticsLabel: spoken),
+                ),
+              if (view.ended && !gives && onStart != null) _start(),
+            ],
+          ),
         ],
       ),
     );

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../theme/tokens.dart';
 import 'history_client.dart';
+import 'history_model.dart' show HistoryStands;
 
 /// 8214 as 8,214.
 String grouped(Object number) => '$number'.replaceAllMapped(
@@ -27,7 +28,8 @@ String historyLine(HistoryView view) => switch ((view.role, view.state)) {
   (HistoryRole.give, HistoryState.done) when view.lost > 0 => _lost(view),
   (HistoryRole.give, HistoryState.done) => '모두 넘겼어요 · ${_day(view)}',
   // It may be either device that is full.
-  (HistoryRole.give, HistoryState.full) => '저장 공간이 부족해서 멈췄어요. 두 기기의 저장 공간을 확인해 주세요',
+  (HistoryRole.give, HistoryState.full) =>
+    '저장 공간이 부족해서 멈췄어요. 두 기기의 저장 공간을 확인해 주세요',
   (HistoryRole.take, HistoryState.running) => '받는 중 · ${_progress(view)}',
   (HistoryRole.take, HistoryState.finishing) =>
     '받기를 마무리하는 중 · ${_progress(view)}',
@@ -46,17 +48,22 @@ String _lost(HistoryView view) => view.role == HistoryRole.give
     ? '넘겼어요. 글 ${grouped(view.lost)}개는 넘기지 못했어요'
     : '받았어요. 글 ${grouped(view.lost)}개는 받지 못했어요';
 
-/// The same above the conversations of the device that takes (M9b spec 5.4).
+/// The same above the conversations of the device that takes, where nothing else says what it is about
+/// (M9b spec 5.4).
 String takingLine(HistoryView view) => switch (view.state) {
-  HistoryState.running => '대화 기록을 ${historyLine(view)}',
   HistoryState.done when view.lost == 0 => '모두 받았어요',
-  _ => historyLine(view),
+  HistoryState.done || HistoryState.partial =>
+    '대화 기록을 ${historyLine(view)}. 쓰던 기기의 내 기기 화면에서 다시 넘길 수 있어요.',
+  HistoryState.full =>
+    '대화 기록을 받다가 저장 공간이 부족해서 멈췄어요. 공간을 비운 뒤 내 기기 화면에서 다시 시도해 주세요.',
+  HistoryState.running => '대화 기록을 ${historyLine(view)}',
+  _ => '대화 기록 ${historyLine(view)}',
 };
 
 /// What the device that gave says at the end (M9b spec 5.4).
-String givenText(HistoryView view) =>
-    '${view.lost > 0 ? _lost(view) : '모두 넘겼어요'}. '
-    '새 기기에서 대화를 확인한 뒤 이 기기를 정리하세요.';
+String givenText(HistoryView view) => view.lost > 0
+    ? '${_lost(view)}. 이 기기를 정리하면 그 글은 사라질 수 있어요.'
+    : '모두 넘겼어요. 새 기기에서 대화를 확인한 뒤 이 기기를 정리하세요.';
 
 /// [line] of a hand-over, for a screen reader as a sentence, and the warning that belongs to it. A
 /// screen reader is told of every change but the numbers.
@@ -71,7 +78,7 @@ class HistoryLine extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MergeSemantics(
     child: Semantics(
-      liveRegion: view.state != HistoryState.running,
+      liveRegion: !view.moves,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
