@@ -456,8 +456,9 @@ pub(super) fn reencrypt(
     let count = outgoing.reencrypts + u64::from(counted);
     let capped = count >= REENCRYPT_CAP;
     tx.execute(
-        // A given-up message is parked (2) so it is never due; otherwise it is due right away.
-        "UPDATE outbox SET wire=?5,reencrypts=?6,dispatch_state=?7,next_retry_at_ms=?8 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
+        // A given-up message is parked (2) so it is never due; otherwise it is due right away. The recipient
+        // was there, so the back-off starts over.
+        "UPDATE outbox SET wire=?5,reencrypts=?6,dispatch_state=?7,next_retry_at_ms=?8,attempts=0 WHERE conversation=?1 AND sender_peer=?2 AND sender_install=?3 AND msg_id=?4",
         params![
             key.conversation.0.as_slice(), key.sender.0.as_slice(), key.installation.0.as_slice(), key.id.0.as_slice(),
             frame, integer(count)?, if capped { 2 } else { 0 }, integer(now)?
