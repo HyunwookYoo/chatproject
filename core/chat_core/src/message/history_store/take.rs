@@ -17,6 +17,7 @@ use crate::history::{
 };
 use minicbor::{Decoder, Encoder};
 use rusqlite::params;
+use std::collections::BTreeMap;
 
 /// `history_take.state`.
 pub(crate) const OFFERED: u8 = 0;
@@ -98,6 +99,7 @@ pub(super) fn take(
         here,
         from,
         now,
+        most: BTreeMap::new(),
         changed: Vec::new(),
         alerts: false,
     };
@@ -306,12 +308,12 @@ fn join_starts(here: &Here<'_>, from: InstallationId) -> R<()> {
     Ok(())
 }
 /// Moves the lines over what this device sees of its groups to where the history says, or hides them as
-/// an answer to an invite is: a row that is deleted would give its rowid to another one. Returns the
-/// conversations that changed.
+/// an answer to an invite is: a row that is deleted would give its rowid to another one. One whose place
+/// is taken stays where it is. Returns the conversations that changed.
 fn move_starts(here: &Here<'_>) -> R<Vec<ConversationId>> {
     rows_of(
         here.tx,
-        "UPDATE message SET lamport=coalesce(min(s.lamport,c.lamport_max),message.lamport),kind=iif(s.lamport IS NULL,?3,?2)
+        "UPDATE OR IGNORE message SET lamport=coalesce(min(s.lamport,c.lamport_max),message.lamport),kind=iif(s.lamport IS NULL,?3,?2)
          FROM history_start s JOIN conversation c ON c.id=s.conversation
          WHERE s.from_install=zeroblob(32) AND message.conversation=s.conversation AND message.sender_peer=?1 AND message.sender_install=zeroblob(32) AND message.msg_id=s.line
              AND message.kind=?2 AND message.lamport IS NOT min(s.lamport,c.lamport_max)
@@ -358,6 +360,8 @@ struct Taking<'a> {
     here: &'a Here<'a>,
     from: InstallationId,
     now: u64,
+    /// See `most`.
+    most: BTreeMap<ConversationId, u64>,
     changed: Vec<ConversationId>,
     alerts: bool,
 }
@@ -380,8 +384,12 @@ impl Taking<'_> {
     }
 
     /// The furthest place that a head or a text of a 1:1 conversation may name, as for a text that
-    /// comes from its sender. Above the last place there is, nobody could write any more.
-    fn most(&self, id: ConversationId) -> R<u64> {
+    /// comes from its sender. Above the last place there is, nobody could write any more. It is the same
+    /// for the whole page: each item would move it on.
+    fn most(&mut self, id: ConversationId) -> R<u64> {
+        if let Some(most) = self.most.get(&id) {
+            return Ok(*most);
+        }
         let newest = one(
             self.here.tx,
             "SELECT lamport_max FROM conversation WHERE id=?1",
@@ -389,7 +397,9 @@ impl Taking<'_> {
             |r| uint(r, 0),
         )?;
         let most = newest.unwrap_or(0).saturating_add(entries::LAMPORT_LEAD);
-        Ok(most.min(i64::MAX as u64))
+        let most = most.min(i64::MAX as u64);
+        self.most.insert(id, most);
+        Ok(most)
     }
 
     /// A head that names a place too far away counts as wrong, but only that number is left out:

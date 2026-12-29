@@ -807,6 +807,24 @@ async fn a_wrong_place_does_not_keep_the_person_from_writing() {
     assert_eq!(bodies, ["text 2", "text 1"]);
 }
 
+/// Above the last place there is, a contact takes nothing from this device any more. Many steps of the
+/// widest kind in one page would get there soon.
+#[tokio::test]
+async fn a_page_moves_a_place_once() {
+    const LEAD: u64 = 1_000_000;
+    let taker = Taker::offered().await;
+    let them = peer(1);
+    let head = |n| taker.direct_head(them, n * LEAD, 9);
+    let far = HistoryText {
+        lamport: 2 * LEAD,
+        ..taker.text(them, them, 1)
+    };
+    taker.take([(1..=4).map(head).collect(), items([far])].concat(), TEXTS).await;
+    assert_eq!(taker.row(GIVER).await.lost, 3 + 1);
+    let place = "SELECT lamport_max FROM conversation";
+    assert_eq!(taker.rows(place).await, [[Value::from(LEAD as i64)]]);
+}
+
 #[tokio::test]
 async fn the_next_place_is_after_the_last_one() {
     let taker = Taker::offered().await;
@@ -1347,6 +1365,24 @@ async fn a_start_line_is_put_moved_or_hidden() {
     let op = take(GIVER, HistoryId([8; 16]), vec![head], None);
     taker.op(op).await;
     assert_eq!(shown(founded).await, []);
+}
+
+/// A line of somebody else with the id of this device's own start line has the place where that one is to
+/// go. No honest device sends that, and what fails here would be asked for again without an end.
+#[tokio::test]
+async fn a_start_line_stays_if_its_place_is_taken() {
+    let taker = Taker::offered().await;
+    let head = |at| group_head("hiking", &[], vec![start(1, Some(at))]);
+    taker.take(vec![head(5)], TEXTS).await;
+    let mut forged = text(GROUP, peer(1), 1);
+    forged.key.installation = InstallationId([0; 32]);
+    (forged.kind, forged.lamport) = (3, 3);
+    taker.take(vec![head(3), HistoryItem::Text(forged)], before(9)).await;
+    taker.take(Vec::new(), None).await;
+    assert_eq!(taker.row(GIVER).await.state, 2);
+    let views = taker.views(GROUP).await.into_iter();
+    let places: Vec<_> = views.map(|v| (v.kind, v.lamport)).collect();
+    assert_eq!(places, [(MessageKind::Start, 5), (MessageKind::Joined, 3)]);
 }
 
 #[tokio::test]
