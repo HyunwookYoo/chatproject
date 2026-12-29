@@ -155,6 +155,8 @@ TLS binding은 pinned iroh 1.3.0의 `Connection::export_keying_material(output, 
 
 **2026-12-28에 고침.** 연락처의 기기가 보인 record가 수용한 것보다 seq가 낮으면 거절하지 않는다. 수용한 record가 유효하고 그 기기를 담고 있으면 **수용한 record로** 권한을 묶는다. 보인 record는 만료됐어도 된다. 그 record에는 권한이 없다. 더 높은 seq는 지금처럼 거절하고, §5.1로 받은 뒤 새 proof로 다시 연결한다.
 
+**2026-12-29에 고침.** 증명이 더는 유효하지 않은 세션으로 온 요청은 열거나 저장하지 않고, 연결을 `fresh account proof required`로 닫는다. 이 이유를 받은 쪽은 상대 앱이 오래됐다고 보지 않고 그 기기에 바로 다시 연결해 새 proof를 낸다. 내 기기와 연락처의 기기에만 그렇게 한다. 이 연결은 기기마다 30초에 한 번까지이고, 그 밖에는 보낼 것의 평소 재시도 간격을 따른다.
+
 M2의 transport-connected 시각/500 ms 지표는 그대로 둔다. 추가 cert/record/proof 처리가 끝난 `account-auth-ready`를 별도 상태로 기록하며 이 늦은 시각으로 M2 측정 정의를 바꾸거나 기존 미달을 통과 처리하지 않는다.
 
 ## 6. 초대·연락처·안전번호 — 제안
