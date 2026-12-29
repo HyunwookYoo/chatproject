@@ -223,7 +223,10 @@ async fn a_commit_that_only_the_contact_has() {
 #[tokio::test]
 async fn everybody_takes_the_phone_out_at_once() {
     // A3's Commit can reach A2 through the log of the account first. Then it is no fork.
+    let mut tries = 0;
     let (a1, a2, a3, b1, conv) = loop {
+        tries += 1;
+        assert!(tries <= 20, "no fork");
         let (mut a, b1, _net, conv) = accounts(&[A1, A2, A3], &[B1, B2]).await;
         let (a1, a2, a3) = (a.remove(0), a.remove(0), a.remove(0));
         let all = [&a2, &a3, &b1];
