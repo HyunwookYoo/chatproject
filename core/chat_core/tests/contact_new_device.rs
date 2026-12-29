@@ -320,7 +320,7 @@ async fn the_first_text_after_my_list_changed_goes_at_once() {
         let mut ms = 0;
         while delivery(&a1, sent.key).await != DeliveryState::Delivered {
             assert!(!outbox(&a1, sent.key).await.waiting_peer_update, "revoke {revoke}, {ms} ms");
-            assert!(ms < 10_000, "revoke {revoke}");
+            assert!(ms < 1_000, "revoke {revoke}: it waited for its next try");
             go_on(&[&a1, &b1], 50).await;
             ms += 50;
         }
