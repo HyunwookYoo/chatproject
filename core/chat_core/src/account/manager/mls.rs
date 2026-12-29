@@ -1124,7 +1124,8 @@ impl Manager {
         if joined && self.messages.mls.lacking.remove(&(conversation, recipient)).is_some() {
             self.wake_peer(peer, request).await?;
         }
-        if lost {
+        // Not if this device took the one that won while the answer was on its way.
+        if lost && self.may_be_forked(conversation, recipient, epoch, request).await? {
             self.note_missing(conversation, peer, epoch, request).await;
         }
         Ok(())
@@ -2031,6 +2032,7 @@ impl Manager {
         mls.sync.remove(&conversation);
         mls.joined_with.remove(&conversation);
         mls.missing.remove(&conversation);
+        mls.lacking.retain(|(id, _), _| *id != conversation);
         mls.known.retain(|(id, _), _| *id != conversation);
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         {
