@@ -99,6 +99,10 @@ const UPTIME_EVERY_MS: u64 = 60_000;
 /// with each failure in a row up to `PULL_RETRY_MAX_MS`.
 const PULL_RETRY_MIN_MS: u64 = 1_000;
 const PULL_RETRY_MAX_MS: u64 = 30_000;
+/// A connection that answers no pull (`Runtime::unanswered`) is closed. The next one with the same
+/// device not before this long, doubling up to `REDIAL_MAX_MS`: a slow device keeps its session.
+const REDIAL_MIN_MS: u64 = 60_000;
+const REDIAL_MAX_MS: u64 = 600_000;
 /// Texts a run stored from another own device's log and died before notifying (Ruling 35) are
 /// notified with the next pull from that device that ends, or this long after the start when no
 /// pull from it runs by then.
@@ -134,6 +138,8 @@ pub(crate) struct Runtime {
     ready: (u64, Option<u64>, BTreeSet<InstallationId>),
     /// Last back-off and pending timer, cleared after a complete pull.
     retry: BTreeMap<InstallationId, retry::Retry>,
+    /// Per own device: when a connection may next be closed by `unanswered`, and that wait.
+    redial: BTreeMap<InstallationId, (u64, u64)>,
     /// Connections (`stable_id`) this device stopped syncing over for now (`Refused`, or a page
     /// that broke the order rules): the device, and the scheduler time it is pulled from again.
     stopped: BTreeMap<usize, (InstallationId, u64)>,
@@ -438,7 +444,8 @@ pub(super) async fn exchange_open(
         .await
         .map_err(|_| ErrorCode::TransportFailed)?;
     send.finish().map_err(|_| ErrorCode::TransportFailed)?;
-    let reply = auth::read_frame(&mut recv, 61_440)
+    let reply = session
+        .answer(&mut recv, 61_440)
         .await
         .map_err(|_| ErrorCode::PeerNotConnected)?;
     let inner =
@@ -508,12 +515,15 @@ pub(crate) enum MailboxTest {
     Hold(bool),
     /// The next this many page requests of pulls fail as timed out, without being sent.
     FailPulls(u32),
+    /// No answer comes any more on the sessions there are with this device.
+    Mute(InstallationId),
     PausePage(oneshot::Sender<oneshot::Sender<()>>),
     /// The next this many page requests from my other devices are answered `Refused`.
     RefusePulls(u32),
     Counters,
     /// My other devices with a ready session now.
     OwnSessions,
+    OwnConnections,
     /// Each read clear decided (M7 spec 7): my other devices with a ready session then, and the
     /// `read` items pushed.
     ReadClears,
@@ -535,6 +545,7 @@ pub(crate) enum MailboxTestReply {
     Announces(Vec<(InstallationId, bool, bool)>),
     Verdicts(u64),
     Sessions(Vec<InstallationId>),
+    Connections(usize),
     ReadClears(Vec<(u32, u32)>),
     Dials(Vec<InstallationId>),
     Trace(SyncTrace),
@@ -560,6 +571,8 @@ pub struct SyncTrace {
     pub pulls_done: u64,
     pub pulls_failed: u64,
     pub pulls_stopped: u64,
+    /// Connections closed because pulls got no answer (`Runtime::unanswered`).
+    pub silent: u64,
     /// Why the last failed pull failed (`pull_failed`), and the code of the last request that
     /// failed.
     pub pull_failure: Option<&'static str>,
@@ -675,6 +688,13 @@ impl AccountHandle {
             _ => unreachable!(),
         }
     }
+    /// The open connections with my other devices: two with one device after both dialed.
+    pub async fn mailbox_test_own_connections(&self) -> Result<usize, CoreError> {
+        match self.mailbox_test(MailboxTest::OwnConnections).await? {
+            MailboxTestReply::Connections(count) => Ok(count),
+            _ => unreachable!(),
+        }
+    }
     /// Each read clear this core decided, in order: my other devices with a ready session at
     /// that moment, and the `read` items it pushed (M7 spec 7).
     pub async fn push_test_read_clears(&self) -> Result<Vec<(u32, u32)>, CoreError> {
@@ -697,6 +717,11 @@ impl AccountHandle {
         self.mailbox_test(MailboxTest::FailPulls(requests))
             .await
             .map(|_| ())
+    }
+    /// The link with my device `installation` goes one way from now on: it stays open, and no
+    /// answer comes over it. A new one works.
+    pub async fn mailbox_test_mute(&self, installation: InstallationId) -> Result<(), CoreError> {
+        self.mailbox_test(MailboxTest::Mute(installation)).await.map(|_| ())
     }
     /// Hold the next page answer, or the plaintext answers for a page, before the actor sees it,
     /// until the returned sender is dropped.
@@ -808,6 +833,14 @@ impl Manager {
                 self.messages.mailbox.pause_page = Some(entered);
                 MailboxTestReply::Done
             }
+            MailboxTest::Mute(installation) => {
+                for session in self.own_sessions() {
+                    if session.grant.installation == installation {
+                        session.muted.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                MailboxTestReply::Done
+            }
             MailboxTest::FailPulls(requests) => {
                 self.messages.mailbox.fail_pulls = requests;
                 MailboxTestReply::Done
@@ -834,6 +867,12 @@ impl Manager {
                     .map(|s| s.grant.installation)
                     .collect(),
             ),
+            MailboxTest::OwnConnections => {
+                let own = self.local().map(|local| local.keys.peer_id()).ok();
+                let sessions = self.auth.registry.0.lock().unwrap();
+                let open = |s: &&Session| Some(s.grant.peer) == own && s.conn.close_reason().is_none();
+                MailboxTestReply::Connections(sessions.iter().filter(open).count())
+            }
             MailboxTest::ReadClears => {
                 MailboxTestReply::ReadClears(self.messages.push.read_clear_log.clone())
             }
@@ -2246,10 +2285,17 @@ impl Manager {
                         self.pull_failed(holder, "busy", request).await;
                         return;
                     }
-                    Err(_code) => {
+                    Err(code) => {
                         #[cfg(all(feature = "test-hooks", debug_assertions))]
                         {
-                            self.messages.mailbox.trace.pull_error = Some(_code);
+                            self.messages.mailbox.trace.pull_error = Some(code);
+                        }
+                        if code == ErrorCode::NetworkTimeout
+                            && let Some(session) = self.mls_session_for(holder)
+                            && session.conn.stable_id() == conn
+                        {
+                            let now = self.schedule_now();
+                            self.messages.mailbox.unanswered(&session, now);
                         }
                         self.pull_failed(holder, "request", request).await;
                         return;

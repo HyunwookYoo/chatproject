@@ -1247,3 +1247,130 @@ async fn first_text_reaches_the_contacts_second_device_directly() {
     let own = a2.account.mailbox_test_sync_trace().await.unwrap();
     assert_eq!((own.dials_ok, own.accepts_ok), (0, 0), "{own:?}");
 }
+
+/// A1, A2 and B1, whose texts reach A2 only over the link between A1 and A2.
+async fn only_the_own_link() -> (Fixture, Fixture, Fixture, ConversationId) {
+    let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a2, a1) = (a.pop().unwrap(), a.pop().unwrap());
+    let (id, peer) = (installation(&a2).await, installation(&b1).await);
+    b1.account.mls_test_bar(id, true).await.unwrap();
+    a2.account.mls_test_bar(peer, true).await.unwrap();
+    b1.account.mls_test_close_session(id).await.unwrap();
+    settle!([&a1, &a2, &b1], !own_session(&a2, &b1).await && !own_session(&b1, &a2).await);
+    (a1, a2, b1, conv)
+}
+
+/// The link with `y` stays open, and no answer comes to `x` over it.
+async fn mute(x: &Fixture, y: &Fixture) {
+    x.account.mailbox_test_mute(installation(y).await).await.unwrap();
+}
+
+/// The open connections with own devices.
+async fn own_sessions(f: &Fixture) -> usize {
+    f.account.mailbox_test_own_connections().await.unwrap()
+}
+
+/// Nightly m6 `first_text`: A2's link to A1 stays open and brings no answer. A2 closes it after
+/// two pulls and dials again. The clocks run as fast as the real one here. Before, A2 had nothing
+/// after 90 s.
+#[tokio::test]
+async fn an_own_link_without_answers_is_dialed_again() {
+    let (a1, a2, b1, conv) = only_the_own_link().await;
+    mute(&a2, &a1).await;
+    let key = delivered(&b1, &a1, &[], 1).await;
+    let start = tokio::time::Instant::now();
+    while message(&a2, key).await.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(90), "no text after 90 s");
+        for d in [&a1, &a2, &b1] {
+            d.clock.advance_monotonic_ms(100);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    println!("the text came after {} ms", start.elapsed().as_millis());
+    assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+    assert_eq!(texts_from(&a2, conv, b1.peer).await.len(), 1);
+}
+
+/// A1 answers no pull for 10 minutes, on any connection. A2 closes the link 4 times, at about 0, 1, 3 and
+/// 7 minutes, and not at each second pull.
+#[tokio::test]
+async fn a_device_that_stays_slow_is_seldom_dialed_again() {
+    let (a1, a2, b1, conv) = only_the_own_link().await;
+    let was = attempts(&a2).await;
+    a2.account.mailbox_test_fail_pulls(1000).await.unwrap();
+    let key = delivered(&b1, &a1, &[], 1).await;
+    for _ in 0..600 {
+        for d in [&a1, &a2, &b1] {
+            d.clock.advance_monotonic_ms(1_000);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A1 may dial at the same moment: then there are two connections for one that was closed.
+    let made = (attempts(&a2).await - was, closed(&a2).await);
+    println!("in 10 minutes: {} new connections, {} closed", made.0, made.1);
+    assert!((3..=4).contains(&made.1) && made.0 <= 2 * made.1, "{made:?}");
+    a2.account.mailbox_test_fail_pulls(0).await.unwrap();
+    settle!([&a1, &a2, &b1], message(&a2, key).await.is_some());
+    assert_eq!(texts_from(&a2, conv, b1.peer).await.len(), 1);
+}
+
+/// Pulls without an answer that are not in a row do not cost the session.
+#[tokio::test]
+async fn an_answer_between_two_lost_ones_keeps_the_link() {
+    let (a1, a2, _b1, _conv) = only_the_own_link().await;
+    let was = attempts(&a2).await;
+    for _ in 0..4 {
+        let done = pulled(&a2).await;
+        a2.account.mailbox_test_fail_pulls(1).await.unwrap();
+        a2.account.mailbox_sync_now().await.unwrap();
+        settle!([&a1, &a2], pulled(&a2).await > done);
+    }
+    assert!(a2.account.mailbox_test_sync_trace().await.unwrap().pulls_failed >= 4);
+    assert_eq!((attempts(&a2).await, closed(&a2).await), (was, 0));
+}
+
+/// Both devices close the link at the same moment, and both dial. One session is left on each side, and it
+/// works both ways.
+#[tokio::test]
+async fn both_devices_close_a_link_without_answers() {
+    let (a1, a2, b1, conv) = only_the_own_link().await;
+    mute(&a1, &a2).await;
+    mute(&a2, &a1).await;
+    // The second lost pull of each is held until the other has lost its second one too.
+    for _ in 0..2 {
+        let mut one = a1.account.mailbox_test_pause_page().await.unwrap();
+        let mut two = a2.account.mailbox_test_pause_page().await.unwrap();
+        a1.account.mailbox_sync_now().await.unwrap();
+        a2.account.mailbox_sync_now().await.unwrap();
+        let mut at = Vec::new();
+        settle!([&a1, &a2], {
+            at.extend(one.try_recv());
+            at.extend(two.try_recv());
+            at.len() == 2
+        });
+        drop(at);
+    }
+    let key = delivered(&b1, &a1, &[], 1).await;
+    settle!([&a1, &a2, &b1], {
+        message(&a2, key).await.is_some()
+            && (own_sessions(&a1).await, own_sessions(&a2).await) == (1, 1)
+    });
+    quiet(&[&a1, &a2, &b1]).await;
+    assert_eq!((own_sessions(&a1).await, own_sessions(&a2).await), (1, 1));
+    let was = [pulled(&a1).await, pulled(&a2).await];
+    a1.account.mailbox_sync_now().await.unwrap();
+    a2.account.mailbox_sync_now().await.unwrap();
+    settle!([&a1, &a2, &b1], pulled(&a1).await > was[0] && pulled(&a2).await > was[1]);
+    assert_eq!(texts_from(&a2, conv, b1.peer).await.len(), 1);
+    // In about half of the runs the close of one comes to the other before it closes too.
+    assert!((1..=2).contains(&(closed(&a1).await + closed(&a2).await)));
+}
+
+async fn pulled(f: &Fixture) -> u64 {
+    f.account.mailbox_test_sync_trace().await.unwrap().pulls_done
+}
+
+/// The links that `f` closed because they gave no answer.
+async fn closed(f: &Fixture) -> u64 {
+    f.account.mailbox_test_sync_trace().await.unwrap().silent
+}

@@ -454,7 +454,7 @@ pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MlsReply,
             .await
             .map_err(|_| ErrorCode::TransportFailed)?;
         send.finish().map_err(|_| ErrorCode::TransportFailed)?;
-        let Ok(reply) = auth::read_frame(&mut recv, 61_440).await else {
+        let Ok(reply) = session.answer(&mut recv, 61_440).await else {
             return Err(unanswered(&session.conn));
         };
         if refused(session, &reply) {
