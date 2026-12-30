@@ -100,6 +100,7 @@ mod tests {
         log::set_max_level(LevelFilter::Trace);
 
         init();
+        assert_eq!(log::max_level(), LevelFilter::Info);
 
         for level in [Level::Trace, Level::Debug, Level::Info] {
             assert!(!log::log_enabled!(target: LIBRARY, level), "{level}");
