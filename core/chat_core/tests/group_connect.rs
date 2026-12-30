@@ -150,6 +150,13 @@ impl GroupNet {
         let network = self.core(from).slot.network().unwrap();
         network.account_dials_for_test(to.transport_public_key())
     }
+    /// The devices that `n` has a session with because it dialed them.
+    async fn took(&self, n: usize) -> impl Iterator<Item = InstallationId> {
+        let account = &self.core(n).account;
+        let sessions = account.mls_test_sessions().await.unwrap().1;
+        let dialed = sessions.into_iter().filter(|(_, dialed)| *dialed);
+        dialed.map(|(device, _)| device)
+    }
     /// People with five devices each that nobody can reach come into the group of the first core. They
     /// have the devices of these seeds.
     async fn phantoms(&self, group: GroupId, seeds: std::ops::Range<u8>) {
@@ -210,22 +217,27 @@ async fn twenty_devices_reach_each_other_through_eight() {
     let backend = net.apart(0, None).await;
     let group = net.found(&cores).await;
     net.dial_freely(&cores).await;
+    let mut took = vec![BTreeSet::new(); cores.len()];
     net.pass_until(async || {
         let mut all = true;
         for n in &cores {
+            took[*n].extend(net.took(*n).await);
             all &= net.with(*n).await.len() >= 8;
         }
         all
     })
     .await;
-    net.settle().await;
-    // Everybody dials only as long as its group lacks sessions. Somebody without a place left sends a
-    // few of them elsewhere.
+    // A question that got no answer in 5 s of real time waits for the clock before it is asked again.
+    net.settle_after(500).await;
+    // Everybody dials only as long as its group lacks sessions. Only a dial that brought a session
+    // counts. All twenty start in the same moment, and how many meet at one device depends on the
+    // machine: it checks 4 strangers at once and closes the others as "account busy". Of two that dial
+    // each other, one closes its dial.
     let mut all = 0;
     for n in &cores {
-        let to = cores.iter().filter(|to| *to != n);
-        let dials: usize = to.map(|to| net.dials(*n, 100 + *to as u8)).sum();
-        assert!(dials <= 10, "{n} dialed {dials} times");
+        took[*n].extend(net.took(*n).await);
+        let dials = took[*n].len();
+        assert!(dials <= 10, "{n} dialed {dials} that took it");
         all += dials;
     }
     assert!(all <= 8 * cores.len(), "{all} dials");
@@ -1231,8 +1243,11 @@ async fn a_refusing_device_that_gives_up_its_place_rests() {
         net.stop(1).await;
         let account = &net.core(2).account;
         account.group_test_dials(false).await.unwrap();
-        send(net.core(0), net.core(2), 1, "hi").await;
+        let key = send(net.core(0), net.core(2), 1, "hi").await.key;
         net.go_on(40).await;
+        // The text's dial of the phone, which is off, ends after 8 s of real time, and then the text
+        // dials the PC. It may not do so while the test counts.
+        net.core(0).account.messages().cancel_send(key).await.unwrap();
         let dials = net.dials(0, 102);
         let account = &net.core(from).account;
         account.group_test_send_away(net.id(to)).await.unwrap();

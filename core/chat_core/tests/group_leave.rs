@@ -7,6 +7,7 @@ include!("support/group_people.rs");
 
 /// `group_entry.kind`.
 const APP: u8 = 2;
+const COMMIT: u8 = 3;
 const WELCOME: u8 = 4;
 
 impl GroupNet {
@@ -901,6 +902,96 @@ async fn whoever_is_out_on_a_branch_that_it_never_saw_is_done() {
         net.never_commit(0, false).await;
         net.back(group, &[2]).await;
     }
+}
+
+/// Nobody was there when 1 took a lost phone (3) out. The first to come is 0, who left in the meantime, and
+/// the PC (2) stays off. That 0 has the Commit is enough for the next one, which takes 0 out.
+#[tokio::test]
+async fn a_leave_ends_though_nobody_else_has_the_last_commit() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2, 3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.settle().await;
+    for n in [2, 3] {
+        net.stop(n).await;
+    }
+    let revoke = net.person(2).revoke(103, NOW);
+    net.change(1, group, &revoke.entry).await;
+    net.reread(group, &[1]).await;
+    net.pass_until(async || !net.leaves(1, group).await.contains(&net.id(3)))
+        .await;
+    let leave = net.person(0).leave(group, &[StayId(group.0)]);
+    for n in [0, 1] {
+        net.change(n, group, &leave.entry).await;
+    }
+    net.reread(group, &[0, 1]).await;
+    net.all_at(group, GroupPhase::Leaving, &[0]).await;
+
+    net.link(0, 1).await;
+    net.all_at(group, GroupPhase::Left, &[0]).await;
+    assert!(!net.leaves(1, group).await.contains(&net.id(0)));
+}
+
+/// Nobody but 0, who left, has the last Commit and a text of 1. That makes no text sent. And 3, which has no
+/// leaf any more, proves no Commit.
+#[tokio::test]
+async fn whoever_is_out_proves_a_commit_but_sends_no_text() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2, 3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.settle().await;
+    for n in [2, 3] {
+        net.stop(n).await;
+    }
+    let revoke = net.person(2).revoke(103, NOW);
+    net.change(1, group, &revoke.entry).await;
+    net.reread(group, &[1]).await;
+    net.pass_until(async || !net.leaves(1, group).await.contains(&net.id(3)))
+        .await;
+    net.never_commit(1, true).await;
+    let store = net.store(1);
+    let unproven = async || store.group_status(group).await.unwrap().unproven;
+    let key = store.group_write(group, 7, "kept").await.unwrap();
+    let text = store.group_seal_next(group).await.unwrap().unwrap();
+    let entries = store.group_look(group).await.unwrap().entries;
+    let commits = entries.iter().filter(|entry| entry.1 == COMMIT);
+    let commits: Vec<_> = commits.map(|entry| entry.0).collect();
+
+    store.group_handed(group, &commits, net.id(3)).await.unwrap();
+    assert!(unproven().await, "by a device without a leaf");
+    let leave = net.person(0).leave(group, &[StayId(group.0)]);
+    net.change(1, group, &leave.entry).await;
+    let sent = store.group_handed(group, &[text], net.id(0)).await.unwrap();
+    assert!(sent.is_empty());
+    assert_eq!(delivery(net.core(1), key).await, DeliveryState::Queued);
+    store.group_handed(group, &commits, net.id(0)).await.unwrap();
+    assert!(!unproven().await);
+}
+
+/// Only the phone (3) was there when 1 took it out. It has that Commit, but nobody who is in does, so the log
+/// keeps it for longer than 30 days and the PC (2) can still follow.
+#[tokio::test]
+async fn a_commit_that_only_a_removed_device_has_is_kept() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2, 3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.settle().await;
+    for n in [0, 2] {
+        net.stop(n).await;
+    }
+    net.link(1, 3).await;
+    let revoke = net.person(2).revoke(103, NOW);
+    net.change(1, group, &revoke.entry).await;
+    net.reread(group, &[1]).await;
+    net.all_at(group, GroupPhase::Left, &[3]).await;
+    net.settle_after(500).await;
+    net.stop(3).await;
+    let store = net.store(1);
+    store.group_prune(group, WALL + 31 * DAY).await.unwrap();
+
+    net.start(2).await;
+    net.link(1, 2).await;
+    // Without the Commit it makes another one, and one of the two asks for a new leaf after 30 s.
+    net.go_on(20).await;
+    let tip = async |n: usize| net.store(n).group_status(group).await.unwrap().tip.commits;
+    assert!(tip(2).await == tip(1).await, "two branches");
 }
 
 /// The founder does not know that 2 came back, so it says that 2 is out. It has to hear of that stay and
