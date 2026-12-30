@@ -1226,7 +1226,7 @@ data class NativeNotifyItem (
     var `id`: kotlin.Int
     , 
     /**
-     * The contact's alias, or "새 메시지".
+     * The contact's alias, "이름 없음" for a contact without one, or the group's name.
      */
     var `title`: kotlin.String
     , 

@@ -40,6 +40,15 @@ void main() {
     expect(find.text('그룹 안에서만 대화할 수 있어요'), findsOneWidget);
   });
 
+  testWidgets('a contact without a name goes by its name in the group', (
+    t,
+  ) async {
+    await f.open();
+    f.contacts([groupContact(3, ' ')]);
+    await show(t, view: groupNow(members: owned));
+    expect(find.text(isolatedName('지영닉')), findsOneWidget);
+  });
+
   testWidgets('only the owner sees remove and rename', (t) async {
     await f.open();
     await show(t);

@@ -44,7 +44,7 @@ class People {
     if (id == _me) return (name: '나', standing: Standing.me);
     final chosen = called.isEmpty ? _names[id] ?? '' : called;
     final alias = _contacts[id];
-    final name = alias == null || alias.isEmpty ? chosen : alias;
+    final name = alias == null || alias.trim().isEmpty ? chosen : alias;
     return (
       name: name.isEmpty ? '이름을 모르는 멤버' : isolatedName(name),
       standing: alias == null ? Standing.stranger : Standing.contact,

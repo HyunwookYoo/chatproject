@@ -538,8 +538,8 @@ fileprivate struct FfiConverterString: FfiConverter {
  */
 public struct NseNotice: Equatable, Hashable {
     /**
-     * The contact's alias or the group's name, or "새 메시지" without one. Empty with `body`: show
-     * nothing.
+     * The contact's alias, "이름 없음" for a contact without one, or the group's name. "새 메시지" when
+     * the file does not say. Empty with `body`: show nothing.
      */
     public var title: String
     /**
@@ -557,8 +557,8 @@ public struct NseNotice: Equatable, Hashable {
     // declare one manually.
     public init(
         /**
-         * The contact's alias or the group's name, or "새 메시지" without one. Empty with `body`: show
-         * nothing.
+         * The contact's alias, "이름 없음" for a contact without one, or the group's name. "새 메시지" when
+         * the file does not say. Empty with `body`: show nothing.
          */title: String, 
         /**
          * The start of the text (at most 48 bytes, whole characters), in a group after the name of who

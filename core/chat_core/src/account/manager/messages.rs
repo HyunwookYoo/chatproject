@@ -121,6 +121,8 @@ pub(super) struct Runtime {
     pub(super) group: super::group::Runtime,
     /// Hand-overs of past conversations (`manager/history.rs`).
     pub(super) history: super::history::Runtime,
+    /// What contacts are called on my devices (`manager/names.rs`).
+    pub(super) names: super::names::Runtime,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     writes: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -2328,6 +2330,8 @@ impl Manager {
         stage!(poll_push);
         // Own-device sync: device list, retention, pulls and `Notify`s (`manager/mailbox.rs`).
         stage!(poll_mailbox);
+        // What contacts are called on my other devices (`manager/names.rs`).
+        stage!(poll_names);
         // Server queues (`manager/queue/`): after the verdict `poll_mailbox` works out.
         stage!(poll_queue);
         stage!(poll_outbox);

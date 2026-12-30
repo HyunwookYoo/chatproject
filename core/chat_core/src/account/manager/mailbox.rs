@@ -348,6 +348,11 @@ enum Step {
         asked: HistoryFrame,
         answer: Result<MailboxReply, ErrorCode>,
     },
+    /// The answer of my other device about the contacts `asked` (`manager/names.rs`).
+    Names {
+        asked: BTreeSet<PeerId>,
+        answer: Result<MailboxReply, ErrorCode>,
+    },
     /// The peer's answer to one attempt of a handed-off ciphertext (`grant`: the session it
     /// went over; the event's `holder` is that session's device).
     Handoff {
@@ -370,6 +375,19 @@ impl MailboxEvent {
             holder: session.grant.installation,
             conn: session.conn.stable_id(),
             step: Step::History { asked, answer },
+        }
+    }
+    pub(super) fn names(
+        ticket: u64,
+        session: &Session,
+        asked: BTreeSet<PeerId>,
+        answer: Result<MailboxReply, ErrorCode>,
+    ) -> Self {
+        Self {
+            ticket,
+            holder: session.grant.installation,
+            conn: session.conn.stable_id(),
+            step: Step::Names { asked, answer },
         }
     }
 }
@@ -426,7 +444,7 @@ enum Entry {
 }
 
 /// One kind 18 request/response exchange on an authenticated session.
-async fn exchange(session: &Session, body: &[u8]) -> Result<MailboxReply, ErrorCode> {
+pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MailboxReply, ErrorCode> {
     tokio::time::timeout(REQUEST_TIMEOUT, exchange_open(session, body))
         .await
         .unwrap_or(Err(ErrorCode::NetworkTimeout))
@@ -538,6 +556,10 @@ pub(crate) enum MailboxTest {
     /// My other devices with a ready session now.
     OwnSessions,
     OwnConnections,
+    /// The person calls these contacts so, as `rename_contact` in one commit.
+    Rename(Vec<(PeerId, String)>),
+    /// The requests about names sent since the start.
+    NameAsks,
     /// Each read clear decided (M7 spec 7): my other devices with a ready session then, and the
     /// `read` items pushed.
     ReadClears,
@@ -560,6 +582,7 @@ pub(crate) enum MailboxTestReply {
     Verdicts(u64),
     Sessions(Vec<InstallationId>),
     Connections(usize),
+    NameAsks(Vec<(InstallationId, usize)>),
     ReadClears(Vec<(u32, u32)>),
     Dials(Vec<InstallationId>),
     Trace(SyncTrace),
@@ -706,6 +729,17 @@ impl AccountHandle {
     pub async fn mailbox_test_own_connections(&self) -> Result<usize, CoreError> {
         match self.mailbox_test(MailboxTest::OwnConnections).await? {
             MailboxTestReply::Connections(count) => Ok(count),
+            _ => unreachable!(),
+        }
+    }
+    /// Renames all of these contacts at once.
+    pub async fn contact_test_rename(&self, names: Vec<(PeerId, String)>) -> Result<(), CoreError> {
+        self.mailbox_test(MailboxTest::Rename(names)).await.map(|_| ())
+    }
+    /// Each request about names this device sent, in order: to which device, about how many contacts.
+    pub async fn contact_test_name_asks(&self) -> Result<Vec<(InstallationId, usize)>, CoreError> {
+        match self.mailbox_test(MailboxTest::NameAsks).await? {
+            MailboxTestReply::NameAsks(asks) => Ok(asks),
             _ => unreachable!(),
         }
     }
@@ -900,6 +934,11 @@ impl Manager {
                 let open = |s: &&Session| Some(s.grant.peer) == own && s.conn.close_reason().is_none();
                 MailboxTestReply::Connections(sessions.iter().filter(open).count())
             }
+            MailboxTest::Rename(names) => {
+                self.rename_contacts(names).await?;
+                MailboxTestReply::Done
+            }
+            MailboxTest::NameAsks => MailboxTestReply::NameAsks(self.messages.names.asks.clone()),
             MailboxTest::ReadClears => {
                 MailboxTestReply::ReadClears(self.messages.push.read_clear_log.clone())
             }
@@ -1576,6 +1615,11 @@ impl Manager {
                     Err(error) if fatal(&error) => return Err(error),
                     Err(_) => MailboxReply::Busy,
                 }
+            }
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            Ok(MailboxFrame::Names(_)) if self.is_m8_peer() => MailboxReply::Busy,
+            Ok(MailboxFrame::Names(names)) => {
+                self.receive_names(installation, names, request).await?
             }
             // As a device that does not know these answers.
             #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -2286,6 +2330,10 @@ impl Manager {
                     .await;
                 return;
             }
+            Step::Names { asked, answer } => {
+                self.names_answered(ticket, (holder, conn), asked, answer).await;
+                return;
+            }
             Step::Handoff {
                 key,
                 ct_hash,
@@ -2382,7 +2430,8 @@ impl Manager {
             Step::Handoff { .. }
             | Step::Announced { .. }
             | Step::Notified { .. }
-            | Step::History { .. } => {
+            | Step::History { .. }
+            | Step::Names { .. } => {
                 unreachable!("taken above")
             }
         };

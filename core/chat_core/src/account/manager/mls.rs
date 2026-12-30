@@ -1498,6 +1498,7 @@ impl Manager {
                 new_device: false,
                 intro: None,
                 left: Vec::new(),
+                named_at: 0,
             };
             self.add_contact(contact, None, request).await?;
         }

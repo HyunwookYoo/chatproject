@@ -225,6 +225,27 @@ class ScreenClient implements AccountClient {
     return contact;
   }
 
+  final renamed = <(List<int>, String)>[];
+  @override
+  Future<void> renameContact(List<int> peer, String name) async {
+    renamed.add((List.of(peer), name));
+    check();
+    saved = [
+      for (final c in saved)
+        listEquals(c.peerId, peer)
+            ? a.ContactView(
+                peerId: c.peerId,
+                alias: name,
+                verified: c.verified,
+                newDevice: c.newDevice,
+                deviceUnverified: c.deviceUnverified,
+                introducing: c.introducing,
+              )
+            : c,
+    ];
+    emit();
+  }
+
   final deleted = <List<int>>[];
   @override
   Future<void> deleteContact(List<int> peer) async {

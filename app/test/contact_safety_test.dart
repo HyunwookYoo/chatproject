@@ -8,15 +8,18 @@ import 'account_onboarding_test.dart' show ScreenClient, mountAccount, tapText;
 
 final _alias = find.widgetWithText(TextField, '내가 부를 이름');
 
-a.ContactView _contact(Uint8List peer, {bool introducing = false}) =>
-    a.ContactView(
-      peerId: peer,
-      alias: '친구',
-      verified: false,
-      newDevice: false,
-      deviceUnverified: false,
-      introducing: introducing,
-    );
+a.ContactView _contact(
+  Uint8List peer, {
+  bool introducing = false,
+  String alias = '친구',
+}) => a.ContactView(
+  peerId: peer,
+  alias: alias,
+  verified: false,
+  newDevice: false,
+  deviceUnverified: false,
+  introducing: introducing,
+);
 
 void main() {
   testWidgets('introducing contact shows the intro line', (t) async {
@@ -31,6 +34,74 @@ void main() {
     c.emit();
     await t.pumpAndSettle();
     expect(find.text('상대에게 연락처 추가를 알리는 중이에요.'), findsNothing);
+  });
+
+  testWidgets('a contact gets another name on its page and in the list', (
+    t,
+  ) async {
+    final peer = Uint8List.fromList(List.filled(32, 1));
+    final c = ScreenClient()
+      ..phase = a.AccountPhase.active
+      ..saved = [_contact(peer)];
+    await mountAccount(t, c);
+    await tapText(t, '\u2068친구\u2069');
+    await tapText(t, '이름 바꾸기');
+    await t.enterText(_alias, '  ');
+    await t.pump();
+    // An empty name is not taken.
+    await tapText(t, '바꾸기');
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tapText(t, '돌아가기');
+    expect(c.renamed, isEmpty);
+
+    await tapText(t, '이름 바꾸기');
+    await t.enterText(_alias, ' 민수 ');
+    await t.pump();
+    await tapText(t, '바꾸기');
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(c.renamed.single.$1, peer);
+    expect(c.renamed.single.$2, '민수');
+    expect(find.text('\u2068민수\u2069'), findsOneWidget);
+    expect(find.text('\u2068친구\u2069'), findsNothing);
+
+    // The name came from another device while the page is open.
+    c.saved = [_contact(peer, alias: '지영')];
+    c.emit();
+    await t.pumpAndSettle();
+    expect(find.text('\u2068지영\u2069'), findsOneWidget);
+  });
+
+  testWidgets('a name that was not saved says so on the page', (t) async {
+    final peer = Uint8List.fromList(List.filled(32, 1));
+    final c = ScreenClient()
+      ..phase = a.AccountPhase.active
+      ..saved = [_contact(peer)]
+      ..failure = r.ErrorCode.storageLocked;
+    final model = await mountAccount(t, c);
+    await tapText(t, '\u2068친구\u2069');
+    await tapText(t, '이름 바꾸기');
+    await t.enterText(_alias, '민수');
+    await t.pump();
+    await tapText(t, '바꾸기');
+    expect(model.error, isNotNull);
+    expect(find.text(model.error!), findsOneWidget);
+    expect(find.text('\u2068친구\u2069'), findsOneWidget);
+  });
+
+  testWidgets('a contact without a name can be found and named', (t) async {
+    final peer = Uint8List.fromList(List.filled(32, 1));
+    final c = ScreenClient()
+      ..phase = a.AccountPhase.active
+      ..saved = [_contact(peer, alias: '')];
+    await mountAccount(t, c);
+    await tapText(t, '이름 없음');
+    expect(find.text('이름 없음'), findsOneWidget);
+    await tapText(t, '이름 바꾸기');
+    expect(t.widget<TextField>(_alias).controller!.text, isEmpty);
+    await t.enterText(_alias, '민수');
+    await t.pump();
+    await tapText(t, '바꾸기');
+    expect(find.text('\u2068민수\u2069'), findsOneWidget);
   });
 
   testWidgets('delete contact asks first and returns to the list', (t) async {

@@ -64,7 +64,7 @@ pub struct NotifyItem {
     /// clears) the conversation's notification.
     pub unread: u64,
     /// The notification's title (M7): the contact's alias, empty without one (the app then
-    /// shows "새 메시지").
+    /// shows "이름 없음"). For a group its title.
     pub title: String,
     /// The notification's body (M7, `message::preview_text`): the start of the last unread text
     /// from the other account, with " 외 N개" for the N other unread ones. `None` when no text

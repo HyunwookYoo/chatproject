@@ -2,13 +2,14 @@
 //!
 //! Every inner body is canonical CBOR `[1, op, ...]` and at most `MAX_INNER` (61,434 B), so the
 //! complete account envelope `auth::envelope(18, inner)` stays within the 61,440 B frame limit.
-//! Requests use ops 0-5 and 16-19 and replies ops 8-14 and 24-26, so a request can never be read as
+//! Requests use ops 0-6 and 16-19 and replies ops 8-15 and 24-26, so a request can never be read as
 //! a reply. Decoding follows `mls::wire`: the size is checked before anything is parsed, byte
 //! strings and text are borrowed (never allocated from a length claim) until their length is
 //! checked, array lengths are bounded before any element is read, and the result must re-encode to
 //! exactly the input. Ops from 16 on are read and written by `history::wire`, by the same rules but
-//! for the items of a history page: one that cannot be read is left out.
+//! for the items of a history page: one that cannot be read is left out. So is a contact's name.
 use super::PAGE_MAX_ENTRIES;
+use crate::account::invite::validate_name;
 use crate::account::{InstallationId, PeerId};
 use crate::history::wire::{self as history, HistoryFrame, HistoryReply};
 use crate::message::push_store::MAX_HANDLE;
@@ -45,6 +46,7 @@ const OP_PLAIN_REQ: u64 = 2;
 const OP_HANDOFF: u64 = 3;
 const OP_ANNOUNCE: u64 = 4;
 const OP_TEXT_REQ: u64 = 5;
+const OP_NAMES_REQ: u64 = 6;
 const OP_SYNC_RESP: u64 = 8;
 const OP_OK: u64 = 9;
 const OP_PLAIN: u64 = 10;
@@ -52,6 +54,11 @@ const OP_NO_PLAIN: u64 = 11;
 const OP_BUSY: u64 = 12;
 const OP_REFUSED: u64 = 13;
 const OP_TEXT: u64 = 14;
+const OP_NAMES: u64 = 15;
+
+/// Most names in one frame. A name takes at most 112 bytes: `[account, 64 bytes, time]` is
+/// 1 + 34 + 66 + 9, in a byte string.
+pub(crate) const PAGE_NAMES: usize = 500;
 
 const BODY_FRAME: u64 = 1;
 const BODY_DELIVERED: u64 = 2;
@@ -124,6 +131,60 @@ pub struct HandoffEntry {
     pub ciphertext: Vec<u8>,
 }
 
+/// What a device calls a contact.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ContactName {
+    pub peer: PeerId,
+    /// Empty: the contact has no name there.
+    pub name: String,
+    /// When the person chose it (ms), 0 if that is not known.
+    pub named_at: u64,
+}
+
+fn name_inner(name: &ContactName) -> Zeroizing<Vec<u8>> {
+    let mut e = Encoder::new(Vec::new());
+    e.array(3).unwrap().bytes(&name.peer.0).unwrap();
+    e.str(&name.name).unwrap().u64(name.named_at).unwrap();
+    finish(e)
+}
+fn read_name(bytes: &[u8]) -> Option<ContactName> {
+    let mut d = Decoder::new(bytes);
+    if array(&mut d, 3).ok()? != 3 {
+        return None;
+    }
+    let peer = peer(&mut d).ok()?;
+    let name = d.str().ok().filter(|name| validate_name(name).is_ok())?;
+    let name = ContactName {
+        peer,
+        name: name.to_owned(),
+        named_at: int(&mut d).ok()?,
+    };
+    (*name_inner(&name) == *bytes).then_some(name)
+}
+fn names_inner(op: u64, items: &[impl AsRef<[u8]>]) -> Zeroizing<Vec<u8>> {
+    let mut e = start(3, op);
+    e.array(items.len() as u64).unwrap();
+    for item in items {
+        e.bytes(item.as_ref()).unwrap();
+    }
+    finish(e)
+}
+fn put_names(op: u64, names: &[ContactName]) -> Zeroizing<Vec<u8>> {
+    names_inner(op, &names.iter().map(name_inner).collect::<Vec<_>>())
+}
+/// Reads the names in `inner` after its op. One that this device would not take from the person
+/// either, or cannot read, is left out.
+fn take_names(d: &mut Decoder<'_>, op: u64, inner: &[u8]) -> R<Vec<ContactName>> {
+    let mut raw = Vec::new();
+    for _ in 0..array(d, PAGE_NAMES)? {
+        raw.push(d.bytes().map_err(|_| invalid())?);
+    }
+    if *names_inner(op, &raw) != *inner {
+        return Err(invalid());
+    }
+    Ok(raw.into_iter().filter_map(read_name).collect())
+}
+
 /// A request sent to another own device.
 #[derive(Clone, PartialEq, Eq)]
 pub enum MailboxFrame {
@@ -133,6 +194,9 @@ pub enum MailboxFrame {
     /// The text itself, whether the log still has its entry or not. An older device answers
     /// `Busy`, as to anything it cannot read.
     TextReq(MessageKey),
+    /// What the sender calls these contacts, at most `PAGE_NAMES` (`manager/names.rs`). An older
+    /// device answers `Busy`.
+    Names(Vec<ContactName>),
     /// One to `PAGE_MAX_ENTRIES` entries.
     Handoff { entries: Vec<HandoffEntry> },
     /// Whether the sender is a mailbox, its own-device push handle (M7 spec 5.2; `None`: it has
@@ -190,6 +254,9 @@ pub enum MailboxReply {
         payload_hash: [u8; 32],
         seen: bool,
     },
+    /// Of the contacts in a `MailboxFrame::Names`, those with a name here that takes the place of
+    /// the sender's.
+    Names(Vec<ContactName>),
     NoPlain,
     Busy,
     /// The peer is not (or no longer) one of the account's devices.
@@ -525,6 +592,7 @@ impl MailboxFrame {
                     *qualified,
                 );
             }
+            Self::Names(names) => return put_names(OP_NAMES_REQ, names),
             Self::History(frame) => return frame.inner(),
         }
         finish(e)
@@ -568,6 +636,7 @@ impl MailboxFrame {
                     id: msg_id(&mut d)?,
                 })
             }
+            OP_NAMES_REQ => return take_names(&mut d, op, inner).map(Self::Names),
             OP_HANDOFF => {
                 let n = array(&mut d, PAGE_MAX_ENTRIES)?;
                 if n == 0 {
@@ -652,6 +721,7 @@ impl MailboxReply {
                 put_record(&mut e, record);
                 e.bytes(payload_hash).unwrap().bool(*seen).unwrap();
             }
+            Self::Names(names) => return put_names(OP_NAMES, names),
             Self::NoPlain => e = start(2, OP_NO_PLAIN),
             Self::Busy => e = start(2, OP_BUSY),
             Self::Refused => e = start(2, OP_REFUSED),
@@ -688,6 +758,7 @@ impl MailboxReply {
                 payload_hash: fixed(&mut d)?,
                 seen: d.bool().map_err(|_| invalid())?,
             },
+            (OP_NAMES, 3) => return take_names(&mut d, op, inner).map(Self::Names),
             (OP_NO_PLAIN, 2) => Self::NoPlain,
             (OP_BUSY, 2) => Self::Busy,
             (OP_REFUSED, 2) => Self::Refused,
@@ -800,6 +871,63 @@ mod tests {
             assert!(inner.len() <= MAX_INNER);
             assert!(MailboxFrame::decode(&inner).unwrap() == frame);
         }
+    }
+
+    fn named(n: u16, name: &str, named_at: u64) -> ContactName {
+        let mut peer = [9; 32];
+        peer[..2].copy_from_slice(&n.to_be_bytes());
+        ContactName {
+            peer: PeerId(peer),
+            name: name.into(),
+            named_at,
+        }
+    }
+
+    #[test]
+    fn a_full_page_of_the_longest_names_fits_a_frame() {
+        let name = "한".repeat(21) + "a";
+        let names: Vec<_> = (0..PAGE_NAMES as u16)
+            .map(|n| named(n, &name, i64::MAX as u64))
+            .collect();
+        let frame = MailboxFrame::Names(names.clone());
+        assert_eq!(frame.inner().len(), 3 + 3 + PAGE_NAMES * 112);
+        assert!(frame.inner().len() <= MAX_INNER);
+        assert!(MailboxFrame::decode(&frame.inner()).unwrap() == frame);
+        let reply = MailboxReply::Names(names.clone());
+        assert!(MailboxReply::decode(&reply.inner()).unwrap() == reply);
+        // A request is no reply, and more than a page is not read.
+        assert!(MailboxReply::decode(&frame.inner()).is_err());
+        assert!(MailboxFrame::decode(&reply.inner()).is_err());
+        let more = MailboxFrame::Names([names, vec![named(9999, "x", 1)]].concat());
+        assert!(MailboxFrame::decode(&more.inner()).is_err());
+        let none = MailboxReply::Names(Vec::new());
+        assert_eq!(*none.inner(), [0x83, 0x01, 0x0f, 0x80]);
+        assert!(MailboxReply::decode(&none.inner()).unwrap() == none);
+    }
+
+    #[test]
+    fn a_bad_name_is_left_out_and_the_rest_are_read() {
+        let good = [named(1, "민수", 7), named(2, "", 0), named(3, "끝", 0)];
+        let bytes = |n: &ContactName| name_inner(n).to_vec();
+        let mut newer = bytes(&good[0]);
+        newer[0] = 0x84;
+        newer.push(0);
+        let items = [
+            bytes(&good[0]),
+            bytes(&named(4, &"x".repeat(65), 1)),
+            bytes(&named(5, "two\nlines", 1)),
+            bytes(&named(6, "late", u64::MAX)),
+            bytes(&good[1]),
+            newer,
+            [bytes(&good[2]), vec![0]].concat(),
+            Vec::new(),
+            vec![0xff; 40],
+            bytes(&good[2]),
+        ];
+        let read = MailboxFrame::decode(&names_inner(OP_NAMES_REQ, &items)).unwrap();
+        assert!(read == MailboxFrame::Names(good.to_vec()));
+        let read = MailboxReply::decode(&names_inner(OP_NAMES, &items)).unwrap();
+        assert!(read == MailboxReply::Names(good.to_vec()));
     }
 
     /// The longest `Announce` an M7 decoder reads.

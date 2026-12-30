@@ -31,11 +31,14 @@ const MAX_STATE_FILE: u64 = 8 << 20;
 /// What a notification shows when the text cannot be: the app's `NEW_MSG`.
 const GENERIC: &str = "새 메시지";
 
+/// The title for a contact without a name: the app's `contactName`.
+const UNNAMED: &str = "이름 없음";
+
 /// What the notification of one push shows.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NseNotice {
-    /// The contact's alias or the group's name, or "새 메시지" without one. Empty with `body`: show
-    /// nothing.
+    /// The contact's alias, "이름 없음" for a contact without one, or the group's name. "새 메시지" when
+    /// the file does not say. Empty with `body`: show nothing.
     pub title: String,
     /// The start of the text (at most 48 bytes, whole characters), in a group after the name of who
     /// wrote it, or "새 메시지". Empty: the tag names no conversation of this device (withdrawn, or
@@ -138,19 +141,23 @@ fn open(push_dir: &str, tag_b64: &str, stripped_b64: &str) -> NseNotice {
     let Some(state) = decode_state(&bytes) else {
         return NseNotice::generic("");
     };
+    let name = match state.alias.trim().is_empty() && !state.group {
+        true => UNNAMED,
+        false => state.alias,
+    };
     let ciphertext = match BASE64URL_NOPAD.decode(stripped_b64.as_bytes()) {
         Ok(ciphertext) if !ciphertext.is_empty() && ciphertext.len() <= PUSH_CIPHER_MAX => {
             ciphertext
         }
-        _ => return NseNotice::generic(state.alias),
+        _ => return NseNotice::generic(name),
     };
     match nse::decrypt_state(&state, &ciphertext) {
         Ok(preview) => NseNotice {
-            title: title_of(state.alias),
+            title: title_of(name),
             body: preview.body(),
             decrypted: true,
         },
-        Err(_) => NseNotice::generic(state.alias),
+        Err(_) => NseNotice::generic(name),
     }
 }
 
@@ -197,11 +204,13 @@ mod tests {
             assert!(notice.body.starts_with(&format!("M1b probe message {seq} ")));
             assert_eq!(notice.body.len(), 48);
         }
-        // Without an alias the title is the generic one.
+        // Without an alias the title says so.
         let (_dir, push) = folder(&state("", &fixture, &fixture.snapshot));
         let notice = nse_open(push, b64(&TAG), b64(&stripped(&fixture.ciphertexts[0])));
         assert!(notice.decrypted);
-        assert_eq!(notice.title, GENERIC);
+        assert_eq!(notice.title, UNNAMED);
+        let (_dir, push) = folder(&encode_group_state("", &[], &fixture.snapshot));
+        assert_eq!(nse_open(push, b64(&TAG), String::new()), NseNotice::generic(""));
     }
 
     #[test]

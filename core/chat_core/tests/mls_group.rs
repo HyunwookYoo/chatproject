@@ -1102,10 +1102,11 @@ async fn auto_contact_does_not_copy_safety_verification() {
     ensure(&a1, b1.peer).await;
     settle!(
         [&a1, &a2, &b1],
-        agreed(&a1, &a2, conv).await && contact_of(&a2, b1.peer).await.is_some()
+        agreed(&a1, &a2, conv).await
+            && contact_of(&a2, b1.peer).await.is_some_and(|made| made.alias == "remote")
     );
+    // The name came, and nothing else of the contact.
     let made = contact_of(&a2, b1.peer).await.unwrap();
-    assert_eq!(made.alias, "");
     assert!(!made.verified, "safety verification is never copied");
     assert!(!made.new_device);
     // The other device's contact is untouched.

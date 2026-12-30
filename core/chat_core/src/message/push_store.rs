@@ -9,6 +9,7 @@ use push_wire::{
     RENEW_AFTER_MS, Tag,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::BTreeMap;
 
 use super::mls_group::{Delivery, group_row, signer_of, sql};
 use super::group_store::view::writers;
@@ -1551,9 +1552,9 @@ fn devices(local: &LocalAccount, peer: PeerId) -> Vec<InstallationId> {
 impl IosStateSource<'_> {
     /// What changes with the account, which was `before`: all files go when this device is out, and come
     /// when it is in again, those of the groups have the names that this person gave to contacts, and that
-    /// of a contact has its devices.
+    /// of a contact has its name and its devices.
     pub(crate) fn after_account(&self, before: Option<&LocalAccount>) -> ios_state::Changes {
-        let names = |local: &LocalAccount| -> Vec<_> {
+        let names = |local: &LocalAccount| -> BTreeMap<_, _> {
             let contacts = local.contacts.iter();
             contacts.map(|c| (c.peer, c.alias.clone())).collect()
         };
@@ -1561,18 +1562,21 @@ impl IosStateSource<'_> {
             all: before.is_some_and(|before| is_out(before) != is_out(self.local)),
             ..Default::default()
         };
-        if !changes.all && before.is_some_and(|before| names(before) != names(self.local)) {
+        let Some(before) = before.filter(|_| !changes.all) else {
+            return changes;
+        };
+        let (had, has) = (names(before), names(self.local));
+        if had != has {
             let groups = || -> rusqlite::Result<_> {
                 let mut q = self.c.prepare("SELECT conversation FROM group_chat WHERE phase=0")?;
                 q.query_map([], |r| bytes::<32>(r, 0))?.collect()
             };
             changes.conversations = groups().unwrap_or_default();
         }
-        let Some(before) = before.filter(|_| !changes.all) else {
-            return changes;
-        };
         for known in &self.local.remote {
-            if devices(before, known.peer) != devices(self.local, known.peer) {
+            if had.get(&known.peer) != has.get(&known.peer)
+                || devices(before, known.peer) != devices(self.local, known.peer)
+            {
                 let peer = known.peer.0.as_slice();
                 let find = "SELECT id FROM conversation WHERE peer=?1";
                 let found = self.c.query_row(find, params![peer], |r| bytes::<32>(r, 0));

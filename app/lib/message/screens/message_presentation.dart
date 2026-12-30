@@ -19,7 +19,7 @@ String messageIdentity(MessageKey key) =>
 
 String peerLabel(MessageModel model, List<int> peer) {
   for (final contact in model.account.snapshot?.contacts ?? []) {
-    if (listEquals(contact.peerId, peer)) return isolatedName(contact.alias);
+    if (listEquals(contact.peerId, peer)) return contactName(contact.alias);
   }
   return '상대 ${peer.take(4).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join()}';
 }

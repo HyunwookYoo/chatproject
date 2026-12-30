@@ -18,6 +18,7 @@ fn fixture() -> (LocalAccount, LocalAccount, SignedRecord) {
         new_device: false,
         intro: None,
         left: Vec::new(),
+        named_at: 0,
     });
     (local, contact, accepted)
 }

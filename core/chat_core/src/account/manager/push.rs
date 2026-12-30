@@ -1982,7 +1982,6 @@ impl Manager {
         Ok(Some(told))
     }
 
-    /// The iOS extension's ciphertexts, taken without a notification; how many were stored.
     async fn push_forget(&mut self, push_dir: PathBuf) -> Result<(), CoreError> {
         self.ready()?;
         if matches!(self.state, Some(AccountState::Active(_))) {
@@ -1990,6 +1989,7 @@ impl Manager {
         }
         crate::push::ios_state::clear(&push_dir).map_err(|_| unavailable(ErrorCode::StorageLocked))
     }
+    /// The iOS extension's ciphertexts, taken without a notification; how many were stored.
     async fn push_ingest(&mut self, entries: Vec<(Tag, Vec<u8>)>) -> Result<u32, CoreError> {
         let request = self.ready()?;
         let mut stored = 0u32;

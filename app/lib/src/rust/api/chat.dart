@@ -282,7 +282,7 @@ class NotifyItem {
   /// The conversation's unread count (0: clear its notification).
   final BigInt unread;
 
-  /// The contact's alias; empty without one (show "새 메시지"). For a group its title.
+  /// The contact's alias; empty without one (show "이름 없음"). For a group its title.
   final String title;
 
   /// The notification body: the start of the last unread text, with " 외 N개" for the N

@@ -133,6 +133,7 @@ impl Payload {
                 new_device: false,
                 intro: None,
                 left: Vec::new(),
+                named_at: 0,
             });
         }
         wire::canonical(
@@ -376,6 +377,7 @@ mod tests {
             new_device: false,
             intro: None,
             left: Vec::new(),
+            named_at: 0,
         }];
         (
             device,
@@ -458,6 +460,7 @@ mod tests {
                             new_device: false,
                             intro: None,
                             left: Vec::new(),
+                            named_at: 0,
                         }
                     })
                     .collect();
