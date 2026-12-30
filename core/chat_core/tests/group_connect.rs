@@ -227,7 +227,8 @@ async fn twenty_devices_reach_each_other_through_eight() {
         all
     })
     .await;
-    net.settle().await;
+    // A question that got no answer in 5 s of real time waits for the clock before it is asked again.
+    net.settle_after(500).await;
     // Everybody dials only as long as its group lacks sessions. Only a dial that brought a session
     // counts. All twenty start in the same moment, and how many meet at one device depends on the
     // machine: it checks 4 strangers at once and closes the others as "account busy". Of two that dial
