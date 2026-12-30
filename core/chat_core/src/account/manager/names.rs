@@ -19,6 +19,11 @@ use std::collections::{BTreeMap, BTreeSet};
 const RETRY_MIN_MS: u64 = 1_000;
 const RETRY_MAX_MS: u64 = 3_600_000;
 
+/// A name from further ahead of the clock here is not taken. A rename goes past the time of the name it
+/// replaces, and past the greatest one there is no other. 100 years: no clock is so wrong, neither the
+/// one that the name is from nor the one here.
+const MAX_AHEAD_MS: u64 = 100 * 365 * 86_400_000;
+
 /// A session with another own device.
 struct Link {
     conn: usize,
@@ -70,9 +75,7 @@ impl Manager {
             }
             let contact = contacts.iter_mut().find(|c| c.peer == peer);
             let contact = contact.ok_or_else(|| unavailable(ErrorCode::ContactRequired))?;
-            contact.alias = name;
-            // Later than the name it replaces, also when the clock that one is from was ahead.
-            contact.named_at = now.max(contact.named_at.saturating_add(1));
+            contact.rename(name, now);
             renamed.push(peer);
         }
         self.commit_contacts(contacts, request).await?;
@@ -207,9 +210,10 @@ impl Manager {
         names: &[ContactName],
         request: Request,
     ) -> Result<(), CoreError> {
+        let latest = self.services.clock.wall_ms().saturating_add(MAX_AHEAD_MS);
         let mut contacts = self.local()?.contacts.clone();
         let mut taken = Vec::new();
-        for theirs in names {
+        for theirs in names.iter().filter(|theirs| theirs.named_at <= latest) {
             let Ok(i) = contacts.binary_search_by_key(&theirs.peer, |c| c.peer) else {
                 continue;
             };

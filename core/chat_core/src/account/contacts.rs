@@ -65,6 +65,12 @@ impl Contact {
         let known = before.devices.first().unwrap_or(added);
         self.known_installation.get_or_insert(known.installation_id);
     }
+    /// The person chose this name at `now` (ms).
+    pub(crate) fn rename(&mut self, name: String, now: u64) {
+        self.alias = name;
+        // Later than the name it replaces, also when the clock that one is from was ahead.
+        self.named_at = now.max(self.named_at.saturating_add(1));
+    }
     /// These devices are out. If there are too many, the first one gives way that `accepted` does not
     /// name: it is in no list that counts.
     pub(crate) fn keep_out(

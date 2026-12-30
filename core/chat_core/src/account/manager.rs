@@ -4869,7 +4869,7 @@ impl Manager {
             to: preview.issuing_cert.installation_id,
             nonce,
             expires_at: preview.expires_at,
-            name: my_name.filter(|name| !name.is_empty()),
+            name: my_name.filter(|name| super::contacts::is_name(name)),
         };
         let local = self.local()?;
         if local.keys.peer_id() == preview.peer_id {
@@ -4884,18 +4884,31 @@ impl Manager {
         ) {
             self.shared.network.hint_relay(id, relay);
         }
-        // An existing contact keeps its alias and safety state; only the
-        // introduction moves to the newer invite.
+        let named = super::contacts::is_name(&alias);
+        // An existing contact keeps its name, if it has one, and its safety state; the introduction
+        // moves to the newer invite.
         if let Some(i) = local.contacts.iter().position(|c| c.peer == preview.peer_id) {
-            if local.contacts[i].intro.as_ref() != Some(&intro) {
-                self.commit_local(request, |l| l.contacts[i].intro = Some(intro))
-                    .await?;
+            let fills = named && !super::contacts::is_name(&local.contacts[i].alias);
+            let renewed = local.contacts[i].intro.as_ref() != Some(&intro);
+            if fills || renewed {
+                let now = self.services.clock.wall_ms();
+                self.commit_local(request, |l| {
+                    l.contacts[i].intro = Some(intro);
+                    if fills {
+                        l.contacts[i].rename(alias, now);
+                    }
+                })
+                .await?;
+            }
+            if renewed {
                 // The old introduction's tries and silent sends are not the new one's.
                 self.intro_forget(preview.peer_id);
             }
+            if fills {
+                self.messages.names.tell(&[preview.peer_id], None);
+            }
             return Ok(self.contact_view(&self.local()?.contacts[i]));
         }
-        let named = super::contacts::is_name(&alias);
         let contact = super::contacts::Contact {
             peer: preview.peer_id,
             alias,

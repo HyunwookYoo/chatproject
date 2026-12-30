@@ -312,13 +312,19 @@ async fn one_way_add_delivers_without_retry() {
     assert_eq!(a1.account.contacts().await.unwrap()[0].alias, "비");
 }
 
-/// Spec 9.1: an empty name is no name. Adding the invite alone, with no text, adds A on B.
+/// Spec 9.1: an empty name, or one of only spaces, is no name. Adding the invite alone, with no text,
+/// adds A on B.
 #[tokio::test]
 async fn intro_alone_adds_contact_before_any_text() {
+    for my_name in ["", " "] {
+        intro_without_a_name(my_name).await;
+    }
+}
+async fn intro_without_a_name(my_name: &str) {
     let (a1, b1, _net) = strangers().await;
     let invite = b1.account.create_invite(None).await.unwrap();
     a1.account
-        .accept_invite(invite, "비".into(), Some(String::new()))
+        .accept_invite(invite, "비".into(), Some(my_name.into()))
         .await
         .unwrap();
     settle!([&a1, &b1], !b1.account.contacts().await.unwrap().is_empty());

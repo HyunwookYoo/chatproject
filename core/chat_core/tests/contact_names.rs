@@ -83,6 +83,33 @@ async fn a_contact_added_on_one_device_has_its_name_on_the_other() {
     settle!([&a1, &a2, &b1], name(&a2, b1.peer).await.as_deref() == Some("민수"));
 }
 
+/// An invite of somebody who is a contact without a name gives the name that is typed with it.
+#[tokio::test]
+async fn a_name_typed_with_another_invite_fills_an_empty_one() {
+    let (ra, rb) = (record(A, &[A1, A2], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let a2 = device(A, A2, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    meet(&a1, &a2).await;
+    add(&a1, &b1, " ").await;
+    a2.account.contact_test_add(b1.peer).await.unwrap();
+    add(&a1, &b1, "  ").await;
+    assert_eq!(name(&a1, b1.peer).await.as_deref(), Some(" "));
+    add(&a1, &b1, "민수").await;
+    settle!([&a1, &a2], all_call(&[&a1, &a2], b1.peer, "민수").await);
+    // It has the time of a name that the person chose.
+    let id = installation(&a1).await;
+    let ask = MailboxFrame::Names(vec![called(b1.peer, "", 0)]);
+    let answer = a2.account.mailbox_test_exchange(id, ask).await.unwrap();
+    assert!(answer == MailboxReply::Names(vec![called(b1.peer, "민수", NOW * 1000)]));
+    // A name that is there stays.
+    add(&a1, &b1, "지영").await;
+    add(&a2, &b1, "보라").await;
+    quiet(&[&a1, &a2]).await;
+    assert!(all_call(&[&a1, &a2], b1.peer, "민수").await);
+}
+
 /// Each way, while they are connected. Then there is silence.
 #[tokio::test]
 async fn a_name_goes_to_the_other_device_while_both_are_on() {
@@ -147,6 +174,34 @@ async fn devices_that_were_apart_agree_on_the_last_name() {
     settle!([&a1, &a2], all_call(&[&a1, &a2], friend(), "고친 이름").await);
     quiet(&[&a1, &a2]).await;
     assert!(all_call(&[&a1, &a2], friend(), "고친 이름").await);
+}
+
+/// No other device can give a name that stays for good.
+#[tokio::test]
+async fn a_rename_counts_whatever_time_another_device_gave() {
+    let (devices, _net) = own(&[A1, A2]).await;
+    let [a1, a2] = &devices[..] else { panic!() };
+    for f in [a1, a2] {
+        f.account.contact_test_add(friend()).await.unwrap();
+    }
+    let id = installation(a2).await;
+    let tell = async |name: &str, at| {
+        let frame = MailboxFrame::Names(vec![called(friend(), name, at)]);
+        a1.account.mailbox_test_exchange(id, frame).await.unwrap();
+    };
+    // The greatest time of all would leave no later one.
+    tell("끝", i64::MAX as u64).await;
+    for (f, new) in [(a1, "고친 이름"), (a2, "다시 고친 이름")] {
+        rename(f, friend(), new).await;
+        settle!([a1, a2], all_call(&[a1, a2], friend(), new).await);
+    }
+    // A clock that is 99 years ahead.
+    tell("먼 뒤", (NOW + 99 * 365 * 86_400) * 1000).await;
+    assert_eq!(name(a2, friend()).await.as_deref(), Some("먼 뒤"));
+    for (f, new) in [(a2, "하나"), (a1, "둘")] {
+        rename(f, friend(), new).await;
+        settle!([a1, a2], all_call(&[a1, a2], friend(), new).await);
+    }
 }
 
 /// A name brings no contact, neither one that was deleted nor one that never was.
@@ -312,6 +367,37 @@ async fn an_answer_has_only_the_names_that_count_more() {
     assert!(ask(vec![called(other, "가", 5)]).await == [mine]);
     assert!(ask(vec![called(other, "힣", 5)]).await.is_empty());
     assert_eq!(name(a2, other).await.as_deref(), Some("힣"));
+}
+
+/// One name after the other comes from a device while it is revoked.
+#[tokio::test]
+async fn a_device_revoked_in_the_middle_of_an_exchange_is_out() {
+    let (mut a, b1, _net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a2, a1) = (a.pop().unwrap(), a.pop().unwrap());
+    let out = installation(&a2).await;
+    let revoked = std::cell::Cell::new(false);
+    let renames = async {
+        for n in 1.. {
+            rename(&a2, b1.peer, &format!("이름 {n}")).await;
+            if revoked.get() {
+                break;
+            }
+        }
+    };
+    let revoke = async {
+        settle!([&a1, &a2], name(&a1, b1.peer).await.unwrap().starts_with("이름"));
+        a1.account.revoke_device(out).await.unwrap();
+        revoked.set(true);
+        name(&a1, b1.peer).await
+    };
+    let ((), last) = tokio::join!(renames, revoke);
+    rename(&a2, b1.peer, "나중").await;
+    quiet(&[&a1, &a2]).await;
+    assert_eq!(name(&a1, b1.peer).await, last);
+    rename(&a1, b1.peer, "비밀").await;
+    quiet(&[&a1, &a2]).await;
+    assert_eq!(name(&a1, b1.peer).await.as_deref(), Some("비밀"));
+    assert_eq!(name(&a2, b1.peer).await.as_deref(), Some("나중"));
 }
 
 /// Neither a revoked device nor another account is told a name, and neither can give one.
