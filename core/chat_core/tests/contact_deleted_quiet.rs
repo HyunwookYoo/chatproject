@@ -13,6 +13,98 @@ fn dials(from: &Fixture, seed: u8) -> usize {
     from.slot.network().unwrap().account_dials_for_test(key)
 }
 
+/// B1's first text to A is with A1. A2 has no group yet and refused its copy, which waits: the clocks
+/// stand still, and B1 sends A2 its Welcome again after a second. C is another contact of B1, without a
+/// group with it. Returns A1, A2, B1, C1 and the text.
+async fn a_copy_that_waits() -> ([Fixture; 4], MessageKey) {
+    a_first_text(false).await
+}
+
+/// The same. With `held` the copy is still out: A2's refusal has not come back.
+async fn a_first_text(held: bool) -> ([Fixture; 4], MessageKey) {
+    const C: u8 = 3;
+    const C1: u8 = 16;
+    let records = [(A, record(A, &[A1, A2], 0)), (B, record(B, &[B1], 0)), (C, record(C, &[C1], 0))];
+    let net = backend(&records);
+    let [(_, ra), (_, rb), (_, rc)] = &records;
+    let a1 = device(A, A1, ra, &net).await;
+    let a2 = device(A, A2, ra, &net).await;
+    let b1 = device(B, B1, rb, &net).await;
+    let c1 = device(C, C1, rc, &net).await;
+    for x in [&a1, &a2, &c1] {
+        link(x, &b1).await;
+        befriend(x, &b1).await;
+    }
+    for x in [&a1, &c1] {
+        befriend(&b1, x).await;
+        conversation(&b1, x).await;
+    }
+    for x in [&a1, &a2, &c1] {
+        x.account.connect_account(b1.peer).await.unwrap();
+        conversation(x, &b1).await;
+    }
+    b1.account.mls_test_hold_copies(held).await.unwrap();
+    let key = send(&b1, &a1, 1, "first").await.key;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while app_ciphertexts(&b1).await.len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "no copy");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A1's Welcome may send the copy once more.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(message(&a1, key).await.is_some());
+    ([a1, a2, b1, c1], key)
+}
+
+/// Another contact joins its group while the copy waits: nothing goes to the deleted one.
+#[tokio::test]
+async fn a_waiting_copy_ends_with_the_contact() {
+    let ([a1, a2, b1, c1], key) = a_copy_that_waits().await;
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    let before = app_ciphertexts(&b1).await.len();
+    text(&b1, &c1, 2, &[]).await;
+    pass(&[&a1, &a2, &b1, &c1], 40).await;
+    assert_eq!(app_ciphertexts(&b1).await.len(), before + 1, "more than the text to C");
+    assert!(message(&a2, key).await.is_none());
+}
+
+/// A2 takes its Welcome, and the contact is deleted before the answer comes.
+#[tokio::test]
+async fn a_waiting_copy_ends_with_the_contact_while_its_device_joins() {
+    let ([a1, a2, b1, _c1], key) = a_copy_that_waits().await;
+    let conv = conversation(&b1, &a1).await;
+    b1.account.mls_test_hold_welcomes(true).await.unwrap();
+    settle!([&a1, &a2, &b1], state(&a2, conv).await.group_epoch.is_some());
+    let before = app_ciphertexts(&b1).await.len();
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    b1.account.mls_test_hold_welcomes(false).await.unwrap();
+    pass(&[&a1, &a2, &b1], 40).await;
+    assert_eq!(app_ciphertexts(&b1).await.len(), before);
+    assert!(message(&a2, key).await.is_none());
+}
+
+/// The contact is deleted while the copy itself is out. A1's Welcome came meanwhile, and it would send the
+/// copy again.
+#[tokio::test]
+async fn a_copy_that_is_out_goes_only_once_to_a_deleted_contact() {
+    let ([a1, a2, b1, _c1], key) = a_first_text(true).await;
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    let before = app_ciphertexts(&b1).await.len();
+    b1.account.mls_test_hold_copies(false).await.unwrap();
+    pass(&[&a1, &a2, &b1], 40).await;
+    assert_eq!(app_ciphertexts(&b1).await.len(), before);
+    assert!(message(&a2, key).await.is_none());
+}
+
+/// The contact is deleted and added again while the copy waits. Its next text reaches both devices.
+#[tokio::test]
+async fn a_contact_added_again_gets_the_next_text_on_both_devices() {
+    let ([a1, a2, b1, _c1], _key) = a_copy_that_waits().await;
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    befriend(&b1, &a1).await;
+    text(&b1, &a1, 2, &[&a2]).await;
+}
+
 /// The account frames `from` sent to `to`: what goes over the 1:1 kinds, whatever it carries.
 async fn frames_to(from: &Fixture, to: u8) -> Vec<String> {
     from.account.mls_test_sent_frames_to(id_of(to)).await.unwrap()

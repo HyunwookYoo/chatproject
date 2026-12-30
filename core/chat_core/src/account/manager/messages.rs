@@ -18,6 +18,7 @@ use crate::mls::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use tokio::sync::watch;
 
 use crate::message::scheduler::Dispatch;
 /// A device that answered a text with `ContactRequired` is asked to take one again after this
@@ -26,6 +27,8 @@ const REFUSED_MS: u64 = 300_000;
 /// Refusals of a text that count towards `Failed` are at least this far apart. Meanwhile it goes again once a
 /// second. A fork is usually over within a second or two, and until then every ciphertext is refused.
 const REFUSAL_GAP_MS: u64 = 5_000;
+/// How long a copy of a text waits for its device to join the group.
+const COPY_JOIN_WAIT: Duration = Duration::from_secs(30);
 /// A contact whose record is over is looked up after 1 s, and then each time after twice as long, up to this.
 const MAX_LOOKUP_REST_MS: u64 = 3_600_000;
 #[derive(Clone)]
@@ -407,6 +410,10 @@ struct NetworkAttempt {
     reserved: Option<(ConversationId, InstallationId)>,
     /// Sessions that get a copy of an `App` frame the recipient acknowledged (spec 5.3).
     copies: Vec<Session>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    held: Arc<tokio::sync::Mutex<()>>,
+    /// The conversation's `mls::Runtime::joined`.
+    joined: watch::Receiver<()>,
 }
 /// SHA-256 of the MLS ciphertext of a kind 17 `App` frame; `None` for any other frame (an M4
 /// receipt, or the M4-peer fixture's text).
@@ -573,19 +580,25 @@ impl NetworkAttempt {
         // The recipient has it: copies go out on their own and the outcome does not wait for them.
         if let (AttemptOutcome::Acked, Some(wire)) = (&outcome, copy) {
             let wire = Arc::new(wire);
+            let authority = Arc::new(self.authority);
             for session in self.copies {
                 let lease = SessionLease {
                     session: session.clone(),
                     ticket: lease.ticket,
                 };
-                if !self.authority.permits(&lease) {
+                if !authority.permits(&lease) {
                     continue;
                 }
-                #[cfg(all(feature = "test-hooks", debug_assertions))]
-                self.frames.lock().unwrap().push(wire.to_vec());
-                let frame = wire.clone();
-                let answer =
-                    tokio::spawn(async move { super::mls::exchange(&lease.session, &frame).await });
+                let answer = tokio::spawn(copy_until_joined(
+                    authority.clone(),
+                    self.joined.clone(),
+                    lease,
+                    wire.clone(),
+                    #[cfg(all(feature = "test-hooks", debug_assertions))]
+                    self.frames.clone(),
+                    #[cfg(all(feature = "test-hooks", debug_assertions))]
+                    self.held.clone(),
+                ));
                 copied.push(SentCopy {
                     session,
                     frame: wire.clone(),
@@ -600,6 +613,35 @@ impl NetworkAttempt {
             ahead,
             reserved: self.reserved,
             copied,
+        }
+    }
+}
+/// Sends a copy of a text, and again once a Welcome was taken if the device has no group yet: it
+/// answers its first Welcome `Busy`, so the first text of a group is there before it joins.
+async fn copy_until_joined(
+    authority: Arc<Authority>,
+    mut joined: watch::Receiver<()>,
+    lease: SessionLease,
+    frame: Arc<Vec<u8>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))] frames: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))] held: Arc<tokio::sync::Mutex<()>>,
+) -> Result<MlsReply, ErrorCode> {
+    let until = tokio::time::Instant::now() + COPY_JOIN_WAIT;
+    loop {
+        // From before the answer, so that a Welcome taken meanwhile counts.
+        joined.borrow_and_update();
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        frames.lock().unwrap().push(frame.to_vec());
+        let answer = super::mls::exchange(&lease.session, &frame).await;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        drop(held.lock().await);
+        if !matches!(answer, Ok(MlsReply::DecryptFailed { class: CLASS_NO_GROUP, .. }))
+            || !matches!(tokio::time::timeout_at(until, joined.changed()).await, Ok(Ok(())))
+            // The contact is gone.
+            || joined.has_changed().is_err()
+            || !authority.permits(&lease)
+        {
+            return answer;
         }
     }
 }
@@ -1342,6 +1384,7 @@ impl Manager {
                 pause.wait().await;
             }
             self.message_session(&session.conn, request)?;
+            self.messages.mls.joined.retain(|_, waiting| waiting.receiver_count() > 0);
             let attempt = NetworkAttempt {
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 writes: self.messages.writes.clone(),
@@ -1357,6 +1400,9 @@ impl Manager {
                 frames: self.messages.mls.frames.clone(),
                 reserved: (!ahead.is_empty()).then_some((key.conversation, recipient)),
                 copies,
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                held: self.messages.mls.copies.clone(),
+                joined: self.messages.mls.joined.entry(key.conversation).or_default().subscribe(),
             };
             // Nothing below can fail: the reservation is released by the attempt's result.
             if let Some(reserved) = attempt.reserved {

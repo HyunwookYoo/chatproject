@@ -1076,7 +1076,9 @@ async fn transport_trace_times_each_attempt_without_addresses_or_ids() {
     let live = &out["live"][0];
     assert_eq!(live["seq"], dial["seq"]);
     assert_eq!(live["path"], "ip");
-    for key in ["age_ms", "paths_ip", "paths_relay", "rtt_ms", "tx", "rx", "lost"] {
+    for key in [
+        "age_ms", "paths_ip", "paths_relay", "rtt_ms", "tx", "rx", "lost", "checks_out", "checks_answered",
+    ] {
         assert!(live[key].is_u64(), "{key}");
     }
     assert_eq!(out["live"].as_array().unwrap().len(), 1);

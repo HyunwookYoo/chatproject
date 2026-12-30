@@ -113,7 +113,15 @@ impl Trace {
             .iter()
             .filter_map(|(seq, since, weak)| {
                 let connection = weak.upgrade()?;
-                let mut record = json!({"seq": seq, "age_ms": ms(since.elapsed())});
+                let stats = connection.stats();
+                let mut record = json!({
+                    "seq": seq,
+                    "age_ms": ms(since.elapsed()),
+                    // Path checks sent, and answers that came. Probes for NAT traversal count too, and
+                    // many of those get none in a good connection: compare with a run that passed.
+                    "checks_out": stats.frame_tx.path_challenge,
+                    "checks_answered": stats.frame_rx.path_response,
+                });
                 paths(&connection, &mut record);
                 Some(record)
             })

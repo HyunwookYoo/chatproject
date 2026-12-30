@@ -155,6 +155,28 @@ async fn a_broken_link_goes_on_where_it_was() {
     }
 }
 
+/// The link stays open but brings no answer any more while the history goes over. The taker closes
+/// it and dials again. The hand-over goes on where it was, and a text that came meanwhile is there once.
+#[tokio::test]
+async fn a_link_that_goes_silent_goes_on_over_a_new_one() {
+    let (a, b1, _net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a1, a2) = (&a[0], &a[1]);
+    past(a1, 21..23, 400).await;
+    let at = give_pages(a1, a2, 2).await;
+    let had = some_texts(a2).await;
+    cut(a2, &b1).await;
+    a2.account.mailbox_test_mute(installation(a1).await).await.unwrap();
+    drop(at);
+    delivered(&b1, a1, &[], 1).await;
+    settle!([a1, a2, &b1], both(a1, a2, HistoryState::Done).await);
+    settle!([a1, a2, &b1], texts_from(a2, conv, b1.peer).await.len() == 1);
+    assert!(had < texts(a2).await);
+    assert_eq!(a2.account.mailbox_test_sync_trace().await.unwrap().silent, 1);
+    quiet(&[a1, a2, &b1]).await;
+    assert_eq!(texts_from(a2, conv, b1.peer).await.len(), 1);
+    same_history(a1, a2).await;
+}
+
 #[tokio::test]
 async fn the_giver_restarts_and_goes_on() {
     let (a1, a2, net) = two().await;

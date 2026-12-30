@@ -400,7 +400,7 @@ pub(super) async fn exchange_raw(session: &Session, body: &[u8]) -> Result<Vec<u
             (session.conn.open_bi().await).map_err(|_| ErrorCode::TransportFailed)?;
         auth::write_frame(&mut send, body).await.map_err(failed)?;
         send.finish().map_err(|_| ErrorCode::TransportFailed)?;
-        auth::read_frame(&mut recv, MAX_FRAME).await.map_err(failed)
+        session.answer(&mut recv, MAX_FRAME).await.map_err(failed)
     };
     tokio::time::timeout(REQUEST_TIMEOUT, work)
         .await

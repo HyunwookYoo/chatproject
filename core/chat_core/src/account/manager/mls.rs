@@ -172,6 +172,9 @@ pub(crate) struct Runtime {
     /// Conversations that need a group; every poll drives `ensure_group` until it is ready.
     wanted: BTreeMap<ConversationId, PeerId>,
     outside: BTreeMap<ConversationId, Outside>,
+    /// By conversation: a device took a Welcome, so the copies of texts that it could not open go again
+    /// (`copy_until_joined`). Kept while one waits, and gone with the contact, which gets none then.
+    pub(super) joined: BTreeMap<ConversationId, tokio::sync::watch::Sender<()>>,
     phases: BTreeMap<ConversationId, Phase>,
     /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation;
     /// each is used for one Welcome from that installation.
@@ -245,6 +248,14 @@ pub(crate) struct Runtime {
     /// false again.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     hold_answers: bool,
+    /// The same for the answers to Welcomes that go on their own, not ahead of a text.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    hold_welcomes: bool,
+    /// Test: the answers to copies of texts wait while it is locked, which `hold_copies` does.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(super) copies: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    hold_copies: Option<tokio::sync::OwnedMutexGuard<()>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     held_answers: Vec<MlsEvent>,
     /// What this device answers a `KeyPackageRequest` with, instead of a KeyPackage of its own.
@@ -452,7 +463,7 @@ pub(super) async fn exchange(session: &Session, body: &[u8]) -> Result<MlsReply,
             .await
             .map_err(|_| ErrorCode::TransportFailed)?;
         send.finish().map_err(|_| ErrorCode::TransportFailed)?;
-        let Ok(reply) = auth::read_frame(&mut recv, 61_440).await else {
+        let Ok(reply) = session.answer(&mut recv, 61_440).await else {
             return Err(unanswered(&session.conn));
         };
         if refused(session, &reply) {
@@ -556,6 +567,8 @@ pub(crate) enum MlsTest {
     Rejoin(PeerId),
     HoldDelivery(bool),
     HoldAnswers(bool),
+    HoldWelcomes(bool),
+    HoldCopies(bool),
     HeldGone,
     Dialing(InstallationId),
     AnswerKeyPackages(Option<MlsReply>),
@@ -616,6 +629,14 @@ impl AccountHandle {
     /// Stops (or restarts) sending queued Commits and Welcomes.
     pub async fn mls_test_hold_delivery(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldDelivery(hold)).await.map(|_| ())
+    }
+    /// As `mls_test_hold_answers`, for the answers to Welcomes that go on their own.
+    pub async fn mls_test_hold_welcomes(&self, hold: bool) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::HoldWelcomes(hold)).await.map(|_| ())
+    }
+    /// The same for the answers to copies of texts.
+    pub async fn mls_test_hold_copies(&self, hold: bool) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::HoldCopies(hold)).await.map(|_| ())
     }
     /// Holds the answers to this device's group setup requests (`GroupQuery`, and
     /// `KeyPackageRequest`) and to the dial of a connect, or handles the held ones and stops holding.
@@ -829,8 +850,17 @@ impl Manager {
                 self.messages.mls.hold_delivery = hold;
                 MlsTestReply::Done
             }
-            MlsTest::HoldAnswers(hold) => {
-                self.messages.mls.hold_answers = hold;
+            MlsTest::HoldCopies(hold) => {
+                let mls = &mut self.messages.mls;
+                mls.hold_copies = hold.then(|| mls.copies.clone().try_lock_owned().unwrap());
+                MlsTestReply::Done
+            }
+            MlsTest::HoldAnswers(hold) | MlsTest::HoldWelcomes(hold) => {
+                let mls = &mut self.messages.mls;
+                match test {
+                    MlsTest::HoldWelcomes(_) => mls.hold_welcomes = hold,
+                    _ => mls.hold_answers = hold,
+                }
                 if !hold {
                     for event in std::mem::take(&mut self.messages.mls.held_answers) {
                         self.mls_event(event).await;
@@ -1187,6 +1217,9 @@ impl Manager {
         };
         self.group_db(conversation, op, request).await?;
         if joined {
+            if let Some(waiting) = self.messages.mls.joined.get(&conversation) {
+                waiting.send_replace(());
+            }
             self.push_joined(conversation, recipient, request).await?;
         }
         let Some(peer) = self.conversation_peer(conversation, self.local()?.keys.peer_id()) else {
@@ -1582,14 +1615,15 @@ impl Manager {
         Ok(())
     }
 
-    /// The conversation stops getting a group or members: it is not driven again, and answers to the
-    /// requests still out find nothing to continue.
+    /// The conversation stops getting a group or members: it is not driven again, answers to the
+    /// requests still out find nothing to continue, and no copy of a text waits for a device to join.
     pub(super) fn stop_group_setup(&mut self, conversation: ConversationId) {
         self.messages.mls.collecting.remove(&conversation);
         self.messages.mls.sync.remove(&conversation);
         self.messages.mls.wanted.remove(&conversation);
         self.messages.mls.outside.remove(&conversation);
         self.messages.mls.phases.remove(&conversation);
+        self.messages.mls.joined.remove(&conversation);
     }
 
     /// Drops the conversation's group if no device of `peer` has taken it: each one's Welcome
@@ -3012,6 +3046,8 @@ impl Manager {
                     | Task::KeyPackage { .. }
                     | Task::Dial { what: DialFor::Connect, .. }
             )
+            || self.messages.mls.hold_welcomes
+                && matches!(event.task, Task::Deliver { kind: DELIVER_WELCOME, .. })
         {
             self.messages.mls.held_answers.push(event);
             return;

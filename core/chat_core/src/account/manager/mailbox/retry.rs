@@ -1,5 +1,6 @@
 //! Own-device pull scheduling. The manager performs the actual dials and exchanges.
 use super::*;
+use std::sync::atomic::Ordering;
 
 #[derive(Default)]
 pub(super) struct Retry {
@@ -64,6 +65,28 @@ impl Runtime {
         self.stop_delay.insert(installation, delay);
         self.stopped
             .insert(conn, (installation, now.saturating_add(delay)));
+    }
+
+    /// A pull or a `Notify` over `session` got no answer. The second in a row closes it: packets may go
+    /// one way only on it, for as long as it is open. The device is dialed again after its back-off.
+    /// `seen` is the count when the request went out. If that changed since, a request that was out at the
+    /// same time was lost too, and one bad moment counts once.
+    pub(super) fn unanswered(&mut self, session: &Session, seen: u32, now: u64) {
+        let (at, wait) = self.redial.entry(session.grant.installation).or_default();
+        let count = &session.unanswered;
+        let counted = count.compare_exchange(seen, seen + 1, Ordering::AcqRel, Ordering::Acquire);
+        if counted.is_err() || seen == 0 || now < *at {
+            return;
+        }
+        // Starts over once it was not needed for a long time.
+        let last = if now < at.saturating_add(REDIAL_MAX_MS) { *wait } else { 0 };
+        *wait = last.saturating_mul(2).clamp(REDIAL_MIN_MS, REDIAL_MAX_MS);
+        *at = now.saturating_add(*wait);
+        session.conn.close(0u32.into(), b"no answer");
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        {
+            self.trace.silent += 1;
+        }
     }
 
     pub(super) fn observe_sessions(

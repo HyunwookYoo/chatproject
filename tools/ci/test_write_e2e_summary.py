@@ -330,7 +330,7 @@ class SummaryTests(unittest.TestCase):
                     'lost': 0, 'from': 'relay'}
         endpoint = {'binds': 2, 'bind_ms_max': 40, 'online_ms_max': 900, 'relay_drops': 0}
         live = {'seq': 3, 'age_ms': 52000, 'path': 'ip', 'paths_ip': 1, 'paths_relay': 1, 'rtt_ms': 14,
-                'tx': 90, 'rx': 80, 'lost': 2}
+                'tx': 90, 'rx': 80, 'lost': 2, 'checks_out': 3, 'checks_answered': 1}
         one = {'name': 'android-1', 'endpoint': endpoint, 'dials': [dial, accepted], 'live': [live]}
         good = [[], [one], [one, {'name': 'node', 'endpoint': endpoint, 'dials': [], 'live': []}],
                 [{'name': 'windows-1', 'endpoint': endpoint, 'dials': [dial] * 32, 'live': [live] * 16}]]

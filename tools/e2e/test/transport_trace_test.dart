@@ -49,6 +49,8 @@ Map<String, Object?> _live([Map<String, Object?> patch = const {}]) => {
   'tx': 90,
   'rx': 80,
   'lost': 2,
+  'checks_out': 3,
+  'checks_answered': 1,
   ...patch,
 };
 

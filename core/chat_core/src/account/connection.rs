@@ -8,12 +8,12 @@ use super::{
 };
 use crate::group::roster::rank;
 use crate::{CoreError, ErrorCode};
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream};
 use minicbor::{Decoder, Encoder, data::Type};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering as Atomic}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering as Atomic}},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -431,6 +431,15 @@ pub(crate) struct Session {
     pub(crate) group: bool,
     /// The other device said that it takes nothing 1:1 on it (`MlsReply::GroupsOnly`).
     pub(crate) refused: Arc<AtomicBool>,
+    /// Pulls and `Notify`s in a row that got no answer on it, with no answer to another request since.
+    /// Those that were out together count once.
+    pub(crate) unanswered: Arc<AtomicU32>,
+    /// Test: no answer comes on it any more.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(crate) muted: Arc<AtomicBool>,
+    /// Test: this many more mailbox requests over it get lost.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(crate) lose: Arc<AtomicU32>,
     pub(crate) cached: bool,
 }
 impl Session {
@@ -444,6 +453,17 @@ impl Session {
     }
     pub(crate) fn refuse(&self) {
         self.refused.store(true, Atomic::Release);
+    }
+    /// Reads the answer to a request.
+    pub(crate) async fn answer(&self, recv: &mut RecvStream, max: usize) -> Result<Vec<u8>, CoreError> {
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if self.muted.load(Atomic::Acquire) {
+            self.conn.closed().await;
+            return Err(super::wire::invalid());
+        }
+        let answer = auth::read_frame(recv, max).await?;
+        self.unanswered.store(0, Atomic::Release);
+        Ok(answer)
     }
     pub(crate) fn device(&self) -> crate::group::DeviceId {
         crate::group::DeviceId {
@@ -588,7 +608,7 @@ impl Registry {
                         session.conn.open_bi().await.map_err(|_| wire::invalid())?;
                     auth::write_frame(&mut send, &body).await?;
                     send.finish().map_err(|_| wire::invalid())?;
-                    let _ = auth::read_frame(&mut recv, 1100).await?;
+                    let _ = session.answer(&mut recv, 1100).await?;
                     Ok::<(), CoreError>(())
                 };
                 tokio::select! {biased;_=cancel.cancelled()=>{},_=tokio::time::timeout(Duration::from_secs(5),work)=>{}}
@@ -655,7 +675,7 @@ impl RevocationNotifier for Notifier {
                     send.write_all(&expected)
                         .await
                         .map_err(|_| wire::invalid())?;
-                    let response = auth::read_frame(&mut recv, 65536).await?;
+                    let response = session.answer(&mut recv, 65536).await?;
                     if response != expected[4..]
                         || self.clock.unix_seconds() >= session.grant.expires_at
                         || session.conn.close_reason().is_some()
