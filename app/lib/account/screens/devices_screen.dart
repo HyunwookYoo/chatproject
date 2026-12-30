@@ -180,10 +180,12 @@ class _DevicesScreenState extends State<DevicesScreen>
               const Text('이 기기에 있는 대화가 모두 지워져요. 이 기기에만 있는 대화는 되찾을 수 없어요.'),
               const SizedBox(height: 12),
               Text(switch (unsent) {
-                null => '아직 보내지 못한 글이 있는지 확인하지 못했어요. 있다면 함께 지워져요.',
-                0 => '아직 보내지 못한 글은 없어요.',
-                _ => '아직 보내지 못한 글 $unsent개도 지워져요.',
+                null => '전달이 끝나지 않은 글이 있는지 확인하지 못했어요. 있다면 함께 지워져요.',
+                0 => '전달이 끝나지 않은 글은 없어요.',
+                _ => '전달이 끝나지 않은 글 $unsent개도 지워져요.',
               }),
+              const SizedBox(height: 12),
+              const Text('기기를 해제한 적이 없다면 지우기 전에 다른 내 기기에서 기기 목록을 확인해 주세요.'),
               const SizedBox(height: 12),
               const Text(
                 '지운 뒤에는 새 기기로 다시 연결할 수 있어요. '

@@ -41,6 +41,7 @@ const _errorCodes = {
   'ContactRequired',
   'UnsupportedMessageVersion',
   'StorageUncertain',
+  'EraseIncomplete',
   'AccountExists',
   'WriterBusy',
   'InvalidInvite',

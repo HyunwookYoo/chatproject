@@ -142,6 +142,20 @@ class _ChatAppState extends State<ChatApp> {
       unawaited(widget.mailboxPlatform.setAutostart(false));
     }
     unawaited(widget.pushHost.clearNotifications());
+    unawaited(widget.pushHost.setOpenConversation(null));
+    unawaited(_forgetPush());
+  }
+
+  /// An erase reaches only the folder that it knew, and the extension may have run meanwhile.
+  Future<void> _forgetPush() async {
+    try {
+      final folder = await widget.pushHost.appGroupDir();
+      if (folder != null) await widget.push?.forget(folder);
+    } catch (error) {
+      debugPrint(
+        'ChatProject push folder cleanup failed: ${error.runtimeType}',
+      );
+    }
   }
 
   void _accountChanged() => _unsent.accountChanged(widget.account!.snapshot);

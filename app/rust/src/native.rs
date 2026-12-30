@@ -665,7 +665,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rest = dir.path().join("key.wrap");
         std::fs::write(&rest, b"").unwrap();
-        std::fs::write(dir.path().join("account.erase"), b"").unwrap();
+        std::fs::write(dir.path().join("account.erase"), b"chatproject-erase-1\n").unwrap();
         let (slot, bus) = (CoreSlot::new(), EventBus::new());
         start_in(&slot, &bus, &root(&dir), None, Platform::Fcm, test_keys).unwrap();
         tokio::runtime::Runtime::new().unwrap().block_on(async {

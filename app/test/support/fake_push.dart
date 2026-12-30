@@ -33,6 +33,12 @@ class FakePushClient implements PushClient {
   }
 
   @override
+  Future<void> forget(String snapshotDir) async {
+    calls.add('forget:$snapshotDir');
+    _check();
+  }
+
+  @override
   Future<void> setToken(p.PushPlatform platform, String token) async {
     calls.add('setToken:${platform.name}:$token');
     _check();

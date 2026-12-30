@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 import 'chat.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `handle`, `id`
+// These functions are ignored because they are not marked as `pub`: `handle`, `id`, `open_in`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 Future<void> openAccount() => RustLib.instance.api.crateApiAccountOpenAccount();
@@ -24,11 +24,11 @@ Future<CandidateInfo> prepareCandidate() =>
 Future<void> discardPendingImport() =>
     RustLib.instance.api.crateApiAccountDiscardPendingImport();
 
-/// Erases the account of this device, which the account took out, and opens the empty folder on a
-/// core that starts again. Refused unless a lookup finds that list now. An error after the erase
-/// began leaves the account closed, and `retry_open` ends the erase.
-Future<void> eraseAccount() =>
-    RustLib.instance.api.crateApiAccountEraseAccount();
+/// Begins the erase of the account of this device, which the account took out, and starts the core
+/// again. Refused unless a lookup finds that list now. `open_account` ends the erase: until it
+/// succeeds it answers `EraseIncomplete`. `snapshot_dir`: the iOS App Group folder.
+Future<void> eraseAccount({String? snapshotDir}) =>
+    RustLib.instance.api.crateApiAccountEraseAccount(snapshotDir: snapshotDir);
 
 /// How many texts written on this device have not reached anyone.
 Future<int> unsentTexts() => RustLib.instance.api.crateApiAccountUnsentTexts();

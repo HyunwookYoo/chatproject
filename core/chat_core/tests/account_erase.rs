@@ -5,6 +5,7 @@
 //! as a new device, in the same app and folder (2026-12-31). A1 is the phone, A2 the PC.
 include!("support/contact_network.rs");
 use chat_core::account::{AccountPhase, PairDirection, PairPhase, PublicationState};
+use chat_core::push::ios_state::{ERASE_MARK, INBOX, PUSH_DIR, state_file_name};
 use std::collections::BTreeSet;
 
 fn names(dir: &std::path::Path) -> BTreeSet<String> {
@@ -72,7 +73,7 @@ async fn a_revoked_phone_is_erased_and_linked_again() {
     for f in [&a1, &a2, &b1] {
         assert!(!is_left_out(f).await);
         let kept = f.slot.info();
-        let refused = f.slot.erase_account(&f.bus).await.unwrap_err();
+        let refused = f.slot.erase_account(None, &f.bus).await.unwrap_err();
         assert_eq!(refused.code, ErrorCode::AccountRestricted);
         assert_eq!(f.slot.info(), kept, "the core runs on");
     }
@@ -86,12 +87,12 @@ async fn a_revoked_phone_is_erased_and_linked_again() {
 
     // What the network says counts, not what the phone heard.
     net.offline.store(true, Ordering::SeqCst);
-    let refused = a1.slot.erase_account(&a1.bus).await.unwrap_err();
+    let refused = a1.slot.erase_account(None, &a1.bus).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::RecordUnavailable);
     net.offline.store(false, Ordering::SeqCst);
 
     let core = a1.slot.info().unwrap().instance_id;
-    a1.slot.erase_account(&a1.bus).await.unwrap();
+    a1.slot.erase_account(None, &a1.bus).await.unwrap();
     assert_ne!(a1.slot.info().unwrap().instance_id, core);
     assert!(names(a1._dir.path()).contains("account.erase"));
     assert!(a1.account.snapshot().await.is_err());
@@ -123,9 +124,84 @@ async fn a_revoked_phone_is_erased_and_linked_again() {
     let members = state(&a2, conv).await.members;
     assert!(members.contains(&after) && !members.contains(&before));
     // It is a device like any other, and nobody erases it.
-    let refused = a1.slot.erase_account(&a1.bus).await.unwrap_err();
+    let refused = a1.slot.erase_account(None, &a1.bus).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::AccountRestricted);
     text(&b1, &a1, 6, &[&a2]).await;
+}
+
+fn put(push: &std::path::Path) {
+    std::fs::create_dir_all(push).unwrap();
+    for name in [state_file_name(&[3; 16]), INBOX.into(), "theirs".into()] {
+        std::fs::write(push.join(name), b"x").unwrap();
+    }
+}
+
+/// iOS: the folder of the notification extension. This run of the core was not told of it.
+#[tokio::test]
+async fn an_erase_clears_the_folder_of_the_extension() {
+    let (mut a, _b1, net, _conv) = accounts(&[A1, A2], &[B1]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    let group = tempfile::tempdir().unwrap();
+    let push = group.path().join(PUSH_DIR);
+    put(&push);
+    let all = names(&push);
+    let config = PushConfig { platform: Some(Platform::Apns), ..Default::default() };
+    a1.account.push_configure(config).unwrap();
+    // Somebody has an account, so the files are theirs.
+    let refused = a2.account.push_forget(group.path().into()).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::AccountRestricted);
+    assert_eq!(names(&push), all);
+
+    revoked(&a1, &a2).await;
+    a1.slot.erase_account(Some(group.path().into()), &a1.bus).await.unwrap();
+    assert!(push.join(ERASE_MARK).exists(), "the extension is quiet");
+    let a1 = reopened(a1, &net).await;
+    assert_eq!(names(&push), BTreeSet::from(["theirs".into()]));
+
+    // What an extension that ran meanwhile wrote, or an erase that knew another folder left.
+    put(&push);
+    std::fs::write(push.join(ERASE_MARK), b"").unwrap();
+    a1.account.push_forget(group.path().into()).await.unwrap();
+    assert_eq!(names(&push), BTreeSet::from(["theirs".into()]));
+}
+
+/// The store of the OS keys does not answer.
+struct Stubborn(ErrorCode);
+impl KeyProtector for Stubborn {
+    fn protect(&self, id: StoreId, key: &Secret32) -> Result<Vec<u8>, CoreError> {
+        support::protector().protect(id, key)
+    }
+    fn unprotect(&self, id: StoreId, blob: &[u8]) -> Result<Secret32, CoreError> {
+        support::protector().unprotect(id, blob)
+    }
+    fn delete(&self, _: StoreId) -> Result<(), CoreError> {
+        Err(CoreError::new(self.0, "public fixture"))
+    }
+}
+
+#[tokio::test]
+async fn an_erase_that_stopped_goes_on() {
+    for code in [ErrorCode::NotAvailable, ErrorCode::StorageFull] {
+        let (mut a, _b1, net, _conv) = accounts(&[A1, A2], &[B1]).await;
+        let (a1, a2) = (a.remove(0), a.remove(0));
+        let other = CoreError::new(code, "no erase began");
+        assert_eq!(a1.slot.open_failed(other.clone()), other);
+        revoked(&a1, &a2).await;
+        a1.slot.erase_account(None, &a1.bus).await.unwrap();
+        let Fixture { _sql, _dir, slot, bus, clock, .. } = a1;
+        std::mem::forget(_sql);
+        let open = |protector: Arc<dyn KeyProtector>| {
+            slot.open_account_with_services(protector, services(net.clone(), clock.clone()))
+        };
+        let failed = open(Arc::new(Stubborn(code))).err().unwrap();
+        assert_eq!(failed.code, code);
+        assert_eq!(slot.open_failed(failed).code, ErrorCode::EraseIncomplete);
+        // The person presses the same button once more, with no account open.
+        slot.erase_account(None, &bus).await.unwrap();
+        let account = open(support::protector()).unwrap();
+        lifecycle_idle_handle(&account).await;
+        assert_eq!(account.snapshot().await.unwrap().phase, AccountPhase::Unconfigured);
+    }
 }
 
 /// The person is told how many texts go that nobody got.

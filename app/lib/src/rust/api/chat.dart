@@ -198,6 +198,7 @@ enum ErrorCode {
   contactRequired,
   unsupportedMessageVersion,
   storageUncertain,
+  eraseIncomplete,
 }
 
 class MessageKey {

@@ -68,6 +68,12 @@ pub fn push_configure(
         .map_err(Into::into)
 }
 
+/// This device has no account: what an erased one left in the iOS App Group folder goes. Refused
+/// (`AccountRestricted`) with an account.
+pub async fn push_forget(snapshot_dir: String) -> Result<(), CoreError> {
+    handle()?.push_forget(snapshot_dir.into()).await.map_err(Into::into)
+}
+
 /// A new OS push token (iOS; Kotlin passes Android's): every handle is issued again under it.
 pub async fn push_set_token(platform: PushPlatform, token: String) -> Result<(), CoreError> {
     handle()?

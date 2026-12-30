@@ -40,6 +40,8 @@ pub enum ErrorCode {
     ContactRequired,
     UnsupportedMessageVersion,
     StorageUncertain,
+    /// The erase of the account began and did not end (`CoreSlot::erase_account`).
+    EraseIncomplete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

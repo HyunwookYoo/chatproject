@@ -23,7 +23,7 @@ fn offers(h: &Harness) -> bool {
     h.manager.view().publication.left_out
 }
 async fn erase(h: &mut Harness) -> Result<(), ErrorCode> {
-    h.manager.erase().await.map_err(|e| e.code)
+    h.manager.erase(None).await.map_err(|e| e.code)
 }
 /// A refusal changes nothing.
 async fn refused(h: &mut Harness, code: ErrorCode, case: &str) {
@@ -231,6 +231,21 @@ async fn a_waiting_recovery_keeps_the_account() {
         assert!(!offers(&h), "{case}");
         refused(&mut h, ErrorCode::AccountRestricted, case).await;
     }
+}
+
+/// Somebody recovered the account once more. That list is not the one that this recovery replaces.
+#[tokio::test]
+async fn a_waiting_recovery_yields_to_another_one() {
+    let (local, [old, ..]) = recovery_fixture();
+    let mut record = listing(&old.record, vec![device(55)]);
+    record.generation = Generation([9; 16]);
+    let other = signed(&local.keys, &record, OLD_SEQ + 10);
+    let mut h = Harness::new(local, Some(old.packet.clone())).await;
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    refused(&mut h, ErrorCode::AccountRestricted, "the list it replaces").await;
+    finds(&h, &other);
+    assert_eq!(erase(&mut h).await, Ok(()));
+    assert!(began(&h));
 }
 
 #[tokio::test]

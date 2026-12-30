@@ -6,6 +6,8 @@ String accountErrorMessage(rust.ErrorCode code) => switch (code) {
   rust.ErrorCode.storageMissing => '계정 보호 키가 없어요. 복구 문구 또는 다른 기기를 통한 복구가 필요해요.',
   rust.ErrorCode.storageCorrupt => '계정 저장 정보를 열 수 없어요. 복구 방법을 확인해 주세요.',
   rust.ErrorCode.storageUncertain => '저장 결과를 확인해야 해요. 다시 열어 확인해 주세요.',
+  rust.ErrorCode.eraseIncomplete =>
+    '이 기기를 지우는 일이 아직 끝나지 않았어요. 다시 시도를 누르면 이어서 지워요. 계속 안 되면 앱을 다시 시작해 주세요.',
   rust.ErrorCode.invalidMessage => '메시지 내용을 확인해 주세요.',
   rust.ErrorCode.messageConflict => '같은 메시지의 내용이 일치하지 않아요.',
   rust.ErrorCode.messageNotFound => '메시지를 찾을 수 없어요.',

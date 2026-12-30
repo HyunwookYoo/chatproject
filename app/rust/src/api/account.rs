@@ -212,16 +212,26 @@ pub async fn open_account() -> Result<(), CoreError> {
         detail: "Core not started".into(),
     })?;
     tokio::task::spawn_blocking(move || {
-        let protector = crate::platform_keys::provider(&info.data_dir).map_err(CoreError::from)?;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         if storage_fixture::enabled() {
+            let protector = crate::platform_keys::provider(&info.data_dir).map_err(CoreError::from)?;
             return storage_fixture::open(protector);
         }
-        crate::global::CORE.open_account(protector).map(drop).map_err(CoreError::from)
+        open_in(&crate::global::CORE, crate::platform_keys::provider(&info.data_dir))
     }).await.map_err(|_| CoreError {
         code: super::chat::ErrorCode::NotAvailable,
         detail: "Account open unavailable".into(),
     })?
+}
+/// An error over an erase that did not end is `EraseIncomplete`, whatever the OS said.
+fn open_in(
+    slot: &chat_core::CoreSlot,
+    protector: Result<std::sync::Arc<dyn chat_core::account::storage::KeyProtector>, chat_core::CoreError>,
+) -> Result<(), CoreError> {
+    protector
+        .and_then(|protector| slot.open_account(protector))
+        .map(drop)
+        .map_err(|error| slot.open_failed(error).into())
 }
 pub async fn retry_open() -> Result<AccountView, CoreError> {
     open_account().await?;
@@ -249,15 +259,14 @@ pub async fn prepare_candidate() -> Result<CandidateInfo, CoreError> {
 pub async fn discard_pending_import() -> Result<(), CoreError> {
     handle()?.discard_pending_import().await.map_err(Into::into)
 }
-/// Erases the account of this device, which the account took out, and opens the empty folder on a
-/// core that starts again. Refused unless a lookup finds that list now. An error after the erase
-/// began leaves the account closed, and `retry_open` ends the erase.
-pub async fn erase_account() -> Result<(), CoreError> {
+/// Begins the erase of the account of this device, which the account took out, and starts the core
+/// again. Refused unless a lookup finds that list now. `open_account` ends the erase: until it
+/// succeeds it answers `EraseIncomplete`. `snapshot_dir`: the iOS App Group folder.
+pub async fn erase_account(snapshot_dir: Option<String>) -> Result<(), CoreError> {
     crate::global::CORE
-        .erase_account(&crate::global::BUS)
+        .erase_account(snapshot_dir.map(Into::into), &crate::global::BUS)
         .await
-        .map_err(CoreError::from)?;
-    open_account().await
+        .map_err(Into::into)
 }
 /// How many texts written on this device have not reached anyone.
 pub async fn unsent_texts() -> Result<u32, CoreError> {
@@ -645,5 +654,49 @@ mod retained_republish_bridge_tests {
         assert!(!projected.left_out);
         source.left_out = true;
         assert!(PublicationView::from(source).left_out);
+    }
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::super::chat::ErrorCode;
+    use super::*;
+    use chat_core::account::{storage::KeyProtector, Secret32, StoreId};
+    use chat_core::{CoreConfig, CoreSlot, EventBus};
+    use std::sync::Arc;
+
+    /// The store of the OS keys, which may refuse to delete.
+    struct Os(Option<chat_core::ErrorCode>);
+    impl KeyProtector for Os {
+        fn protect(&self, _: StoreId, key: &Secret32) -> Result<Vec<u8>, chat_core::CoreError> {
+            Ok(key.as_bytes().to_vec())
+        }
+        fn unprotect(&self, _: StoreId, blob: &[u8]) -> Result<Secret32, chat_core::CoreError> {
+            Ok(Secret32::from(<[u8; 32]>::try_from(blob).unwrap()))
+        }
+        fn delete(&self, _: StoreId) -> Result<(), chat_core::CoreError> {
+            self.0.map_or(Ok(()), |code| Err(chat_core::CoreError::new(code, "fixture")))
+        }
+    }
+
+    #[test]
+    fn every_error_over_an_erase_says_that_it_did_not_end() {
+        use chat_core::ErrorCode as C;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("store.id"), [7; 16]).unwrap();
+        let mark = dir.path().join("account.erase");
+        std::fs::write(&mark, b"chatproject-erase-1\n").unwrap();
+        let slot = CoreSlot::new();
+        slot.start(CoreConfig { data_dir: dir.path().into() }, &EventBus::new()).unwrap();
+        let open = |os: Option<C>| open_in(&slot, Ok(Arc::new(Os(os))));
+        for code in [C::StorageLocked, C::NotAvailable, C::StorageFull] {
+            assert_eq!(open(Some(code)).unwrap_err().code, ErrorCode::EraseIncomplete, "{code:?}");
+            // The OS keys cannot be reached at all.
+            let error = open_in(&slot, Err(chat_core::CoreError::new(code, "fixture"))).unwrap_err();
+            assert_eq!(error.code, ErrorCode::EraseIncomplete, "{code:?}");
+        }
+        assert!(mark.exists());
+        open(None).unwrap();
+        assert!(!mark.exists());
     }
 }

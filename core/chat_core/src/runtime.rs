@@ -183,12 +183,16 @@ impl CoreSlot {
     }
     /// Erases the account of this device and starts the core on the empty folder, if the account
     /// took this device out (`AccountHandle::erase`). The caller opens the account again, which
-    /// ends the erase; every other open does so too.
-    pub async fn erase_account(&self, bus: &EventBus) -> Result<(), CoreError> {
+    /// ends the erase; every other open does so too. An erase that began before goes on.
+    /// `snapshot_dir`: the iOS App Group folder (`PushConfig`).
+    pub async fn erase_account(&self, snapshot_dir: Option<PathBuf>, bus: &EventBus) -> Result<(), CoreError> {
         let info = self.info().ok_or_else(|| CoreError::new(ErrorCode::CoreNotStarted, "core not started"))?;
-        if let Err(error) = self.account()?.erase().await
+        let push_dir = snapshot_dir.map(|dir| dir.join(crate::push::ios_state::PUSH_DIR));
+        let began = || crate::storage::erase::began(&info.data_dir);
+        if !began()?
+            && let Err(error) = self.account()?.erase(push_dir).await
             // The answer can be lost after the erase began.
-            && !crate::storage::erase::began(&info.data_dir)?
+            && !began()?
         {
             return Err(error);
         }
@@ -198,8 +202,14 @@ impl CoreSlot {
         // Every file is closed before the account opens again.
         let core = self.running.lock().expect("core slot lock poisoned").take();
         let _ = tokio::task::spawn_blocking(move || drop(core)).await;
-        self.start(CoreConfig { data_dir: info.data_dir }, bus)?;
-        Ok(())
+        self.start(CoreConfig { data_dir: info.data_dir }, bus)
+            .map(drop)
+            .map_err(|_| CoreError::new(ErrorCode::EraseIncomplete, "core not started again"))
+    }
+    /// What a failed open of the account says to the person: `error`, or that an erase has to go on.
+    pub fn open_failed(&self, error: CoreError) -> CoreError {
+        let began = self.info().is_some_and(|info| crate::storage::erase::began(&info.data_dir) == Ok(true));
+        if began { CoreError::new(ErrorCode::EraseIncomplete, error.detail) } else { error }
     }
     /// Native lifecycle callers do not wait for initialization or another slot caller.
     pub fn account_suspend(&self) -> i32 { self.scene_lifecycle(true) }

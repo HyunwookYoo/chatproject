@@ -1,4 +1,3 @@
-import 'dart:typed_data';
 
 import 'package:chat_app/account/account_model.dart';
 import 'package:chat_app/account/screens/devices_screen.dart';
@@ -6,7 +5,10 @@ import 'package:chat_app/bootstrap.dart';
 import 'package:chat_app/main.dart';
 import 'package:chat_app/src/rust/api/account.dart' as a;
 import 'package:chat_app/src/rust/api/chat.dart' as r;
+import 'package:chat_app/push/push_platform.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'account_onboarding_test.dart' show ScreenClient;
@@ -22,6 +24,7 @@ const _noRights =
 /// A device whose list was replaced by one without it.
 class _RevokedClient extends ScreenClient {
   bool leftOut = true;
+  bool began = false;
   bool erased = false;
   int erases = 0;
   int retries = 0;
@@ -73,11 +76,34 @@ class _RevokedClient extends ScreenClient {
     revision = 1;
   }
 
+  /// What opening the empty folder answers.
+  Object? openError;
+  final folders = <String?>[];
+
   @override
-  Future<void> eraseAccount() async {
+  Future<void> eraseAccount(String? snapshotDir) async {
     erases++;
+    folders.add(snapshotDir);
     if (eraseError case final error?) throw error;
+    began = true;
+  }
+
+  @override
+  Future<void> openAccount() async {
+    if (!began || erased) return;
+    if (openError case final error?) throw error;
     _erased();
+  }
+
+  @override
+  Future<a.AccountView> snapshot() async {
+    if (began && !erased) {
+      throw const r.CoreError(
+        code: r.ErrorCode.notAvailable,
+        detail: 'account not opened',
+      );
+    }
+    return view();
   }
 
   @override
@@ -89,6 +115,7 @@ class _RevokedClient extends ScreenClient {
   @override
   Future<a.AccountView> retryOpen() async {
     retries++;
+    if (openError case final error?) throw error;
     _erased();
     return view();
   }
@@ -97,7 +124,7 @@ class _RevokedClient extends ScreenClient {
 void main() {
   Future<AccountModel> devices(WidgetTester t, _RevokedClient client) async {
     client.revision = 40;
-    final model = AccountModel(client);
+    final model = AccountModel(client, pushHost: FakePushHost());
     await model.open();
     await t.pumpWidget(
       MaterialApp(
@@ -149,7 +176,8 @@ void main() {
     for (final text in [
       '대화가 모두 지워져요',
       '이 기기에만 있는 대화는 되찾을 수 없어요',
-      '보내지 못한 글 3개도',
+      '전달이 끝나지 않은 글 3개도',
+      '해제한 적이 없다면 지우기 전에 다른 내 기기에서 기기 목록을 확인해 주세요',
     ]) {
       expect(
         find.descendant(of: dialog, matching: find.textContaining(text)),
@@ -161,7 +189,7 @@ void main() {
 
     client.unsent = 0;
     await press(t, _button);
-    expect(find.text('아직 보내지 못한 글은 없어요.'), findsOneWidget);
+    expect(find.text('전달이 끝나지 않은 글은 없어요.'), findsOneWidget);
     await t.tapAt(const Offset(5, 5));
     await t.pumpAndSettle();
     expect(dialog, findsNothing);
@@ -194,17 +222,49 @@ void main() {
     expect(find.text(_button), findsOneWidget);
   });
 
+  testWidgets(
+    'the erase gets the folder of the extension',
+    (t) async {
+      final client = _RevokedClient();
+      await devices(t, client);
+      await press(t, _button);
+      await press(t, '모두 지우기');
+      expect(client.folders, ['/group']);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets(
+    'without that folder nothing is erased on iOS',
+    (t) async {
+      final client = _RevokedClient();
+      final model = AccountModel(
+        client,
+        pushHost: FakePushHost()..groupDir = null,
+      );
+      await model.open();
+      await model.erase();
+      expect(client.erases, 0);
+      expect(model.snapshot!.phase, a.AccountPhase.conflict);
+      expect(model.error, '계정 작업을 완료할 수 없어요. 다시 시도해 주세요.');
+      model.dispose();
+      await client.controller.close();
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
   /// The whole app over a revoked device, on its page of devices.
-  Future<(FakeMailboxPlatform, FakePushHost)> app(
+  Future<(FakeMailboxPlatform, FakePushHost, FakePushClient)> app(
     WidgetTester t,
     _RevokedClient client, {
     bool ownsAutostart = true,
   }) async {
     client.revision = 40;
     final platform = FakeMailboxPlatform();
-    final host = FakePushHost();
+    final host = FakePushHost()..state = NotificationPermission.granted;
+    final push = FakePushClient();
     final core = FakeNetworkClient();
-    final model = AccountModel(client);
+    final model = AccountModel(client, pushHost: host);
     await model.open();
     await t.pumpWidget(
       AccountGate(
@@ -214,6 +274,7 @@ void main() {
           account: model,
           mailbox: FakeMailboxClient(),
           mailboxPlatform: platform,
+          push: push,
           pushHost: host,
           ownsAutostart: ownsAutostart,
         ),
@@ -229,15 +290,16 @@ void main() {
     expect(host.calls, isNot(contains('clearNotifications')));
     expect(find.textContaining(_released), findsOneWidget);
     await press(t, '내 기기');
-    return (platform, host);
+    return (platform, host, push);
   }
 
   testWidgets('after it the app is on its first page without a restart', (
     t,
   ) async {
     final client = _RevokedClient();
-    final (platform, host) = await app(t, client);
+    final (platform, host, push) = await app(t, client);
     final before = t.state(find.byType(ChatApp));
+    host.calls.clear();
     await press(t, _button);
     await press(t, '모두 지우기');
     expect(t.state(find.byType(ChatApp)), isNot(same(before)));
@@ -248,17 +310,74 @@ void main() {
       containsAll(['setMailbox:false', 'setAutostart:false']),
     );
     expect(host.calls, contains('clearNotifications'));
+    // A room that was open is not on the screen any more.
+    expect(host.calls, contains('setOpenConversation:null'));
+    expect(push.calls, ['forget:/group']);
   });
+
+  testWidgets('invite links go on after it', (t) async {
+    final client = _RevokedClient();
+    await app(t, client);
+    Future<Object?> link() async {
+      const codec = StandardMethodCodec();
+      ByteData? answer;
+      await t.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'chat_app/account_storage',
+        codec.encodeMethodCall(
+          const MethodCall('identityInvite', 'chatproject:identity-invite/x'),
+        ),
+        (data) => answer = data,
+      );
+      return answer == null ? null : codec.decodeEnvelope(answer!);
+    }
+
+    expect(await link(), isTrue);
+    await press(t, _button);
+    await press(t, '모두 지우기');
+    expect(find.text('새 계정 만들기'), findsOneWidget);
+    expect(await link(), isTrue);
+  });
+
+  for (final code in [
+    r.ErrorCode.eraseIncomplete,
+    r.ErrorCode.notAvailable,
+    r.ErrorCode.storageFull,
+  ]) {
+    testWidgets('an error after the erase began can be tried again, '
+        '${code.name}', (t) async {
+      final client = _RevokedClient()
+        ..openError = r.CoreError(code: code, detail: 'fixture');
+      await app(t, client);
+      await press(t, _button);
+      await press(t, '모두 지우기');
+      expect(find.byType(ChatApp), findsNothing);
+      expect(find.text(_button), findsNothing);
+      // The core gives this code whenever its mark is there.
+      final says = code == r.ErrorCode.eraseIncomplete;
+      expect(
+        find.textContaining('지우는 일이 아직 끝나지 않았어요'),
+        says ? findsOneWidget : findsNothing,
+      );
+      expect(find.textContaining('잠금을 해제'), findsNothing);
+      if (says) expect(find.text('계정 보호 저장을 열 수 없어요.'), findsNothing);
+      await press(t, '다시 시도');
+      expect(find.text('다시 시도'), findsOneWidget);
+      client.openError = null;
+      await press(t, '다시 시도');
+      expect(client.retries, 2);
+      expect(find.text('새 계정 만들기'), findsOneWidget);
+    });
+  }
 
   testWidgets('an erase that stopped half way is ended by the locked page', (
     t,
   ) async {
     final client = _RevokedClient()
       ..eraseError = const r.CoreError(
-        code: r.ErrorCode.storageLocked,
+        code: r.ErrorCode.eraseIncomplete,
         detail: 'fixture',
       );
-    final (platform, _) = await app(t, client, ownsAutostart: false);
+    final (platform, _, _) = await app(t, client, ownsAutostart: false);
     await press(t, _button);
     await press(t, '모두 지우기');
     expect(find.byType(ChatApp), findsNothing);

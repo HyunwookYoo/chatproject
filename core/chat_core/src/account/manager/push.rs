@@ -82,6 +82,7 @@ use crate::{NetworkOp, NetworkReply, NetworkState};
 use push_wire::BASE64URL_NOPAD;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 /// How often the handles are checked for renewal while the core runs.
 const RENEW_CHECK_MS: u64 = 3_600_000;
@@ -304,6 +305,10 @@ pub(super) enum PushCommand {
         whose: Whose,
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
+    Forget {
+        push_dir: PathBuf,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
     Ingest {
         entries: Vec<(Tag, Vec<u8>)>,
         reply: oneshot::Sender<Result<u32, CoreError>>,
@@ -330,6 +335,9 @@ impl PushCommand {
                 let _ = reply.send(Err(error));
             }
             Self::Fetch { reply, .. } | Self::MessagesDeleted { reply } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Forget { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
             Self::Ingest { reply, .. } => {
@@ -382,6 +390,11 @@ impl AccountHandle {
         }
         self.shared.push.config.set(config);
         Ok(())
+    }
+    /// This device has no account: what an erased one left in the iOS folder goes.
+    pub async fn push_forget(&self, snapshot_dir: PathBuf) -> Result<(), CoreError> {
+        let push_dir = snapshot_dir.join(crate::push::ios_state::PUSH_DIR);
+        self.send(|reply| Command::Push(PushCommand::Forget { push_dir, reply })).await
     }
     /// A push this device received (spec 5.3, 5.4, 7), processed within `deadline` (at most
     /// `FETCH_MAX_MS`). Shown through `CoreEvent::Notify`; an `Err` (the account cannot be used
@@ -1653,6 +1666,10 @@ impl Manager {
                 let result = self.push_fetch_now(whose).await;
                 let _ = reply.send(result);
             }
+            PushCommand::Forget { push_dir, reply } => {
+                let result = self.push_forget(push_dir).await;
+                let _ = reply.send(result);
+            }
             PushCommand::Ingest { entries, reply } => {
                 let result = self.push_ingest(entries).await;
                 let _ = reply.send(result);
@@ -1966,6 +1983,13 @@ impl Manager {
     }
 
     /// The iOS extension's ciphertexts, taken without a notification; how many were stored.
+    async fn push_forget(&mut self, push_dir: PathBuf) -> Result<(), CoreError> {
+        self.ready()?;
+        if matches!(self.state, Some(AccountState::Active(_))) {
+            return Err(unavailable(ErrorCode::AccountRestricted));
+        }
+        crate::push::ios_state::clear(&push_dir).map_err(|_| unavailable(ErrorCode::StorageLocked))
+    }
     async fn push_ingest(&mut self, entries: Vec<(Tag, Vec<u8>)>) -> Result<u32, CoreError> {
         let request = self.ready()?;
         let mut stored = 0u32;

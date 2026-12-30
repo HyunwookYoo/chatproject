@@ -24,6 +24,11 @@ Future<void> pushConfigure({
   snapshotDir: snapshotDir,
 );
 
+/// This device has no account: what an erased one left in the iOS App Group folder goes. Refused
+/// (`AccountRestricted`) with an account.
+Future<void> pushForget({required String snapshotDir}) =>
+    RustLib.instance.api.crateApiPushPushForget(snapshotDir: snapshotDir);
+
 /// A new OS push token (iOS; Kotlin passes Android's): every handle is issued again under it.
 Future<void> pushSetToken({
   required PushPlatform platform,

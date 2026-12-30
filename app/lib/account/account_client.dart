@@ -10,7 +10,9 @@ abstract interface class AccountClient {
   Future<account.AccountView> retryOpen();
   Future<account.CandidateInfo> prepareCandidate();
   Future<void> discardPendingImport();
-  Future<void> eraseAccount();
+
+  /// Begins it. [openAccount] ends it. [snapshotDir]: the App Group folder of iOS.
+  Future<void> eraseAccount(String? snapshotDir);
   Future<int> unsentTexts();
   Future<account.RecoveryDisplay> beginCreate();
   Future<void> confirmCreate(List<int> flow, List<String> answers);
@@ -65,7 +67,8 @@ class FrbAccountClient implements AccountClient {
   @override
   Future<void> discardPendingImport() => account.discardPendingImport();
   @override
-  Future<void> eraseAccount() => account.eraseAccount();
+  Future<void> eraseAccount(String? snapshotDir) =>
+      account.eraseAccount(snapshotDir: snapshotDir);
   @override
   Future<int> unsentTexts() => account.unsentTexts();
   @override

@@ -215,7 +215,9 @@ class _AccountGateState extends State<AccountGate> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Text('계정 보호 저장을 열 수 없어요.'),
+                        if (widget.model.errorCode !=
+                            rust.ErrorCode.eraseIncomplete)
+                          const Text('계정 보호 저장을 열 수 없어요.'),
                         if (widget
                                 .model
                                 .snapshot!

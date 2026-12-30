@@ -222,6 +222,7 @@ String networkErrorMessage(rust.ErrorCode code) => switch (code) {
   rust.ErrorCode.contactRequired ||
   rust.ErrorCode.unsupportedMessageVersion ||
   rust.ErrorCode.storageUncertain ||
+  rust.ErrorCode.eraseIncomplete ||
   rust.ErrorCode.recordConflict ||
   rust.ErrorCode.recordUnavailable ||
   rust.ErrorCode.authFailed ||

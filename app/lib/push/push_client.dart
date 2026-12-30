@@ -9,6 +9,9 @@ abstract interface class PushClient {
     rust.PushPlatform? platform,
     String? snapshotDir,
   });
+
+  /// There is no account: the folder of iOS keeps nothing of an erased one.
+  Future<void> forget(String snapshotDir);
   Future<void> setToken(rust.PushPlatform platform, String token);
   Future<void> setEnabled(bool enabled);
   Future<rust.PushStatusView> status();
@@ -28,6 +31,9 @@ class FrbPushClient implements PushClient {
     platform: platform,
     snapshotDir: snapshotDir,
   );
+  @override
+  Future<void> forget(String snapshotDir) =>
+      rust.pushForget(snapshotDir: snapshotDir);
   @override
   Future<void> setToken(rust.PushPlatform platform, String token) =>
       rust.pushSetToken(platform: platform, token: token);

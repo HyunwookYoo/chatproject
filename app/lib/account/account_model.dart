@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import '../push/push_platform.dart';
 import '../src/rust/api/account.dart' as account;
 import '../src/rust/api/chat.dart' as rust;
 import 'account_client.dart';
@@ -9,8 +10,9 @@ export 'error_messages.dart' show accountErrorMessage;
 /// Public projection ordering and route-scoped ephemeral response ownership.
 /// Dart strings and generated transit buffers do not support guaranteed RAM erasure.
 class AccountModel extends ChangeNotifier {
-  AccountModel(this.client);
+  AccountModel(this.client, {this.pushHost = const ChannelPushHost()});
   final AccountClient client;
+  final PushHost pushHost;
   StreamSubscription<rust.ChatEvent>? _subscription;
   int _generation = 0;
   int _secretGeneration = 0;
@@ -230,16 +232,26 @@ class AccountModel extends ChangeNotifier {
     }
   }
 
-  /// Erases the account of this device, which the account took out. If the erase stops half way,
-  /// the account is locked and [retry] ends it.
+  /// Erases the account of this device, which the account took out. Whatever stops the erase once
+  /// it began, the account is locked then and [retry] ends the erase.
   Future<void> erase() async {
     if (_closed || busy) return;
     final generation = _generation;
     busy = true;
     errorCode = null;
     notifyListeners();
+    var began = false;
     try {
-      await client.eraseAccount();
+      final folder = await pushHost.appGroupDir();
+      if (folder == null && defaultTargetPlatform == TargetPlatform.iOS) {
+        throw const rust.CoreError(
+          code: rust.ErrorCode.busy,
+          detail: 'no App Group folder',
+        );
+      }
+      await client.eraseAccount(folder);
+      began = true;
+      await client.openAccount();
       final next = await client.snapshot();
       if (!_current(generation)) return;
       ++erasures;
@@ -248,7 +260,7 @@ class AccountModel extends ChangeNotifier {
       _applySnapshot(next);
     } catch (error) {
       if (!_current(generation)) return;
-      _failure(error);
+      _failure(error, opening: began);
       // The core may have started again, and counts from the beginning.
       _revision = null;
     } finally {
@@ -428,6 +440,7 @@ bool _storageError(rust.ErrorCode code) => switch (code) {
   rust.ErrorCode.storageLocked ||
   rust.ErrorCode.storageMissing ||
   rust.ErrorCode.storageCorrupt ||
+  rust.ErrorCode.eraseIncomplete ||
   rust.ErrorCode.writerBusy => true,
   _ => false,
 };

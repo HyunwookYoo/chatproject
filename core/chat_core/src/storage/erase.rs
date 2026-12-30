@@ -13,9 +13,10 @@ use crate::{
 };
 use std::{fs, io::ErrorKind, path::Path};
 type R<T> = Result<T, CoreError>;
-/// Holds the path of the iOS push folder, or nothing. That folder has an empty one too, for the
-/// notification extension.
+/// Holds `HEADER` and the path of the iOS push folder, or nothing after it. That folder has an
+/// empty one too, for the notification extension.
 pub(crate) const MARK: &str = ios_state::ERASE_MARK;
+const HEADER: &[u8] = b"chatproject-erase-1\n";
 /// What names the OS keys goes last, so a run after a stop still finds them.
 const FILES: [&str; 20] = [
     "db.sqlite3",
@@ -42,6 +43,9 @@ const FILES: [&str; 20] = [
 fn incomplete() -> CoreError {
     CoreError::new(ErrorCode::StorageLocked, "account_erase_incomplete")
 }
+fn foreign() -> CoreError {
+    CoreError::new(ErrorCode::StorageCorrupt, "account_erase_mark_foreign")
+}
 /// Removes the entry itself, so a link and never what it leads to.
 fn remove(root: &Path, name: &str) -> R<()> {
     step()?;
@@ -51,14 +55,29 @@ fn remove(root: &Path, name: &str) -> R<()> {
     }
 }
 pub(crate) fn began(root: &Path) -> R<bool> {
-    match fs::symlink_metadata(root.join(MARK)) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(incomplete()),
+    Ok(push_folder(root)?.is_some())
+}
+/// The path in the mark. Something else of that name is no order to erase, and nothing opens over it.
+fn push_folder(root: &Path) -> R<Option<String>> {
+    let path = root.join(MARK);
+    match fs::symlink_metadata(&path) {
+        Ok(file) if file.is_file() => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(incomplete()),
+        Ok(_) => return Err(foreign()),
     }
+    let mark = match atomic::read_with_limit(&path, 4096) {
+        Err(e) if e.code != ErrorCode::StorageFull => return Err(e),
+        mark => mark.map_err(|_| foreign())?,
+    };
+    let folder = mark.strip_prefix(HEADER).ok_or_else(foreign)?;
+    String::from_utf8(folder.to_vec()).map(Some).map_err(|_| foreign())
 }
 /// Stores the mark. The caller holds the account lock and has closed the database.
 pub(crate) fn begin(root: &Path, push_dir: Option<&Path>) -> R<()> {
+    if began(root)? {
+        return Ok(());
+    }
     let path = match push_dir {
         Some(dir) => dir.to_str().ok_or_else(incomplete)?,
         None => "",
@@ -67,7 +86,7 @@ pub(crate) fn begin(root: &Path, push_dir: Option<&Path>) -> R<()> {
         .map_or(Ok(()), ios_state::mark_erase)
         .map_err(|_| incomplete())
         .and_then(|()| step())
-        .and_then(|()| atomic::replace(root, MARK, path.as_bytes()));
+        .and_then(|()| atomic::replace(root, MARK, &[HEADER, path.as_bytes()].concat()));
     if begun.is_err() && !began(root)?
         && let Some(dir) = push_dir
     {
@@ -78,13 +97,9 @@ pub(crate) fn begin(root: &Path, push_dir: Option<&Path>) -> R<()> {
 /// Ends an erase that began. The caller holds the account lock, and no database is open. An error
 /// leaves the mark, and the next call starts over.
 pub(crate) fn finish(root: &Path, protector: &dyn KeyProtector) -> R<()> {
-    if !began(root)? {
-        return Ok(());
-    }
+    let Some(push_dir) = push_folder(root)? else { return Ok(()) };
     // The power may have gone before the folder had the mark for good.
     atomic::sync_directory(root)?;
-    let push_dir = String::from_utf8(atomic::read_with_limit(&root.join(MARK), 4096)?)
-        .map_err(|_| incomplete())?;
     if !push_dir.is_empty() {
         step()?;
         ios_state::clear(Path::new(&push_dir)).map_err(|_| incomplete())?;
@@ -302,13 +317,42 @@ mod tests {
         assert_eq!(names(&dir.path().join("key.wrap")), set(["theirs"]));
     }
 
+    /// Somebody else's file. The account can be opened again once it is away.
+    #[test]
+    fn a_file_with_the_name_of_the_mark_is_no_order() {
+        for stray in [&b""[..], b"x", b"/private/group/push", b"chatproject-erase"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, empty) = (dir.path().join("a"), dir.path().join("b"));
+            let os = Os::default();
+            let kept = open(&root, &os).unwrap();
+            let (files, keys) = (names(&root), os.held());
+            for root in [&root, &empty] {
+                fs::create_dir_all(root).unwrap();
+                fs::write(root.join(MARK), stray).unwrap();
+                for error in [
+                    open(root, &os).unwrap_err(),
+                    begin(root, None).unwrap_err(),
+                    migration::reopen(root, &os, &kept).err().unwrap(),
+                ] {
+                    assert_eq!(error.code, ErrorCode::StorageCorrupt, "{stray:?}");
+                }
+                assert_eq!(fs::read(root.join(MARK)).unwrap(), stray);
+            }
+            assert_eq!(names(&empty), set([".account.lock", MARK]), "no new keys");
+            assert_eq!(os.held(), keys, "{stray:?}");
+            fs::remove_file(root.join(MARK)).unwrap();
+            assert_eq!(names(&root), files, "{stray:?}");
+            assert_eq!(open(&root, &os).unwrap(), kept, "{stray:?}");
+        }
+    }
+
     #[tokio::test]
     async fn the_writer_lets_go_of_the_folder_once_the_erase_began() {
         use crate::storage::worker::StorageHandle;
         let dir = tempfile::tempdir().unwrap();
         let os = Arc::new(Os::default());
         let (store, _) = StorageHandle::open_blocking(dir.path().into(), os.clone()).unwrap();
-        store.erase().await.unwrap();
+        store.erase(None).await.unwrap();
         assert_eq!(store.load_account().await.err().unwrap().code, ErrorCode::StorageLocked);
         // The handle is still there, and every file is closed.
         let new = open(dir.path(), &os).unwrap();

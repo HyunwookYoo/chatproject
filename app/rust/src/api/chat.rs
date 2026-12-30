@@ -56,6 +56,7 @@ pub enum ErrorCode {
     ContactRequired,
     UnsupportedMessageVersion,
     StorageUncertain,
+    EraseIncomplete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

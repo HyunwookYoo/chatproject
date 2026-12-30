@@ -13,7 +13,7 @@ use crate::mailbox::verdict::{QueueMode, Verdict};
 use crate::{CoreError, ErrorCode, NetworkHandle, storage::worker::StorageHandle};
 use std::{
     collections::VecDeque,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -149,7 +149,7 @@ enum Command {
     #[cfg(all(feature="test-hooks",debug_assertions))]
     PairTestReached(oneshot::Sender<Result<Option<super::PairTestStop>,CoreError>>),
     DiscardPending(oneshot::Sender<Result<(),CoreError>>),
-    Erase(oneshot::Sender<Result<(),CoreError>>),
+    Erase(Option<PathBuf>,oneshot::Sender<Result<(),CoreError>>),
     UnsentTexts(oneshot::Sender<Result<u32,CoreError>>),
     PairBegin(super::PairDirection,Option<super::TxId>,oneshot::Sender<Result<super::PairDisplay,CoreError>>),
     PairScan(Zeroizing<String>,oneshot::Sender<Result<FlowId,CoreError>>),
@@ -254,7 +254,7 @@ impl Command {
             Self::PairTestBytes(reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
             Self::PairTestReached(reply)=>{let _=reply.send(Err(error));}
-            Self::DiscardPending(reply)|Self::Erase(reply)=>{let _=reply.send(Err(error));}
+            Self::DiscardPending(reply)|Self::Erase(_,reply)=>{let _=reply.send(Err(error));}
             Self::UnsentTexts(reply)=>{let _=reply.send(Err(error));}
             Self::PairBegin(_,_,reply)=>{let _=reply.send(Err(error));}
             Self::PairView(reply)=>{let _=reply.send(Err(error));}
@@ -449,8 +449,8 @@ impl AccountHandle {
     }
     /// Begins the erase of the account here, if a lookup finds a list of the account that leaves
     /// this device out. Opening the folder again ends it (`CoreSlot::erase_account`).
-    pub(crate) async fn erase(&self) -> Result<(), CoreError> {
-        self.send(Command::Erase).await
+    pub(crate) async fn erase(&self, push_dir: Option<PathBuf>) -> Result<(), CoreError> {
+        self.send(|reply| Command::Erase(push_dir, reply)).await
     }
     /// How many texts written here have not reached anyone.
     pub async fn unsent_texts(&self) -> Result<u32, CoreError> {
@@ -813,7 +813,7 @@ impl Manager {
             .store((request.ticket << 2) | 1, Ordering::Release);
         Ok(())
     }
-    async fn erase(&mut self) -> Result<(), CoreError> {
+    async fn erase(&mut self, push_dir: Option<PathBuf>) -> Result<(), CoreError> {
         let request = self.ready()?;
         let peer = self.local()?.keys.peer_id();
         let backend = self.services.backend()?;
@@ -825,7 +825,7 @@ impl Manager {
         if !local.records.leaves_out(&found, local, self.services.clock.unix_seconds()) {
             return Err(unavailable(ErrorCode::AccountRestricted));
         }
-        self.store.erase().await
+        self.store.erase(push_dir).await
     }
     async fn start_transfer(&mut self, flow: FlowId) -> Result<(), CoreError> {
         use super::pair::{
@@ -1545,8 +1545,8 @@ impl Manager {
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::PairTestReached(reply)=>{let _=reply.send(Ok(self.pair.reached));}
                         Command::DiscardPending(reply)=>{let result=self.discard_pending().await;let _=reply.send(result);}
-                        Command::Erase(reply)=>{
-                            let result=self.erase().await;
+                        Command::Erase(push_dir,reply)=>{
+                            let result=self.erase(push_dir).await;
                             let begun=result.is_ok();
                             let _=reply.send(result);
                             if begun {break;}
