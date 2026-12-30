@@ -172,6 +172,8 @@ pub(crate) struct Runtime {
     /// Conversations that need a group; every poll drives `ensure_group` until it is ready.
     wanted: BTreeMap<ConversationId, PeerId>,
     outside: BTreeMap<ConversationId, Outside>,
+    /// A device took a Welcome: what it could not open before goes again (`copy_until_joined`).
+    pub(super) joined: Arc<tokio::sync::Notify>,
     phases: BTreeMap<ConversationId, Phase>,
     /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation;
     /// each is used for one Welcome from that installation.
@@ -1187,6 +1189,7 @@ impl Manager {
         };
         self.group_db(conversation, op, request).await?;
         if joined {
+            self.messages.mls.joined.notify_waiters();
             self.push_joined(conversation, recipient, request).await?;
         }
         let Some(peer) = self.conversation_peer(conversation, self.local()?.keys.peer_id()) else {

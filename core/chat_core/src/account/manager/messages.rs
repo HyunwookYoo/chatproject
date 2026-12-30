@@ -18,6 +18,7 @@ use crate::mls::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use tokio::sync::Notify;
 
 use crate::message::scheduler::Dispatch;
 /// A device that answered a text with `ContactRequired` is asked to take one again after this
@@ -26,6 +27,8 @@ const REFUSED_MS: u64 = 300_000;
 /// Refusals of a text that count towards `Failed` are at least this far apart. Meanwhile it goes again once a
 /// second. A fork is usually over within a second or two, and until then every ciphertext is refused.
 const REFUSAL_GAP_MS: u64 = 5_000;
+/// How long a copy of a text waits for its device to join the group.
+const COPY_JOIN_WAIT: Duration = Duration::from_secs(30);
 /// A contact whose record is over is looked up after 1 s, and then each time after twice as long, up to this.
 const MAX_LOOKUP_REST_MS: u64 = 3_600_000;
 #[derive(Clone)]
@@ -407,6 +410,8 @@ struct NetworkAttempt {
     reserved: Option<(ConversationId, InstallationId)>,
     /// Sessions that get a copy of an `App` frame the recipient acknowledged (spec 5.3).
     copies: Vec<Session>,
+    /// `mls::Runtime::joined`.
+    joined: Arc<Notify>,
 }
 /// SHA-256 of the MLS ciphertext of a kind 17 `App` frame; `None` for any other frame (an M4
 /// receipt, or the M4-peer fixture's text).
@@ -573,19 +578,23 @@ impl NetworkAttempt {
         // The recipient has it: copies go out on their own and the outcome does not wait for them.
         if let (AttemptOutcome::Acked, Some(wire)) = (&outcome, copy) {
             let wire = Arc::new(wire);
+            let authority = Arc::new(self.authority);
             for session in self.copies {
                 let lease = SessionLease {
                     session: session.clone(),
                     ticket: lease.ticket,
                 };
-                if !self.authority.permits(&lease) {
+                if !authority.permits(&lease) {
                     continue;
                 }
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 self.frames.lock().unwrap().push(wire.to_vec());
-                let frame = wire.clone();
-                let answer =
-                    tokio::spawn(async move { super::mls::exchange(&lease.session, &frame).await });
+                let answer = tokio::spawn(copy_until_joined(
+                    authority.clone(),
+                    self.joined.clone(),
+                    lease,
+                    wire.clone(),
+                ));
                 copied.push(SentCopy {
                     session,
                     frame: wire.clone(),
@@ -600,6 +609,27 @@ impl NetworkAttempt {
             ahead,
             reserved: self.reserved,
             copied,
+        }
+    }
+}
+/// Sends a copy of a text, and again once a Welcome was taken if the device has no group yet: it
+/// answers its first Welcome `Busy`, so the first text of a group is there before it joins.
+async fn copy_until_joined(
+    authority: Arc<Authority>,
+    joined: Arc<Notify>,
+    lease: SessionLease,
+    frame: Arc<Vec<u8>>,
+) -> Result<MlsReply, ErrorCode> {
+    let until = tokio::time::Instant::now() + COPY_JOIN_WAIT;
+    loop {
+        // From before the answer, so that a Welcome taken meanwhile counts.
+        let welcomed = joined.notified();
+        let answer = super::mls::exchange(&lease.session, &frame).await;
+        if !matches!(answer, Ok(MlsReply::DecryptFailed { class: CLASS_NO_GROUP, .. }))
+            || tokio::time::timeout_at(until, welcomed).await.is_err()
+            || !authority.permits(&lease)
+        {
+            return answer;
         }
     }
 }
@@ -1357,6 +1387,7 @@ impl Manager {
                 frames: self.messages.mls.frames.clone(),
                 reserved: (!ahead.is_empty()).then_some((key.conversation, recipient)),
                 copies,
+                joined: self.messages.mls.joined.clone(),
             };
             // Nothing below can fail: the reservation is released by the attempt's result.
             if let Some(reserved) = attempt.reserved {
