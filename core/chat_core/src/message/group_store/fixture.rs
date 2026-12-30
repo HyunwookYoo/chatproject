@@ -596,7 +596,7 @@ fn look(tx: &Transaction<'_>, group: GroupId, me: DeviceId) -> R<GroupLook> {
         )?,
         messages: rows(
             tx,
-            "SELECT kind,body,outgoing=0 AND seen_local=0 FROM message WHERE conversation=?1 ORDER BY lamport,msg_id",
+            "SELECT kind,body,outgoing=0 AND seen_local=0 FROM message WHERE conversation=?1 ORDER BY lamport,sender_install,msg_id",
             id,
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?,
@@ -930,7 +930,7 @@ impl Rogue {
         let (group, signer) = (self.group, &self.signer);
         mls::create(&self.provider, signer, &self.credential, group, &[], 1).unwrap();
         let add = [join.key_package];
-        let made = mls::commit(&self.provider, signer, group, &add, &[], ids).unwrap();
+        let made = mls::commit(&self.provider, signer, group, &add, &[], ids, 0).unwrap();
         let hash = CommitHash(Sha256::digest(&made.commit).into());
         let first = CommitHash(group.0);
         let commit = Entry::Commit {

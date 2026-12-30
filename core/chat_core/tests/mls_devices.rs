@@ -779,20 +779,24 @@ async fn recovered(silent: bool) -> (Fixture, Fixture, ConversationId, u64) {
     let (a1, b1, net, conv) = setup(&[B1]).await;
     grouped(&a1, &b1, conv).await;
     let epoch = state(&b1, conv).await.group_epoch.unwrap();
+    (replaced(a1, &b1, &net, silent).await, b1, conv, epoch)
+}
+/// See `recovered`.
+async fn replaced(a1: Fixture, b1: &Fixture, net: &Arc<Backend>, silent: bool) -> Fixture {
     let (ia1, person) = (installation(&a1).await, a1.peer);
     drop(a1);
     b1.account.mls_test_close_session(ia1).await.unwrap();
     let new = packet(A, &[A2], 77, NOW + 1, NOW + 601, (NOW + 1) * 1_000_000);
-    publish(&net, A, &new);
-    let a2 = device(A, A2, &new, &net).await;
+    publish(net, A, &new);
+    let a2 = device(A, A2, &new, net).await;
     a2.account.intro_test_hold(silent).await.unwrap();
     assert!(b1.account.refresh_record(person).await.is_err());
     let hash = chat_core::account::record_hash(&new);
     b1.account.confirm_remote_record(person, hash).await.unwrap();
-    link(&a2, &b1).await;
-    befriend(&a2, &b1).await;
-    conversation(&a2, &b1).await;
-    (a2, b1, conv, epoch)
+    link(&a2, b1).await;
+    befriend(&a2, b1).await;
+    conversation(&a2, b1).await;
+    a2
 }
 
 /// A types the phrase into a new device, which revokes A1 by that. The new device asks B1 to let it in,
@@ -889,6 +893,44 @@ async fn a_recovered_device_that_was_busy_gets_in() {
     a2.account.mls_test_answer_key_packages(None).await.unwrap();
     settle!([&a2, &b1], agreed(&a2, &b1, conv).await);
     assert_eq!(state(&b1, conv).await.group_epoch, Some(epoch + 2));
+}
+
+/// A2 has nothing of what was written before the account was recovered. What it writes first stands
+/// below that on B1.
+#[tokio::test]
+async fn the_first_text_of_a_recovered_device_stands_below_the_old_ones() {
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    grouped(&a1, &b1, conv).await;
+    for n in 1..=5 {
+        let old = send(&b1, &a1, n, "old").await;
+        settle!([&a1, &b1], delivery(&b1, old.key).await == DeliveryState::Delivered);
+    }
+    let a2 = replaced(a1, &b1, &net, false).await;
+    b1.account.connect_account(a2.peer).await.unwrap();
+    settle!([&a2, &b1], agreed(&a2, &b1, conv).await);
+    for n in [6, 7] {
+        let new = send(&a2, &b1, n, "new").await;
+        settle!([&a2, &b1], message(&b1, new.key).await.is_some());
+        assert_eq!(page(&b1, conv).await[0].key, new.key, "text {n}");
+    }
+}
+
+/// B1 says that it has this many texts, and A2 has some of its own. A2 goes on above its own ones, and no
+/// more than 1,000,000 above them.
+#[tokio::test]
+async fn a_recovered_device_takes_a_place_as_it_takes_a_text() {
+    for (said, own, next) in [(5_000_000_000u64, 0, 1_000_001), (5, 100, 101)] {
+        let (a2, b1, conv, _) = recovered(false).await;
+        for (f, last) in [(&b1, said), (&a2, own)] {
+            let sql = format!("UPDATE conversation SET lamport_max={last}");
+            f.account.storage_test_fixture().sql(&sql).await.unwrap();
+        }
+        b1.account.connect_account(a2.peer).await.unwrap();
+        settle!([&a2, &b1], agreed(&a2, &b1, conv).await);
+        let first = send(&a2, &b1, 6, "new").await;
+        assert_eq!(first.lamport, next);
+        settle!([&a2, &b1], message(&b1, first.key).await.is_some());
+    }
 }
 
 /// The session is replaced while A2's answer is on its way. B1 has never heard MLS from A2, and that

@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::MlsProvider;
 use super::group::{
     CLASS_NO_GROUP, CLASS_OTHER, LeafVerifier, MAX_MLS_MESSAGE_BYTES, OpenFailure,
-    checked_key_package, classify, fail, group_id_of, verify_leaf_node,
+    checked_key_package, classify, fail, group_id_of, place_extension, verify_leaf_node,
 };
 use super::identity::MlsCredential;
 use crate::account::{IdentityRecord, InstallationId, PeerId};
@@ -178,7 +178,7 @@ pub(crate) struct Committed {
 ///
 /// Every KeyPackage's leaf goes through `verify` first; a rejection (or any other error) creates
 /// no Commit and leaves the group as it was. Leaves are identified by the `InstallationId`
-/// inside their credential, and a device cannot remove itself.
+/// inside their credential, and a device cannot remove itself. `place` is for `build_commit`.
 pub(crate) fn commit_changes(
     p: &MlsProvider,
     signer: &SignatureKeyPair,
@@ -186,11 +186,12 @@ pub(crate) fn commit_changes(
     add_key_packages: &[Vec<u8>],
     remove: &[InstallationId],
     verify: LeafVerifier<'_>,
+    place: u64,
 ) -> R<Committed> {
     if add_key_packages.is_empty() && remove.is_empty() {
         return Err(invalid("mls commit changes nothing"));
     }
-    commit_with_path(p, signer, group_id, add_key_packages, remove, verify)
+    commit_with_path(p, signer, group_id, add_key_packages, remove, verify, place)
 }
 
 /// A Commit with no proposals, only this device's path update: every member moves to a new
@@ -201,7 +202,7 @@ pub(crate) fn commit_update(
     signer: &SignatureKeyPair,
     group_id: &[u8],
 ) -> R<Committed> {
-    commit_with_path(p, signer, group_id, &[], &[], &|_, _| Ok(()))
+    commit_with_path(p, signer, group_id, &[], &[], &|_, _| Ok(()), 0)
 }
 
 fn commit_with_path(
@@ -211,6 +212,7 @@ fn commit_with_path(
     add_key_packages: &[Vec<u8>],
     remove: &[InstallationId],
     verify: LeafVerifier<'_>,
+    place: u64,
 ) -> R<Committed> {
     let key_packages = add_key_packages
         .iter()
@@ -232,7 +234,7 @@ fn commit_with_path(
         }
     }
     let previous = snapshot(p)?;
-    match build_commit(p, signer, &mut group, key_packages, removed, None) {
+    match build_commit(p, signer, &mut group, key_packages, removed, None, place) {
         Ok((commit, welcome, epoch)) => Ok(Committed {
             commit,
             welcome,
@@ -247,7 +249,8 @@ fn commit_with_path(
     }
 }
 
-/// `context` replaces the GroupContext extensions; a 1:1 group has none.
+/// `context` replaces the GroupContext extensions; a 1:1 group has none. `place` goes with the Welcome
+/// (`place_extension`).
 pub(crate) fn build_commit(
     p: &MlsProvider,
     signer: &SignatureKeyPair,
@@ -255,6 +258,7 @@ pub(crate) fn build_commit(
     key_packages: Vec<KeyPackage>,
     removed: Vec<LeafNodeIndex>,
     context: Option<Extensions<GroupContext>>,
+    place: u64,
 ) -> R<(Vec<u8>, Option<Vec<u8>>, u64)> {
     let mut builder = group
         .commit_builder()
@@ -268,6 +272,8 @@ pub(crate) fn build_commit(
     }
     let bundle = builder
         .load_psks(p.storage())
+        .map_err(|_| invalid("mls commit failed"))?
+        .create_group_info_with_extensions([place_extension(place)])
         .map_err(|_| invalid("mls commit failed"))?
         .build(p.rand(), p.crypto(), signer, |_| true)
         .map_err(|_| invalid("mls commit failed"))?
@@ -532,7 +538,7 @@ mod tests {
             remove: &[InstallationId],
             verify: LeafVerifier<'_>,
         ) -> R<Committed> {
-            commit_changes(&self.provider, &self.signer, gid, add, remove, verify)
+            commit_changes(&self.provider, &self.signer, gid, add, remove, verify, 0)
         }
         fn apply(
             &self,

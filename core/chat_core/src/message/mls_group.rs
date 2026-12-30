@@ -2,6 +2,7 @@
 //! conversation's group, the per-installation Commit/Welcome delivery queue (`mls_delivery`) and
 //! the holds for devices missing from a cached record (`mls_hold`). Like the rest of
 //! `mls_store`, every operation is one SQL transaction carrying the MLS state it changed.
+use super::group_store::entries::{LAMPORT_LEAD, newest_lamport};
 use super::mailbox_store::record_frame;
 use super::mls_store::{Fault, GLOBAL, MAX_FRAME, NO_FAULT, finish};
 use super::push_store::{self, FrameKind, Routing};
@@ -1349,6 +1350,13 @@ fn join(
                     return Ok(Outcome::Ack);
                 }
                 provider.storage().flush(&tx, conversation.0)?;
+                // The next text goes below what was here before this device.
+                let most = newest_lamport(&tx, conversation)?.saturating_add(LAMPORT_LEAD);
+                tx.execute(
+                    "UPDATE conversation SET lamport_max=max(lamport_max,?2) WHERE id=?1",
+                    params![conversation.0.as_slice(), integer(joined.place.min(most))?],
+                )
+                .map_err(sql)?;
                 store_row(
                     &tx,
                     conversation,
@@ -1846,7 +1854,8 @@ fn own_commit(
     let made = if empty {
         membership::commit_update(&provider, &signer, &row.group_id)
     } else {
-        membership::commit_changes(&provider, &signer, &row.group_id, add, remove, &verify)
+        let (group_id, place) = (&row.group_id, newest_lamport(&tx, conversation)?);
+        membership::commit_changes(&provider, &signer, group_id, add, remove, &verify, place)
     };
     let committed = match made {
         Ok(committed) => committed,

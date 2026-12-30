@@ -233,10 +233,30 @@ pub(crate) fn create_group(
     })
 }
 
+/// MLS extension number from the private range, beside those in `crate::group`.
+const PLACE_EXTENSION: u16 = 0xF0CB;
+/// What a Welcome tells the devices that come in by it: the `lamport_max` of the conversation on the
+/// device that lets them in. Without it their first texts would stand above all that was there before.
+/// It is in the GroupInfo, which that device signs. An older app does not look at it.
+pub(crate) fn place_extension(place: u64) -> Extension {
+    let place = UnknownExtension(place.to_be_bytes().to_vec());
+    Extension::Unknown(PLACE_EXTENSION, place)
+}
+/// The number in there, 0 if an older app made the Welcome. The signature is checked only when the
+/// group is built from it.
+pub(crate) fn place_of(welcome: &ProcessedWelcome) -> u64 {
+    let extensions = welcome.unverified_group_info().extensions();
+    let place = extensions.unknown(PLACE_EXTENSION);
+    let place = place.and_then(|place| place.0.as_slice().try_into().ok());
+    place.map_or(0, u64::from_be_bytes)
+}
+
 #[derive(Debug)]
 pub(crate) struct Joined {
     pub group_id: Vec<u8>,
     pub epoch: u64,
+    /// See `place_extension`.
+    pub place: u64,
 }
 
 /// Joins the group a Welcome (`MlsMessageOut` TLS) describes. `verify(credential, signature_key)`
@@ -256,7 +276,11 @@ pub(crate) fn join(p: &MlsProvider, welcome: &[u8], verify: LeafVerifier<'_>) ->
     else {
         return Err(invalid("not an mls welcome"));
     };
-    let staged = StagedWelcome::new_from_welcome(p, group_config().join_config(), welcome, None)
+    let welcome = ProcessedWelcome::new_from_welcome(p, group_config().join_config(), welcome)
+        .map_err(|_| invalid("mls welcome could not be processed"))?;
+    let place = place_of(&welcome);
+    let staged = welcome
+        .into_staged_welcome(p, None)
         .map_err(|_| invalid("mls welcome could not be processed"))?;
     for member in staged.members() {
         let credential = BasicCredential::try_from(member.credential)
@@ -269,6 +293,7 @@ pub(crate) fn join(p: &MlsProvider, welcome: &[u8], verify: LeafVerifier<'_>) ->
     Ok(Joined {
         group_id: group.group_id().to_vec(),
         epoch: group.epoch().as_u64(),
+        place,
     })
 }
 
