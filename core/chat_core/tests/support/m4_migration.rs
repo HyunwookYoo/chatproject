@@ -123,6 +123,7 @@ pub fn migration_states() -> Vec<Option<StoredPlaintext>> {
         new_device: true,
         intro: None,
         left: Vec::new(),
+        named_at: 0,
     };
     let mut pairs = crate::account::pair::transaction::PairState::default();
     for (index, stage) in [
@@ -308,6 +309,7 @@ pub fn mls_account(own: (u8, u8), other: (u8, u8)) -> MlsAccount {
         new_device: false,
         intro: None,
         left: Vec::new(),
+        named_at: 0,
     };
     let state = AccountState::Active(Box::new(LocalAccount {
         keys,
@@ -423,6 +425,7 @@ pub fn with_contacts(stored: &StoredPlaintext, n: u32, issued_at: u64) -> Stored
             new_device: false,
             intro: None,
             left: Vec::new(),
+            named_at: 0,
         });
     }
     local.remote.sort_by_key(|r| r.peer);

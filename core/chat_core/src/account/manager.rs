@@ -173,6 +173,7 @@ enum Command {
     Contacts(oneshot::Sender<Result<Vec<super::ContactView>, CoreError>>),
     ConfirmSafety(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
     DismissNewDevice(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
+    RenameContact(PeerId, String, oneshot::Sender<Result<(), CoreError>>),
     DeleteContact(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Connect(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Prepare(oneshot::Sender<Result<CandidateInfo, CoreError>>),
@@ -296,6 +297,7 @@ impl Command {
             | Self::RepublishAccepted(_, reply)
             | Self::ConfirmSafety(_, _, reply)
             | Self::DismissNewDevice(_, _, reply)
+            | Self::RenameContact(_, _, reply)
             | Self::DeleteContact(_, reply) => {
                 let _ = reply.send(Err(error));
             }
@@ -543,6 +545,11 @@ impl AccountHandle {
     /// may have a device that nobody saw yet.
     pub async fn dismiss_new_device(&self, peer: PeerId, shown: [u8; 32]) -> Result<(), CoreError> {
         self.send(|reply| Command::DismissNewDevice(peer, shown, reply)).await
+    }
+    /// The person calls `peer` `name` from now on, on this and every other device of the account
+    /// (`manager/names.rs`). An empty name is refused.
+    pub async fn rename_contact(&self, peer: PeerId, name: String) -> Result<(), CoreError> {
+        self.send(|reply| Command::RenameContact(peer, name, reply)).await
     }
     /// Deletes `peer` as a contact on this device (invite consent spec 13); not a contact: done.
     pub async fn delete_contact(&self, peer: PeerId) -> Result<(), CoreError> {
@@ -1539,6 +1546,7 @@ impl Manager {
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
                         Command::DismissNewDevice(peer,shown,reply) => {let result=self.dismiss_new_device(peer,shown).await;let _=reply.send(result);}
+                        Command::RenameContact(peer,name,reply) => {let result=self.rename_contacts(vec![(peer,name)]).await;let _=reply.send(result);}
                         Command::DeleteContact(peer,reply) => {let result=self.delete_contact(peer).await;let _=reply.send(result);}
                         Command::Connect(peer,reply) => {self.auth.connects.push_back(super::connection::Connecting::new(peer,queued.ticket,reply));}
                         Command::Prepare(reply) => { let result = self.prepare().await; let _ = reply.send(result); }
@@ -4752,6 +4760,8 @@ impl Manager {
         self.resume_group(peer, request).await;
         self.release_contact(peer).await;
         self.mailbox_contact_added(request).await;
+        // It may have a name on another device, or be called something else there.
+        self.messages.names.tell(&[peer], None);
         Ok(())
     }
     /// `AccountHandle::contact_test_add`: a bare contact, through the one place contacts are added.
@@ -4766,6 +4776,7 @@ impl Manager {
             new_device: false,
             intro: None,
             left: Vec::new(),
+            named_at: 0,
         };
         self.add_contact(contact, None, request).await
     }
@@ -4884,6 +4895,7 @@ impl Manager {
             }
             return Ok(self.contact_view(&self.local()?.contacts[i]));
         }
+        let named = super::contacts::is_name(&alias);
         let contact = super::contacts::Contact {
             peer: preview.peer_id,
             alias,
@@ -4892,6 +4904,7 @@ impl Manager {
             new_device: false,
             intro: Some(intro),
             left: Vec::new(),
+            named_at: if named { self.services.clock.wall_ms() } else { 0 },
         };
         self.add_contact(contact.clone(), None, request).await?;
         Ok(self.contact_view(&contact))
@@ -5393,6 +5406,7 @@ mod intro;
 mod publish_retry;
 pub(super) mod mailbox;
 pub(super) mod history;
+mod names;
 #[cfg(all(feature="test-hooks",debug_assertions))]
 pub use history::HistoryPoint;
 #[cfg(all(feature="test-hooks",debug_assertions))]

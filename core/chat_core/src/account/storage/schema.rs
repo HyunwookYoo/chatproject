@@ -558,6 +558,7 @@ mod account_tests {
             new_device: false,
             intro: None,
             left: Vec::new(),
+            named_at: 0,
         });
         let state = AccountState::Active(Box::new(local));
         let mut stored = state.encode();
@@ -679,6 +680,7 @@ mod account_tests {
             new_device: false,
             intro: None,
             left: Vec::new(),
+            named_at: 0,
         });
         assert!(AccountState::decode(&AccountState::Active(local).encode()).is_err());
         let AccountState::Active(mut local) = active(false) else {

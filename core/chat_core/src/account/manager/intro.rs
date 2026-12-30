@@ -67,6 +67,8 @@ impl Manager {
             new_device: false,
             intro: None,
             left: Vec::new(),
+            // Its own choice, which takes the place of no name that this person chose.
+            named_at: 0,
         };
         let claim = (invite.usage == InviteUse::Single).then_some(nonce);
         if self.add_contact(contact, claim, request).await.is_err() {

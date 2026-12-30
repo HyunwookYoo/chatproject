@@ -2174,7 +2174,7 @@ pub use crate::message::push_store::{
     PushDeliveryRow, PushPeerRow, PushPeerState, PushState, PushTagRow,
 };
 pub use crate::mailbox::wire::{
-    EntryBody, HandoffEntry, LogEntry, MailboxFrame, MailboxReply, PlainRecord,
+    ContactName, EntryBody, HandoffEntry, LogEntry, MailboxFrame, MailboxReply, PlainRecord,
 };
 /// The notification extension's decrypt of one pushed ciphertext against an iOS state file
 /// (`push::ios_state`): the text the notification shows, or `None` for what the extension cannot show.

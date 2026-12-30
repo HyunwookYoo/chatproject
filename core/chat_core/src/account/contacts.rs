@@ -22,6 +22,8 @@ pub(crate) struct Contact {
     /// of those. Only the user lets one in again. The groups do not go by this: they agree on what
     /// everybody there can see.
     pub left: Vec<InstallationId>,
+    /// When the person chose `alias` (ms). 0: not known, or the name was not theirs (`outranks`).
+    pub named_at: u64,
 }
 impl Zeroize for Contact {
     fn zeroize(&mut self) {
@@ -36,6 +38,7 @@ impl Zeroize for Contact {
         for id in &mut self.left {
             id.0.zeroize();
         }
+        self.named_at.zeroize();
     }
 }
 impl Drop for Contact {
@@ -92,6 +95,19 @@ impl Contact {
         }
     }
 }
+/// Whether this is a name that can be seen.
+pub(crate) fn is_name(name: &str) -> bool {
+    !name.trim().is_empty()
+}
+/// Whether the name `a`, with the time it was chosen, takes the place of `b`. Each own device goes by
+/// this, so that they end with the same name: the one chosen last, and at the same time the greater.
+/// Of two names without a time nobody knows which is the last one, and each device keeps its own.
+pub(crate) fn outranks(a: (&str, u64), b: (&str, u64)) -> bool {
+    if !is_name(a.0) || !is_name(b.0) {
+        return is_name(a.0) && !is_name(b.0);
+    }
+    a.1 > b.1 || a.1 == b.1 && a.1 > 0 && a.0 > b.0
+}
 fn encoded_capacity(contacts: &[Contact]) -> usize {
     // Nine bytes covers any definite array/text length prefix. All other
     // fields have fixed maximum widths; reserve before copying private data.
@@ -102,7 +118,7 @@ fn encoded_capacity(contacts: &[Contact]) -> usize {
                 + c.intro.as_ref().map_or(0, |i| {
                     1 + 34 + 17 + 9 + 9 + i.name.as_ref().map_or(0, String::len)
                 })
-                + 1 + 9 + 34 * c.left.len()
+                + 1 + 9 + 34 * c.left.len() + 9
         })
         .sum::<usize>()
 }
@@ -111,11 +127,13 @@ pub(crate) fn encode(contacts: &[Contact]) -> Zeroizing<Vec<u8>> {
     let mut e = Encoder::new(&mut *bytes);
     e.array(contacts.len() as u64).unwrap();
     for c in contacts {
-        e.array(match (&c.intro, c.left.is_empty()) {
+        let fields = match (&c.intro, c.left.is_empty()) {
+            _ if c.named_at > 0 => 9,
             (None, true) => 6,
             (Some(_), true) => 7,
             _ => 8,
-        })
+        };
+        e.array(fields)
             .unwrap()
             .bytes(&c.peer.0)
             .unwrap()
@@ -148,14 +166,17 @@ pub(crate) fn encode(contacts: &[Contact]) -> Zeroizing<Vec<u8>> {
             } else {
                 e.null().unwrap();
             }
-        } else if !c.left.is_empty() {
+        } else if fields >= 8 {
             e.null().unwrap();
         }
-        if !c.left.is_empty() {
+        if fields >= 8 {
             e.array(c.left.len() as u64).unwrap();
             for id in &c.left {
                 e.bytes(&id.0).unwrap();
             }
+        }
+        if fields == 9 {
+            e.u64(c.named_at).unwrap();
         }
     }
     bytes
@@ -172,7 +193,7 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
     let mut contacts = Vec::with_capacity(n as usize);
     for _ in 0..n {
         let fields = d.array().map_err(|_| wire::invalid())?;
-        if !matches!(fields, Some(6..=8)) {
+        if !matches!(fields, Some(6..=9)) {
             return Err(wire::invalid());
         }
         let mut contact = Contact {
@@ -183,6 +204,7 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
             new_device: false,
             intro: None,
             left: Vec::new(),
+            named_at: 0,
         };
         let alias = d.str().map_err(|_| wire::invalid())?;
         validate_name(alias)?;
@@ -205,7 +227,7 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
             1 => true,
             _ => return Err(wire::invalid()),
         };
-        if fields == Some(8) && d.datatype().map_err(|_| wire::invalid())? == Type::Null {
+        if fields >= Some(8) && d.datatype().map_err(|_| wire::invalid())? == Type::Null {
             d.null().map_err(|_| wire::invalid())?;
         } else if fields >= Some(7) {
             wire::array(&mut d, 4)?;
@@ -227,12 +249,15 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
                 intro.name = Some(name.into());
             }
         }
-        if fields == Some(8) {
+        if fields >= Some(8) {
             let left = d.array().map_err(|_| wire::invalid())?;
-            let left = left.filter(|n| (1..=MAX_LEFT as u64).contains(n));
+            let left = left.filter(|n| *n <= MAX_LEFT as u64);
             for _ in 0..left.ok_or_else(wire::invalid)? {
                 contact.left.push(InstallationId(wire::bytes(&mut d)?));
             }
+        }
+        if fields == Some(9) {
+            contact.named_at = wire::uint(&mut d)?;
         }
         if contact.peer == own
             || contacts
@@ -243,6 +268,7 @@ pub(crate) fn decode(input: &[u8], own: PeerId) -> Result<Vec<Contact>, CoreErro
                 .verified_digest
                 .is_some_and(|v| v != safety_digest(own, contact.peer))
             || (contact.new_device && contact.known_installation.is_none())
+            || (contact.named_at > 0 && !is_name(&contact.alias))
         {
             return Err(wire::invalid());
         }
@@ -265,6 +291,7 @@ mod tests {
             new_device: false,
             intro: None,
             left: Vec::new(),
+            named_at: 0,
         }
     }
     fn intro(name: Option<&str>) -> PendingIntro {
@@ -319,6 +346,75 @@ mod tests {
         assert!(decode(&encode(&all), own).is_err());
     }
     #[test]
+    fn the_time_of_the_name_is_a_9th_field() {
+        let own = PeerId([255; 32]);
+        let old: Vec<_> = (1..=4).map(contact).collect();
+        let mut all = old.clone();
+        all[1].intro = Some(intro(None));
+        all[2].left = vec![InstallationId([7; 32])];
+        for (c, at) in all.iter_mut().zip([1, 2, u64::MAX, 0]) {
+            c.named_at = at;
+        }
+        let bytes = encode(&all);
+        assert_eq!(bytes[1], 0x89);
+        assert!(decode(&bytes, own).unwrap() == all);
+        // Without a time a contact is what it always was, and what an old app wrote is read.
+        assert_eq!(encode(&all[3..]), encode(&old[3..]));
+        let mut written = vec![0x81, 0x86, 0x58, 32];
+        written.extend(old[0].peer.0);
+        written.extend(b"\x65local\x00\xf6\xf6\x00");
+        assert!(decode(&written, own).unwrap() == old[..1]);
+        // No name has no time, and 0 is not written.
+        all[0].alias = " ".into();
+        assert!(decode(&encode(&all[..1]), own).is_err());
+        written[1] = 0x89;
+        written.extend([0xf6, 0x80, 0x00]);
+        assert!(decode(&written, own).is_err());
+        *written.last_mut().unwrap() = 0x01;
+        assert_eq!(decode(&written, own).unwrap()[0].named_at, 1);
+    }
+    #[test]
+    fn the_name_that_was_chosen_last_counts_on_every_device() {
+        for (a, b) in [
+            (("new", 2), ("old", 1)),
+            (("chosen", 1), ("from before", 0)),
+            (("from before", 0), ("", 0)),
+            (("a", 1), (" ", 0)),
+            (("나", 5), ("가", 5)),
+        ] {
+            assert!(outranks(a, b) && !outranks(b, a), "{a:?} {b:?}");
+        }
+        for (a, b) in [
+            (("one", 0), ("other", 0)),
+            (("same", 3), ("same", 3)),
+            (("", 9), (" ", 0)),
+        ] {
+            assert!(!outranks(a, b) && !outranks(b, a), "{a:?} {b:?}");
+        }
+        // An empty name from the wire may come with a time.
+        assert!(!outranks(("", 9), ("name", 1)));
+        // Whoever talks to whom, and in which order, three devices end alike.
+        let names = [("a", 4), ("b", 4), ("", 0), ("c", 3), ("d", 0)];
+        let n = names.len();
+        for i in 0..n * n * n {
+            let [x, y, z] = [i, i / n, i / n / n].map(|i| names[i % n]);
+            let without_time = |n: &&(&str, u64)| is_name(n.0) && n.1 == 0;
+            if [x, y, z].iter().filter(without_time).count() > 1 {
+                continue;
+            }
+            let ends = [[(0, 1), (1, 2), (0, 1)], [(1, 2), (0, 2), (1, 2)]].map(|talks| {
+                let mut has = [x, y, z];
+                for (i, k) in talks {
+                    let best = if outranks(has[i], has[k]) { has[i] } else { has[k] };
+                    (has[i], has[k]) = (best, best);
+                }
+                assert!(has[0] == has[1] && has[1] == has[2], "{x:?} {y:?} {z:?}");
+                has[0]
+            });
+            assert_eq!(ends[0], ends[1]);
+        }
+    }
+    #[test]
     fn the_devices_that_left_last_are_kept() {
         let device = |n| super::super::RecordDevice {
             installation_id: InstallationId([n; 32]),
@@ -366,6 +462,7 @@ mod tests {
             c.known_installation = Some(InstallationId([8; 32]));
             c.intro = Some(intro(Some(&"y".repeat(64))));
             c.left = vec![InstallationId([9; 32]); 16];
+            c.named_at = u64::MAX;
         }
         let encoded: Zeroizing<Vec<u8>> = encode(&contacts);
         assert_eq!(encoded.capacity(), encoded_capacity(&contacts));
