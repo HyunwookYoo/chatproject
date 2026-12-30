@@ -728,11 +728,14 @@ dependencies = [
 name = "chat_ffi"
 version = "0.1.0"
 dependencies = [
+ "android_logger",
  "chat_core",
  "flutter_rust_bridge",
  "iroh",
  "jni 0.21.1",
+ "log",
  "ndk-context",
+ "oslog",
  "push_wire",
  "serde_json",
  "tempfile",
