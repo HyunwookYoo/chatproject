@@ -242,7 +242,7 @@ async fn it_does_not_end_while_the_group_is_only_known_by_name() {
     .await;
     assert!(net.is_in(NEW, group).await);
     let key = net.text(MINA, group, 50, "right after").await;
-    net.pass_until(async || net.shows(NEW, key).await).await;
+    net.pass_until(async || net.shows(NEW, key).await && net.shows(OLD, key).await).await;
     same_history(net.core(OLD), net.core(NEW)).await;
 }
 
