@@ -1,5 +1,6 @@
 import 'package:chat_app/account/screens/contact_preview_screen.dart';
 import 'package:chat_app/group/new_group_screen.dart';
+import 'package:chat_app/message/screens/message_presentation.dart';
 import 'package:chat_app/src/rust/api/chat.dart' as rust;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -52,6 +53,19 @@ void main() {
     await t.pumpAndSettle();
     expect(f.groups.calls, ['create:주말 등산:현우:3']);
     expect(created, List.filled(32, 1));
+  });
+
+  testWidgets('a contact without a name is 이름 없음 here and in its chat', (
+    t,
+  ) async {
+    await f.open();
+    f.contacts([groupContact(2, '민수'), groupContact(3, '')]);
+    await show(t);
+    expect(find.text('이름 없음'), findsOneWidget);
+    expect(peerLabel(f.model, List.filled(32, 3)), '이름 없음');
+    expect(peerLabel(f.model, List.filled(32, 2)), isolatedName('민수'));
+    // Somebody who is no contact.
+    expect(peerLabel(f.model, List.filled(32, 4)), '상대 04040404');
   });
 
   testWidgets('two quick taps make one group', (t) async {

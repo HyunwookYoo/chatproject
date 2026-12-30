@@ -244,6 +244,8 @@ class AccountModel extends ChangeNotifier {
       ?.acceptedHash;
   Future<bool> dismissNewDevice(List<int> peer, List<int> shown) =>
       _command(() => client.dismissNewDevice(peer, shown));
+  Future<bool> renameContact(List<int> peer, String name) =>
+      _command(() => client.renameContact(peer, name));
   Future<bool> deleteContact(List<int> peer) =>
       _command(() => client.deleteContact(peer));
   Future<bool> connectAccount(List<int> peer) =>

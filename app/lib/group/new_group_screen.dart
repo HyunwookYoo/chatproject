@@ -4,7 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../account/account_model.dart';
-import '../account/screens/contact_preview_screen.dart' show isolatedName;
+import '../account/screens/contact_preview_screen.dart' show contactName;
 import '../src/rust/api/account.dart' as a;
 import '../src/rust/api/chat.dart' as rust;
 import '../theme/tokens.dart';
@@ -207,7 +207,7 @@ class _ContactPicker extends StatelessWidget {
                   return CheckboxListTile(
                     key: ValueKey(id),
                     controlAffinity: ListTileControlAffinity.leading,
-                    title: Text(isolatedName(contact.alias)),
+                    title: Text(contactName(contact.alias)),
                     subtitle: switch (notes[id]) {
                       final note? => Text(note),
                       null => null,

@@ -334,6 +334,13 @@ pub async fn delete_contact(peer: Vec<u8>) -> Result<(), CoreError> {
         .await
         .map_err(Into::into)
 }
+/// Gives the contact another name, here and on the person's other devices.
+pub async fn rename_contact(peer: Vec<u8>, name: String) -> Result<(), CoreError> {
+    handle()?
+        .rename_contact(chat_core::account::PeerId(id(peer)?), name)
+        .await
+        .map_err(Into::into)
+}
 pub async fn connect_account(peer: Vec<u8>) -> Result<(), CoreError> {
     handle()?
         .connect_account(chat_core::account::PeerId(id(peer)?))

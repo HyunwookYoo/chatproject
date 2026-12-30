@@ -4,6 +4,11 @@ import '../../src/rust/api/account.dart';
 
 String isolatedName(String value) => '\u2068$value\u2069';
 
+/// What a contact is called on screen. A device that was linked by an older app has contacts without
+/// a name.
+String contactName(String alias) =>
+    alias.trim().isEmpty ? '이름 없음' : isolatedName(alias);
+
 class ContactPreviewScreen extends StatefulWidget {
   const ContactPreviewScreen({
     super.key,

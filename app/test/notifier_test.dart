@@ -54,7 +54,11 @@ void main() {
     notifier = Notifier(
       events: bus.stream,
       platform: platform,
-      aliasOf: (peer) => peer.first == 101 ? 'Alice' : null,
+      aliasOf: (peer) => switch (peer.first) {
+        101 => 'Alice',
+        103 => '',
+        _ => null,
+      },
       lifecycle: () => lifecycle,
     );
   });
@@ -79,6 +83,9 @@ void main() {
     notify([_item(2, 1, 1)]);
     expect(platform.notifications.single.title, '새 메시지');
     expect(platform.notifications.single.body, '새 메시지 1개');
+    // A contact without a name.
+    notify([_item(3, 1, 1)]);
+    expect(platform.notifications.last.title, '이름 없음');
   });
 
   test("the body is the core's preview when it has one (Windows)", () {

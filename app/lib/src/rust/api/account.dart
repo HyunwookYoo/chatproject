@@ -87,6 +87,10 @@ Future<void> dismissNewDevice({
 Future<void> deleteContact({required List<int> peer}) =>
     RustLib.instance.api.crateApiAccountDeleteContact(peer: peer);
 
+/// Gives the contact another name, here and on the person's other devices.
+Future<void> renameContact({required List<int> peer, required String name}) =>
+    RustLib.instance.api.crateApiAccountRenameContact(peer: peer, name: name);
+
 Future<void> connectAccount({required List<int> peer}) =>
     RustLib.instance.api.crateApiAccountConnectAccount(peer: peer);
 

@@ -387,7 +387,7 @@ pub(crate) fn renew_status(result: Result<u32, NativeError>) -> i32 {
 pub struct NativeNotifyItem {
     /// The conversation's first 4 bytes as a signed big-endian i32 (Dart `notificationId`).
     pub id: i32,
-    /// The contact's alias, or "새 메시지".
+    /// The contact's alias, "이름 없음" for a contact without one, or the group's name.
     pub title: String,
     /// The start of the last unread text (with " 외 N개"), or "새 메시지 N개".
     pub body: String,
@@ -436,7 +436,11 @@ fn native_items(items: Vec<chat_core::NotifyItem>, open: Option<i32>) -> Vec<Nat
             let (title, body) = if cancel {
                 (String::new(), String::new())
             } else {
-                let title = if item.title.is_empty() { "새 메시지".to_owned() } else { item.title };
+                let title = match item.title.trim().is_empty() {
+                    false => item.title,
+                    true if item.peer.is_some() => "이름 없음".to_owned(),
+                    true => "새 메시지".to_owned(),
+                };
                 let body = item.preview.unwrap_or_else(|| format!("새 메시지 {}개", item.unread));
                 (title, body)
             };
@@ -783,6 +787,8 @@ mod tests {
         assert_eq!(shown, [("주말 등산", "민수: 9시에 봐요"), ("주말 등산", "새 메시지 2개")]);
         // The open one shows nothing, and once it was read its notification goes.
         assert!(native_items(vec![group(None)], Some(8)).is_empty());
+        let unnamed = chat_core::NotifyItem { title: String::new(), ..group(None) };
+        assert_eq!(native_items(vec![unnamed], None)[0].title, "새 메시지");
         let read = chat_core::NotifyItem { unread: 0, ..group(None) };
         assert!(native_items(vec![read], Some(8))[0].cancel);
     }
@@ -823,7 +829,7 @@ mod tests {
                 },
                 NativeNotifyItem {
                     id: -2,
-                    title: "새 메시지".into(),
+                    title: "이름 없음".into(),
                     body: "새 메시지 3개".into(),
                     update: true,
                     silent: false,

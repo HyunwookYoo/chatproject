@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, listEquals;
+import '../group/name_field.dart';
 import '../group/on_top.dart';
 import '../history/history_model.dart';
 import '../history/history_offer_screen.dart';
@@ -390,6 +391,17 @@ class _AccountRoutesState extends State<AccountRoutes>
     }
   }
 
+  Future<void> _rename() async {
+    final contact = _contact!;
+    final ticket = _ticket;
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => _RenameDialog(alias: contact.alias),
+    );
+    if (name == null || !_current(ticket)) return;
+    await model.renameContact(List<int>.of(contact.peerId), name);
+  }
+
   Future<void> _delete() async {
     final peer = List<int>.of(_contact!.peerId);
     final ticket = _ticket;
@@ -497,7 +509,7 @@ class _AccountRoutesState extends State<AccountRoutes>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
-          isolatedName(_contact!.alias),
+          contactName(_contact!.alias),
           style: Theme.of(context).textTheme.headlineSmall,
         ),
         Text(_contact!.verified ? '안전번호 확인됨' : '안전번호 미확인'),
@@ -540,6 +552,10 @@ class _AccountRoutesState extends State<AccountRoutes>
           child: const Text('안전번호 확인'),
         ),
         TextButton(
+          onPressed: model.busy ? null : _rename,
+          child: const Text('이름 바꾸기'),
+        ),
+        TextButton(
           onPressed: model.busy ? null : _delete,
           child: const Text('연락처 삭제'),
         ),
@@ -580,7 +596,7 @@ class _AccountRoutesState extends State<AccountRoutes>
         ),
       for (final contact in view.contacts)
         ListTile(
-          title: Text(isolatedName(contact.alias)),
+          title: Text(contactName(contact.alias)),
           subtitle: Text(contact.verified ? '안전번호 확인됨' : '안전번호 미확인'),
           onTap: () {
             ++_ticket;
@@ -768,4 +784,49 @@ class _AccountRoutesState extends State<AccountRoutes>
     final mailbox = widget.mailbox;
     return mailbox == null ? page : FirstLinkGate(model: mailbox, child: page);
   }
+}
+
+class _RenameDialog extends StatefulWidget {
+  const _RenameDialog({required this.alias});
+  final String alias;
+  @override
+  State<_RenameDialog> createState() => _RenameDialogState();
+}
+
+class _RenameDialogState extends State<_RenameDialog> {
+  late final _name = TextEditingController(text: widget.alias);
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _name,
+    builder: (context, _) {
+      final name = nameOf(_name, nameBytes);
+      return AlertDialog(
+        scrollable: true,
+        title: const Text('이름 바꾸기'),
+        content: NameField(
+          controller: _name,
+          label: '내가 부를 이름',
+          maxBytes: nameBytes,
+          helper: '상대에게는 알리지 않아요. 내 다른 기기에서도 이 이름으로 보여요.',
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('돌아가기'),
+          ),
+          FilledButton(
+            onPressed: name == null ? null : () => Navigator.pop(context, name),
+            child: const Text('바꾸기'),
+          ),
+        ],
+      );
+    },
+  );
 }

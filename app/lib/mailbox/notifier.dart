@@ -3,7 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
-import '../account/screens/contact_preview_screen.dart' show isolatedName;
+import '../account/screens/contact_preview_screen.dart'
+    show contactName, isolatedName;
 import '../group/group_text.dart' show groupTitle;
 import '../message/message_bridge.dart' show ConversationCursor;
 import '../message/message_client.dart';
@@ -126,7 +127,7 @@ class Notifier {
         title: switch (room) {
           GroupRoom() => groupTitle(item.title),
           PersonRoom(:final peer) => switch (aliasOf(peer)) {
-            final alias? => isolatedName(alias),
+            final alias? => contactName(alias),
             null => '새 메시지',
           },
         },
