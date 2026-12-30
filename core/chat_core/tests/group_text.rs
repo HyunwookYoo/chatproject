@@ -2406,7 +2406,7 @@ async fn only_a_member_says_what_it_read_and_no_number_breaks_anything() {
 
 // Notifying
 
-/// 1 has the founder as a contact, and 2 has not.
+/// 1 has the founder as a contact with a name, and 2 as one without.
 #[tokio::test]
 async fn a_notification_names_the_group_and_the_sender() {
     let net = GroupNet::new(&[&[0], &[1], &[2]]).await;
@@ -2416,6 +2416,8 @@ async fn a_notification_names_the_group_and_the_sender() {
     let contacts = net.core(1).account.contacts().await.unwrap();
     let alias = contacts[0].alias.clone();
     assert!(!alias.is_empty() && alias != "founder");
+    let founder = net.id(0).peer;
+    net.core(2).account.contact_test_add(founder).await.unwrap();
     net.link_all().await;
     net.settle().await;
     net.text(0, group, 1, "9 am?").await;

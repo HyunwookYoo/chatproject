@@ -216,6 +216,26 @@ async fn stale_state_files_removed_at_start() {
     assert_eq!(std::fs::read(&inbox).unwrap(), b"x", "the inbox is the app's to take");
 }
 
+/// The titles of the extension and of the app follow the name.
+#[tokio::test]
+async fn a_new_name_is_in_the_state_file_and_in_the_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a1, b1, conv, _net, _proxy) = ios_receiver(dir.path()).await;
+    let path = state_path(dir.path(), &own_tag(&b1, conv).await);
+    settle!([&a1, &b1], path.exists());
+    b1.account.rename_contact(a1.peer, "새 이름".into()).await.unwrap();
+    let file = std::fs::read(&path).unwrap();
+    assert_eq!(decode_state(&file).unwrap().alias, "새 이름");
+    let key = send(&a1, &b1, 1, "hello").await.key;
+    settle!([&a1, &b1], delivery(&a1, key).await == DeliveryState::Delivered);
+    let events = b1.events.0.lock().unwrap().clone();
+    let mut titles = events.iter().filter_map(|event| match event {
+        CoreEvent::Notify { items } => Some(items[0].title.clone()),
+        _ => None,
+    });
+    assert_eq!(titles.next_back().as_deref(), Some("새 이름"));
+}
+
 /// A device that the contact took out has the keys until the next Commit, and the state file has them
 /// for the epochs before that too. Its text is not shown any more, before any Commit or message.
 #[tokio::test]

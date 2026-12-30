@@ -6,7 +6,7 @@ use super::super::{
 use super::{Group, facts, invite, join, one, rows, states, write};
 use crate::CoreError;
 use crate::account::storage::schema::LocalAccount;
-use crate::account::{PeerId, contacts::Contact};
+use crate::account::{PeerId, contacts::{Contact, is_name}};
 use crate::group::roster::ChangeSet;
 use crate::group::service::{FormerMember, GroupMember, GroupView};
 use crate::group::wire::Entry;
@@ -81,9 +81,10 @@ pub(in crate::message) fn notice(
     ))
 }
 
+/// `None`: the name that the person took in the group is shown.
 fn alias(contacts: &[Contact], person: PeerId) -> Option<String> {
     let contact = contacts.iter().find(|contact| contact.peer == person)?;
-    Some(contact.alias.clone())
+    is_name(&contact.alias).then(|| contact.alias.clone())
 }
 /// The title of a group, and the other people who are in it now with the names that `notice` has for them.
 pub(in crate::message) fn writers(
