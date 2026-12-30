@@ -183,6 +183,12 @@ impl GroupNet {
         let account = &self.core(n).account;
         account.group_test_never_commit(never).await.unwrap();
     }
+    /// `n` came in with an app that takes no place from the Welcome.
+    async fn older_app(&self, n: usize, group: GroupId) {
+        let id: String = group.0.iter().map(|byte| format!("{byte:02x}")).collect();
+        let first = format!("UPDATE conversation SET lamport_max=1 WHERE id=X'{id}'");
+        self.store(n).sql(&first).await.unwrap();
+    }
     async fn phase(&self, n: usize, group: GroupId) -> Option<GroupPhase> {
         self.view(n, group).await.map(|view| view.phase)
     }

@@ -1007,8 +1007,8 @@ async fn a_text_that_only_own_devices_have_is_not_sent() {
     assert_eq!(net.state_of(0, key).await, DeliveryState::SentDirect);
 }
 
-/// 3 is a new device of the person of 1, so what it writes stands above what 1 knew long before. 2, who
-/// was in all that time, cannot open its text and meets only 1.
+/// 3 is a new device of the person of 1 with an older app, so what it writes stands above what 1 knew long
+/// before. 2, who was in all that time, cannot open its text and meets only 1.
 #[tokio::test]
 async fn an_own_device_gives_the_text_of_a_newer_one_to_whoever_was_in() {
     let net = GroupNet::new(&[&[0], &[1, 3], &[2]]).await;
@@ -1027,6 +1027,7 @@ async fn an_own_device_gives_the_text_of_a_newer_one_to_whoever_was_in() {
     net.admit(group, 0, &[3]).await;
     net.reread(group, &[0, 3]).await;
     net.pass(5_000, 1_000).await;
+    net.older_app(3, group).await;
     let key = net.text(3, group, 1, "from the new phone").await;
     net.pass(12_000, 1_000).await;
     assert_eq!(net.sealed(3, group).await.0, 1);
@@ -2163,8 +2164,41 @@ async fn what_was_read_on_another_device_comes_in_read() {
     let look = net.store(2).group_look(group).await.unwrap();
     assert_eq!((look.unread, net.alerts(2, group)), (1, before + 1));
 }
+/// The same with a text that has a lower lamport than what was there before 2 came in: 3 has an app that
+/// does not know the place of the last text (M9 10.3).
+#[tokio::test]
+async fn a_low_text_that_was_read_on_another_device_comes_in_read() {
+    let net = GroupNet::new(&[&[0], &[1, 2], &[3]]).await;
+    let group = net.found(&[0, 1]).await;
+    net.share_read(1, true).await;
+    net.link(0, 1).await;
+    for id in 1..=5 {
+        net.text(0, group, id, "past").await;
+        net.settle().await;
+    }
+    net.admit(group, 0, &[2, 3]).await;
+    net.reread(group, &[0, 1, 2, 3]).await;
+    net.older_app(3, group).await;
+    net.settle().await;
+    net.link(0, 3).await;
+    let key = net.text(3, group, 1, "hello").await;
+    net.pass(12_000, 1_000).await;
+    assert_eq!(net.texts(1, group).await[0], "hello");
+    let text = net.newest_text(3, group).await;
+    net.read(1, group, net.newest_lamport(1, group).await).await;
+    net.settle().await;
+    let read = net.newest_read(1, group).await;
+    net.give(group, (1, 1, 2), read).await;
+    net.give(group, (3, 3, 2), text).await;
+    net.reread(group, &[2]).await;
+    net.settle().await;
+    assert!(net.lamport(2, key).await < 6);
+    let look = net.store(2).group_look(group).await.unwrap();
+    assert_eq!((look.unread, net.alerts(2, group)), (0, 0));
+}
 /// 2 is a new device of the person of 1, who reads on 1 what was written before 2 was linked. 3, who came
-/// before that or after it, has seen none of those texts, so its first one has a lower lamport than they.
+/// before that or after it, has seen none of those texts and has an app that does not know the place of the
+/// last one, so its first one has a lower lamport than they.
 /// 2 meets the others after the read, or before it and has no new session after that.
 #[tokio::test]
 async fn a_first_text_after_a_read_on_another_device_is_new() {
@@ -2203,6 +2237,7 @@ async fn a_first_text_after_a_read_on_another_device_is_new() {
             net.link(0, 3).await;
         }
         net.settle().await;
+        net.older_app(3, group).await;
         let first = net.text(3, group, 1, "hello").await;
         net.settle().await;
         net.pass(12_000, 1_000).await;

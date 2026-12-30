@@ -1337,12 +1337,17 @@ fn take_welcome(
         return Ok(Some(DROPPED));
     }
     Ok(match states::join(g, commits, welcome, &ways, pass.wall)? {
-        Joined::Yes { leaves, reseal } => {
+        Joined::Yes {
+            leaves,
+            reseal,
+            place,
+        } => {
             followed(g, hash, &leaves, None)?;
             passed(g, commits)?;
             reached(g, hash, commit.epoch)?;
             if g.phase == GroupPhase::Joining {
                 start(g, pass.wall)?;
+                texts::go_below(g, place)?;
                 g.changed()?;
             }
             pass.states = true;
@@ -1487,7 +1492,7 @@ pub(in crate::message) fn place(tx: &Transaction<'_>, key: MessageKey, said: u64
     Err(corrupt())
 }
 
-pub(super) fn newest_lamport(tx: &Transaction<'_>, id: ConversationId) -> R<u64> {
+pub(in crate::message) fn newest_lamport(tx: &Transaction<'_>, id: ConversationId) -> R<u64> {
     let newest = one(
         tx,
         "SELECT lamport_max FROM conversation WHERE id=?1",

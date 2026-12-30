@@ -20,7 +20,7 @@ use crate::message::{ConversationId, MessageId};
 use crate::mls::MlsProvider;
 use crate::mls::group::{
     CIPHERSUITE, MAX_KEY_PACKAGE_BYTES, MAX_MLS_MESSAGE_BYTES, credential_with_key, group_config,
-    group_config_builder, group_id_of, parse_key_package,
+    group_config_builder, group_id_of, parse_key_package, place_of,
 };
 use crate::mls::identity::MlsCredential;
 use crate::mls::kv::KvStore;
@@ -371,7 +371,7 @@ pub fn forget_key_package(p: &MlsProvider, bytes: &[u8]) -> R<()> {
 }
 
 /// Makes one Commit that adds, removes and sets the reflected ids together, and moves to the
-/// state it leads to. On an error the state is as it was.
+/// state it leads to. The new devices are told `place`. On an error the state is as it was.
 pub fn commit(
     p: &MlsProvider,
     signer: &SignatureKeyPair,
@@ -379,6 +379,7 @@ pub fn commit(
     add: &[Vec<u8>],
     remove: &[DeviceId],
     ids_after: &[ChangeId],
+    place: u64,
 ) -> R<Made> {
     let mut joiners = Vec::with_capacity(add.len());
     for bytes in add {
@@ -398,7 +399,7 @@ pub fn commit(
         .collect::<R<Vec<_>>>()?;
     let context = context(group, ids_hash(ids_after))?;
     let before = p.storage().snapshot()?;
-    match build_commit(p, signer, &mut mls, joiners, removed, Some(context)) {
+    match build_commit(p, signer, &mut mls, joiners, removed, Some(context), place) {
         Ok((commit, welcome, epoch)) => Ok(Made {
             commit,
             welcome,
@@ -536,8 +537,13 @@ fn wrong_for_all<E>(error: &ProcessMessageError<E>) -> bool {
 }
 
 /// Takes the state a Welcome gives, in place of any state this device has. `check` gets it and
-/// the device that made it. On an error the state is as it was.
-pub fn join(p: &MlsProvider, welcome: &[u8], check: &dyn Fn(&Seen, DeviceId) -> R<()>) -> R<Seen> {
+/// the device that made it. Returns it with the `place` of that device's `commit`, 0 if it told none. On
+/// an error the state is as it was.
+pub fn join(
+    p: &MlsProvider,
+    welcome: &[u8],
+    check: &dyn Fn(&Seen, DeviceId) -> R<()>,
+) -> R<(Seen, u64)> {
     let before = p.storage().snapshot()?;
     let joined = enter(p, welcome, check);
     if joined.is_err() {
@@ -546,7 +552,11 @@ pub fn join(p: &MlsProvider, welcome: &[u8], check: &dyn Fn(&Seen, DeviceId) -> 
     joined
 }
 
-fn enter(p: &MlsProvider, welcome: &[u8], check: &dyn Fn(&Seen, DeviceId) -> R<()>) -> R<Seen> {
+fn enter(
+    p: &MlsProvider,
+    welcome: &[u8],
+    check: &dyn Fn(&Seen, DeviceId) -> R<()>,
+) -> R<(Seen, u64)> {
     if welcome.len() > MAX_MLS_MESSAGE_BYTES {
         return Err(invalid());
     }
@@ -569,14 +579,16 @@ fn enter(p: &MlsProvider, welcome: &[u8], check: &dyn Fn(&Seen, DeviceId) -> R<(
     }
     // OpenMLS writes over a state it already has row by row and would leave some of the old keys.
     p.storage().restore(&KvStore::from_rows([])?.snapshot()?)?;
-    let staged = StagedWelcome::build_from_welcome(p, group_config().join_config(), welcome)
-        .and_then(|welcome| welcome.skip_lifetime_validation().build())
+    let welcome = StagedWelcome::build_from_welcome(p, group_config().join_config(), welcome)
         .map_err(|_| invalid())?;
+    let place = place_of(welcome.processed_welcome());
+    let staged = welcome.skip_lifetime_validation().build();
+    let staged = staged.map_err(|_| invalid())?;
     let maker = staged.welcome_sender().map_err(|_| invalid())?;
     let maker = device_of(maker.credential())?;
     let seen = seen_of(&staged.into_group(p).map_err(|_| invalid())?)?;
     check(&seen, maker)?;
-    Ok(seen)
+    Ok((seen, place))
 }
 
 #[cfg(test)]
@@ -600,6 +612,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const GROUP: GroupId = ConversationId([5; 32]);
+    const PLACE: u64 = 41;
 
     /// One device with its own database. Every call loads its state from there and writes it back,
     /// as one unit of work of the app does.
@@ -661,7 +674,7 @@ mod tests {
             self.with(|p| key_package(p, &self.signer, &self.me, join_at).unwrap())
         }
         fn commit(&self, add: &[Vec<u8>], remove: &[DeviceId], ids: &[ChangeId]) -> R<Made> {
-            self.with(|p| commit(p, &self.signer, GROUP, add, remove, ids))
+            self.with(|p| commit(p, &self.signer, GROUP, add, remove, ids, PLACE))
         }
         /// A Commit on this device's state by a member that runs other code. The state stays.
         fn rogue(
@@ -701,6 +714,9 @@ mod tests {
             assert!(self.rows() == before, "a refused commit changed a row");
         }
         fn join(&self, made: &Made) -> R<Seen> {
+            self.enter(made).map(|(seen, _)| seen)
+        }
+        fn enter(&self, made: &Made) -> R<(Seen, u64)> {
             self.with(|p| join(p, made.welcome.as_ref().unwrap(), &|_, _| Ok(())))
         }
         fn seen(&self) -> Seen {
@@ -913,7 +929,7 @@ mod tests {
                 Ok(())
             })
         });
-        assert_eq!(joined.unwrap(), new);
+        assert_eq!(joined.unwrap(), (new.clone(), PLACE));
         assert_eq!((c.seen(), d.seen()), (new.clone(), new));
         all_talk(&[&a, &c, &d], 1);
 
@@ -925,6 +941,39 @@ mod tests {
         };
         assert_eq!(applied, removed);
         assert!(b.open(&a.seal(2)).is_err());
+    }
+
+    /// An app before the place, on either side. It built and took a Welcome as `old` does here.
+    #[test]
+    fn a_welcome_tells_the_place_and_an_older_app_does_not_mind() {
+        let (a, b, c, old) = (
+            Dev::new(1, 11),
+            Dev::new(2, 12),
+            Dev::new(3, 13),
+            Dev::new(4, 14),
+        );
+        a.create(&ids(1), 1);
+        let made = a.commit(&[b.key_package(1), old.key_package(1)], &[], &ids(2));
+        let made = made.unwrap();
+        assert_eq!(b.enter(&made).unwrap().1, PLACE);
+        old.with(|p| {
+            let welcome = MlsMessageIn::tls_deserialize_exact(made.welcome.unwrap()).unwrap();
+            let MlsMessageBodyIn::Welcome(welcome) = welcome.extract() else {
+                panic!("not a welcome")
+            };
+            StagedWelcome::build_from_welcome(p, group_config().join_config(), welcome)
+                .and_then(|welcome| welcome.skip_lifetime_validation().build())
+                .unwrap()
+                .into_group(p)
+                .unwrap();
+        });
+        assert_eq!(old.seen(), a.seen());
+        assert_eq!(old.open(&a.seal(1)).unwrap(), text(1));
+        assert_eq!(a.open(&old.seal(2)).unwrap(), text(2));
+
+        let asks = parse_key_package(a.load().crypto(), &c.key_package(1)).unwrap();
+        let made = old.rogue(&old.signer, |commit| commit.propose_adds([asks]));
+        assert_eq!(c.enter(&made).unwrap().1, 0);
     }
 
     #[test]
@@ -1161,7 +1210,7 @@ mod tests {
         let elsewhere = a.load();
         let other = ConversationId([6; 32]);
         create(&elsewhere, &a.signer, &a.me, other, &ids(1), 1).unwrap();
-        let made = commit(&elsewhere, &a.signer, other, &[], &[], &ids(1)).unwrap();
+        let made = commit(&elsewhere, &a.signer, other, &[], &[], &ids(1), PLACE).unwrap();
         b.refuses(&made.commit, Applied::Invalid);
     }
 
@@ -1401,7 +1450,7 @@ mod tests {
     }
 
     /// 20 devices all over the tree of 120 went, everyone else made a Commit, and the 20 come back.
-    const LARGEST_WELCOME: usize = 55_174;
+    const LARGEST_WELCOME: usize = 55_185;
 
     #[test]
     fn a_request_has_room_to_grow_and_120_still_fit_into_a_welcome() {
@@ -1427,7 +1476,7 @@ mod tests {
             who.iter().map(|n| ask(n).unwrap()).collect()
         };
         let commit = |n: usize, add: &[Vec<u8>], remove: &[DeviceId]| {
-            commit(&at[n], &devs[n].signer, GROUP, add, remove, &ids(2)).unwrap()
+            commit(&at[n], &devs[n].signer, GROUP, add, remove, &ids(2), PLACE).unwrap()
         };
         let apply = |n: usize, made: &Made| {
             let applied = apply(&at[n], GROUP, &made.commit, &|_, _| Ok(()));
@@ -1483,7 +1532,7 @@ mod tests {
                 .clone()
                 .map(|n| key_package(&at[n], &devs[n].signer, &devs[n].me, 1).unwrap())
                 .collect();
-            let made = commit(&at[n], &devs[n].signer, GROUP, &asks, &[], &ids(2)).unwrap();
+            let made = commit(&at[n], &devs[n].signer, GROUP, &asks, &[], &ids(2), PLACE).unwrap();
             let members = if joiners.is_empty() {
                 DEVICES
             } else {
@@ -1524,7 +1573,7 @@ mod tests {
             .map(|n| key_package(&at[n], &devs[n].signer, &devs[n].me, 2).unwrap())
             .collect();
         let old: Vec<_> = devs[DEVICES - 20..].iter().map(Dev::id).collect();
-        let made = commit(&at[0], &devs[0].signer, GROUP, &asks, &old, &ids(2)).unwrap();
+        let made = commit(&at[0], &devs[0].signer, GROUP, &asks, &old, &ids(2), PLACE).unwrap();
         at[0].storage().restore(&before).unwrap();
         eprintln!(
             "20 out and in: commit {} B, welcome {} B",
@@ -1579,7 +1628,7 @@ mod tests {
         });
         time("open", &mut || read(&write(0)));
         let before = state(0);
-        let next = commit(&at[0], &devs[0].signer, GROUP, &[], &[], &ids(2)).unwrap();
+        let next = commit(&at[0], &devs[0].signer, GROUP, &[], &[], &ids(2), PLACE).unwrap();
         at[0].storage().restore(&before).unwrap();
         let busy = state(me);
         time("apply", &mut || {

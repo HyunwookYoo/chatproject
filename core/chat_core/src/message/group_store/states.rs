@@ -374,6 +374,8 @@ pub(super) enum Joined {
     Yes {
         leaves: Leaves,
         reseal: Vec<MessageId>,
+        /// How far the texts go on the device that let this one in.
+        place: u64,
     },
     /// Not for a KeyPackage of this device.
     NotMine,
@@ -421,7 +423,7 @@ pub(super) fn join(
         true_ids.replace(ids);
         fine.then_some(()).ok_or_else(invalid)
     };
-    let Ok(seen) = mls::join(&provider, welcome, &check) else {
+    let Ok((seen, place)) = mls::join(&provider, welcome, &check) else {
         return Ok(refused.into_inner());
     };
     let ids = true_ids.into_inner();
@@ -465,7 +467,11 @@ pub(super) fn join(
     if first {
         queue::came_in(g)?;
     }
-    Ok(Joined::Yes { leaves, reseal })
+    Ok(Joined::Yes {
+        leaves,
+        reseal,
+        place,
+    })
 }
 
 pub(super) fn tip(state: &State, seen: &Seen) -> Tip {
@@ -836,7 +842,8 @@ fn build(
     let before = provider.storage().snapshot()?;
     let (signer, _) = signer_of(g.local);
     let packages: Vec<_> = add.iter().map(|(_, bytes)| bytes.clone()).collect();
-    let made = match mls::commit(&provider, &signer, g.id, &packages, remove, ids) {
+    let place = entries::newest_lamport(g.tx, g.id)?;
+    let made = match mls::commit(&provider, &signer, g.id, &packages, remove, ids, place) {
         Ok(made) => made,
         Err(error) if error.detail == TOO_LARGE => return Ok(Err(Unfit::TooLarge)),
         Err(_) => return Ok(Err(Unfit::Refused)),

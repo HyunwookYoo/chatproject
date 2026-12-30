@@ -67,6 +67,30 @@ async fn a_text_reaches_the_device_that_a_contact_just_linked() {
     }
 }
 
+/// A links a second device and hands nothing over to it. What it writes first stands below the old texts.
+#[tokio::test]
+async fn the_first_text_of_a_new_device_stands_below_the_old_ones() {
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    grouped(&a1, &b1, conv).await;
+    for n in 1..=5 {
+        let old = send(&b1, &a1, n, "old").await;
+        settle!([&a1, &b1], delivery(&b1, old.key).await == DeliveryState::Delivered);
+    }
+    let a2 = link_new_device(&a1, &net).await;
+    link(&a2, &b1).await;
+    link(&a2, &a1).await;
+    a2.account.mailbox_sync_now().await.unwrap();
+    let all = [&a1, &a2, &b1];
+    settle!(all, agreed(&a2, &b1, conv).await);
+    for n in [6, 7] {
+        let new = send(&a2, &b1, n, "new").await;
+        settle!(all, message(&a1, new.key).await.is_some() && message(&b1, new.key).await.is_some());
+        for f in [&a1, &b1] {
+            assert_eq!(page(f, conv).await[0].key, new.key, "text {n}");
+        }
+    }
+}
+
 /// A contact's list without a device: that device has no session any more, at once and for good. Nobody
 /// is asked, and there is nothing to see.
 #[tokio::test]

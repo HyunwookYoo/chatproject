@@ -718,7 +718,8 @@ async fn what_was_read_on_the_giver_comes_in_read() {
     }
 }
 
-/// Jun starts at the top of the group. What the person read on the old device before says nothing of it.
+/// Jun has an older app, and starts at the top of the group. What the person read on the old device before
+/// says nothing of it.
 #[tokio::test]
 async fn the_first_text_of_a_newcomer_alerts() {
     for is_over in [true, false] {
@@ -743,6 +744,7 @@ async fn the_first_text_of_a_newcomer_alerts() {
         }
         let before = [OLD, NEW].map(|n| net.alerts(n, group));
         net.comes(group, OLD, JUN).await;
+        net.older_app(JUN, group).await;
         let key = net.text(JUN, group, 60, "hello").await;
         net.pass_until(async || net.shows(OLD, key).await).await;
         assert!(message(net.core(OLD), key).await.unwrap().lamport < last);
@@ -782,6 +784,38 @@ async fn a_text_written_meanwhile_is_at_the_bottom() {
             let last = net.all_of(n, group).await.pop().unwrap();
             assert_eq!(last.1, "written meanwhile", "{comes:?}");
         }
+    }
+}
+
+/// The new device writes before it has keys, once before the history and once after it.
+#[tokio::test]
+async fn texts_from_before_the_keys_stand_below_the_history() {
+    let (net, group) = GroupNet::with_past(true).await;
+    net.door(false).await;
+    net.links_new().await;
+    let person = net.id(NEW).peer;
+    net.pass_until(async || {
+        let view = net.view(NEW, group).await;
+        view.is_some_and(|view| view.members.iter().any(|member| member.peer == person))
+    })
+    .await;
+    net.text(NEW, group, 41, "before the history").await;
+    give(net.core(OLD), net.core(NEW)).await;
+    net.pass_until(async || net.all_of(NEW, group).await.len() > 6).await;
+    net.text(NEW, group, 42, "after the history").await;
+    assert!(!net.is_in(NEW, group).await);
+    net.door(true).await;
+    net.all_in(group, &[NEW]).await;
+    net.is_over(OLD, NEW, HistoryState::Done).await;
+    let key = net.text(NEW, group, 43, "with keys").await;
+    for n in [OLD, MINA] {
+        net.pass_until(async || net.shows(n, key).await).await;
+    }
+    net.settle_after(500).await;
+    for n in [OLD, NEW, MINA] {
+        let shown = net.all_of(n, group).await;
+        let last: Vec<_> = shown[shown.len() - 3..].iter().map(|line| &*line.1).collect();
+        assert_eq!(last, ["before the history", "after the history", "with keys"], "{n}");
     }
 }
 

@@ -283,6 +283,38 @@ pub(super) fn write_text(
     find(g.tx, key)?.ok_or_else(corrupt)
 }
 
+/// This device just came in, and the newest text of whoever let it in has this `place`. The next text goes
+/// below that, and before it those that were written while it had no state: they are not sealed yet.
+/// Any member can say any number, so it counts no more than the lamport of a text (`entries::place`).
+pub(super) fn go_below(g: &Group<'_>, place: u64) -> R<()> {
+    let here = entries::newest_lamport(g.tx, g.id)?;
+    let mut last = place.min(here.saturating_add(LAMPORT_LEAD)).max(here);
+    let waiting = rows(
+        g.tx,
+        &format!("SELECT m.rowid FROM {TO_SEAL} ORDER BY m.lamport"),
+        params![
+            g.id.0.as_slice(),
+            g.me.peer.0.as_slice(),
+            g.me.installation.0.as_slice()
+        ],
+        |r| r.get::<_, i64>(0),
+    )?;
+    for row in waiting {
+        last += 1;
+        write(
+            g.tx,
+            "UPDATE message SET lamport=?2 WHERE rowid=?1",
+            params![row, integer(last)?],
+        )?;
+    }
+    write(
+        g.tx,
+        "UPDATE conversation SET lamport_max=?2 WHERE id=?1",
+        params![g.id.0.as_slice(), integer(last)?],
+    )?;
+    Ok(())
+}
+
 /// Seals what is due in the current state and keeps the entry. `Busy`: somebody who has to go could
 /// read it. That is judged here, where it is sealed, and nothing is.
 pub(super) fn seal(
@@ -785,11 +817,19 @@ pub(super) fn take_read(g: &Group<'_>, maker: DeviceId, lamport: u64) -> R<bool>
         "UPDATE group_chat SET read_in=NULL,read_to=?2 WHERE conversation=?1 AND read_to<=?2",
         params![g.id.0.as_slice(), integer(lamport)?],
     )?;
-    if lamport > here {
+    // Not `lamport_max`, which may be the place of texts that this device never had (`go_below`).
+    let newest = one(
+        g.tx,
+        "SELECT lamport FROM message WHERE conversation=?1 ORDER BY lamport DESC LIMIT 1",
+        params![g.id.0.as_slice()],
+        |r| uint(r, 0),
+    )?;
+    let newest = newest.unwrap_or(0);
+    if lamport > newest {
         write(
             g.tx,
             "UPDATE group_chat SET ahead_from=iif(ahead_to>=?2,ahead_from,?2),ahead_to=max(ahead_to,?3) WHERE conversation=?1",
-            params![g.id.0.as_slice(), integer(here)?, integer(lamport)?],
+            params![g.id.0.as_slice(), integer(newest)?, integer(lamport)?],
         )?;
     }
     see(g, lamport)
