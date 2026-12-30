@@ -410,7 +410,7 @@ struct NetworkAttempt {
     reserved: Option<(ConversationId, InstallationId)>,
     /// Sessions that get a copy of an `App` frame the recipient acknowledged (spec 5.3).
     copies: Vec<Session>,
-    /// `mls::Runtime::joined`.
+    /// The conversation's `mls::Runtime::joined`.
     joined: Arc<Notify>,
 }
 /// SHA-256 of the MLS ciphertext of a kind 17 `App` frame; `None` for any other frame (an M4
@@ -1375,6 +1375,7 @@ impl Manager {
                 pause.wait().await;
             }
             self.message_session(&session.conn, request)?;
+            self.messages.mls.joined.retain(|_, waiting| Arc::strong_count(waiting) > 1);
             let attempt = NetworkAttempt {
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 writes: self.messages.writes.clone(),
@@ -1390,7 +1391,7 @@ impl Manager {
                 frames: self.messages.mls.frames.clone(),
                 reserved: (!ahead.is_empty()).then_some((key.conversation, recipient)),
                 copies,
-                joined: self.messages.mls.joined.clone(),
+                joined: self.messages.mls.joined.entry(key.conversation).or_default().clone(),
             };
             // Nothing below can fail: the reservation is released by the attempt's result.
             if let Some(reserved) = attempt.reserved {

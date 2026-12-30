@@ -172,8 +172,9 @@ pub(crate) struct Runtime {
     /// Conversations that need a group; every poll drives `ensure_group` until it is ready.
     wanted: BTreeMap<ConversationId, PeerId>,
     outside: BTreeMap<ConversationId, Outside>,
-    /// A device took a Welcome: what it could not open before goes again (`copy_until_joined`).
-    pub(super) joined: Arc<tokio::sync::Notify>,
+    /// By conversation: a device took a Welcome, so the copies of texts that it could not open go again
+    /// (`copy_until_joined`). Kept while one waits, and gone with the contact, which gets none then.
+    pub(super) joined: BTreeMap<ConversationId, Arc<tokio::sync::Notify>>,
     phases: BTreeMap<ConversationId, Phase>,
     /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation;
     /// each is used for one Welcome from that installation.
@@ -1189,7 +1190,9 @@ impl Manager {
         };
         self.group_db(conversation, op, request).await?;
         if joined {
-            self.messages.mls.joined.notify_waiters();
+            if let Some(waiting) = self.messages.mls.joined.get(&conversation) {
+                waiting.notify_waiters();
+            }
             self.push_joined(conversation, recipient, request).await?;
         }
         let Some(peer) = self.conversation_peer(conversation, self.local()?.keys.peer_id()) else {
@@ -1585,14 +1588,15 @@ impl Manager {
         Ok(())
     }
 
-    /// The conversation stops getting a group or members: it is not driven again, and answers to the
-    /// requests still out find nothing to continue.
+    /// The conversation stops getting a group or members: it is not driven again, answers to the
+    /// requests still out find nothing to continue, and no copy of a text waits for a device to join.
     pub(super) fn stop_group_setup(&mut self, conversation: ConversationId) {
         self.messages.mls.collecting.remove(&conversation);
         self.messages.mls.sync.remove(&conversation);
         self.messages.mls.wanted.remove(&conversation);
         self.messages.mls.outside.remove(&conversation);
         self.messages.mls.phases.remove(&conversation);
+        self.messages.mls.joined.remove(&conversation);
     }
 
     /// Drops the conversation's group if no device of `peer` has taken it: each one's Welcome
