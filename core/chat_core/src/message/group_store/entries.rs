@@ -1586,7 +1586,8 @@ pub(super) fn carries(g: &Group<'_>, hash: EntryHash, maker: DeviceId, text: Mes
     Ok(())
 }
 
-/// `by` has these entries. A queued text may then be `sent`, and an own Commit is no longer unproven.
+/// `by` has these entries. A queued text may then be `sent`, and an own Commit is no longer unproven. That
+/// takes no more than a leaf: whoever left may be the only one linked, and waits for the next Commit.
 pub(super) fn handed(
     g: &Group<'_>,
     hashes: &[EntryHash],
@@ -1594,7 +1595,8 @@ pub(super) fn handed(
     met: Met,
 ) -> R<Vec<MessageKey>> {
     let mut sent = Vec::new();
-    if by == g.me || !g.now.allows(by) {
+    let allowed = g.now.allows(by);
+    if by == g.me || !allowed && leaves(g)?.iter().all(|leaf| leaf.device != by) {
         return Ok(sent);
     }
     for hash in hashes {
@@ -1609,7 +1611,9 @@ pub(super) fn handed(
         if let Some(Some(commit)) = commit {
             states::prove(g, commit)?;
         }
-        sent.extend(self::sent(g, *hash, by.peer, met)?);
+        if allowed {
+            sent.extend(self::sent(g, *hash, by.peer, met)?);
+        }
     }
     if !sent.is_empty() {
         g.changed()?;
