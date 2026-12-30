@@ -5,14 +5,12 @@ import 'package:chat_app/account/account_routes.dart';
 import 'package:chat_app/mailbox/mailbox_client.dart';
 import 'package:chat_app/mailbox/mailbox_model.dart';
 import 'package:chat_app/mailbox/mailbox_settings_screen.dart';
-import 'package:chat_app/main.dart';
 import 'package:chat_app/src/rust/api/chat.dart' show ErrorCode;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_mailbox.dart';
-import 'support/fake_network_client.dart';
 
 const _pcSwitch = '이 PC를 메일박스로 쓰기';
 const _deviceSwitch = '이 기기를 메일박스로 쓰기';
@@ -222,10 +220,16 @@ void main() {
   });
 
   // Measured 2026-12-30: Windows reports null at the first build, and a window
-  // that never had the focus gets no `resumed` that would start it later.
-  for (final launched in [null, AppLifecycleState.inactive]) {
-    test('Windows: an Active account starts the network without the focus '
-        '($launched)', () async {
+  // without the focus or in the tray gets no `resumed` that would start it
+  // later. Autostart is --tray: a mailbox PC works before its window is ever
+  // opened (M6 spec 8.1).
+  for (final launched in [
+    null,
+    AppLifecycleState.inactive,
+    AppLifecycleState.hidden,
+  ]) {
+    test('Windows: an Active account starts the network without the focus or '
+        'a window on screen ($launched)', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       final client = FakeMailboxClient();
@@ -239,28 +243,6 @@ void main() {
       await model.accountActive();
       await pumpEventQueue();
       expect((client.starts, client.foregrounds), (1, 0));
-    });
-  }
-
-  for (final launched in [null, AppLifecycleState.inactive]) {
-    test('Windows: a --tray start waits until its window is resumed '
-        '($launched)', () async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      final client = FakeMailboxClient();
-      final model = MailboxModel(
-        client,
-        FakeMailboxPlatform(),
-        startedInTray: true,
-        lifecycle: () => launched,
-      );
-      addTearDown(model.dispose);
-      await model.accountActive();
-      await pumpEventQueue();
-      expect((client.starts, client.foregrounds), (0, 0));
-      model.lifecycle(AppLifecycleState.resumed);
-      await pumpEventQueue();
-      expect(client.foregrounds, 1);
     });
   }
 
@@ -280,33 +262,6 @@ void main() {
       expect((client.starts, client.foregrounds), (0, 0));
     });
   }
-
-  testWidgets('the app tells its mailbox model of a --tray start', (
-    tester,
-  ) async {
-    for (final (tray, starts) in [(false, 1), (true, 0)]) {
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      final core = FakeNetworkClient();
-      final accounts = AccountModel(ActiveAccountClient());
-      await accounts.open();
-      final client = FakeMailboxClient()..firstLinkShown = true;
-      await tester.pumpWidget(
-        ChatApp(
-          key: ValueKey(tray),
-          core: core,
-          account: accounts,
-          mailbox: client,
-          mailboxPlatform: FakeMailboxPlatform(),
-          startedInTray: tray,
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(client.starts, starts, reason: 'tray $tray');
-      await tester.pumpWidget(const SizedBox());
-      accounts.dispose();
-      await core.controller.close();
-    }
-  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets(
     'exit hands off for at most 2 s, then quits',

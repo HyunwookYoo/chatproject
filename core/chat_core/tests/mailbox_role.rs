@@ -352,3 +352,45 @@ async fn sync_now_dials_announced_mailbox_first() {
         [installation_of(last), installation_of(first)]
     );
 }
+
+/// Spec 8.1: the PC starts at login into the tray. Its app starts the network, and as its window is
+/// not opened it never syncs by itself (`mailbox_sync_now`). It is a mailbox all the same: the
+/// phone that stayed on dials it again, it takes a contact's text while the phone is off and gives
+/// it to the phone that comes back, and it delivers what the phone hands over.
+#[tokio::test]
+async fn a_mailbox_started_in_the_tray_works_without_a_sync_of_its_own() {
+    let (mut a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let pc = a.pop().unwrap();
+    let phone = a.pop().unwrap();
+    pc.account.set_mailbox(true).await.unwrap();
+    settle!([&phone, &pc], announced(&phone, &pc).await == Some(true));
+
+    // It was off for longer than a session without answers lasts.
+    let pc_id = installation(&pc).await;
+    let pc_dir = stop(pc);
+    for other in [&phone, &b1] {
+        other.account.mls_test_close_session(pc_id).await.unwrap();
+    }
+    let pc = start(pc_dir, net.clone()).await;
+    link(&pc, &phone).await;
+    link(&pc, &b1).await;
+    let phone_id = installation(&phone).await;
+    settle!(
+        [&phone, &pc, &b1],
+        announces(&pc).await.contains(&(phone_id, true)) && mailbox_ok(&phone)
+    );
+
+    let phone_dir = stop(phone);
+    b1.account.mls_test_close_session(phone_id).await.unwrap();
+    delivered(&b1, &pc, &[], 1).await;
+    let phone = on(phone_dir, &net, &[&pc]).await;
+    settle!(
+        [&phone, &pc, &b1],
+        texts_from(&phone, conv, b1.peer).await.len() == 1 && mailbox_ok(&phone)
+    );
+
+    let key = send(&phone, &b1, 2, "handed over").await.key;
+    assert_eq!(phone.account.mailbox_background().await.unwrap(), 1);
+    settle!([&phone, &pc, &b1], message(&b1, key).await.is_some());
+    assert!(pc.account.mailbox_test_sync_dials().await.unwrap().is_empty());
+}

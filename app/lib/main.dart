@@ -59,7 +59,6 @@ class ChatApp extends StatefulWidget {
     this.push,
     this.pushHost = const ChannelPushHost(),
     this.pushUrl,
-    this.startedInTray = false,
   });
 
   final CoreClient core;
@@ -75,9 +74,6 @@ class ChatApp extends StatefulWidget {
 
   /// Debug `--push-url`.
   final String? pushUrl;
-
-  /// Windows `--tray`.
-  final bool startedInTray;
 
   @override
   State<ChatApp> createState() => _ChatAppState();
@@ -111,11 +107,7 @@ class _ChatAppState extends State<ChatApp> {
     final client = widget.mailbox;
     if (client == null) return;
     final platform = widget.mailboxPlatform;
-    final mailbox = _mailbox = MailboxModel(
-      client,
-      platform,
-      startedInTray: widget.startedInTray,
-    );
+    final mailbox = _mailbox = MailboxModel(client, platform);
     final messages = widget.messages;
     // Android's notifications are Kotlin's, with or without Flutter (M7 spec
     // 5.5); posting from Dart too would alert twice.
