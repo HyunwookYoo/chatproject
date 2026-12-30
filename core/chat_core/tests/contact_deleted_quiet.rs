@@ -17,6 +17,11 @@ fn dials(from: &Fixture, seed: u8) -> usize {
 /// stand still, and B1 sends A2 its Welcome again after a second. C is another contact of B1, without a
 /// group with it. Returns A1, A2, B1, C1 and the text.
 async fn a_copy_that_waits() -> ([Fixture; 4], MessageKey) {
+    a_first_text(false).await
+}
+
+/// The same. With `held` the copy is still out: A2's refusal has not come back.
+async fn a_first_text(held: bool) -> ([Fixture; 4], MessageKey) {
     const C: u8 = 3;
     const C1: u8 = 16;
     let records = [(A, record(A, &[A1, A2], 0)), (B, record(B, &[B1], 0)), (C, record(C, &[C1], 0))];
@@ -38,6 +43,7 @@ async fn a_copy_that_waits() -> ([Fixture; 4], MessageKey) {
         x.account.connect_account(b1.peer).await.unwrap();
         conversation(x, &b1).await;
     }
+    b1.account.mls_test_hold_copies(held).await.unwrap();
     let key = send(&b1, &a1, 1, "first").await.key;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while app_ciphertexts(&b1).await.len() < 2 {
@@ -72,6 +78,19 @@ async fn a_waiting_copy_ends_with_the_contact_while_its_device_joins() {
     let before = app_ciphertexts(&b1).await.len();
     b1.account.delete_contact(a1.peer).await.unwrap();
     b1.account.mls_test_hold_welcomes(false).await.unwrap();
+    pass(&[&a1, &a2, &b1], 40).await;
+    assert_eq!(app_ciphertexts(&b1).await.len(), before);
+    assert!(message(&a2, key).await.is_none());
+}
+
+/// The contact is deleted while the copy itself is out. A1's Welcome came meanwhile, and it would send the
+/// copy again.
+#[tokio::test]
+async fn a_copy_that_is_out_goes_only_once_to_a_deleted_contact() {
+    let ([a1, a2, b1, _c1], key) = a_first_text(true).await;
+    b1.account.delete_contact(a1.peer).await.unwrap();
+    let before = app_ciphertexts(&b1).await.len();
+    b1.account.mls_test_hold_copies(false).await.unwrap();
     pass(&[&a1, &a2, &b1], 40).await;
     assert_eq!(app_ciphertexts(&b1).await.len(), before);
     assert!(message(&a2, key).await.is_none());

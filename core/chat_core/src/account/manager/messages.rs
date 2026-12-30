@@ -18,7 +18,7 @@ use crate::mls::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::message::scheduler::Dispatch;
 /// A device that answered a text with `ContactRequired` is asked to take one again after this
@@ -410,8 +410,10 @@ struct NetworkAttempt {
     reserved: Option<(ConversationId, InstallationId)>,
     /// Sessions that get a copy of an `App` frame the recipient acknowledged (spec 5.3).
     copies: Vec<Session>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    held: Arc<tokio::sync::Mutex<()>>,
     /// The conversation's `mls::Runtime::joined`.
-    joined: Arc<Notify>,
+    joined: watch::Receiver<()>,
 }
 /// SHA-256 of the MLS ciphertext of a kind 17 `App` frame; `None` for any other frame (an M4
 /// receipt, or the M4-peer fixture's text).
@@ -594,6 +596,8 @@ impl NetworkAttempt {
                     wire.clone(),
                     #[cfg(all(feature = "test-hooks", debug_assertions))]
                     self.frames.clone(),
+                    #[cfg(all(feature = "test-hooks", debug_assertions))]
+                    self.held.clone(),
                 ));
                 copied.push(SentCopy {
                     session,
@@ -616,20 +620,25 @@ impl NetworkAttempt {
 /// answers its first Welcome `Busy`, so the first text of a group is there before it joins.
 async fn copy_until_joined(
     authority: Arc<Authority>,
-    joined: Arc<Notify>,
+    mut joined: watch::Receiver<()>,
     lease: SessionLease,
     frame: Arc<Vec<u8>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))] frames: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))] held: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<MlsReply, ErrorCode> {
     let until = tokio::time::Instant::now() + COPY_JOIN_WAIT;
     loop {
         // From before the answer, so that a Welcome taken meanwhile counts.
-        let welcomed = joined.notified();
+        joined.borrow_and_update();
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         frames.lock().unwrap().push(frame.to_vec());
         let answer = super::mls::exchange(&lease.session, &frame).await;
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        drop(held.lock().await);
         if !matches!(answer, Ok(MlsReply::DecryptFailed { class: CLASS_NO_GROUP, .. }))
-            || tokio::time::timeout_at(until, welcomed).await.is_err()
+            || !matches!(tokio::time::timeout_at(until, joined.changed()).await, Ok(Ok(())))
+            // The contact is gone.
+            || joined.has_changed().is_err()
             || !authority.permits(&lease)
         {
             return answer;
@@ -1375,7 +1384,7 @@ impl Manager {
                 pause.wait().await;
             }
             self.message_session(&session.conn, request)?;
-            self.messages.mls.joined.retain(|_, waiting| Arc::strong_count(waiting) > 1);
+            self.messages.mls.joined.retain(|_, waiting| waiting.receiver_count() > 0);
             let attempt = NetworkAttempt {
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 writes: self.messages.writes.clone(),
@@ -1391,7 +1400,9 @@ impl Manager {
                 frames: self.messages.mls.frames.clone(),
                 reserved: (!ahead.is_empty()).then_some((key.conversation, recipient)),
                 copies,
-                joined: self.messages.mls.joined.entry(key.conversation).or_default().clone(),
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                held: self.messages.mls.copies.clone(),
+                joined: self.messages.mls.joined.entry(key.conversation).or_default().subscribe(),
             };
             // Nothing below can fail: the reservation is released by the attempt's result.
             if let Some(reserved) = attempt.reserved {

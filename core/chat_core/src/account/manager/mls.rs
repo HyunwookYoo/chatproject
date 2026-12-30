@@ -174,7 +174,7 @@ pub(crate) struct Runtime {
     outside: BTreeMap<ConversationId, Outside>,
     /// By conversation: a device took a Welcome, so the copies of texts that it could not open go again
     /// (`copy_until_joined`). Kept while one waits, and gone with the contact, which gets none then.
-    pub(super) joined: BTreeMap<ConversationId, Arc<tokio::sync::Notify>>,
+    pub(super) joined: BTreeMap<ConversationId, tokio::sync::watch::Sender<()>>,
     phases: BTreeMap<ConversationId, Phase>,
     /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation;
     /// each is used for one Welcome from that installation.
@@ -251,6 +251,11 @@ pub(crate) struct Runtime {
     /// The same for the answers to Welcomes that go on their own, not ahead of a text.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     hold_welcomes: bool,
+    /// Test: the answers to copies of texts wait while it is locked, which `hold_copies` does.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(super) copies: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    hold_copies: Option<tokio::sync::OwnedMutexGuard<()>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     held_answers: Vec<MlsEvent>,
     /// What this device answers a `KeyPackageRequest` with, instead of a KeyPackage of its own.
@@ -563,6 +568,7 @@ pub(crate) enum MlsTest {
     HoldDelivery(bool),
     HoldAnswers(bool),
     HoldWelcomes(bool),
+    HoldCopies(bool),
     HeldGone,
     Dialing(InstallationId),
     AnswerKeyPackages(Option<MlsReply>),
@@ -627,6 +633,10 @@ impl AccountHandle {
     /// As `mls_test_hold_answers`, for the answers to Welcomes that go on their own.
     pub async fn mls_test_hold_welcomes(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldWelcomes(hold)).await.map(|_| ())
+    }
+    /// The same for the answers to copies of texts.
+    pub async fn mls_test_hold_copies(&self, hold: bool) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::HoldCopies(hold)).await.map(|_| ())
     }
     /// Holds the answers to this device's group setup requests (`GroupQuery`, and
     /// `KeyPackageRequest`) and to the dial of a connect, or handles the held ones and stops holding.
@@ -838,6 +848,11 @@ impl Manager {
             }
             MlsTest::HoldDelivery(hold) => {
                 self.messages.mls.hold_delivery = hold;
+                MlsTestReply::Done
+            }
+            MlsTest::HoldCopies(hold) => {
+                let mls = &mut self.messages.mls;
+                mls.hold_copies = hold.then(|| mls.copies.clone().try_lock_owned().unwrap());
                 MlsTestReply::Done
             }
             MlsTest::HoldAnswers(hold) | MlsTest::HoldWelcomes(hold) => {
@@ -1203,7 +1218,7 @@ impl Manager {
         self.group_db(conversation, op, request).await?;
         if joined {
             if let Some(waiting) = self.messages.mls.joined.get(&conversation) {
-                waiting.notify_waiters();
+                waiting.send_replace(());
             }
             self.push_joined(conversation, recipient, request).await?;
         }
