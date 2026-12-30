@@ -219,6 +219,50 @@ void main() {
     }
   });
 
+  // Measured 2026-12-30: Windows reports null at the first build, and a window
+  // without the focus or in the tray gets no `resumed` that would start it
+  // later. Autostart is --tray: a mailbox PC works before its window is ever
+  // opened (M6 spec 8.1).
+  for (final launched in [
+    null,
+    AppLifecycleState.inactive,
+    AppLifecycleState.hidden,
+  ]) {
+    test('Windows: an Active account starts the network without the focus or '
+        'a window on screen ($launched)', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final client = FakeMailboxClient();
+      final model = MailboxModel(
+        client,
+        FakeMailboxPlatform(),
+        lifecycle: () => launched,
+      );
+      addTearDown(model.dispose);
+      await model.accountActive();
+      await model.accountActive();
+      await pumpEventQueue();
+      expect((client.starts, client.foregrounds), (1, 0));
+    });
+  }
+
+  for (final phone in [TargetPlatform.android, TargetPlatform.iOS]) {
+    test('$phone: `inactive` is a passing state and starts nothing', () async {
+      debugDefaultTargetPlatformOverride = phone;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final client = FakeMailboxClient();
+      final model = MailboxModel(
+        client,
+        FakeMailboxPlatform(),
+        lifecycle: () => AppLifecycleState.inactive,
+      );
+      addTearDown(model.dispose);
+      await model.accountActive();
+      await pumpEventQueue();
+      expect((client.starts, client.foregrounds), (0, 0));
+    });
+  }
+
   testWidgets(
     'exit hands off for at most 2 s, then quits',
     (tester) async {

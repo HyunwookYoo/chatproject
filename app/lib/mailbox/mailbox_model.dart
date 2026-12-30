@@ -54,14 +54,16 @@ class MailboxModel extends ChangeNotifier {
   bool get firstLinkDone => !windows || loaded && firstLinkShown;
 
   /// The account is Active: load the setting once and tell the platform. On
-  /// screen the network starts at once (user decision 2026-11-15); a launch in
-  /// the background waits until the app is resumed. Becoming Active syncs
+  /// screen the network starts at once (user decision 2026-11-15); a phone's
+  /// launch in the background waits until the app is resumed. Windows never
+  /// waits: a window without the focus or in the tray (--tray, a mailbox from
+  /// login on) may get no `resumed` at all. Becoming Active syncs
   /// nothing by itself: an own-device sync right as a device joins could find
   /// its other device not ready yet (e2e m6 run 43719156130); resumes sync.
   Future<void> accountActive() {
     if (!_active) {
       _active = true;
-      if (_lifecycle() == AppLifecycleState.resumed) {
+      if (windows || _lifecycle() == AppLifecycleState.resumed) {
         unawaited(_core(client.startNetwork));
       }
     }
