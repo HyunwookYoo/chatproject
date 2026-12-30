@@ -460,7 +460,7 @@ fn native_items(items: Vec<chat_core::NotifyItem>, open: Option<i32>) -> Vec<Nat
 /// The inviter's notification of a new contact (invite consent spec 4); the first message
 /// from that contact replaces it, since both use the conversation's id.
 fn intro_item(conversation: &ConversationId, alias: &str) -> NativeNotifyItem {
-    let body = if alias.is_empty() {
+    let body = if alias.trim().is_empty() {
         "내 초대로 새 연락처가 추가됐어요".to_owned()
     } else {
         format!("\u{2068}{alias}\u{2069}님이 내 초대로 연락처에 추가됐어요")
@@ -809,7 +809,7 @@ mod tests {
         assert!(forwarder.send(CoreEvent::Notify {
             items: vec![
                 item([0x00, 0x00, 0x01, 0x02], 1, 1, "Alice", Some("hello")),
-                item([0xff, 0xff, 0xff, 0xfe], 0, 3, "", None),
+                item([0xff, 0xff, 0xff, 0xfe], 0, 3, " ", None),
                 item([0x80, 0x00, 0x00, 0x00], 0, 0, "Bob", None),
                 chat_core::NotifyItem { silenced: true, ..item([0x00, 0x00, 0x00, 0x07], 0, 2, "Carol", Some("late")) },
             ],
@@ -919,7 +919,9 @@ mod tests {
         assert_eq!(item.body, "\u{2068}에이\u{2069}님이 내 초대로 연락처에 추가됐어요");
         assert!(!item.update && !item.silent && !item.cancel);
         assert_eq!(item.conversation, conv.0.to_vec());
-        assert_eq!(intro_item(&conv, "").body, "내 초대로 새 연락처가 추가됐어요");
+        for no_name in ["", " "] {
+            assert_eq!(intro_item(&conv, no_name).body, "내 초대로 새 연락처가 추가됐어요");
+        }
     }
 
     #[test]

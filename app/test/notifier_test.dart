@@ -218,14 +218,16 @@ void main() {
         update: false,
       ),
     ]);
-    bus.add(
-      r.ChatEvent.contactIntroduced(
-        peer: _bytes(8),
-        conversation: _bytes(2),
-        alias: '',
-      ),
-    );
-    expect(platform.notifications.last.body, '내 초대로 새 연락처가 추가됐어요');
+    for (final alias in ['', ' ']) {
+      bus.add(
+        r.ChatEvent.contactIntroduced(
+          peer: _bytes(8),
+          conversation: _bytes(2),
+          alias: alias,
+        ),
+      );
+      expect(platform.notifications.last.body, '내 초대로 새 연락처가 추가됐어요');
+    }
     final messages = m.FakeMessageClient()..conversations = [];
     addTearDown(messages.controller.close);
     Future<Room?> tap() =>

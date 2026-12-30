@@ -146,7 +146,7 @@ class Notifier {
       platform.notify(
         id: id,
         title: '새 연락처',
-        body: alias.isEmpty
+        body: alias.trim().isEmpty
             ? '내 초대로 새 연락처가 추가됐어요'
             : '${isolatedName(alias)}님이 내 초대로 연락처에 추가됐어요',
         update: false,
