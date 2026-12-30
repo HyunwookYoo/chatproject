@@ -6,7 +6,11 @@ class InviteLinks {
   static bool isPublicInvite(String value) =>
       value.startsWith('chatproject:identity-invite/');
   static const _channel = MethodChannel('chat_app/account_storage');
+
+  /// Whose handler the channel has. A new page starts before the old one is gone.
+  static InviteLinks? _listening;
   Future<void> start(void Function(String) onInvite) async {
+    _listening = this;
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'identityInvite' &&
           call.arguments is String &&
@@ -26,5 +30,9 @@ class InviteLinks {
     }
   }
 
-  void dispose() => _channel.setMethodCallHandler(null);
+  void dispose() {
+    if (_listening != this) return;
+    _listening = null;
+    _channel.setMethodCallHandler(null);
+  }
 }
