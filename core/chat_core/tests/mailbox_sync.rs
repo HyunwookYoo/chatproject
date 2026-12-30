@@ -1380,6 +1380,36 @@ async fn an_answer_between_two_lost_ones_keeps_the_link() {
     assert_eq!((attempts(&a2).await, closed(&a2).await), (was, 0));
 }
 
+/// The answer to a revocation is an answer like any other. The network then refuses the new record, so the
+/// devices keep the link they have.
+#[tokio::test]
+async fn an_answer_to_a_revocation_between_two_lost_pulls_keeps_the_link() {
+    let ra = record(A, &[A1, A2, A3], 0);
+    let net = backend(&[(A, ra.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let a2 = device(A, A2, &ra, &net).await;
+    link(&a1, &a2).await;
+    a2.account.mailbox_sync_now().await.unwrap();
+    settle!([&a1, &a2], own_session(&a2, &a1).await && pulled(&a2).await > 0);
+    quiet(&[&a1, &a2]).await;
+    *net.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
+    // The clocks stand still, so nothing else is asked over the link.
+    for lost in 1..=2 {
+        let failed = pulls_failed(&a2).await;
+        a2.account.mailbox_test_fail_pulls(1).await.unwrap();
+        a2.account.mailbox_sync_now().await.unwrap();
+        settle!(STILL, pulls_failed(&a2).await > failed);
+        if lost == 1 {
+            let third = derive_device(Secret32::from([A3; 32])).unwrap().installation_id();
+            a2.account.revoke_device(third).await.unwrap_err();
+            assert_eq!(a1.view().await.publication.tombstones.len(), 1, "A1 was asked");
+            assert!(a2.view().await.publication.pending_notifications.is_empty(), "A1 answered");
+        }
+    }
+    assert_eq!(closed(&a2).await, 0);
+    assert!(own_session(&a2, &a1).await);
+}
+
 /// Both devices close the link at the same moment, and both dial. One session is left on each side, and it
 /// works both ways.
 #[tokio::test]

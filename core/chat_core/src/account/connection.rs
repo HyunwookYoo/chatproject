@@ -608,7 +608,7 @@ impl Registry {
                         session.conn.open_bi().await.map_err(|_| wire::invalid())?;
                     auth::write_frame(&mut send, &body).await?;
                     send.finish().map_err(|_| wire::invalid())?;
-                    let _ = auth::read_frame(&mut recv, 1100).await?;
+                    let _ = session.answer(&mut recv, 1100).await?;
                     Ok::<(), CoreError>(())
                 };
                 tokio::select! {biased;_=cancel.cancelled()=>{},_=tokio::time::timeout(Duration::from_secs(5),work)=>{}}
@@ -675,7 +675,7 @@ impl RevocationNotifier for Notifier {
                     send.write_all(&expected)
                         .await
                         .map_err(|_| wire::invalid())?;
-                    let response = auth::read_frame(&mut recv, 65536).await?;
+                    let response = session.answer(&mut recv, 65536).await?;
                     if response != expected[4..]
                         || self.clock.unix_seconds() >= session.grant.expires_at
                         || session.conn.close_reason().is_some()
