@@ -300,6 +300,21 @@ void main() {
       await client.controller.close();
     },
   );
+  test('a --tray start is passed to the app', () async {
+    final client = FakeNetworkClient();
+    for (final arguments in [
+      <String>[],
+      ['--tray'],
+    ]) {
+      final app = await bootstrap(
+        arguments,
+        initializeRust: () async {},
+        createClient: (_) => client,
+      );
+      expect((app as ChatApp).startedInTray, arguments.isNotEmpty);
+    }
+    await client.controller.close();
+  });
 }
 
 class OrderedClient extends FakeNetworkClient {

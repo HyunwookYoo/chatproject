@@ -63,6 +63,7 @@ Future<Widget> bootstrap(
       network: core is NetworkClient ? core as NetworkClient : null,
       push: core is FrbCoreClient ? const FrbPushClient() : null,
       pushUrl: pushUrl,
+      startedInTray: arguments.contains('--tray'),
     );
     return accountModel == null
         ? app
