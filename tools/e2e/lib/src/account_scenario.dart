@@ -345,7 +345,18 @@ Future<void> runAccountScenario(
       // Since M6 connect_account keeps a ready session (it dials only devices
       // without one), so each later proof starts with no session: A's network
       // restarts, both sides see the proof gone, and the routes are renewed.
+      // Before that, both introductions are answered: a side with an open one
+      // dials by itself once the session is gone, and the next proof would then
+      // find that session, made under a record looked up before the pause.
       Future<void> dropSessions() async {
+        for (final p in [a, b]) {
+          await until(
+            p,
+            (v) => (v['contacts'] as List).every(
+              (c) => (c as Map)['introducing'] == false,
+            ),
+          );
+        }
         await a.call('network_stop', {});
         for (final p in [a, b]) {
           await until(p, (v) => !proved(v));

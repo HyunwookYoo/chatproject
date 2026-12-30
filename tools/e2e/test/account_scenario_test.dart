@@ -441,6 +441,10 @@ class AccountFixture {
   var serial = 0;
   bool networkStopped = false;
   bool startingTicket = false;
+
+  /// Snapshots of b until its introduction is answered; null before the first session.
+  int? introLooks;
+  bool dialsAlone = false;
   List<int> transport(String name) => [
     name == 'a' ? 1 : 2,
     stores[name]!,
@@ -516,6 +520,8 @@ class AccountFixture {
           startingTicket = false;
         case 'network_stop':
           networkStopped = true;
+          // As the core: who still has to introduce itself dials when the session ends.
+          dialsAlone = (introLooks ?? 0) > 0;
           for (final s in states.values) {
             s['contacts'] = [
               {'verified': true, 'device_unverified': true},
@@ -525,6 +531,16 @@ class AccountFixture {
         case 'network_start':
           networkStopped = false;
           startingTicket = true;
+          if (dialsAlone) {
+            for (final s in states.values) {
+              s['contacts'] = [
+                {'verified': true, 'device_unverified': false},
+              ];
+              s['remote_records'] = [
+                {'cached': false},
+              ];
+            }
+          }
         case 'account_local_route':
           if (args['ticket'] is! String) {
             socket.add(
@@ -552,7 +568,8 @@ class AccountFixture {
             );
             return;
           }
-          for (final s in states.values) {
+          introLooks ??= 4;
+          for (final MapEntry(key: who, value: s) in states.entries) {
             // As in M6: a ready session stays as it is; only a new one
             // carries this proof's provenance.
             if ((s['contacts'] as List).any(
@@ -561,13 +578,24 @@ class AccountFixture {
               continue;
             }
             s['contacts'] = [
-              {'verified': true, 'device_unverified': false},
+              {
+                'verified': true,
+                'device_unverified': false,
+                'introducing': who == 'b' && introLooks! > 0,
+              },
             ];
             s['remote_records'] = [
               {'cached': controller.recordLookupsPaused},
             ];
           }
         case 'account_local_snapshot':
+          if (name == 'b' && (introLooks ?? 0) > 0) {
+            introLooks = introLooks! - 1;
+            if (introLooks == 0) {
+              ((state['contacts'] as List).single as Map)['introducing'] =
+                  false;
+            }
+          }
           result = state;
         case 'account_local_begin_create':
           result = {
