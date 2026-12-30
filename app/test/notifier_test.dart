@@ -75,6 +75,14 @@ void main() {
     expect(platform.cancelled, isEmpty);
   });
 
+  test('what is shown goes with the account', () async {
+    notify([_item(1, 3, 3), _item(2, 1, 1)]);
+    final shown = platform.notifications.map((n) => n.id).toList();
+    await notifier.dispose();
+    expect(shown, hasLength(2));
+    expect(platform.cancelled, shown);
+  });
+
   test('a conversation without a contact alias is titled 새 메시지', () {
     notify([_item(2, 1, 1)]);
     expect(platform.notifications.single.title, '새 메시지');

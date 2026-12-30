@@ -114,6 +114,14 @@ class MailboxChannel(private val activity: FlutterActivity, messenger: BinaryMes
                 intValue(call.arguments) ?: return result.error("invalid_argument", null, null)
                 result.success(null)
             }
+            "clearNotifications" -> {
+                for (shown in notifications.activeNotifications) {
+                    if (shown.tag == Notifications.TAG || shown.tag == Notifications.GENERIC_TAG) {
+                        notifications.cancel(shown.tag, shown.id)
+                    }
+                }
+                result.success(null)
+            }
             "setOpenConversation" -> {
                 val id = call.arguments
                 if (id != null && intValue(id) == null) return result.error("invalid_argument", null, null)

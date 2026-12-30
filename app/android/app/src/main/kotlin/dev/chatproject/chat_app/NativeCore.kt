@@ -25,10 +25,11 @@ object NativeCore {
         return AccountKeyStore(app).storageRoot(File(app.filesDir, "core").path)
     }
 
-    // Starts the core and opens the account once per process; blocks, so never on the main thread.
+    // Starts the core and opens the account unless both are there already; blocks, so never on the main thread.
     @Synchronized
     fun ensureStarted(context: Context): NativeInfo {
-        info?.let { return it }
+        // An erase of the account starts the core again.
+        info?.takeIf { it.instanceId == nativeInstanceId() }?.let { return it }
         val started = try {
             nativeStart(storageRoot(context), debugPushUrl)
         } catch (error: NativeException.Core) {

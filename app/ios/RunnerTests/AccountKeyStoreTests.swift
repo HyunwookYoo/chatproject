@@ -88,7 +88,8 @@ final class AccountKeyStoreTests: XCTestCase {
     for name in ["store.id", "key.wrap", "account.bin", ".store.id.tmp", ".key.wrap.tmp", ".account.bin.tmp",
       "db.sqlite3", "db.sqlite3-wal", "db.sqlite3-shm", "db.keys", "db.keys.pending",
       ".db.keys.tmp", ".db.keys.pending.tmp", "storage.mode", ".storage.mode.tmp",
-      "migration.prep", ".migration.prep.tmp", "migration.checkpoint", ".migration.checkpoint.tmp"] {
+      "migration.prep", ".migration.prep.tmp", "migration.checkpoint", ".migration.checkpoint.tmp",
+      "account.erase"] {
       let artifact = owned.appendingPathComponent(name)
       try Data([1]).write(to: artifact)
       defer { try? manager.removeItem(at: artifact) }

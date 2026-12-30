@@ -43,6 +43,7 @@ Future<String> accountStorageRoot(String existing) async {
       '.migration.prep.tmp',
       'migration.checkpoint',
       '.migration.checkpoint.tmp',
+      'account.erase',
     ]) {
       if (await FileSystemEntity.type(
             '$existing${Platform.pathSeparator}$name',

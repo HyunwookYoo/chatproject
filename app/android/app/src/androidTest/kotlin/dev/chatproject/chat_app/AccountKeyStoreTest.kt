@@ -104,7 +104,8 @@ class AccountKeyStoreTest {
             for (name in listOf("store.id", "key.wrap", "account.bin", ".store.id.tmp", ".key.wrap.tmp", ".account.bin.tmp",
                 "db.sqlite3", "db.sqlite3-wal", "db.sqlite3-shm", "db.keys", "db.keys.pending",
                 ".db.keys.tmp", ".db.keys.pending.tmp", "storage.mode", ".storage.mode.tmp",
-                "migration.prep", ".migration.prep.tmp", "migration.checkpoint", ".migration.checkpoint.tmp")) {
+                "migration.prep", ".migration.prep.tmp", "migration.checkpoint", ".migration.checkpoint.tmp",
+                "account.erase")) {
                 val artifact = java.io.File(legacy, name)
                 artifact.writeBytes(byteArrayOf(1))
                 try {

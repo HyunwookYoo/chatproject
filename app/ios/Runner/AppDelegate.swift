@@ -74,8 +74,9 @@ import UserNotifications
 /// error when that folder cannot be excluded from backups, so no state file is written) and
 /// `takeOpenedTag()` (the `t` of a notification tapped before Dart listened, once),
 /// `permissionStatus()` ("granted", "denied", or "notDetermined" while neither iOS nor the
-/// permission screen's "나중에" answered), `markPermissionAsked()` ("나중에") and
-/// `openNotificationSettings()` (this app's page in Settings). Swift calls
+/// permission screen's "나중에" answered), `markPermissionAsked()` ("나중에"),
+/// `openNotificationSettings()` (this app's page in Settings) and `clearNotifications()` (the app
+/// has no account, so nothing it showed is of one). Swift calls
 /// `tokenChanged(hex)` when iOS gives a token and `notificationOpened(t)` on a tap; Dart answers
 /// true when it took the tap.
 ///
@@ -142,6 +143,9 @@ final class PushHost: NSObject, UNUserNotificationCenterDelegate {
         if let url = URL(string: UIApplication.openSettingsURLString) {
           UIApplication.shared.open(url)
         }
+        result(nil)
+      case "clearNotifications":
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         result(nil)
       case "token":
         result(self.token)

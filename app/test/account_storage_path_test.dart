@@ -34,6 +34,7 @@ void main() {
           '.migration.prep.tmp',
           'migration.checkpoint',
           '.migration.checkpoint.tmp',
+          'account.erase',
         ]) {
           final artifact = File('${directory.path}/$name');
           await artifact.writeAsBytes([1]);

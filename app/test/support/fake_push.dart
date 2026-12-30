@@ -121,6 +121,9 @@ class FakePushHost implements PushHost {
   }
 
   @override
+  Future<void> clearNotifications() async => calls.add('clearNotifications');
+
+  @override
   Future<void> setOpenConversation(int? id) async =>
       calls.add('setOpenConversation:$id');
 

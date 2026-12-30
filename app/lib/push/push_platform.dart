@@ -35,6 +35,9 @@ abstract interface class PushHost {
   /// iOS: the `t` of a notification tapped before Dart listened, once.
   Future<String?> takeOpenedTag();
 
+  /// Takes away the notifications that are shown.
+  Future<void> clearNotifications();
+
   /// Android: the notification id of the conversation on screen, or null.
   Future<void> setOpenConversation(int? id);
 
@@ -101,6 +104,9 @@ class ChannelPushHost implements PushHost {
   @override
   Future<String?> takeOpenedTag() =>
       _isIos ? _call<String>('', 'takeOpenedTag') : Future.value();
+  @override
+  Future<void> clearNotifications() =>
+      _call<void>('clearNotifications', 'clearNotifications');
   @override
   Future<void> setOpenConversation(int? id) =>
       _isAndroid ? _call<void>('setOpenConversation', '', id) : Future.value();

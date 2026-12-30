@@ -153,5 +153,11 @@ class Notifier {
     );
   }
 
-  Future<void> dispose() => _subscription.cancel();
+  /// The account is gone or locked, and what is shown is of it.
+  Future<void> dispose() {
+    for (final id in _shown.keys) {
+      unawaited(platform.cancelNotification(id));
+    }
+    return _subscription.cancel();
+  }
 }
