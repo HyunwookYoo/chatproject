@@ -136,6 +136,19 @@ void main() {
     state = await _probe({'open': true});
     expect(state['visible'], isTrue);
 
+    // An app with its own --data-dir leaves what the usual one remembers.
+    expect(
+      await _channel.invokeMethod<bool>('setMailbox', {
+        'on': false,
+        'remember': false,
+      }),
+      isTrue,
+    );
+    state = await _probe();
+    expect(state['tray'], isFalse);
+    expect(state['remembered'], isTrue);
+    expect((await _rememberedValue()).mailbox, 1);
+
     expect(await _channel.invokeMethod<bool>('setMailbox', false), isTrue);
     state = await _probe();
     expect(state['tray'], isFalse);

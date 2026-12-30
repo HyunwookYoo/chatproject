@@ -27,8 +27,9 @@ class MailboxHost {
   // off, or no report in time, shows the window.
   void StartInTray();
 
-  // Adds or removes the tray icon and re-evaluates the power request.
-  void SetMailbox(bool on);
+  // Adds or removes the tray icon and re-evaluates the power request. An app
+  // with its own --data-dir does not `remember`: the next login starts another.
+  void SetMailbox(bool on, bool remember);
   // Re-evaluates the power request from the current power status.
   void OnPowerBroadcast();
   bool SetAutostart(bool on);

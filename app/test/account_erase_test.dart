@@ -1,3 +1,4 @@
+import 'dart:io';
 
 import 'package:chat_app/account/account_model.dart';
 import 'package:chat_app/account/screens/devices_screen.dart';
@@ -366,6 +367,43 @@ void main() {
       await press(t, '다시 시도');
       expect(client.retries, 2);
       expect(find.text('새 계정 만들기'), findsOneWidget);
+    });
+  }
+
+  for (final remembers in [true, false]) {
+    test('a second app leaves the setting of the usual one, '
+        'remembers=$remembers', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      const channel = MethodChannel('chat_app/mailbox');
+      final calls = <MethodCall>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            ..setMockMethodCallHandler(channel, (call) async {
+              calls.add(call);
+              return true;
+            });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final core = FakeNetworkClient();
+      final app =
+          await bootstrap(
+                remembers
+                    ? []
+                    : [
+                        '--data-dir',
+                        Platform.isWindows ? 'C:/other' : '/other',
+                      ],
+                initializeRust: () async {},
+                createClient: (_) => core,
+              )
+              as ChatApp;
+      await app.mailboxPlatform.setMailbox(false);
+      expect(
+        calls.single.arguments,
+        remembers ? false : {'on': false, 'remember': false},
+      );
+      await core.controller.close();
     });
   }
 

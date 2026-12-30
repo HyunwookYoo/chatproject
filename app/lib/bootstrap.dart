@@ -11,6 +11,7 @@ import 'account/screens/pair_screen.dart';
 import 'src/rust/api/account.dart' as account;
 import 'history/history_client.dart';
 import 'mailbox/mailbox_client.dart';
+import 'mailbox/mailbox_platform.dart';
 import 'main.dart';
 import 'network/network_client.dart';
 import 'push/push_client.dart';
@@ -63,6 +64,7 @@ Future<Widget> bootstrap(
       network: core is NetworkClient ? core as NetworkClient : null,
       push: core is FrbCoreClient ? const FrbPushClient() : null,
       pushUrl: pushUrl,
+      mailboxPlatform: ChannelMailboxPlatform(remembers: dataDir == null),
       ownsAutostart: dataDir == null,
     );
     return accountModel == null

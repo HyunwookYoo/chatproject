@@ -157,10 +157,15 @@ void MailboxHost::HandleCall(
   const std::string& method = call.method_name();
   const flutter::EncodableValue* arguments = call.arguments();
   if (method == "setMailbox" || method == "setAutostart") {
-    const auto* on = std::get_if<bool>(arguments);
-    if (!on) { result->Error("invalid_argument"); return; }
+    // setMailbox also takes {on, remember}.
+    const auto* map = method == "setMailbox"
+                          ? std::get_if<flutter::EncodableMap>(arguments)
+                          : nullptr;
+    const auto* on = std::get_if<bool>(map ? Field(*map, "on") : arguments);
+    const auto* remember = map ? std::get_if<bool>(Field(*map, "remember")) : nullptr;
+    if (!on || (map && !remember)) { result->Error("invalid_argument"); return; }
     if (method == "setMailbox") {
-      SetMailbox(*on);
+      SetMailbox(*on, !remember || *remember);
       result->Success(flutter::EncodableValue(true));
     } else {
       result->Success(flutter::EncodableValue(SetAutostart(*on)));
@@ -259,9 +264,9 @@ void MailboxHost::SettleTrayStart() {
   if (!mailbox_on_ || !icon_added_) ShowWindow(window_, SW_SHOW);
 }
 
-void MailboxHost::SetMailbox(bool on) {
+void MailboxHost::SetMailbox(bool on, bool remember) {
   mailbox_on_ = on;
-  RememberMailbox(on);
+  if (remember) RememberMailbox(on);
   SettleTrayStart();
   UpdateIcon();
   OnPowerBroadcast();

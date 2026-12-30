@@ -38,7 +38,11 @@ abstract interface class MailboxPlatform {
 }
 
 class ChannelMailboxPlatform implements MailboxPlatform {
-  const ChannelMailboxPlatform();
+  const ChannelMailboxPlatform({this.remembers = true});
+
+  /// False with `--data-dir`: Windows remembers one mailbox setting for the next login, and that
+  /// is of the usual app.
+  final bool remembers;
   static const _channel = MethodChannel('chat_app/mailbox');
 
   /// Null where the platform has no such method (iOS has no channel at all).
@@ -55,7 +59,13 @@ class ChannelMailboxPlatform implements MailboxPlatform {
 
   @override
   Future<bool> setMailbox(bool on) async =>
-      await _call<bool>('setMailbox', on) ?? false;
+      await _call<bool>(
+        'setMailbox',
+        remembers || defaultTargetPlatform != TargetPlatform.windows
+            ? on
+            : {'on': on, 'remember': false},
+      ) ??
+      false;
   @override
   Future<bool> setAutostart(bool on) async =>
       await _call<bool>('setAutostart', on) ?? false;
