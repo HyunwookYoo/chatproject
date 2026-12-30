@@ -903,6 +903,33 @@ async fn whoever_is_out_on_a_branch_that_it_never_saw_is_done() {
     }
 }
 
+/// Nobody was there when 1 took a lost phone (3) out. The first to come is 0, who left in the meantime, and
+/// the PC (2) stays off. That 0 has the Commit is enough for the next one, which takes 0 out.
+#[tokio::test]
+async fn a_leave_ends_though_nobody_else_has_the_last_commit() {
+    let mut net = GroupNet::new(&[&[0], &[1], &[2, 3]]).await;
+    let group = net.found(&[0, 1, 2, 3]).await;
+    net.settle().await;
+    for n in [2, 3] {
+        net.stop(n).await;
+    }
+    let revoke = net.person(2).revoke(103, NOW);
+    net.change(1, group, &revoke.entry).await;
+    net.reread(group, &[1]).await;
+    net.pass_until(async || !net.leaves(1, group).await.contains(&net.id(3)))
+        .await;
+    let leave = net.person(0).leave(group, &[StayId(group.0)]);
+    for n in [0, 1] {
+        net.change(n, group, &leave.entry).await;
+    }
+    net.reread(group, &[0, 1]).await;
+    net.all_at(group, GroupPhase::Leaving, &[0]).await;
+
+    net.link(0, 1).await;
+    net.all_at(group, GroupPhase::Left, &[0]).await;
+    assert!(!net.leaves(1, group).await.contains(&net.id(0)));
+}
+
 /// The founder does not know that 2 came back, so it says that 2 is out. It has to hear of that stay and
 /// of its end first: nobody else could tell 1.
 #[tokio::test]
