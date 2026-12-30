@@ -415,6 +415,13 @@ impl Manager {
 // The store
 
 impl Manager {
+    pub(super) async fn unsent_texts(&mut self) -> Result<u32, CoreError> {
+        let request = self.ready()?;
+        match self.history_db(HistoryDbOp::Unsent, request).await? {
+            HistoryDbReply::Unsent(unsent) => Ok(unsent),
+            _ => Err(unavailable(ErrorCode::NotAvailable)),
+        }
+    }
     /// What changed in the conversations is published by `show_history`.
     async fn history_db(
         &mut self,

@@ -42,7 +42,7 @@ fn exists(path: &Path) -> Result<bool, CoreError> {
         .map_err(|_| CoreError::new(ErrorCode::StorageMissing, "Cannot inspect account storage"))
 }
 fn reject_sql(root: &Path) -> Result<(), CoreError> {
-    for name in ["storage.mode", "db.sqlite3", "db.keys", "db.keys.pending", "migration.prep"] {
+    for name in ["storage.mode", "db.sqlite3", "db.keys", "db.keys.pending", "migration.prep", "account.erase"] {
         if exists(&root.join(name))? {
             return Err(CoreError::new(ErrorCode::StorageLocked, "sql_storage_authoritative"));
         }

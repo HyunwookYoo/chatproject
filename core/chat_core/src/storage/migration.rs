@@ -1,6 +1,6 @@
 //! Locked, durable transition from the protected M3 envelope to SQL authority.
 use super::{
-    engine,
+    engine, erase,
     keys::{self, DbSecrets},
 };
 use crate::{
@@ -150,6 +150,10 @@ impl Preparation {
         Ok(p)
     }
 }
+/// The OS key of the store before SQL that `migration.prep` names.
+pub(super) fn named_legacy(bytes: &[u8]) -> Option<StoreId> {
+    Preparation::decode(bytes).ok()?.legacy
+}
 fn file_hash(root: &Path, name: &str) -> R<[u8; 32]> {
     Ok(Sha256::digest(atomic::read_with_limit(&root.join(name), 4 * 1024 * 1024)?).into())
 }
@@ -212,6 +216,7 @@ fn same(a: Option<&StoredPlaintext>, b: Option<&StoredPlaintext>) -> bool {
 pub(crate) fn open_or_migrate(root: &Path, protector: &dyn KeyProtector) -> R<OpenedStore> {
     let mut ownership = Ownership::open(root)?;
     let (connection, secrets, initial) = ownership.with_lock(|root| {
+        erase::finish(root, protector)?;
         let (connection, secrets) = open_locked(root, protector)?;
         let initial = load(&connection, &secrets.db_id)?;
         // iOS returns no live connection after releasing its operation lock.
@@ -232,6 +237,9 @@ pub(crate) fn open_or_migrate(root: &Path, protector: &dyn KeyProtector) -> R<Op
 }
 // Also used for resume/uncertain-result revalidation under the existing owner.
 pub(crate) fn reopen(root: &Path, protector: &dyn KeyProtector, id: &[u8; 16]) -> R<Connection> {
+    if erase::began(root)? {
+        return Err(CoreError::new(ErrorCode::StorageLocked, "account_erase_began"));
+    }
     if !exists(root, PREP)? || !exists(root, DB)? || !exists(root, "storage.mode")? {
         return Err(corrupt());
     }

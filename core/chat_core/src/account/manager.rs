@@ -149,6 +149,8 @@ enum Command {
     #[cfg(all(feature="test-hooks",debug_assertions))]
     PairTestReached(oneshot::Sender<Result<Option<super::PairTestStop>,CoreError>>),
     DiscardPending(oneshot::Sender<Result<(),CoreError>>),
+    Erase(oneshot::Sender<Result<(),CoreError>>),
+    UnsentTexts(oneshot::Sender<Result<u32,CoreError>>),
     PairBegin(super::PairDirection,Option<super::TxId>,oneshot::Sender<Result<super::PairDisplay,CoreError>>),
     PairScan(Zeroizing<String>,oneshot::Sender<Result<FlowId,CoreError>>),
     PairConfirm(FlowId,bool,oneshot::Sender<Result<(),CoreError>>),
@@ -252,7 +254,8 @@ impl Command {
             Self::PairTestBytes(reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
             Self::PairTestReached(reply)=>{let _=reply.send(Err(error));}
-            Self::DiscardPending(reply)=>{let _=reply.send(Err(error));}
+            Self::DiscardPending(reply)|Self::Erase(reply)=>{let _=reply.send(Err(error));}
+            Self::UnsentTexts(reply)=>{let _=reply.send(Err(error));}
             Self::PairBegin(_,_,reply)=>{let _=reply.send(Err(error));}
             Self::PairView(reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
@@ -443,6 +446,15 @@ impl AccountHandle {
     /// separate revocation on an existing device; remote disclosure is retained.
     pub async fn discard_pending_import(&self) -> Result<(), CoreError> {
         self.send(Command::DiscardPending).await
+    }
+    /// Begins the erase of the account here, if a lookup finds a list of the account that leaves
+    /// this device out. Opening the folder again ends it (`CoreSlot::erase_account`).
+    pub(crate) async fn erase(&self) -> Result<(), CoreError> {
+        self.send(Command::Erase).await
+    }
+    /// How many texts written here have not reached anyone.
+    pub async fn unsent_texts(&self) -> Result<u32, CoreError> {
+        self.send(Command::UnsentTexts).await
     }
     async fn send<T>(
         &self,
@@ -800,6 +812,20 @@ impl Manager {
             .status
             .store((request.ticket << 2) | 1, Ordering::Release);
         Ok(())
+    }
+    async fn erase(&mut self) -> Result<(), CoreError> {
+        let request = self.ready()?;
+        let peer = self.local()?.keys.peer_id();
+        let backend = self.services.backend()?;
+        let super::Lookup::Found(packet) = self.service(request, backend.lookup(peer)).await? else {
+            return Err(unavailable(ErrorCode::RecordUnavailable));
+        };
+        let found = super::publication::SignedRecord::new(packet, peer)?;
+        let local = self.local()?;
+        if !local.records.leaves_out(&found, local, self.services.clock.unix_seconds()) {
+            return Err(unavailable(ErrorCode::AccountRestricted));
+        }
+        self.store.erase().await
     }
     async fn start_transfer(&mut self, flow: FlowId) -> Result<(), CoreError> {
         use super::pair::{
@@ -1519,6 +1545,13 @@ impl Manager {
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::PairTestReached(reply)=>{let _=reply.send(Ok(self.pair.reached));}
                         Command::DiscardPending(reply)=>{let result=self.discard_pending().await;let _=reply.send(result);}
+                        Command::Erase(reply)=>{
+                            let result=self.erase().await;
+                            let begun=result.is_ok();
+                            let _=reply.send(result);
+                            if begun {break;}
+                        }
+                        Command::UnsentTexts(reply)=>{let result=self.unsent_texts().await;let _=reply.send(result);}
                         Command::PairBegin(direction,resume,reply)=>{let result=self.pair_begin(direction,resume).await;let _=reply.send(result);}
                         Command::PairScan(qr,reply)=>{let result=self.pair_scan(&qr).await;let _=reply.send(result);}
                         Command::PairConfirm(flow,matches,reply)=>{let result=self.pair_confirm(flow,matches).await;let _=reply.send(result);}
@@ -2541,6 +2574,9 @@ impl Manager {
                     .is_some_and(|accepted| self.accepted_republish_packet(accepted.hash).is_ok());
                 view.publication.can_replace_conflict = local.records.conflict.as_ref()
                     .is_some_and(|c| local.records.can_replace(c, self.services.clock.unix_seconds()));
+                view.publication.left_out = local.records.removed(local)
+                    || local.records.conflict.as_ref()
+                        .is_some_and(|c| local.records.leaves_out(c, local, self.services.clock.unix_seconds()));
                 match local.records.state {
                     PublicationState::Observed if self.local_authorized() => view.phase = AccountPhase::Active,
                     PublicationState::Observed => view.publication.state = PublicationState::LocalBlocked,

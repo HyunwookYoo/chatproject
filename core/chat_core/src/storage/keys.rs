@@ -114,6 +114,43 @@ impl Metadata {
         })
     }
 }
+/// The OS keys that `db.keys` names.
+pub(super) fn named(bytes: &[u8]) -> Vec<StoreId> {
+    Metadata::decode(bytes).map_or(Vec::new(), |m| vec![m.key, m.salt])
+}
+/// The OS keys that `db.keys.pending` names.
+pub(super) fn named_pending(bytes: &[u8]) -> Vec<StoreId> {
+    decode_pending(bytes).map_or(Vec::new(), |[_, key, salt]| vec![StoreId(key), StoreId(salt)])
+}
+fn decode_pending(bytes: &[u8]) -> R<[[u8; 16]; 3]> {
+    let mut d = minicbor::Decoder::new(bytes);
+    if d.array().map_err(|_| invalid())? != Some(4) || d.u8().map_err(|_| invalid())? != 1 {
+        return Err(invalid());
+    }
+    let ids: [[u8; 16]; 3] = [
+        d.bytes()
+            .map_err(|_| invalid())?
+            .try_into()
+            .map_err(|_| invalid())?,
+        d.bytes()
+            .map_err(|_| invalid())?
+            .try_into()
+            .map_err(|_| invalid())?,
+        d.bytes()
+            .map_err(|_| invalid())?
+            .try_into()
+            .map_err(|_| invalid())?,
+    ];
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.array(4).unwrap().u8(1).unwrap();
+    for id in ids {
+        e.bytes(&id).unwrap();
+    }
+    if e.into_writer() != bytes || ids[0] == ids[1] || ids[0] == ids[2] || ids[1] == ids[2] {
+        return Err(invalid());
+    }
+    Ok(ids)
+}
 /// Recover only committed protection metadata; missing resources never prepare
 /// replacements. Used after closing the import to prove restart recoverability.
 pub(crate) fn load_existing(
@@ -132,32 +169,7 @@ pub(crate) fn load_or_prepare(
     // Caller has validated durable migration preparation and unchanged source.
     let pending = if exists(root, "db.keys.pending")? {
         let bytes = atomic::read_with_limit(&root.join("db.keys.pending"), 128)?;
-        let mut d = minicbor::Decoder::new(&bytes);
-        if d.array().map_err(|_| invalid())? != Some(4) || d.u8().map_err(|_| invalid())? != 1 {
-            return Err(invalid());
-        }
-        let ids: [[u8; 16]; 3] = [
-            d.bytes()
-                .map_err(|_| invalid())?
-                .try_into()
-                .map_err(|_| invalid())?,
-            d.bytes()
-                .map_err(|_| invalid())?
-                .try_into()
-                .map_err(|_| invalid())?,
-            d.bytes()
-                .map_err(|_| invalid())?
-                .try_into()
-                .map_err(|_| invalid())?,
-        ];
-        let mut e = minicbor::Encoder::new(Vec::new());
-        e.array(4).unwrap().u8(1).unwrap();
-        for id in ids {
-            e.bytes(&id).unwrap();
-        }
-        if e.into_writer() != bytes || ids[0] == ids[1] || ids[0] == ids[2] || ids[1] == ids[2] {
-            return Err(invalid());
-        }
+        let ids = decode_pending(&bytes)?;
         if legacy.is_some_and(|old| ids.contains(&old.0)) {
             return Err(invalid());
         }

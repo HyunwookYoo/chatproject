@@ -11,7 +11,7 @@ use std::io::Read as _;
 use std::path::Path;
 
 use chat_core::mls::nse;
-use chat_core::push::ios_state::{decode_state, state_file_name};
+use chat_core::push::ios_state::{ERASE_MARK, decode_state, state_file_name};
 use push_wire::{BASE64URL_NOPAD, PUSH_CIPHER_MAX, Tag};
 
 // `nse_open` catches a panic and returns the generic notice, so the extension still shows
@@ -98,6 +98,7 @@ fn read_state(path: &Path) -> std::io::Result<Vec<u8>> {
 /// The notification of one push: `tag_b64` is its `t`, `stripped_b64` its `e` (empty for a
 /// wake push), both base64url without padding; `push_dir` is `<App Group>/push`.
 ///
+/// * The account is being erased: nothing is shown.
 /// * No state file for the tag: nothing is shown (`title` and `body` empty).
 /// * A bad tag, a state file that cannot be read (before the first unlock, for one) or
 ///   decoded, no `e`, or a ciphertext that does not open against the state (the state is older
@@ -126,6 +127,9 @@ fn open(push_dir: &str, tag_b64: &str, stripped_b64: &str) -> NseNotice {
     else {
         return NseNotice::generic("");
     };
+    if Path::new(push_dir).join(ERASE_MARK).exists() {
+        return NseNotice::silent();
+    }
     let bytes = match read_state(&Path::new(push_dir).join(state_file_name(&tag))) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return NseNotice::silent(),
@@ -198,6 +202,16 @@ mod tests {
         let notice = nse_open(push, b64(&TAG), b64(&stripped(&fixture.ciphertexts[0])));
         assert!(notice.decrypted);
         assert_eq!(notice.title, GENERIC);
+    }
+
+    #[test]
+    fn a_push_during_an_erase_is_silent() {
+        let fixture = fixture();
+        let (_dir, push) = folder(&state("앨리스", &fixture, &fixture.snapshot));
+        let open = || nse_open(push.clone(), b64(&TAG), b64(&stripped(&fixture.ciphertexts[0])));
+        assert!(open().decrypted);
+        std::fs::write(Path::new(&push).join(ERASE_MARK), b"").unwrap();
+        assert_eq!(open(), NseNotice::silent());
     }
 
     /// What an app before the groups wrote, byte by byte.

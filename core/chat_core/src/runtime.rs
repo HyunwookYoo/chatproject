@@ -181,6 +181,26 @@ impl CoreSlot {
         let account = core.account.lock().expect("account slot lock poisoned").handle.clone();
         account.ok_or_else(|| CoreError::new(ErrorCode::NotAvailable, "account not opened"))
     }
+    /// Erases the account of this device and starts the core on the empty folder, if the account
+    /// took this device out (`AccountHandle::erase`). The caller opens the account again, which
+    /// ends the erase; every other open does so too.
+    pub async fn erase_account(&self, bus: &EventBus) -> Result<(), CoreError> {
+        let info = self.info().ok_or_else(|| CoreError::new(ErrorCode::CoreNotStarted, "core not started"))?;
+        if let Err(error) = self.account()?.erase().await
+            // The answer can be lost after the erase began.
+            && !crate::storage::erase::began(&info.data_dir)?
+        {
+            return Err(error);
+        }
+        if let Ok(network) = self.network() {
+            let _ = network.execute(crate::transport::NetworkOp::Stop).await;
+        }
+        // Every file is closed before the account opens again.
+        let core = self.running.lock().expect("core slot lock poisoned").take();
+        let _ = tokio::task::spawn_blocking(move || drop(core)).await;
+        self.start(CoreConfig { data_dir: info.data_dir }, bus)?;
+        Ok(())
+    }
     /// Native lifecycle callers do not wait for initialization or another slot caller.
     pub fn account_suspend(&self) -> i32 { self.scene_lifecycle(true) }
     pub fn account_resume(&self) -> i32 { self.scene_lifecycle(false) }

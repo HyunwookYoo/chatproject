@@ -133,6 +133,9 @@ pub struct PublicationView {
     /// The same kind of hint: a confirm of the conflict makes my waiting recovery replace that
     /// list too (`RecordState::can_replace`).
     pub can_replace_conflict: bool,
+    /// The account took this device out, as far as it knows: the person can ask to erase the
+    /// account here. The erase looks the list up again (`RecordState::leaves_out`).
+    pub left_out: bool,
     pub state: PublicationState,
     pub generation: Option<Generation>,
     pub observed_seq: u64,
@@ -152,6 +155,7 @@ impl Default for PublicationView {
         Self {
             can_republish_accepted: false,
             can_replace_conflict: false,
+            left_out: false,
             state: PublicationState::LocalBlocked,
             generation: None,
             observed_seq: 0,
@@ -367,6 +371,7 @@ impl RecordState {
         PublicationView {
             can_republish_accepted: false,
             can_replace_conflict: false,
+            left_out: false,
             state: self.state,
             generation: Some(self.generation),
             observed_seq: self.observed_seq,
@@ -407,6 +412,27 @@ impl RecordState {
                     || t.target_transport == d.transport_public_key
             })
         })
+    }
+    /// `found` is my account's current list, it leaves this device out, and this device may not
+    /// replace it: the account here may be erased (2026-12-31 spec 2).
+    pub(crate) fn leaves_out(&self, found: &SignedRecord, local: &LocalAccount, now: u64) -> bool {
+        // A waiting recovery replaces the list it accepted, and one that has not looked yet
+        // replaces the list it finds.
+        let mine_to_replace = local.intent == PublishIntent::Replacement
+            && self.allocated_seq == 0
+            || self.accepted.as_ref().is_some_and(|a| a.record.generation == found.record.generation)
+                && self.pending.iter().any(|p| p.operation == PacketOperation::Replacement);
+        // Two lists can have one seq. Then neither is the newer one.
+        self.accepted.as_ref().is_some_and(|a| a.seq < found.seq || a.hash == found.hash)
+            && !mine_to_replace
+            && found.seq >= self.observed_seq
+            && found.current(now)
+            && !found.record.is_expired(now)
+            && !self.lists_revoked(&found.record)
+            && !found.record.devices.iter().any(|d| {
+                d.installation_id == local.device.installation_id()
+                    || d.transport_public_key == local.device.transport_public_key()
+            })
     }
     pub(crate) fn restrict_pending(&mut self, local: &LocalAccount) {
         let mut held = false;

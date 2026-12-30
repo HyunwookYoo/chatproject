@@ -54,6 +54,14 @@ pub const GROUP_MAGIC: [u8; 4] = *b"CNP2";
 /// The folder under the snapshot directory (the App Group container) with the state files and
 /// the extension's inbox (`inbox.jsonl`).
 pub const PUSH_DIR: &str = "push";
+/// The notification extension's inbox: one JSON object per line, `{"t": tag, "e": ciphertext}`,
+/// both base64url without padding.
+pub const INBOX: &str = "inbox.jsonl";
+/// The inbox while it is ingested. Taken by renaming, so the extension's next line starts a
+/// new inbox; one left by an ingest that did not end is ingested first.
+pub const INBOX_TAKEN: &str = "inbox.taken.jsonl";
+/// The account is being erased (`storage::erase`): the extension shows nothing.
+pub const ERASE_MARK: &str = "account.erase";
 const STATE_SUFFIX: &str = ".state";
 const TEMP_SUFFIX: &str = ".tmp";
 
@@ -289,6 +297,10 @@ pub(crate) fn refresh(source: &dyn StateSource, dir: &Path, changes: &Changes) {
 /// Removes every file of a tag that is not current (and leftover temporary files), and writes
 /// the file of a current tag that has none or an old one.
 pub(crate) fn sync_all(source: &dyn StateSource, dir: &Path) {
+    // An erase that ended without this folder: iOS may have moved it.
+    if dir.join(ERASE_MARK).exists() {
+        let _ = clear(dir);
+    }
     let Some(live) = source.live() else { return };
     let names: BTreeSet<String> = live.iter().map(|(_, tag)| state_file_name(tag)).collect();
     if let Ok(entries) = fs::read_dir(dir) {
@@ -338,6 +350,47 @@ fn write_state(dir: &Path, tag: &Tag, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+/// The account is about to be erased. Without the folder there is nothing to hide.
+pub(crate) fn mark_erase(dir: &Path) -> io::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    fs::File::create(dir.join(ERASE_MARK))?.sync_all()
+}
+/// The account stays after all.
+pub(crate) fn unmark_erase(dir: &Path) {
+    let _ = fs::remove_file(dir.join(ERASE_MARK));
+}
+/// Removes every file the app and the extension write in `dir`, the mark last.
+pub(crate) fn clear(dir: &Path) -> io::Result<()> {
+    let gone = |removed: io::Result<()>| match removed {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return gone(Err(e)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_state_name) {
+            gone(fs::remove_file(entry.path()))?;
+        }
+    }
+    for name in [INBOX, INBOX_TAKEN, ERASE_MARK] {
+        gone(fs::remove_file(dir.join(name)))?;
+    }
+    Ok(())
+}
+/// The name of a tag's state file, or of the temporary one it is written to.
+fn is_state_name(name: &str) -> bool {
+    name.strip_suffix(TEMP_SUFFIX)
+        .unwrap_or(name)
+        .strip_suffix(STATE_SUFFIX)
+        .and_then(|tag| HEXLOWER.decode(tag.as_bytes()).ok())
+        .is_some_and(|tag| tag.len() == size_of::<Tag>())
 }
 
 fn remove_state(dir: &Path, tag: &Tag) {
@@ -537,5 +590,25 @@ mod tests {
         assert_eq!(fs::read(&outdated).unwrap(), encode_state("a", &contact(), &[4; 32]));
         assert_eq!(fs::read(&cut_off).unwrap(), encode_state("a", &contact(), &[5; 32]));
         assert_eq!(fs::read(&kept).unwrap(), b"CNP2", "an existing file is left");
+
+        // The mark of an erase that did not reach this folder: all that is here is of that account.
+        mark_erase(&push).unwrap();
+        sync_all(&source, &push);
+        assert!(!push.join(ERASE_MARK).exists() && !inbox.exists());
+        assert_eq!(fs::read(&kept).unwrap(), encode_state("a", &contact(), &[3; 32]));
+    }
+
+    #[test]
+    fn clear_takes_only_what_the_app_and_the_extension_write() {
+        let dir = tempfile::tempdir().unwrap();
+        clear(&dir.path().join("none")).unwrap();
+        let state = state_file_name(&[1; 16]);
+        let temporary = format!("{state}{TEMP_SUFFIX}");
+        for name in [&state, &temporary, INBOX, INBOX_TAKEN, ERASE_MARK, "photo.state", "note.txt"] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        clear(dir.path()).unwrap();
+        let left: BTreeSet<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, BTreeSet::from(["note.txt".into(), "photo.state".into()]));
     }
 }

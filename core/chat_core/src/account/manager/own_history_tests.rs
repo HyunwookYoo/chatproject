@@ -882,3 +882,6 @@ async fn of_two_recoveries_that_press_at_once_one_goes_on() {
     assert_eq!(refresh(&mut b).await, Ok(()));
     is_good(&mut b, &from_b).await;
 }
+
+#[path = "erase_tests.rs"]
+mod erase_tests;

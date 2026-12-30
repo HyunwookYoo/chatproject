@@ -620,6 +620,7 @@ public func FfiConverterTypeNseNotice_lower(_ value: NseNotice) -> RustBuffer {
  * The notification of one push: `tag_b64` is its `t`, `stripped_b64` its `e` (empty for a
  * wake push), both base64url without padding; `push_dir` is `<App Group>/push`.
  *
+ * * The account is being erased: nothing is shown.
  * * No state file for the tag: nothing is shown (`title` and `body` empty).
  * * A bad tag, a state file that cannot be read (before the first unlock, for one) or
  * decoded, no `e`, or a ciphertext that does not open against the state (the state is older
@@ -656,7 +657,7 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_chat_nse_checksum_func_nse_open() != 2271) {
+    if (uniffi_chat_nse_checksum_func_nse_open() != 59755) {
         return InitializationResult.apiChecksumMismatch
     }
 

@@ -1,5 +1,5 @@
 //! One bounded, typed writer. SQL and OS protection run only on blocking threads.
-use super::migration::{self, binding, load};
+use super::{erase, migration::{self, binding, load}};
 use crate::message::push_store::IosStateSource;
 use crate::message::store::{self as messages, Identity, MessageDbOp, MessageDbReply};
 use crate::push::ios_state;
@@ -304,6 +304,13 @@ impl Worker {
         }
         result
     }
+    /// Closes the database and stores the mark of an erase; the next open of the folder does the rest.
+    fn erase(&mut self) -> R<()> {
+        self.close(false);
+        let push_dir = self.push_dir.clone();
+        self.ownership
+            .with_lock(|root| erase::begin(root, push_dir.as_deref()))
+    }
     fn close(&mut self, uncertain: bool) {
         self.validated = None;
         let previous = std::mem::replace(
@@ -466,6 +473,7 @@ enum DbOp {
     Load(oneshot::Sender<R<Option<StoredPlaintext>>>),
     Commit(StoredPlaintext, oneshot::Sender<R<()>>),
     DiscardPending(oneshot::Sender<R<()>>),
+    Erase(oneshot::Sender<R<()>>),
     Suspend(oneshot::Sender<R<()>>),
     Resume(oneshot::Sender<R<()>>),
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -627,6 +635,11 @@ impl StorageHandle {
     pub(crate) async fn discard_pending(&self) -> R<()> {
         self.receive(self.send(DbOp::DiscardPending, false)?).await
     }
+    /// Begins the erase of the account. Once it began, the writer has let go of the folder, and
+    /// this handle does nothing more.
+    pub(crate) async fn erase(&self) -> R<()> {
+        self.receive(self.send(DbOp::Erase, false)?).await
+    }
     pub(crate) fn invalidate(&self, ticket: u64) {
         if let Ok(mut f) = self.fence.lock() {
             f.cancellation.cancel();
@@ -710,6 +723,19 @@ fn run(mut w: Worker, mut rx: mpsc::Receiver<Request>, fence: Arc<Mutex<Fence>>)
                     Err(locked())
                 };
                 let _ = reply.send(if valid() { result } else { Err(locked()) });
+            }
+            DbOp::Erase(reply) => {
+                let allowed = fence.lock().is_ok_and(|f| {
+                    f.ticket == request.ticket && !request.cancellation.is_cancelled() && !f.blocked
+                });
+                let result = if allowed { w.erase() } else { Err(locked()) };
+                if result.is_ok() {
+                    // The folder is free before the answer.
+                    drop(w);
+                    let _ = reply.send(result);
+                    return;
+                }
+                let _ = reply.send(result);
             }
             DbOp::Suspend(reply) => {
                 w.write_push_late();
