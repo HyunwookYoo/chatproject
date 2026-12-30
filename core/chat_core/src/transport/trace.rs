@@ -117,7 +117,8 @@ impl Trace {
                 let mut record = json!({
                     "seq": seq,
                     "age_ms": ms(since.elapsed()),
-                    // Many path checks sent and few answered: this side sends to a dead address.
+                    // Path checks sent, and answers that came. Probes for NAT traversal count too, and
+                    // many of those get none in a good connection: compare with a run that passed.
                     "checks_out": stats.frame_tx.path_challenge,
                     "checks_answered": stats.frame_rx.path_response,
                 });
