@@ -79,6 +79,7 @@ DB는 계정 생성 전에도 `Unconfigured` binding으로 존재할 수 있다.
 | SQL mode 또는 완료된 DB가 있음 | SQL 저장이 유일한 후보. legacy로 자동 fallback하지 않는다. |
 | SQL 전환 후 legacy 파일/키 정리가 중단됨 | SQL만 사용하고 정리를 멱등 재개. 새 계정 상태를 legacy에 다시 쓰지 않는다. |
 | 키 없음·DB 손상·서로 다른 binding/legacy 변경·진행 상태 불명 | 기존 파일을 보존하고 오류/명시적 재시도 안내. 자동 삭제·새 계정 생성·stale fallback 금지. |
+| 지우기를 시작했다는 표시(`account.erase`)가 있음 | (2026-12-31) 다른 상태를 보기 전에 지우기를 끝낸다. 끝내지 못하면 열지 않는다. [지우고 다시 연결하는 설계](2026-12-31-erase-revoked-device-design.md) 4절. |
 
 로컬 관리자가 전체 저장소·OS 보호 자원·mode를 함께 과거로 복원하는 공격을 완전히 막는다고 주장하지 않는다. OS wrapping 자원 제거가 원격 키 사본 소거를 뜻하지 않는다.
 

@@ -123,6 +123,7 @@ M7은 Android에서 **알림을 Kotlin이 코어 이벤트로 직접 띄우게**
 - **상태 파일**: 앱은 대화의 MLS 상태가 바뀔 때마다(메시지 처리, Commit, Welcome) 그 대화의 `export_snapshot`을 App Group 컨테이너의 대화별 파일에 쓴다. 파일 이름은 tag에서 만든다.
   - 파일 보호 등급은 `NSFileProtectionCompleteUntilFirstUserAuthentication`이다(설계자 판단: 잠긴 폰에서 NSE가 읽어야 하므로 `Complete`는 쓸 수 없다. M5 이월의 "None이 아닌 것"을 만족한다).
   - 대화를 지우거나 그 대화의 handle을 철회하면 파일도 지운다.
+  - (2026-12-31) 해제된 기기의 계정을 지우면 상태 파일과 inbox도 지운다. 지우기를 시작했다는 표시가 이 폴더에 있으면 확장은 아무것도 보이지 않는다([지우고 다시 연결하는 설계](2026-12-31-erase-revoked-device-design.md) 4절).
   - 별칭과 미리보기 길이 같은 알림 문구 재료도 같은 파일에 넣는다.
 - **NSE 처리**(설계 12.3):
   1. `t`로 상태 파일을 찾는다. 없거나 `e`가 없으면 "새 메시지"로 띄운다.
