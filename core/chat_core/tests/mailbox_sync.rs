@@ -1203,3 +1203,47 @@ async fn attempts(f: &Fixture) -> u64 {
     let t = f.account.mailbox_test_sync_trace().await.unwrap();
     t.dials_ok + t.dials_failed + t.accepts_ok + t.accepts_failed
 }
+
+/// A = [A1 phone, A2 PC], B = [B1]; both of A's devices have a session with B1 and none with
+/// each other, and there is no group yet.
+async fn strangers_to_each_other() -> (Fixture, Fixture, Fixture) {
+    let (ra, rb) = (record(A, &[A1, A2], 0), record(B, &[B1], 0));
+    let net = backend(&[(A, ra.clone()), (B, rb.clone())]);
+    let a1 = device(A, A1, &ra, &net).await;
+    let a2 = device(A, A2, &ra, &net).await;
+    let b1 = device(B, B1, &rb, &net).await;
+    for x in [&a1, &a2] {
+        link(x, &b1).await;
+        befriend(x, &b1).await;
+    }
+    befriend(&b1, &a1).await;
+    for x in [&a1, &a2] {
+        x.account.connect_account(b1.peer).await.unwrap();
+    }
+    for (x, y) in [(&b1, &a1), (&a1, &b1), (&a2, &b1)] {
+        conversation(x, y).await;
+    }
+    (a1, a2, b1)
+}
+
+/// The first text makes the group. The second device of the contact gets it from B1 itself: no
+/// session between A's devices could bring it.
+#[tokio::test]
+async fn first_text_reaches_the_contacts_second_device_directly() {
+    let (a1, a2, b1) = strangers_to_each_other().await;
+    let key = send(&b1, &a1, 1, "first").await.key;
+    // The clocks stand still until the text and its copy went out: A2 answered its first Welcome
+    // `Busy`, and B1 sends it again a second later.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while app_ciphertexts(&b1).await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    settle!([&a1, &a2, &b1], {
+        message(&a1, key).await.is_some() && message(&a2, key).await.is_some()
+    });
+    let own = a2.account.mailbox_test_sync_trace().await.unwrap();
+    assert_eq!((own.dials_ok, own.accepts_ok), (0, 0), "{own:?}");
+}
