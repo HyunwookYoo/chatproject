@@ -164,6 +164,49 @@ class _DevicesScreenState extends State<DevicesScreen>
     if (confirmed == true) await model.revokeDevice(target);
   }
 
+  /// The account took this device out, so all it keeps can go (erase spec).
+  Future<void> _erase() async {
+    final unsent = await model.unsentTexts();
+    if (!mounted || !isOnTop(context)) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('이 기기를 지울까요?'),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('이 기기에 있는 대화가 모두 지워져요. 이 기기에만 있는 대화는 되찾을 수 없어요.'),
+              const SizedBox(height: 12),
+              Text(switch (unsent) {
+                null => '아직 보내지 못한 글이 있는지 확인하지 못했어요. 있다면 함께 지워져요.',
+                0 => '아직 보내지 못한 글은 없어요.',
+                _ => '아직 보내지 못한 글 $unsent개도 지워져요.',
+              }),
+              const SizedBox(height: 12),
+              const Text(
+                '지운 뒤에는 새 기기로 다시 연결할 수 있어요. '
+                '다른 내 기기에 남아 있는 대화는 연결한 다음 넘겨받을 수 있어요.',
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('취소'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('모두 지우기'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) await model.erase();
+  }
+
   /// Asks first, as after linking (M9b spec 5.3).
   Future<void> _handOver(HistoryModel history, List<int> to) async {
     final summary = await history.summary();
@@ -201,7 +244,13 @@ class _DevicesScreenState extends State<DevicesScreen>
                   '${view.devices.length} / 5대',
                   style: Theme.of(context).textTheme.headlineSmall,
                 ),
-                if (view.publication.progress
+                if (view.publication.leftOut) ...[
+                  const Text('이 기기는 계정에서 해제됐어요'),
+                  FilledButton(
+                    onPressed: model.busy ? null : _erase,
+                    child: const Text('이 기기를 지우고 다시 연결'),
+                  ),
+                ] else if (view.publication.progress
                     case final a.PublishProgress progress)
                   PublishStatus(
                     progress: progress,
@@ -221,8 +270,8 @@ class _DevicesScreenState extends State<DevicesScreen>
                   const DeviceWarningScreen(disclosurePossible: true),
                 if (view.pendingImportRequiresRemoteRevoke)
                   const Text('로컬에서 버려도 공개 목록은 바뀌지 않아요. 기존 기기에서 해제해 주세요.'),
-                if (view.publication.conflict
-                    case final a.RecordView conflict) ...[
+                if (view.publication.conflict case final a.RecordView conflict
+                    when !view.publication.leftOut) ...[
                   if (!view.publication.canReplaceConflict &&
                       !conflict.devices.any(
                         (d) => listEquals(d.installationId, view.installation),

@@ -277,6 +277,7 @@ class GroupFixture {
       publication: a.PublicationView(
         canRepublishAccepted: false,
         canReplaceConflict: false,
+        leftOut: false,
         state: a.PublicationState.observed,
         accepted: published ? _record : null,
         observedSeq: BigInt.one,

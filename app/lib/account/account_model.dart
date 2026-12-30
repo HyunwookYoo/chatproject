@@ -21,6 +21,9 @@ class AccountModel extends ChangeNotifier {
   account.PairDisplay? pairDisplay;
   rust.ErrorCode? errorCode;
   bool busy = false;
+
+  /// How often the account of this device was erased. The app starts over then.
+  int erasures = 0;
   String? get error => switch (errorCode) {
     null => null,
     // The list that a recovery may replace is shown, and the lookup did not find it again.
@@ -217,6 +220,45 @@ class AccountModel extends ChangeNotifier {
         return true;
       }, allowLocked: true) ??
       false;
+
+  /// Null when they could not be counted.
+  Future<int?> unsentTexts() async {
+    try {
+      return await client.unsentTexts();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Erases the account of this device, which the account took out. If the erase stops half way,
+  /// the account is locked and [retry] ends it.
+  Future<void> erase() async {
+    if (_closed || busy) return;
+    final generation = _generation;
+    busy = true;
+    errorCode = null;
+    notifyListeners();
+    try {
+      await client.eraseAccount();
+      final next = await client.snapshot();
+      if (!_current(generation)) return;
+      ++erasures;
+      clearSecrets();
+      _revision = null;
+      _applySnapshot(next);
+    } catch (error) {
+      if (!_current(generation)) return;
+      _failure(error);
+      // The core may have started again, and counts from the beginning.
+      _revision = null;
+    } finally {
+      if (_current(generation)) {
+        busy = false;
+        notifyListeners();
+      }
+    }
+  }
+
   Future<String?> createInvite(String? name, {required bool reusable}) =>
       _result(
         () => reusable
@@ -409,6 +451,7 @@ account.AccountView lockedAccountView(
   publication: account.PublicationView(
     canRepublishAccepted: false,
     canReplaceConflict: false,
+    leftOut: false,
     state: account.PublicationState.localBlocked,
     observedSeq: BigInt.zero,
     allocatedSeq: BigInt.zero,

@@ -563,7 +563,9 @@ class _AccountRoutesState extends State<AccountRoutes>
         ),
       Text('연락처', style: Theme.of(context).textTheme.headlineMedium),
       const SizedBox(height: 16),
-      if (view.publication.progress case final a.PublishProgress progress)
+      if (view.publication.leftOut)
+        const Text('이 기기는 계정에서 해제됐어요. 내 기기에서 다시 연결해 주세요.')
+      else if (view.publication.progress case final a.PublishProgress progress)
         PublishStatus(
           progress: progress,
           onRetry: model.busy ? null : () => unawaited(model.refreshMyRecord()),
@@ -571,7 +573,7 @@ class _AccountRoutesState extends State<AccountRoutes>
       else if (view.phase == a.AccountPhase.publishPending ||
           view.phase == a.AccountPhase.localReady)
         const Text('공개 목록 반영을 기다리고 있어요.'),
-      if (view.phase == a.AccountPhase.conflict)
+      if (view.phase == a.AccountPhase.conflict && !view.publication.leftOut)
         const Text('다른 기기에서 목록이 바뀌었어요. 현재 목록을 확인해 주세요.'),
       if (view.contacts.isEmpty)
         const Padding(

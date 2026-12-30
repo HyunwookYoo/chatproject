@@ -75,6 +75,8 @@ pub struct PublicationView {
     pub can_republish_accepted: bool,
     /// A confirm of the conflict makes my waiting recovery replace that list too.
     pub can_replace_conflict: bool,
+    /// The account took this device out: `erase_account` may be asked for.
+    pub left_out: bool,
     pub state: PublicationState,
     pub generation: Option<Vec<u8>>,
     pub observed_seq: u64,
@@ -246,6 +248,20 @@ pub async fn prepare_candidate() -> Result<CandidateInfo, CoreError> {
 }
 pub async fn discard_pending_import() -> Result<(), CoreError> {
     handle()?.discard_pending_import().await.map_err(Into::into)
+}
+/// Erases the account of this device, which the account took out, and opens the empty folder on a
+/// core that starts again. Refused unless a lookup finds that list now. An error after the erase
+/// began leaves the account closed, and `retry_open` ends the erase.
+pub async fn erase_account() -> Result<(), CoreError> {
+    crate::global::CORE
+        .erase_account(&crate::global::BUS)
+        .await
+        .map_err(CoreError::from)?;
+    open_account().await
+}
+/// How many texts written on this device have not reached anyone.
+pub async fn unsent_texts() -> Result<u32, CoreError> {
+    handle()?.unsent_texts().await.map_err(Into::into)
 }
 pub async fn begin_create() -> Result<RecoveryDisplay, CoreError> {
     let mut display = handle()?.begin_create().await.map_err(CoreError::from)?;
@@ -624,7 +640,10 @@ mod retained_republish_bridge_tests {
         assert!(projected.can_republish_accepted && !projected.can_replace_conflict);
         source.can_republish_accepted = false;
         source.can_replace_conflict = true;
-        let projected: PublicationView = source.into();
+        let projected: PublicationView = source.clone().into();
         assert!(!projected.can_republish_accepted && projected.can_replace_conflict);
+        assert!(!projected.left_out);
+        source.left_out = true;
+        assert!(PublicationView::from(source).left_out);
     }
 }

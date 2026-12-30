@@ -10,6 +10,8 @@ abstract interface class AccountClient {
   Future<account.AccountView> retryOpen();
   Future<account.CandidateInfo> prepareCandidate();
   Future<void> discardPendingImport();
+  Future<void> eraseAccount();
+  Future<int> unsentTexts();
   Future<account.RecoveryDisplay> beginCreate();
   Future<void> confirmCreate(List<int> flow, List<String> answers);
   Future<void> cancelCreate(List<int> flow);
@@ -62,6 +64,10 @@ class FrbAccountClient implements AccountClient {
       account.prepareCandidate();
   @override
   Future<void> discardPendingImport() => account.discardPendingImport();
+  @override
+  Future<void> eraseAccount() => account.eraseAccount();
+  @override
+  Future<int> unsentTexts() => account.unsentTexts();
   @override
   Future<account.RecoveryDisplay> beginCreate() => account.beginCreate();
   @override

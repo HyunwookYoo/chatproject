@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use chat_core::push::ios_state::{INBOX, INBOX_TAKEN as TAKEN};
 use chat_core::push::{PushConfig, Tag};
 use push_wire::{Platform, BASE64URL_NOPAD, PUSH_CIPHER_MAX};
 
@@ -101,12 +102,6 @@ pub async fn push_conversation_of(tag: Vec<u8>) -> Result<Option<Vec<u8>>, CoreE
     Ok(conversation.map(|id| id.0.to_vec()))
 }
 
-/// The notification extension's inbox in `dir` (iOS): one JSON object per line, `{"t": tag,
-/// "e": ciphertext}`, both base64url without padding.
-const INBOX: &str = "inbox.jsonl";
-/// The inbox while it is ingested. Taken by renaming, so the extension's next line starts a
-/// new inbox; one left by an ingest that did not end is ingested first.
-const TAKEN: &str = "inbox.taken.jsonl";
 /// Read of one inbox file at most; a larger file is cut there (its rest is dropped: those
 /// texts still arrive from the sender or my mailbox).
 const INBOX_MAX: u64 = 8 << 20;

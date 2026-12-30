@@ -63,6 +63,7 @@ Future<Widget> bootstrap(
       network: core is NetworkClient ? core as NetworkClient : null,
       push: core is FrbCoreClient ? const FrbPushClient() : null,
       pushUrl: pushUrl,
+      ownsAutostart: dataDir == null,
     );
     return accountModel == null
         ? app
@@ -200,7 +201,11 @@ class _AccountGateState extends State<AccountGate> {
     listenable: widget.model,
     builder: (context, _) =>
         widget.model.snapshot?.phase != account.AccountPhase.locked
-        ? widget.child
+        // An erased account takes every screen and model with it.
+        ? KeyedSubtree(
+            key: ValueKey(widget.model.erasures),
+            child: widget.child,
+          )
         : MaterialApp(
             home: Scaffold(
               body: SafeArea(

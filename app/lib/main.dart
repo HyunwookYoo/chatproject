@@ -28,6 +28,7 @@ import 'network/network_client.dart';
 import 'push/push_client.dart';
 import 'push/push_model.dart';
 import 'push/push_platform.dart';
+import 'src/rust/api/account.dart' show AccountPhase;
 import 'src/rust/frb_generated.dart';
 import 'theme/app_theme.dart';
 
@@ -59,6 +60,7 @@ class ChatApp extends StatefulWidget {
     this.push,
     this.pushHost = const ChannelPushHost(),
     this.pushUrl,
+    this.ownsAutostart = true,
   });
 
   final CoreClient core;
@@ -74,6 +76,10 @@ class ChatApp extends StatefulWidget {
 
   /// Debug `--push-url`.
   final String? pushUrl;
+
+  /// False with `--data-dir`: the login entry of Windows starts the app without it, so it belongs
+  /// to another account.
+  final bool ownsAutostart;
 
   @override
   State<ChatApp> createState() => _ChatAppState();
@@ -96,6 +102,7 @@ class _ChatAppState extends State<ChatApp> {
     if (account == null) return;
     account.addListener(_accountChanged);
     _accountChanged();
+    if (account.snapshot?.phase == AccountPhase.unconfigured) _forgetAccount();
     if (widget.history case final HistoryClient history) {
       _history = HistoryModel(history);
     }
@@ -125,6 +132,16 @@ class _ChatAppState extends State<ChatApp> {
       onExitRequested: mailbox.exit,
       onOpenConversation: (id) => unawaited(_openNotification(platformId: id)),
     );
+  }
+
+  /// There is no account, so what the platform keeps is of one that was erased, maybe by a push
+  /// while this app was closed.
+  void _forgetAccount() {
+    unawaited(widget.mailboxPlatform.setMailbox(false));
+    if (widget.ownsAutostart) {
+      unawaited(widget.mailboxPlatform.setAutostart(false));
+    }
+    unawaited(widget.pushHost.clearNotifications());
   }
 
   void _accountChanged() => _unsent.accountChanged(widget.account!.snapshot);

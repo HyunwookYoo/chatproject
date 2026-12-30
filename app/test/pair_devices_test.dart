@@ -366,6 +366,7 @@ a.PublicationView retainedPublication({
   return a.PublicationView(
     canRepublishAccepted: eligible,
     canReplaceConflict: false,
+    leftOut: false,
     state: a.PublicationState.conflict,
     generation: accepted.generation,
     observedSeq: BigInt.one,
@@ -603,6 +604,7 @@ void expandedTests() {
       a.PublicationView publication(Uint8List h) => a.PublicationView(
         canRepublishAccepted: false,
         canReplaceConflict: false,
+        leftOut: false,
         state: a.PublicationState.conflict,
         observedSeq: BigInt.one,
         allocatedSeq: BigInt.one,
@@ -722,6 +724,7 @@ void expandedTests() {
         ..publication = a.PublicationView(
           canRepublishAccepted: false,
           canReplaceConflict: true,
+          leftOut: false,
           state: a.PublicationState.conflict,
           generation: Uint8List.fromList(List.filled(16, 4)),
           observedSeq: BigInt.one,
@@ -793,6 +796,7 @@ void expandedTests() {
           ..publication = a.PublicationView(
             canRepublishAccepted: false,
             canReplaceConflict: false,
+            leftOut: false,
             state: a.PublicationState.conflict,
             observedSeq: BigInt.one,
             allocatedSeq: BigInt.one,
@@ -1619,6 +1623,7 @@ void expandedTests() {
     c.publication = a.PublicationView(
       canRepublishAccepted: false,
       canReplaceConflict: false,
+      leftOut: false,
       state: a.PublicationState.localBlocked,
       observedSeq: BigInt.one,
       allocatedSeq: BigInt.zero,
@@ -1637,6 +1642,7 @@ void expandedTests() {
   a.PublicationView storedImport() => a.PublicationView(
     canRepublishAccepted: false,
     canReplaceConflict: false,
+    leftOut: false,
     state: a.PublicationState.localBlocked,
     observedSeq: BigInt.one,
     allocatedSeq: BigInt.zero,
@@ -2045,6 +2051,7 @@ void expandedTests() {
       ..publication = a.PublicationView(
         canRepublishAccepted: false,
         canReplaceConflict: false,
+        leftOut: false,
         state: a.PublicationState.localBlocked,
         observedSeq: BigInt.zero,
         allocatedSeq: BigInt.one,

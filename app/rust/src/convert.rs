@@ -344,6 +344,7 @@ impl From<chat_core::account::PublicationView> for crate::api::account::Publicat
         Self {
             can_republish_accepted: v.can_republish_accepted,
             can_replace_conflict: v.can_replace_conflict,
+            left_out: v.left_out,
             state: v.state.into(),
             generation: v.generation.map(|g| g.0.to_vec()),
             observed_seq: v.observed_seq,

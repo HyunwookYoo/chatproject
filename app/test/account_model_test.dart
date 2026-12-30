@@ -22,6 +22,7 @@ account.AccountView view(
   publication: account.PublicationView(
     canRepublishAccepted: false,
     canReplaceConflict: false,
+    leftOut: false,
     state: account.PublicationState.localBlocked,
     observedSeq: BigInt.zero,
     allocatedSeq: BigInt.zero,

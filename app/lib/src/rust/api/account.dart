@@ -24,6 +24,15 @@ Future<CandidateInfo> prepareCandidate() =>
 Future<void> discardPendingImport() =>
     RustLib.instance.api.crateApiAccountDiscardPendingImport();
 
+/// Erases the account of this device, which the account took out, and opens the empty folder on a
+/// core that starts again. Refused unless a lookup finds that list now. An error after the erase
+/// began leaves the account closed, and `retry_open` ends the erase.
+Future<void> eraseAccount() =>
+    RustLib.instance.api.crateApiAccountEraseAccount();
+
+/// How many texts written on this device have not reached anyone.
+Future<int> unsentTexts() => RustLib.instance.api.crateApiAccountUnsentTexts();
+
 Future<RecoveryDisplay> beginCreate() =>
     RustLib.instance.api.crateApiAccountBeginCreate();
 
@@ -501,6 +510,9 @@ class PublicationView {
 
   /// A confirm of the conflict makes my waiting recovery replace that list too.
   final bool canReplaceConflict;
+
+  /// The account took this device out: `erase_account` may be asked for.
+  final bool leftOut;
   final PublicationState state;
   final Uint8List? generation;
   final BigInt observedSeq;
@@ -519,6 +531,7 @@ class PublicationView {
   const PublicationView({
     required this.canRepublishAccepted,
     required this.canReplaceConflict,
+    required this.leftOut,
     required this.state,
     this.generation,
     required this.observedSeq,
@@ -537,6 +550,7 @@ class PublicationView {
   int get hashCode =>
       canRepublishAccepted.hashCode ^
       canReplaceConflict.hashCode ^
+      leftOut.hashCode ^
       state.hashCode ^
       generation.hashCode ^
       observedSeq.hashCode ^
@@ -557,6 +571,7 @@ class PublicationView {
           runtimeType == other.runtimeType &&
           canRepublishAccepted == other.canRepublishAccepted &&
           canReplaceConflict == other.canReplaceConflict &&
+          leftOut == other.leftOut &&
           state == other.state &&
           generation == other.generation &&
           observedSeq == other.observedSeq &&

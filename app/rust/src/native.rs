@@ -659,6 +659,22 @@ mod tests {
         );
     }
 
+    /// The core's own tests stop an erase at each step (`storage::erase`).
+    #[test]
+    fn a_start_for_a_push_ends_an_erase_that_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let rest = dir.path().join("key.wrap");
+        std::fs::write(&rest, b"").unwrap();
+        std::fs::write(dir.path().join("account.erase"), b"").unwrap();
+        let (slot, bus) = (CoreSlot::new(), EventBus::new());
+        start_in(&slot, &bus, &root(&dir), None, Platform::Fcm, test_keys).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let view = slot.account().unwrap().snapshot().await.unwrap();
+            assert_eq!(view.phase, chat_core::account::AccountPhase::Unconfigured);
+        });
+        assert!(!rest.exists() && !dir.path().join("account.erase").exists());
+    }
+
     #[test]
     fn push_url_http_refused_in_release() {
         let dir = tempfile::tempdir().unwrap();
