@@ -67,11 +67,11 @@ async fn a_waiting_copy_ends_with_the_contact() {
 async fn a_waiting_copy_ends_with_the_contact_while_its_device_joins() {
     let ([a1, a2, b1, _c1], key) = a_copy_that_waits().await;
     let conv = conversation(&b1, &a1).await;
-    b1.account.mls_test_hold_answers(true).await.unwrap();
+    b1.account.mls_test_hold_welcomes(true).await.unwrap();
     settle!([&a1, &a2, &b1], state(&a2, conv).await.group_epoch.is_some());
     let before = app_ciphertexts(&b1).await.len();
     b1.account.delete_contact(a1.peer).await.unwrap();
-    b1.account.mls_test_hold_answers(false).await.unwrap();
+    b1.account.mls_test_hold_welcomes(false).await.unwrap();
     pass(&[&a1, &a2, &b1], 40).await;
     assert_eq!(app_ciphertexts(&b1).await.len(), before);
     assert!(message(&a2, key).await.is_none());

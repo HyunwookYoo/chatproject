@@ -243,11 +243,14 @@ pub(crate) struct Runtime {
     issued: BTreeMap<InstallationId, (std::collections::VecDeque<Vec<u8>>, u64)>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) hold_delivery: bool,
-    /// While true, the answers to this device's group setup requests (`GroupQuery`,
-    /// `KeyPackageRequest`, and Commits and Welcomes on their own), and to the dial of a connect,
-    /// wait in `held_answers` until it is false again.
+    /// While true, the answers to this device's group setup requests (`GroupQuery`, and
+    /// `KeyPackageRequest`), and to the dial of a connect, wait in `held_answers` until it is
+    /// false again.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     hold_answers: bool,
+    /// The same for the answers to Welcomes that go on their own, not ahead of a text.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    hold_welcomes: bool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     held_answers: Vec<MlsEvent>,
     /// What this device answers a `KeyPackageRequest` with, instead of a KeyPackage of its own.
@@ -559,6 +562,7 @@ pub(crate) enum MlsTest {
     Rejoin(PeerId),
     HoldDelivery(bool),
     HoldAnswers(bool),
+    HoldWelcomes(bool),
     HeldGone,
     Dialing(InstallationId),
     AnswerKeyPackages(Option<MlsReply>),
@@ -620,8 +624,12 @@ impl AccountHandle {
     pub async fn mls_test_hold_delivery(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldDelivery(hold)).await.map(|_| ())
     }
-    /// Holds the answers to this device's group setup requests (`GroupQuery`, `KeyPackageRequest`,
-    /// and Commits and Welcomes on their own) and to the dial of a connect, or handles the held ones and stops holding.
+    /// As `mls_test_hold_answers`, for the answers to Welcomes that go on their own.
+    pub async fn mls_test_hold_welcomes(&self, hold: bool) -> Result<(), CoreError> {
+        self.mls_test(MlsTest::HoldWelcomes(hold)).await.map(|_| ())
+    }
+    /// Holds the answers to this device's group setup requests (`GroupQuery`, and
+    /// `KeyPackageRequest`) and to the dial of a connect, or handles the held ones and stops holding.
     pub async fn mls_test_hold_answers(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldAnswers(hold)).await.map(|_| ())
     }
@@ -832,8 +840,12 @@ impl Manager {
                 self.messages.mls.hold_delivery = hold;
                 MlsTestReply::Done
             }
-            MlsTest::HoldAnswers(hold) => {
-                self.messages.mls.hold_answers = hold;
+            MlsTest::HoldAnswers(hold) | MlsTest::HoldWelcomes(hold) => {
+                let mls = &mut self.messages.mls;
+                match test {
+                    MlsTest::HoldWelcomes(_) => mls.hold_welcomes = hold,
+                    _ => mls.hold_answers = hold,
+                }
                 if !hold {
                     for event in std::mem::take(&mut self.messages.mls.held_answers) {
                         self.mls_event(event).await;
@@ -3017,9 +3029,10 @@ impl Manager {
                 event.task,
                 Task::Query { .. }
                     | Task::KeyPackage { .. }
-                    | Task::Deliver { .. }
                     | Task::Dial { what: DialFor::Connect, .. }
             )
+            || self.messages.mls.hold_welcomes
+                && matches!(event.task, Task::Deliver { kind: DELIVER_WELCOME, .. })
         {
             self.messages.mls.held_answers.push(event);
             return;
