@@ -1265,6 +1265,15 @@ async fn mute(x: &Fixture, y: &Fixture) {
     x.account.mailbox_test_mute(installation(y).await).await.unwrap();
 }
 
+/// Nothing `from` asks reaches `to` over the link there is, and no answer comes back. The link stays open.
+async fn silence(from: &Fixture, to: &Fixture) {
+    from.account.mailbox_test_lose(installation(to).await, u32::MAX).await.unwrap();
+    mute(to, from).await;
+}
+
+/// For `settle!`, no clock moves.
+const STILL: [&Fixture; 0] = [];
+
 /// The open connections with own devices.
 async fn own_sessions(f: &Fixture) -> usize {
     f.account.mailbox_test_own_connections().await.unwrap()
@@ -1288,6 +1297,48 @@ async fn an_own_link_without_answers_is_dialed_again() {
     }
     println!("the text came after {} ms", start.elapsed().as_millis());
     assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+    assert_eq!(texts_from(&a2, conv, b1.peer).await.len(), 1);
+}
+
+/// The link goes silent when nothing is pulled over it. A2 never hears of the text that comes to A1 then,
+/// so it is A1 that closes the link, after two notices without an answer. The clocks run as fast as the
+/// real one here.
+#[tokio::test]
+async fn an_own_link_that_goes_silent_at_rest_is_dialed_again() {
+    let (a1, a2, b1, conv) = only_the_own_link().await;
+    let first = delivered(&b1, &a1, &[], 1).await;
+    settle!([&a1, &a2, &b1], message(&a2, first).await.is_some());
+    quiet(&[&a1, &a2, &b1]).await;
+    silence(&a1, &a2).await;
+    let key = delivered(&b1, &a1, &[], 2).await;
+    let start = tokio::time::Instant::now();
+    while message(&a2, key).await.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no text after 30 s");
+        for d in [&a1, &a2, &b1] {
+            d.clock.advance_monotonic_ms(100);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    println!("the text came after {} ms", start.elapsed().as_millis());
+    assert_eq!((closed(&a1).await, closed(&a2).await), (1, 0));
+    assert_eq!(texts_from(&a2, conv, b1.peer).await.len(), 2);
+}
+
+/// A notice and a pull that are out together are lost together. That is one lost request and not two: a
+/// link that is gone for a moment stays.
+#[tokio::test]
+async fn a_notice_and_a_pull_lost_together_keep_the_link() {
+    let (a1, a2, b1, conv) = only_the_own_link().await;
+    quiet(&[&a1, &a2, &b1]).await;
+    let (was, failed) = (attempts(&a1).await, pulls_failed(&a1).await);
+    a1.account.mailbox_test_lose(installation(&a2).await, 2).await.unwrap();
+    let key = delivered(&b1, &a1, &[], 1).await;
+    a1.account.mailbox_sync_now().await.unwrap();
+    // The clocks stand still, so nothing goes again before both have timed out.
+    settle!(STILL, pulls_failed(&a1).await > failed);
+    settle!([&a1, &a2, &b1], message(&a2, key).await.is_some());
+    quiet(&[&a1, &a2, &b1]).await;
+    assert_eq!((attempts(&a1).await, closed(&a1).await), (was, 0));
     assert_eq!(texts_from(&a2, conv, b1.peer).await.len(), 1);
 }
 
@@ -1368,6 +1419,10 @@ async fn both_devices_close_a_link_without_answers() {
 
 async fn pulled(f: &Fixture) -> u64 {
     f.account.mailbox_test_sync_trace().await.unwrap().pulls_done
+}
+
+async fn pulls_failed(f: &Fixture) -> u64 {
+    f.account.mailbox_test_sync_trace().await.unwrap().pulls_failed
 }
 
 /// The links that `f` closed because they gave no answer.

@@ -4149,6 +4149,8 @@ impl Manager {
                 unanswered: Default::default(),
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 muted: Default::default(),
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                lose: Default::default(),
                 cached: self.auth.cached_lookups.contains(&grant.peer),
             },
         );

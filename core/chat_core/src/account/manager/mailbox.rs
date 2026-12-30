@@ -99,7 +99,7 @@ const UPTIME_EVERY_MS: u64 = 60_000;
 /// with each failure in a row up to `PULL_RETRY_MAX_MS`.
 const PULL_RETRY_MIN_MS: u64 = 1_000;
 const PULL_RETRY_MAX_MS: u64 = 30_000;
-/// A connection that answers no pull (`Runtime::unanswered`) is closed. The next one with the same
+/// A connection that answers no pull and no `Notify` (`Runtime::unanswered`) is closed. The next one with the same
 /// device not before this long, doubling up to `REDIAL_MAX_MS`: a slow device keeps its session.
 const REDIAL_MIN_MS: u64 = 60_000;
 const REDIAL_MAX_MS: u64 = 600_000;
@@ -315,6 +315,8 @@ enum Step {
     /// The answer to `SyncReq { since_seq: since }`.
     Page {
         since: u64,
+        /// The session's count of `unanswered` when it was sent.
+        seen: u32,
         answer: Result<MailboxReply, ErrorCode>,
     },
     /// The answers to the `PlainReq`s for a processed page's unopened entries, in order, up to
@@ -337,6 +339,8 @@ enum Step {
     /// The answer of my other device (the event's `holder`) to a `Notify` saying `head`.
     Notified {
         head: u64,
+        /// As in `Page`.
+        seen: u32,
         answer: Result<MailboxReply, ErrorCode>,
     },
     /// The answer of my other device to `asked` (`manager/history.rs`).
@@ -435,6 +439,14 @@ pub(super) async fn exchange_open(
     if session.conn.close_reason().is_some() {
         return Err(ErrorCode::TransportFailed);
     }
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        if session.lose.fetch_update(AcqRel, Acquire, |n| n.checked_sub(1)).is_ok() {
+            session.conn.closed().await;
+            return Err(ErrorCode::TransportFailed);
+        }
+    }
     let (mut send, mut recv) = session
         .conn
         .open_bi()
@@ -517,6 +529,8 @@ pub(crate) enum MailboxTest {
     FailPulls(u32),
     /// No answer comes any more on the sessions there are with this device.
     Mute(InstallationId),
+    /// This many more requests get lost on the sessions there are with this device.
+    Lose(InstallationId, u32),
     PausePage(oneshot::Sender<oneshot::Sender<()>>),
     /// The next this many page requests from my other devices are answered `Refused`.
     RefusePulls(u32),
@@ -571,7 +585,7 @@ pub struct SyncTrace {
     pub pulls_done: u64,
     pub pulls_failed: u64,
     pub pulls_stopped: u64,
-    /// Connections closed because pulls got no answer (`Runtime::unanswered`).
+    /// Connections closed because pulls or `Notify`s got no answer (`Runtime::unanswered`).
     pub silent: u64,
     /// Why the last failed pull failed (`pull_failed`), and the code of the last request that
     /// failed.
@@ -723,6 +737,11 @@ impl AccountHandle {
     pub async fn mailbox_test_mute(&self, installation: InstallationId) -> Result<(), CoreError> {
         self.mailbox_test(MailboxTest::Mute(installation)).await.map(|_| ())
     }
+    /// The next `requests` mailbox requests to my device `installation` get lost on the link there is
+    /// now, which stays open.
+    pub async fn mailbox_test_lose(&self, installation: InstallationId, requests: u32) -> Result<(), CoreError> {
+        self.mailbox_test(MailboxTest::Lose(installation, requests)).await.map(|_| ())
+    }
     /// Hold the next page answer, or the plaintext answers for a page, before the actor sees it,
     /// until the returned sender is dropped.
     pub async fn mailbox_test_pause_page(
@@ -837,6 +856,14 @@ impl Manager {
                 for session in self.own_sessions() {
                     if session.grant.installation == installation {
                         session.muted.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                MailboxTestReply::Done
+            }
+            MailboxTest::Lose(installation, requests) => {
+                for session in self.own_sessions() {
+                    if session.grant.installation == installation {
+                        session.lose.store(requests, std::sync::atomic::Ordering::Release);
                     }
                 }
                 MailboxTestReply::Done
@@ -1220,8 +1247,8 @@ impl Manager {
     fn notify_answered(
         &mut self,
         ticket: u64,
-        installation: InstallationId,
-        head: u64,
+        (installation, conn): (InstallationId, usize),
+        (head, seen): (u64, u32),
         answer: Result<MailboxReply, ErrorCode>,
     ) {
         let current = self.ready().is_ok_and(|r| r.ticket == ticket);
@@ -1242,6 +1269,19 @@ impl Manager {
                 .saturating_mul(2)
                 .clamp(NOTIFY_GAP_MS, PULL_RETRY_MAX_MS);
             notified.at = now.saturating_add(notified.delay);
+            if let Err(ErrorCode::NetworkTimeout) = answer {
+                self.unanswered(installation, conn, seen);
+            }
+        }
+    }
+
+    /// A pull from `holder` or a `Notify` to it timed out on connection `conn` (`Runtime::unanswered`).
+    fn unanswered(&mut self, holder: InstallationId, conn: usize, seen: u32) {
+        if let Some(session) = self.mls_session_for(holder)
+            && session.conn.stable_id() == conn
+        {
+            let now = self.schedule_now();
+            self.messages.mailbox.unanswered(&session, seen, now);
         }
     }
 
@@ -1739,6 +1779,7 @@ impl Manager {
             let session = session.clone();
             let send = self.auth.send.clone();
             let ticket = request.ticket;
+            let seen = session.unanswered.load(std::sync::atomic::Ordering::Acquire);
             tokio::spawn(async move {
                 let answer = exchange(&session, &body).await;
                 let _ = send
@@ -1746,7 +1787,7 @@ impl Manager {
                         ticket,
                         holder: installation,
                         conn: session.conn.stable_id(),
-                        step: Step::Notified { head, answer },
+                        step: Step::Notified { head, seen, answer },
                     }))
                     .await;
             });
@@ -2187,6 +2228,7 @@ impl Manager {
         let mailbox = self.auth.send.clone();
         let session = holder.clone();
         let ticket = request.ticket;
+        let seen = session.unanswered.load(std::sync::atomic::Ordering::Acquire);
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         let fail = {
             let runtime = &mut self.messages.mailbox;
@@ -2215,7 +2257,7 @@ impl Manager {
                     ticket,
                     holder: session.grant.installation,
                     conn: session.conn.stable_id(),
-                    step: Step::Page { since, answer },
+                    step: Step::Page { since, seen, answer },
                 }))
                 .await;
         });
@@ -2235,8 +2277,8 @@ impl Manager {
                 self.announce_answered(ticket, holder, told, answer);
                 return;
             }
-            Step::Notified { head, answer } => {
-                self.notify_answered(ticket, holder, head, answer);
+            Step::Notified { head, seen, answer } => {
+                self.notify_answered(ticket, (holder, conn), (head, seen), answer);
                 return;
             }
             Step::History { asked, answer } => {
@@ -2271,7 +2313,7 @@ impl Manager {
             return;
         };
         let (next_seq, more) = match step {
-            Step::Page { since, answer } => {
+            Step::Page { since, seen, answer } => {
                 let (entries, next_seq, more) = match answer {
                     Ok(MailboxReply::SyncResp {
                         entries,
@@ -2290,12 +2332,8 @@ impl Manager {
                         {
                             self.messages.mailbox.trace.pull_error = Some(code);
                         }
-                        if code == ErrorCode::NetworkTimeout
-                            && let Some(session) = self.mls_session_for(holder)
-                            && session.conn.stable_id() == conn
-                        {
-                            let now = self.schedule_now();
-                            self.messages.mailbox.unanswered(&session, now);
+                        if code == ErrorCode::NetworkTimeout {
+                            self.unanswered(holder, conn, seen);
                         }
                         self.pull_failed(holder, "request", request).await;
                         return;

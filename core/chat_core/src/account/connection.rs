@@ -431,11 +431,15 @@ pub(crate) struct Session {
     pub(crate) group: bool,
     /// The other device said that it takes nothing 1:1 on it (`MlsReply::GroupsOnly`).
     pub(crate) refused: Arc<AtomicBool>,
-    /// Pulls in a row that got no answer on it, with no answer to another request since.
+    /// Pulls and `Notify`s in a row that got no answer on it, with no answer to another request since.
+    /// Those that were out together count once.
     pub(crate) unanswered: Arc<AtomicU32>,
     /// Test: no answer comes on it any more.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(crate) muted: Arc<AtomicBool>,
+    /// Test: this many more mailbox requests over it get lost.
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub(crate) lose: Arc<AtomicU32>,
     pub(crate) cached: bool,
 }
 impl Session {
