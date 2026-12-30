@@ -587,13 +587,13 @@ impl NetworkAttempt {
                 if !authority.permits(&lease) {
                     continue;
                 }
-                #[cfg(all(feature = "test-hooks", debug_assertions))]
-                self.frames.lock().unwrap().push(wire.to_vec());
                 let answer = tokio::spawn(copy_until_joined(
                     authority.clone(),
                     self.joined.clone(),
                     lease,
                     wire.clone(),
+                    #[cfg(all(feature = "test-hooks", debug_assertions))]
+                    self.frames.clone(),
                 ));
                 copied.push(SentCopy {
                     session,
@@ -619,11 +619,14 @@ async fn copy_until_joined(
     joined: Arc<Notify>,
     lease: SessionLease,
     frame: Arc<Vec<u8>>,
+    #[cfg(all(feature = "test-hooks", debug_assertions))] frames: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 ) -> Result<MlsReply, ErrorCode> {
     let until = tokio::time::Instant::now() + COPY_JOIN_WAIT;
     loop {
         // From before the answer, so that a Welcome taken meanwhile counts.
         let welcomed = joined.notified();
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        frames.lock().unwrap().push(frame.to_vec());
         let answer = super::mls::exchange(&lease.session, &frame).await;
         if !matches!(answer, Ok(MlsReply::DecryptFailed { class: CLASS_NO_GROUP, .. }))
             || tokio::time::timeout_at(until, welcomed).await.is_err()

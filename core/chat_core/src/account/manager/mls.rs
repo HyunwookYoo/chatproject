@@ -242,9 +242,9 @@ pub(crate) struct Runtime {
     issued: BTreeMap<InstallationId, (std::collections::VecDeque<Vec<u8>>, u64)>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) hold_delivery: bool,
-    /// While true, the answers to this device's group setup requests (`GroupQuery`, and
-    /// `KeyPackageRequest`), and to the dial of a connect, wait in `held_answers` until it is
-    /// false again.
+    /// While true, the answers to this device's group setup requests (`GroupQuery`,
+    /// `KeyPackageRequest`, and Commits and Welcomes on their own), and to the dial of a connect,
+    /// wait in `held_answers` until it is false again.
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     hold_answers: bool,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -619,8 +619,8 @@ impl AccountHandle {
     pub async fn mls_test_hold_delivery(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldDelivery(hold)).await.map(|_| ())
     }
-    /// Holds the answers to this device's group setup requests (`GroupQuery`, and
-    /// `KeyPackageRequest`) and to the dial of a connect, or handles the held ones and stops holding.
+    /// Holds the answers to this device's group setup requests (`GroupQuery`, `KeyPackageRequest`,
+    /// and Commits and Welcomes on their own) and to the dial of a connect, or handles the held ones and stops holding.
     pub async fn mls_test_hold_answers(&self, hold: bool) -> Result<(), CoreError> {
         self.mls_test(MlsTest::HoldAnswers(hold)).await.map(|_| ())
     }
@@ -3013,6 +3013,7 @@ impl Manager {
                 event.task,
                 Task::Query { .. }
                     | Task::KeyPackage { .. }
+                    | Task::Deliver { .. }
                     | Task::Dial { what: DialFor::Connect, .. }
             )
         {
