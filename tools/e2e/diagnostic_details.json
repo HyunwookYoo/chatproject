@@ -3336,7 +3336,9 @@
       "rtt_ms",
       "tx",
       "rx",
-      "lost"
+      "lost",
+      "checks_out",
+      "checks_answered"
     ],
     "live_required": [
       "seq",

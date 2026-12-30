@@ -113,7 +113,14 @@ impl Trace {
             .iter()
             .filter_map(|(seq, since, weak)| {
                 let connection = weak.upgrade()?;
-                let mut record = json!({"seq": seq, "age_ms": ms(since.elapsed())});
+                let stats = connection.stats();
+                let mut record = json!({
+                    "seq": seq,
+                    "age_ms": ms(since.elapsed()),
+                    // Many path checks sent and few answered: this side sends to a dead address.
+                    "checks_out": stats.frame_tx.path_challenge,
+                    "checks_answered": stats.frame_rx.path_response,
+                });
                 paths(&connection, &mut record);
                 Some(record)
             })
