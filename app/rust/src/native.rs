@@ -271,7 +271,7 @@ fn wall_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Issues the handles due now (`push_renew_background`): when that sealed frames for peers, the
+/// Issues the handles due now (`push_renew_background`): while new ones wait for peers, the
 /// core holds the network through its push lease for a while, within `budget`, so they are
 /// sent; a network the app or a push started meanwhile stays on. Returns the handles issued.
 fn renew_in(slot: &CoreSlot, budget: Duration) -> Result<u32, NativeError> {

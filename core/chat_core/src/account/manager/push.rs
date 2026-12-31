@@ -109,8 +109,14 @@ const NETWORK_LOOK: Duration = Duration::from_millis(50);
 const FETCH_LINGER: Duration = Duration::from_millis(1_000);
 /// While `push_messages_deleted` waits for the network to start, it looks this often.
 const FULL_SYNC_LOOK_MS: u64 = 1_000;
-/// Longest a background renewal holds the network for the frames it sealed.
+/// Longest a background renewal holds the network for the handles that wait to be sent.
 const RENEW_DELIVERY: Duration = Duration::from_secs(10);
+/// A background renewal holds the network for a handle issued by an earlier one, or by the actor's own
+/// check, only this long after that. A contact may stay off for good, and the next handle comes after
+/// `RENEW_AFTER_MS`.
+const RENEW_WAITING_MS: u64 = 2 * 86_400_000;
+/// While a background renewal holds the network, it looks this often whether the handles have gone.
+const RENEW_LOOK: Duration = Duration::from_millis(100);
 
 /// What `AccountHandle` shares with the actor for push.
 #[derive(Default)]
@@ -316,6 +322,11 @@ pub(super) enum PushCommand {
     MessagesDeleted {
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
+    /// Whether a handle issued after `since` (wall time) still waits for a contact.
+    HandlesWaiting {
+        since: u64,
+        reply: oneshot::Sender<Result<bool, CoreError>>,
+    },
     ConversationOf {
         tag: Tag,
         reply: oneshot::Sender<Result<Option<ConversationId>, CoreError>>,
@@ -341,6 +352,9 @@ impl PushCommand {
                 let _ = reply.send(Err(error));
             }
             Self::Ingest { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::HandlesWaiting { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
             Self::ConversationOf { reply, .. } => {
@@ -535,10 +549,11 @@ impl AccountHandle {
         self.send(|reply| Command::PushRenewDue(now_ms, reply))
             .await
     }
-    /// The background renewal (Android job, iOS BGAppRefresh): `push_renew_due`, then, when it
-    /// sealed frames for peers, the network is held through the push lease (started if it is
-    /// off) for at most `RENEW_DELIVERY` so they are sent, ending by `budget` after the call
-    /// began. A start by the app or a pairing meanwhile keeps the network on at the end.
+    /// The background renewal (Android job, iOS BGAppRefresh): `push_renew_due`, then, while
+    /// frames for peers wait, whoever sealed them (`RENEW_WAITING_MS`), the network is held through
+    /// the push lease (started if it is off) for at most `RENEW_DELIVERY` so they are sent, ending
+    /// by `budget` after the call began. A start by the app or a pairing meanwhile keeps the
+    /// network on at the end.
     pub async fn push_renew_background(
         &self,
         now_ms: u64,
@@ -547,13 +562,31 @@ impl AccountHandle {
         let until = tokio::time::Instant::now() + budget;
         let summary = self.push_renew_due(now_ms).await?;
         let deliver_until = until.min(tokio::time::Instant::now() + RENEW_DELIVERY);
-        if summary.announced + summary.withdrawn > 0 && tokio::time::Instant::now() < deliver_until
+        let sealed = summary.announced + summary.withdrawn > 0;
+        // What was sealed just now may be a handle of long ago.
+        let since = if sealed { 0 } else { now_ms.saturating_sub(RENEW_WAITING_MS) };
+        // A group's handle goes on a card and the own-device one in an `Announce`. When those have gone
+        // is not known here, so they get the full time.
+        let others = sealed && summary.issued > summary.announced;
+        if (sealed || self.push_handles_waiting(since).await)
+            && tokio::time::Instant::now() < deliver_until
         {
             let lease = NetworkUse::acquire(self.shared.clone()).await;
-            tokio::time::sleep_until(deliver_until).await;
+            let _ = tokio::time::timeout_at(deliver_until, async {
+                while others || self.push_handles_waiting(since).await {
+                    tokio::time::sleep(RENEW_LOOK).await;
+                }
+            })
+            .await;
             lease.release().await;
         }
         Ok(summary)
+    }
+    /// False also when the account cannot be used now: nothing goes then.
+    async fn push_handles_waiting(&self, since: u64) -> bool {
+        self.send(|reply| Command::Push(PushCommand::HandlesWaiting { since, reply }))
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -1678,6 +1711,17 @@ impl Manager {
                 let result = self.ready().map(|_| {
                     self.messages.push.full_sync = true;
                 });
+                let _ = reply.send(result);
+            }
+            PushCommand::HandlesWaiting { since, reply } => {
+                let result = match self.ready() {
+                    Ok(request) => match self.push_db(PushDbOp::HandlesWaiting { since }, request).await {
+                        Ok(PushDbReply::Waiting(waiting)) => Ok(waiting),
+                        Ok(_) => Err(unavailable(ErrorCode::InvalidMessage)),
+                        Err(error) => Err(error),
+                    },
+                    Err(error) => Err(error),
+                };
                 let _ = reply.send(result);
             }
             PushCommand::ConversationOf { tag, reply } => {

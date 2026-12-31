@@ -1037,7 +1037,7 @@ async fn network_state(f: &Fixture) -> NetworkState {
 }
 
 /// A1's handle is issued and announced, then A1's network goes off (the app is in the
-/// background): a background renewal 7 days later seals a new handle for B1.
+/// background): a background renewal 7 days later seals a new handle for B1, which is off.
 async fn renewal_with_network_off() -> (Fixture, Fixture, Arc<Backend>, u64) {
     let (a1, b1, net, conv) = setup(&[B1]).await;
     grouped(&a1, &b1, conv).await;
@@ -1052,6 +1052,7 @@ async fn renewal_with_network_off() -> (Fixture, Fixture, Arc<Backend>, u64) {
     let issued = push_state(&a1).await.tags[0].issued_at_ms.unwrap();
     a1.slot.network().unwrap().execute(NetworkOp::Stop).await.unwrap();
     assert_eq!(network_state(&a1).await, NetworkState::Stopped);
+    b1.slot.network().unwrap().execute(NetworkOp::Stop).await.unwrap();
     (a1, b1, net, issued + RENEW_AFTER_MS)
 }
 
@@ -1117,6 +1118,108 @@ async fn background_renewal_with_nothing_due_leaves_the_network_off() {
         .unwrap();
     assert_eq!(summary, RenewSummary::default());
     assert_eq!(network_state(&a1).await, NetworkState::Stopped);
+}
+
+/// Who looks at the handles first after `push_configure`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum First {
+    /// The background job.
+    Job,
+    /// The actor's own check. Its `/handle` request is still out when the job asks.
+    CheckRunning,
+    /// The actor's own check, which has ended when the job asks.
+    CheckDone,
+}
+
+/// A1's network is off, and the background job runs `later_ms` after its first handle was due. B1 has the
+/// handle when the job ends, the job ends as soon as it has, and the network is off again.
+async fn job_gives_the_contact_the_handle(first: First, later_ms: u64) {
+    let row = format!("{first:?} +{later_ms} ms");
+    let (a1, b1, net, conv) = setup(&[B1]).await;
+    grouped(&a1, &b1, conv).await;
+    let proxy = proxy(&net);
+    let a1_id = installation(&a1).await;
+    a1.account
+        .push_set_token(Platform::Fcm, "token-a1".into())
+        .await
+        .unwrap();
+    for f in [&a1, &b1] {
+        f.slot.network().unwrap().execute(NetworkOp::Stop).await.unwrap();
+    }
+
+    a1.account.message_test_hold_tick(first == First::Job).await.unwrap();
+    proxy.hold(first == First::CheckRunning);
+    a1.account.push_configure(config(Some(Platform::Fcm))).unwrap();
+    match first {
+        First::Job => {}
+        First::CheckRunning => settle!([&a1], proxy.handle_requests().len() == 1),
+        First::CheckDone => settle!([&a1], !push_state(&a1).await.deliveries.is_empty()),
+    }
+    let account = a1.account.clone();
+    let job = tokio::spawn(async move {
+        account
+            .push_renew_background(NOW * 1000 + later_ms, Duration::from_secs(30))
+            .await
+    });
+    // The job's command is with the actor before anything else goes on.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a1.account.push_status().await.unwrap();
+    proxy.hold(false);
+    a1.account.message_test_hold_tick(false).await.unwrap();
+
+    until_online(&a1).await;
+    let online_at = tokio::time::Instant::now();
+    online(&b1).await;
+    link(&a1, &b1).await;
+    settle!([&a1, &b1], job.is_finished());
+    // It may hold the network for 10 s.
+    assert!(online_at.elapsed() < Duration::from_secs(9), "{row}: held on");
+    job.await.unwrap().unwrap();
+    assert_eq!(network_state(&a1).await, NetworkState::Stopped, "{row}");
+    assert_eq!(proxy.handle_requests().len(), 1, "{row}");
+    assert!(push_state(&a1).await.deliveries.is_empty(), "{row}");
+    assert!(peer_handle(&b1, conv, a1_id).await.flatten().is_some(), "{row}");
+}
+
+/// The handle leaves the phone in the background job, whoever sealed it.
+#[tokio::test]
+async fn background_job_sends_the_handle_it_issued() {
+    job_gives_the_contact_the_handle(First::Job, 1).await;
+}
+#[tokio::test]
+async fn background_job_sends_the_handle_of_a_running_check() {
+    job_gives_the_contact_the_handle(First::CheckRunning, 1).await;
+}
+#[tokio::test]
+async fn background_job_sends_the_handle_of_a_check_before_it() {
+    job_gives_the_contact_the_handle(First::CheckDone, 1).await;
+}
+/// So does one that was issued with the network off the day before, as after a new token.
+#[tokio::test]
+async fn background_job_sends_the_handle_of_the_day_before() {
+    job_gives_the_contact_the_handle(First::CheckDone, 24 * 3_600_000).await;
+}
+
+/// B1 is off for days. The jobs of the first two days hold the network for its handle, the later ones do not.
+#[tokio::test]
+async fn a_contact_that_stays_off_does_not_cost_the_network_every_day() {
+    let (a1, _b1, _net, due) = renewal_with_network_off().await;
+    for (hours, held) in [(0, true), (24, true), (47, true), (48, false), (72, false)] {
+        let account = a1.account.clone();
+        let job = tokio::spawn(async move {
+            account
+                .push_renew_background(due + hours * 3_600_000, Duration::from_secs(3))
+                .await
+        });
+        if held {
+            until_online(&a1).await;
+        }
+        let begun = tokio::time::Instant::now();
+        job.await.unwrap().unwrap();
+        assert!(held || begun.elapsed() < Duration::from_secs(2), "{hours} h: held");
+        assert_eq!(network_state(&a1).await, NetworkState::Stopped, "{hours} h");
+        assert_eq!(push_state(&a1).await.deliveries.len(), 1, "{hours} h");
+    }
 }
 
 #[tokio::test]

@@ -435,6 +435,8 @@ pub(crate) enum PushDbOp {
         recipients: Vec<InstallationId>,
     },
     UnreachableDue { now: u64 },
+    /// `handles_waiting`. Replies `Waiting`.
+    HandlesWaiting { since: u64 },
     Delivered {
         conversation: ConversationId,
         recipient: InstallationId,
@@ -510,6 +512,7 @@ impl PushDbOp {
             Self::Local
                 | Self::DueDeliveries { .. }
                 | Self::UnreachableDue { .. }
+                | Self::HandlesWaiting { .. }
                 | Self::Status
                 | Self::ReadClear { .. }
                 | Self::OpenFrame(_)
@@ -538,6 +541,7 @@ pub(crate) enum PushDbReply {
     },
     /// Due rows' recipients with the account of their conversation.
     Unreachable(Vec<(ConversationId, InstallationId, PeerId)>),
+    Waiting(bool),
     Handoff(Vec<HandoffEntry>),
     /// Some conversation has a state not sealed yet.
     Pruned {
@@ -653,6 +657,10 @@ pub(super) fn push_op(
                 local.contacts.iter().any(|contact| contact.peer == *peer) || mine.contains(to)
             };
             PushDbReply::Unreachable(unreachable(c, now, gives)?)
+        }
+        PushDbOp::HandlesWaiting { since } => {
+            let contact = |peer: &PeerId| local.contacts.iter().any(|c| c.peer == *peer);
+            PushDbReply::Waiting(handles_waiting(c, since, contact)?)
         }
         PushDbOp::Delivered {
             conversation,
@@ -1286,6 +1294,22 @@ fn unreachable(
     .take(UNREACHABLE_MAX)
     .collect::<Result<_, _>>()
     .map_err(sql)
+}
+
+/// Whether a handle issued (or withdrawn) after `since` (wall time) still waits for a device of a
+/// `contact` that has not refused it `DIAL_TRIES` times.
+fn handles_waiting(c: &Connection, since: u64, contact: impl Fn(&PeerId) -> bool) -> R<bool> {
+    let mut q = c
+        .prepare("SELECT DISTINCT v.peer FROM push_delivery d JOIN conversation v ON v.id=d.conversation JOIN push_tag p ON p.conversation=d.conversation WHERE d.kind=1 AND d.attempts<?1 AND p.issued_at_ms>?2")
+        .map_err(sql)?;
+    let peers = q
+        .query_map(params![integer(DIAL_TRIES)?, integer(since)?], |r| {
+            Ok(PeerId(bytes(r, 0)?))
+        })
+        .map_err(sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql)?;
+    Ok(peers.iter().any(contact))
 }
 
 fn due(c: &Connection, now: u64, recipients: &[InstallationId]) -> R<PushDbReply> {
@@ -2139,6 +2163,36 @@ pub(super) mod tests {
         assert_eq!(unreachable(&c, u64::MAX >> 1, |_, _| true).unwrap(), [(conv, mine, peer)]);
         joined(&mut c, conv, theirs, 6, super::super::mls_store::NO_FAULT).unwrap();
         assert_eq!(unreachable(&c, 6, |_, _| true).unwrap().len(), 2);
+    }
+
+    /// The network is held for a new handle that can still go, and for nothing else.
+    #[test]
+    fn only_a_new_handle_that_can_go_is_waited_for() {
+        let (c, conv, _, peer, [theirs, mine]) = queued_for_both();
+        c.execute(
+            "INSERT INTO push_tag VALUES(?1,zeroblob(16),x'01',100,1,0)",
+            params![conv.0.as_slice()],
+        )
+        .unwrap();
+        c.execute("DELETE FROM push_delivery WHERE recipient_install=?1", params![mine.0.as_slice()])
+            .unwrap();
+        let waiting = |since| handles_waiting(&c, since, |p| *p == peer).unwrap();
+        assert!(!waiting(99), "a QueueRef");
+        c.execute("UPDATE push_delivery SET kind=1", []).unwrap();
+        assert!(waiting(99));
+        assert!(!waiting(100), "an old one");
+        assert!(!handles_waiting(&c, 99, |_| false).unwrap(), "a deleted contact");
+        let tries = |n: u64| {
+            c.execute(
+                "UPDATE push_delivery SET attempts=?1 WHERE recipient_install=?2",
+                params![integer(n).unwrap(), theirs.0.as_slice()],
+            )
+            .unwrap();
+        };
+        tries(DIAL_TRIES - 1);
+        assert!(waiting(99));
+        tries(DIAL_TRIES);
+        assert!(!waiting(99), "refused");
     }
 
     /// A device that gives no answer, or is busy, has refused nothing. However often that is, the frame
