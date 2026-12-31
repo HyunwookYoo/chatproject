@@ -147,14 +147,14 @@ struct Outside {
     asks: u32,
 }
 
-/// The one Welcome that a first-Commit hash is used for. The device that told the hash may have another
-/// group by the next one.
-#[derive(Clone, Copy)]
-enum HashFor {
-    /// The Welcome with this SHA-256.
-    Welcome([u8; 32]),
-    /// The answer to the last `JoinRequest`: made for the KeyPackage in `join_key_packages`.
-    Join,
+/// First-Commit hashes that a device told, each for one Welcome from it. That device may have another group
+/// by the next one.
+#[derive(Default)]
+struct Known {
+    /// For the Welcome with the SHA-256 that comes first here.
+    welcome: Option<([u8; 32], [u8; 32])>,
+    /// For the answer to the last `JoinRequest`: made for the KeyPackage in `join_key_packages`.
+    join: Option<[u8; 32]>,
 }
 
 /// KeyPackages being collected for one `sync_members` Commit.
@@ -187,9 +187,8 @@ pub(crate) struct Runtime {
     /// (`copy_until_joined`). Kept while one waits, and gone with the contact, which gets none then.
     pub(super) joined: BTreeMap<ConversationId, tokio::sync::watch::Sender<()>>,
     phases: BTreeMap<ConversationId, Phase>,
-    /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation,
-    /// each with the Welcome from that installation it is for.
-    known: BTreeMap<(ConversationId, InstallationId), ([u8; 32], HashFor)>,
+    /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation.
+    known: BTreeMap<(ConversationId, InstallationId), Known>,
     learning: BTreeSet<(ConversationId, InstallationId)>,
     /// Hash of the Welcome each conversation's group was joined with, to tell a resent Welcome
     /// from a competing one for the same epoch.
@@ -1730,7 +1729,7 @@ impl Manager {
             };
             let mls = &mut self.messages.mls;
             mls.join_key_packages.insert(conversation, key_package.clone());
-            mls.known.insert((conversation, via), (first_commit_hash, HashFor::Join));
+            mls.known.entry((conversation, via)).or_default().join = Some(first_commit_hash);
             let since = self.schedule_now();
             self.messages
                 .mls
@@ -3248,10 +3247,8 @@ impl Manager {
                     ..
                 }) = result
                 {
-                    self.messages
-                        .mls
-                        .known
-                        .insert((conversation, installation), (first_commit_hash, HashFor::Welcome(welcome)));
+                    let known = self.messages.mls.known.entry((conversation, installation));
+                    known.or_default().welcome = Some((welcome, first_commit_hash));
                 }
                 Ok(())
             }
@@ -3457,13 +3454,16 @@ impl Manager {
                 if self.lacks_one(conversation) {
                     return Ok(MlsReply::Busy);
                 }
+                let waits = self.held_up(conversation, Wait::Answer, request).await;
+                let begun = self.messages.mls.held_up.get(&(conversation, Wait::Answer));
                 // A device that rejoins still has its old leaf: it is replaced in one Commit. A
                 // device missing from its account's record is held and looked up (spec 4.2).
                 let op = GroupOp::JoinRequest {
                     peer,
                     sender_peer: sender,
                     key_package,
-                    waits: self.held_up(conversation, Wait::Answer, request).await,
+                    waits,
+                    since: begun.filter(|_| waits).map_or(now, |begun| begun.0),
                     now,
                     giving: self.giving(),
                 };
@@ -3527,6 +3527,8 @@ impl Manager {
                     // This device moved on: nothing is missing any more.
                     _ => {
                         self.messages.mls.missing.remove(&conversation);
+                        // A device that this Commit lets in may ask here too, and its wait has begun.
+                        self.held_up(conversation, Wait::Answer, request).await;
                     }
                 }
                 if sender == peer && matches!(outcome, Outcome::Ack | Outcome::Adopted) {
@@ -3573,17 +3575,15 @@ impl Manager {
                     return Ok(MlsReply::Ack { ct_hash });
                 }
                 let mls = &mut self.messages.mls;
-                let known = mls.known.get(&(conversation, sender_install)).copied();
                 // The log has a Welcome before its maker lets it go (`mls_group::WELCOME_HOLD_MS`).
                 let logged = matches!(via, Via::Mailbox { .. });
-                let known = known.filter(|(_, of)| match of {
-                    HashFor::Welcome(hash) => *hash == ct_hash,
-                    HashFor::Join => mls
-                        .join_key_packages
-                        .get(&conversation)
-                        .is_some_and(|key_package| !logged && is_welcome_for(&welcome, key_package)),
+                let asked_for = |key_package: &Vec<u8>| !logged && is_welcome_for(&welcome, key_package);
+                let known = mls.known.get(&(conversation, sender_install));
+                let known = known.and_then(|known| match known.welcome {
+                    Some((of, hash)) if of == ct_hash => Some(hash),
+                    _ => known.join.filter(|_| mls.join_key_packages.get(&conversation).is_some_and(asked_for)),
                 });
-                let Some((first_commit_hash, _)) = known else {
+                let Some(first_commit_hash) = known else {
                     // Learn the group's first-Commit hash from the sender; its next attempt
                     // is joined. A logged Welcome has no sender to ask: the sender's own
                     // delivery of it is joined instead.

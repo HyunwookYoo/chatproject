@@ -114,6 +114,8 @@ pub(crate) enum GroupOp {
         key_package: Vec<u8>,
         /// Refused (`Busy`) while an own Commit is unacknowledged.
         waits: bool,
+        /// The Welcome waits from this time on (`WELCOME_HOLD_MS`).
+        since: u64,
         now: u64,
         giving: Giving,
     },
@@ -860,6 +862,7 @@ pub(super) fn group_op(
             sender_peer,
             key_package,
             waits,
+            since,
             now,
             giving,
         } => GroupReply::Committed(join_request(
@@ -876,6 +879,7 @@ pub(super) fn group_op(
             },
             &key_package,
             waits,
+            since,
             &giving,
             fault,
         )?),
@@ -902,6 +906,7 @@ pub(super) fn group_op(
             None,
             waits,
             now,
+            now,
             &giving,
             fault,
         )?),
@@ -915,6 +920,7 @@ pub(super) fn group_op(
             &[],
             Some(confirmed),
             true,
+            now,
             now,
             &Giving::default(),
             fault,
@@ -1774,6 +1780,7 @@ fn join_request(
     arrival: Arrival,
     key_package: &[u8],
     waits: bool,
+    since: u64,
     giving: &Giving,
     fault: Fault,
 ) -> R<Committed> {
@@ -1796,6 +1803,7 @@ fn join_request(
         &remove,
         None,
         waits,
+        since,
         arrival.now,
         giving,
         fault,
@@ -1827,6 +1835,7 @@ fn own_commit(
     remove: &[InstallationId],
     update: Option<bool>,
     waits: bool,
+    since: u64,
     now: u64,
     giving: &Giving,
     fault: Fault,
@@ -1878,15 +1887,29 @@ fn own_commit(
     };
     provider.storage().flush(&tx, conversation.0)?;
     let hash: [u8; 32] = Sha256::digest(&committed.commit).into();
-    // A removed installation gets nothing more (and an installation that rejoins is removed and
-    // added again: it gets the Welcome only).
-    for removed in remove {
-        drop_deliveries_to(&tx, conversation, *removed)?;
-    }
     let members: Vec<InstallationId> = before
         .into_iter()
         .filter(|i| *i != identity.installation && !remove.contains(i))
         .collect();
+    // Only members that were in the group before can have made another Commit.
+    let mut welcome_at = if members.is_empty() { now } else { since.saturating_add(WELCOME_HOLD_MS) };
+    // A removed installation gets nothing more (and an installation that rejoins is removed and
+    // added again: it gets the Welcome only).
+    for removed in remove {
+        // The new Welcome goes when the one it replaces would have gone: a wait never starts again.
+        if added.contains(removed) {
+            let at: Option<u64> = tx
+                .query_row(
+                    "SELECT next_retry_at_ms FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?3",
+                    params![conversation.0.as_slice(), removed.0.as_slice(), DELIVER_WELCOME],
+                    |r| uint(r, 0),
+                )
+                .optional()
+                .map_err(sql)?;
+            welcome_at = at.map_or(welcome_at, |at| at.min(welcome_at));
+        }
+        drop_deliveries_to(&tx, conversation, *removed)?;
+    }
     let frame = commit_frame(
         &tx,
         identity,
@@ -1908,8 +1931,6 @@ fn own_commit(
     }
     if let Some(welcome) = &committed.welcome {
         let frame = welcome_frame(&tx, identity, conversation, welcome, now)?;
-        // Only members that were in the group before can have made another Commit.
-        let at = if members.is_empty() { now } else { now.saturating_add(WELCOME_HOLD_MS) };
         for installation in &added {
             deliver(
                 &tx,
@@ -1918,7 +1939,7 @@ fn own_commit(
                 DELIVER_WELCOME,
                 committed.epoch,
                 &frame,
-                at,
+                welcome_at,
             )?;
         }
     }
@@ -2313,6 +2334,7 @@ fn reprocess_one(
                     arrival,
                     &key_package,
                     true,
+                    now,
                     giving,
                     NO_FAULT,
                 )? {

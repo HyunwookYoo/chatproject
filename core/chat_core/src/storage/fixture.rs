@@ -188,7 +188,7 @@ impl Messages {
     ) -> Result<&'static str, CoreError> {
         let op = MessageDbOp::MlsGroupOp(
             conversation,
-            GroupOp::JoinRequest { peer, sender_peer, key_package, waits: true, now, giving: Giving::default() },
+            GroupOp::JoinRequest { peer, sender_peer, key_package, waits: true, since: now, now, giving: Giving::default() },
         );
         match self.mls(op).await? {
             MessageDbReply::Group(GroupReply::Committed(Committed::Done { .. })) => Ok("done"),
