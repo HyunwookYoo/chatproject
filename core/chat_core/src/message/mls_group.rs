@@ -1510,8 +1510,10 @@ fn apply(
             arrival.sender_peer != identity.peer,
             None,
         )?;
-        // Whoever made it has this device's last Commit.
-        let_welcomes_go(&tx, conversation, row.epoch, arrival.now)?;
+        // Whoever made it has this device's last Commit, and only the contact's word lets a Welcome go.
+        if arrival.sender_peer != identity.peer {
+            let_welcomes_go(&tx, conversation, row.epoch, arrival.now)?;
+        }
         give(&tx, identity, local, conversation, arrival.peer, &added, arrival.now, giving)?;
         finish(tx, fault)?;
         return Ok(Outcome::Ack);
@@ -2097,15 +2099,15 @@ fn is_heard(tx: &Transaction<'_>, conversation: ConversationId, epoch: u64, pres
     let Some(row) = group_row(tx, conversation)? else {
         return Ok(false);
     };
-    let queued = |kind: u8| -> R<Vec<InstallationId>> {
-        tx.prepare("SELECT recipient_install FROM mls_delivery WHERE conversation=?1 AND epoch=?2 AND kind=?3")
+    let queued = |kind: u8, epochs: &str| -> R<Vec<InstallationId>> {
+        tx.prepare(&format!("SELECT recipient_install FROM mls_delivery WHERE conversation=?1 AND epoch{epochs}?2 AND kind=?3"))
             .and_then(|mut q| {
                 q.query_map(params![conversation.0.as_slice(), epoch as i64, kind], |r| Ok(InstallationId(bytes(r, 0)?)))?
                     .collect()
             })
             .map_err(sql)
     };
-    let (lacking, new) = (queued(DELIVER_COMMIT)?, queued(DELIVER_WELCOME)?);
+    let (lacking, new) = (queued(DELIVER_COMMIT, "=")?, queued(DELIVER_WELCOME, ">=")?);
     let peer: [u8; 32] = tx
         .query_row("SELECT peer FROM conversation WHERE id=?1", params![conversation.0.as_slice()], |r| bytes(r, 0))
         .map_err(sql)?;

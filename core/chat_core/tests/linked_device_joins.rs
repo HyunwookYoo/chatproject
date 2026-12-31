@@ -236,21 +236,43 @@ async fn a_welcome_does_not_wait_longer_after_a_restart() {
     assert!(took < 12_000, "in after {took} ms");
 }
 
-/// A1 lets B2 in. That A2 has the Commit does not say what the contact did, so the Welcome waits until B1
-/// has it too.
+/// A1 lets B2 in. That A2 has the Commit, or makes the next one, does not say what the contact did, so the
+/// Welcome waits until B1 has it too.
 #[tokio::test]
 async fn a_welcome_waits_for_the_contact_and_not_only_for_an_own_device() {
     let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1, B2]).await;
     let (a1, a2) = (a.remove(0), a.remove(0));
     keep_apart(&a1, &b1, true).await;
-    let epoch = lets_b2_in(&a1, b1.peer, conv).await;
+    let epoch = lets_in(&a1, B2, b1.peer, conv).await;
     until!(state(&a2, conv).await.group_epoch == Some(epoch));
     until!(state(&a1, conv).await.deliveries.len() == 2);
+    assert_eq!(waiting(&a1).await, 1);
+    let now = NOW * 1000 + a2.clock.monotonic_ms();
+    store(&a2).await.mls_update(conv, b1.peer, now).await.unwrap().expect("a Commit of A2");
+    until!(state(&a1, conv).await.group_epoch == Some(epoch + 1));
     assert_eq!(waiting(&a1).await, 1);
     keep_apart(&a1, &b1, false).await;
     a1.account.connect_account(b1.peer).await.unwrap();
     until!(waiting(&a1).await == 0);
-    assert_eq!(state(&b1, conv).await.group_epoch, Some(epoch));
+    assert!(state(&b1, conv).await.group_epoch >= Some(epoch));
+}
+
+/// A1 lets B2 in, and B3 with the next Commit. That B3 needs no Commit for B2 does not say what B1 did.
+#[tokio::test]
+async fn a_welcome_waits_when_another_device_comes_after() {
+    let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1, B2, B3]).await;
+    let (a1, a2) = (a.remove(0), a.remove(0));
+    keep_apart(&a1, &b1, true).await;
+    a1.account.mls_test_hold_delivery(true).await.unwrap();
+    lets_in(&a1, B2, b1.peer, conv).await;
+    let answered = "UPDATE mls_conversation SET own_commit_unacked=0";
+    a1.account.storage_test_fixture().sql(answered).await.unwrap();
+    let epoch = lets_in(&a1, B3, b1.peer, conv).await;
+    a1.account.mls_test_hold_delivery(false).await.unwrap();
+    until!(state(&a2, conv).await.group_epoch == Some(epoch));
+    // The Commits for B1 (two) and B2, and both Welcomes.
+    until!(state(&a1, conv).await.deliveries.len() == 5);
+    assert_eq!(waiting(&a1).await, 2);
 }
 
 /// An own device that is off does not hold the Welcome back when the contact has the Commit.
@@ -259,15 +281,17 @@ async fn a_welcome_does_not_wait_for_an_own_device_that_is_off() {
     let (mut a, b1, _net, conv) = accounts(&[A1, A2], &[B1, B2]).await;
     let (a1, a2) = (a.remove(0), a.remove(0));
     off(&a2, &[&a1, &b1]).await;
-    let epoch = lets_b2_in(&a1, b1.peer, conv).await;
+    let epoch = lets_in(&a1, B2, b1.peer, conv).await;
     until!(waiting(&a1).await == 0);
     assert_eq!(state(&b1, conv).await.group_epoch, Some(epoch));
     assert_eq!(state(&a1, conv).await.deliveries.len(), 2, "the Commit for A2 and the Welcome");
 }
 
-/// `f` makes a Commit that adds B2, which never runs, at its present time. Returns its epoch.
-async fn lets_b2_in(f: &Fixture, peer: PeerId, conv: ConversationId) -> u64 {
-    let b2 = vec![mls_detached_key_package(peer_of(B), [B2; 32])];
+const B3: u8 = 16;
+
+/// `f` makes a Commit that adds a device of B, which never runs, at its present time. Returns its epoch.
+async fn lets_in(f: &Fixture, device: u8, peer: PeerId, conv: ConversationId) -> u64 {
+    let b2 = vec![mls_detached_key_package(peer_of(B), [device; 32])];
     let now = NOW * 1000 + f.clock.monotonic_ms();
     store(f).await.mls_commit(conv, peer, b2, vec![], now).await.unwrap().expect("an own Commit")
 }
