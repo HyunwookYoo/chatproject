@@ -1898,11 +1898,12 @@ fn own_commit(
     // A removed installation gets nothing more (and an installation that rejoins is removed and
     // added again: it gets the Welcome only).
     for removed in remove {
-        // The new Welcome goes when the one it replaces would have gone: a wait never starts again.
+        // The new Welcome goes when the one it replaces would have gone, at once if that one was sent: a
+        // wait never starts again.
         if added.contains(removed) {
             let at: Option<u64> = tx
                 .query_row(
-                    "SELECT next_retry_at_ms FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?3",
+                    "SELECT CASE attempts WHEN 0 THEN next_retry_at_ms ELSE 0 END FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2 AND kind=?3",
                     params![conversation.0.as_slice(), removed.0.as_slice(), DELIVER_WELCOME],
                     |r| uint(r, 0),
                 )
