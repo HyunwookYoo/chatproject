@@ -1009,8 +1009,11 @@ async fn renew_due_right_after_configure_issues() {
         .push_set_token(Platform::Fcm, "token-a1".into())
         .await
         .unwrap();
+    // The actor's own check would issue it first and leave nothing to count.
+    a1.account.message_test_hold_tick(true).await.unwrap();
     a1.account.push_configure(config(Some(Platform::Fcm))).unwrap();
     let summary = a1.account.push_renew_due(NOW * 1000).await.unwrap();
+    a1.account.message_test_hold_tick(false).await.unwrap();
     assert_eq!(
         summary,
         RenewSummary {
