@@ -885,3 +885,36 @@ async fn of_two_recoveries_that_press_at_once_one_goes_on() {
 
 #[path = "erase_tests.rs"]
 mod erase_tests;
+
+/// Another device, whose clock is ahead, changed the list. This one takes device 41 out before its own clock is
+/// that far. The other one did not see it and renews its list after `away`: that stays below the removal.
+#[tokio::test]
+async fn a_change_stays_above_the_list_of_a_device_whose_clock_was_ahead() {
+    for ahead in [0, 200] {
+        let fixture = || {
+            let mut local = linked_fixture();
+            let mut list = local.records.accepted.as_ref().unwrap().record.clone();
+            (list.issued_at, list.expires_at) = (NOW + ahead, NOW + ahead + 600);
+            let old = signed(&local.keys, &list, (NOW + ahead) * 1_000_000);
+            local.records.accepted = Some(old.clone());
+            (local.records.observed_seq, local.records.allocated_seq) = (old.seq, old.seq);
+            (local, old)
+        };
+        let (local, old) = fixture();
+        let mut other = Harness::new(fixture().0, None).await;
+        let mut h = Harness::new(local, Some(old.packet.clone())).await;
+        h.manager.publication(Action::Revoke(device(41).installation_id)).await.unwrap();
+        let removal = last_sent(&h);
+        assert_eq!(removal.record.devices.len(), 1);
+        for away in [22 * 3600, 30 * 86_400] {
+            other.clock.set_unix_seconds(NOW + away);
+            assert_eq!(refresh(&mut other).await, Ok(()));
+            let renewal = last_sent(&other);
+            assert_eq!(renewal.record.issued_at, NOW + away);
+            assert!(old.seq < renewal.seq && renewal.seq < removal.seq, "{ahead} s ahead, {away} s away");
+            finds(&other, &renewal);
+            assert_eq!(refresh(&mut other).await, Ok(()));
+            *other.backend.lookup.lock().unwrap() = None;
+        }
+    }
+}

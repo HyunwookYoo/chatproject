@@ -2117,8 +2117,9 @@ async fn an_expired_add_to_a_list_of_one_keeps_the_new_device() {
     }
 }
 
-/// Another device in the list may have revoked one meanwhile: the add is dropped. The new device is
-/// out, and only a new installation of it can be linked again.
+/// Another device in the list may have revoked one meanwhile: the add is dropped. The new device
+/// renewed the list since, so its list stays the newer one, and the person confirms it. Once the new
+/// device is taken out, only a new installation of it can be linked again.
 #[tokio::test]
 async fn an_expired_add_to_a_longer_list_is_dropped() {
     let (e, third, seen, _) = renewed().await;
@@ -2133,6 +2134,15 @@ async fn an_expired_add_to_a_longer_list_is_dropped() {
     for f in [&n, &third] {
         f.clock.set_unix_seconds(NOW + 9 * 24 * 3600 + 120);
     }
+    for f in [&n, &third] {
+        refresh(f).await.unwrap();
+        assert_eq!(list(f).await, (PublicationState::Observed, 3));
+    }
+    assert_eq!(confirm_list(&e).await, Ok(()));
+    assert_eq!(list(&e).await, (PublicationState::Observed, 3));
+
+    e.a.revoke_device(n.a.snapshot().await.unwrap().installation.unwrap()).await.unwrap();
+    refresh(&e).await.unwrap();
     assert_eq!(confirm_list(&n).await, Err(ErrorCode::AccountRestricted));
     assert_eq!(confirm_list(&third).await, Ok(()));
     assert!(n.a.discard_pending_import().await.is_err());

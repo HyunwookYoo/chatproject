@@ -746,7 +746,7 @@ async fn concurrent_add_revoke_recovery_no_silent_merge() {
         ..record
     };
     f.backend.answer(Answer::Found(
-        record_packet(&keys, &replacement, 1_800_000_000_000_100).unwrap(),
+        record_packet(&keys, &replacement, 1_800_000_100_000_000).unwrap(),
     ));
     assert_eq!(
         f.refresh().await.unwrap_err().code,

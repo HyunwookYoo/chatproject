@@ -37,6 +37,10 @@ struct Backend {
     lookup_starts: Mutex<Vec<PeerId>>,
     /// Every account that was looked up.
     looked_up: Mutex<Vec<PeerId>>,
+    /// Lookups find nothing, whatever `packets` holds.
+    misses: AtomicBool,
+    /// A put below the number of the packet that is held is refused, as the nodes of the DHT do.
+    keeps_newest: AtomicBool,
     /// The push proxy every core started on this backend reaches (M7 `push_network.rs`).
     push: Mutex<Option<Arc<dyn chat_core::push::PushProxy>>>,
     /// The queue server every core started on this backend reaches, as the core with this
@@ -120,6 +124,9 @@ impl RecordBackend for Backend {
                     "offline fixture",
                 ));
             }
+            if self.misses.load(Ordering::SeqCst) {
+                return Ok(Lookup::CompletedAbsent);
+            }
             Ok(self
                 .packets
                 .lock()
@@ -137,7 +144,13 @@ impl RecordBackend for Backend {
                 return Err(CoreError::new(code, "injected publish failure"));
             }
             let peer = PeerId(packet.as_bytes()[..32].try_into().unwrap());
-            self.packets.lock().unwrap().insert(peer, packet.clone());
+            let mut packets = self.packets.lock().unwrap();
+            if self.keeps_newest.load(Ordering::SeqCst)
+                && packets.get(&peer).is_some_and(|held| held.timestamp() > packet.timestamp())
+            {
+                return Err(CoreError::new(ErrorCode::RecordConflict, "not the most recent"));
+            }
+            packets.insert(peer, packet.clone());
             Ok(())
         })
     }

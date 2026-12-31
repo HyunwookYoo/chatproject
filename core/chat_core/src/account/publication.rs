@@ -17,6 +17,11 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 /// A refresh of my observed record renews it once it was issued this long ago.
 pub(crate) const RENEW_AFTER_SECONDS: u64 = 23 * 3600;
+/// A change of the list goes at least this far above every seq seen: more than a renewal of the list
+/// before it gains in 57 days.
+const CHANGE_STEP: u64 = 5_000_000;
+/// A renewal that the network refused this long ago is signed again if a lookup finds nothing.
+const REFUSED_SECONDS: u64 = 1800;
 
 pub struct AccountServices {
     pub(crate) backend: Option<Arc<dyn RecordBackend>>,
@@ -704,16 +709,27 @@ impl RecordState {
         self.state = PublicationState::Conflict;
         conflict()
     }
-    fn sequence(&self, now: u64) -> Result<u64, CoreError> {
-        let seq = now
-            .checked_mul(1_000_000)
-            .ok_or_else(blocked)?
-            .max(self.observed_seq.checked_add(1).ok_or_else(blocked)?)
-            .max(self.allocated_seq.checked_add(1).ok_or_else(blocked)?);
+    /// The seq of my next packet. `renews`: it lists what this record lists, so it says nothing new and
+    /// stays below every change made since. Its seq grows by a microsecond a second, from the last
+    /// change on, whoever renewed the list in between. A change takes the clock (M3 5.1).
+    fn sequence(&self, now: u64, renews: Option<&SignedRecord>) -> Result<u64, CoreError> {
+        let (from, step) = match renews {
+            Some(base) => {
+                let since = now.saturating_sub(base.record.issued_at);
+                (base.seq.checked_add(since), 1)
+            }
+            // The second of the clock keeps two devices that change the list this soon apart.
+            None => (now.checked_mul(1_000_000), CHANGE_STEP + now % 1_000_000),
+        };
         let max = now
             .checked_add(300)
             .and_then(|n| n.checked_mul(1_000_000))
             .ok_or_else(blocked)?;
+        let seen = self.observed_seq.max(self.allocated_seq);
+        let next = seen.checked_add(1).ok_or_else(blocked)?;
+        // The step stops a second below the limit: many changes in a short time are still possible.
+        let stepped = seen.saturating_add(step).min(max - 1_000_000).max(next);
+        let seq = from.ok_or_else(blocked)?.max(stepped);
         if now == 0 || seq > i64::MAX as u64 || seq > max {
             return Err(blocked());
         }
@@ -730,7 +746,6 @@ impl RecordState {
         if self.pending.len() + local.pairs.unfinished() >= 32 {
             return Err(full());
         }
-        let seq = self.sequence(now)?;
         record.issued_at = now;
         record.expires_at = now
             .checked_add(super::RECORD_LIFETIME_SECONDS)
@@ -744,6 +759,11 @@ impl RecordState {
         if !self.owns(&record, local) {
             return Err(blocked());
         }
+        // A renewal that leaves out a device this device revoked is a change too.
+        let renews = self.accepted.as_ref().filter(|accepted| {
+            operation == PacketOperation::Renew && accepted.record.devices == record.devices
+        });
+        let seq = self.sequence(now, renews)?;
         let signed = SignedRecord::new(
             record_packet(&local.keys, &record, seq)?,
             local.keys.peer_id(),
@@ -960,6 +980,14 @@ impl RecordState {
                 return Err(error);
             }
             return Ok(());
+        }
+        // The devices with the newer list may be gone for good, and the network forgets it then.
+        if absent
+            && self.only_refused_renewals()
+            && (self.pending.iter())
+                .all(|p| now >= p.signed.record.issued_at.saturating_add(REFUSED_SECONDS))
+        {
+            self.pending.clear();
         }
         if !self.pending.is_empty() {
             if self.pending.iter().any(|p| p.status == PacketStatus::Held) {
@@ -1927,7 +1955,7 @@ mod tests {
         let mut records = local.records.clone();
         records.observed_seq = i64::MAX as u64;
         assert_eq!(
-            records.sequence(1000).unwrap_err().code,
+            records.sequence(1000, None).unwrap_err().code,
             ErrorCode::AccountRestricted
         );
         assert_eq!(records.allocated_seq, 0);
