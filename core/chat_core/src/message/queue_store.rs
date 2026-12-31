@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 use super::mailbox_store::STOPPED;
-use super::mls_group::{PENDING_LIMIT, sql};
+use super::mls_group::{PENDING_LIMIT, no_welcome_waits, sql};
 use super::mls_store::{Fault, finish};
 use super::push_store::{FrameKind, Routing, recipients};
 use super::store::{Identity, MessageDbReply, bytes, conversation_id, integer, uint};
@@ -214,6 +214,8 @@ pub(crate) enum QueueDbOp {
         unreached: Unreached,
         server_url: String,
         wall: u64,
+        /// Scheduler time.
+        now: u64,
     },
     /// A `SEND` signed at `ts` came back: the queues of `taken` hold those frames until the
     /// server drops them (`ts` + `ENTRY_TTL_MS`); the queues of `gone` are unknown at the
@@ -411,6 +413,7 @@ pub(super) fn queue_op(
             unreached,
             server_url,
             wall,
+            now,
         } => {
             // Nothing for a person who is no contact, but for my other devices in that conversation.
             let contacts = local.contacts.iter();
@@ -423,7 +426,7 @@ pub(super) fn queue_op(
             let gives = |conversation: &ConversationId, installation: &InstallationId| {
                 contacts.contains(conversation) || mine.contains(installation)
             };
-            QueueDbReply::ToSend(to_send(c, identity, unreached, &server_url, wall, gives)?)
+            QueueDbReply::ToSend(to_send(c, identity, unreached, &server_url, (wall, now), gives)?)
         }
         QueueDbOp::Sent { taken, gone, ts } => {
             // A later answer of an older `SEND` never shortens the hold the same queue has.
@@ -541,7 +544,7 @@ fn to_send(
     identity: Identity,
     unreached: Unreached,
     server_url: &str,
-    wall: u64,
+    (wall, now): (u64, u64),
     gives: impl Fn(&ConversationId, &InstallationId) -> bool,
 ) -> R<Option<ToSend>> {
     if mode(c)? == QueueMode::Never {
@@ -567,10 +570,11 @@ fn to_send(
         Unreached::Standing { reached } => (([0; 32], [0xff; 32]), None, reached, None),
     };
     let (lo, hi) = (range.0.as_slice(), range.1.as_slice());
+    // A device whose Welcome waits could not open a text before it.
     let mut targets: Vec<Target> = c
-        .prepare("SELECT conversation,installation,queue_id,sender_secret FROM queue_peer WHERE conversation BETWEEN ?1 AND ?2 AND server_url=?3 AND queue_id IS NOT NULL AND dead=0 ORDER BY conversation,installation")
+        .prepare(&format!("SELECT conversation,installation,queue_id,sender_secret FROM queue_peer p WHERE conversation BETWEEN ?1 AND ?2 AND server_url=?3 AND queue_id IS NOT NULL AND dead=0 AND {} ORDER BY conversation,installation", no_welcome_waits("p.conversation", "p.installation", "?4")))
         .map_err(sql)?
-        .query_map(params![lo, hi, server_url], |r| {
+        .query_map(params![lo, hi, server_url, integer(now)?], |r| {
             Ok(Target {
                 conversation: ConversationId(bytes(r, 0)?),
                 installation: InstallationId(bytes(r, 1)?),
@@ -1198,7 +1202,7 @@ mod tests {
                 devices: vec![PHONE],
                 frame,
             };
-            let send = to_send(c, ME, unreached, URL, 5, |_, _| true).unwrap();
+            let send = to_send(c, ME, unreached, URL, (5, 5), |_, _| true).unwrap();
             let targets = send.into_iter().flat_map(|send| send.targets);
             Vec::from_iter(targets.map(|to| (to.installation, to.frames)))
         };
@@ -1273,7 +1277,7 @@ mod tests {
             .unwrap();
         };
         let sends = |reached: Vec<InstallationId>, wall: u64| {
-            to_send(&c, identity, Unreached::Standing { reached }, URL, wall, |_, _| true)
+            to_send(&c, identity, Unreached::Standing { reached }, URL, (wall, wall), |_, _| true)
                 .unwrap()
                 .map(|send| {
                     send.targets
@@ -1292,6 +1296,15 @@ mod tests {
         // The device announced another queue: the row for the old one holds nothing back.
         announce(2);
         assert_eq!(sends(vec![], 10), one(2));
+        // Nothing goes ahead of a Welcome that waits.
+        c.execute(
+            "INSERT INTO mls_delivery VALUES(?1,?2,2,3,x'01',0,20)",
+            params![conv.0.as_slice(), to.0.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(sends(vec![], 19), None);
+        let both = vec![(identity.installation, vec![1]), (identity.installation, commit.clone())];
+        assert_eq!(sends(vec![], 20), Some(vec![(2, both)]));
         c.execute("UPDATE queue_local SET mode=2", []).unwrap();
         assert_eq!(sends(vec![], 10), None);
     }

@@ -319,6 +319,7 @@ impl Manager {
             unreached,
             server_url: server.url.to_string(),
             wall,
+            now: self.schedule_now(),
         };
         let Ok(QueueDbReply::ToSend(Some(send))) = self.queue_db(op, request).await else {
             return true;

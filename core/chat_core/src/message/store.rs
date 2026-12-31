@@ -563,6 +563,9 @@ pub(crate) fn execute(
             let cap = integer(outbox_delay_cap(&tx)?)?;
             tx.execute("UPDATE outbox SET dispatch_state=CASE WHEN dispatch_state=1 THEN 0 ELSE dispatch_state END,next_retry_at_ms=?1+min(max(next_retry_at_ms-?1,0),retry_delay_ms,?2)",params![now,cap]).map_err(sql_error)?;
             tx.execute("UPDATE receipt_job SET next_retry_at_ms=?1+min(max(next_retry_at_ms-?1,0),300000)",params![now]).map_err(sql_error)?;
+            // The wall clock may have been set back since.
+            let held = now.saturating_add(integer(super::mls_group::WELCOME_HOLD_MS)?);
+            tx.execute("UPDATE mls_delivery SET next_retry_at_ms=?1 WHERE kind=2 AND attempts=0 AND next_retry_at_ms>?1",params![held]).map_err(sql_error)?;
             tx.commit().map_err(sql_error)?;
             Ok(MessageDbReply::Done)
         }

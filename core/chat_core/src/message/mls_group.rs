@@ -35,6 +35,12 @@ type R<T> = Result<T, CoreError>;
 pub(crate) const DELIVER_COMMIT: u8 = 1;
 /// `mls_delivery.kind`: a Welcome for a member the Commit added.
 pub(crate) const DELIVER_WELCOME: u8 = 2;
+/// A Welcome that comes with a Commit waits this long at most until that Commit is known to be the one that
+/// stays (`is_heard`): a new device that gets the Welcomes of two Commits can end up on the lost branch.
+/// Shorter than the time a device waits after its `JoinRequest` (`JOIN_WAIT_MS`), or it would ask again.
+///
+/// A Welcome that waits has `next_retry_at_ms` ahead of now and no attempt yet, unlike any other row.
+pub(super) const WELCOME_HOLD_MS: u64 = 8_000;
 /// This installation keeps at most this many unused KeyPackages (the private keys of the ones
 /// it handed out); beyond that the oldest are deleted.
 pub(crate) const KEY_PACKAGES_TOTAL: usize = 64;
@@ -164,15 +170,16 @@ pub(crate) enum GroupOp {
     /// this device has: the ones without a session are the recipients to dial.
     UnreachableDue { now: u64 },
     /// Every queued delivery of the conversation to `recipient`, in the order it must get them
-    /// (whatever their retry time): sent ahead of an application message to that recipient so
-    /// it holds the group state the message needs.
-    Pending { recipient: InstallationId },
-    /// The result of one delivery attempt.
+    /// (whatever their retry time, but none while a Welcome for it waits, `WELCOME_HOLD_MS`): sent ahead
+    /// of an application message to that recipient so it holds the group state the message needs.
+    Pending { recipient: InstallationId, now: u64 },
+    /// The result of one delivery attempt. `present` are the devices this one has a session with.
     Delivered {
         recipient: InstallationId,
         kind: u8,
         epoch: u64,
         outcome: Delivery,
+        present: Vec<InstallationId>,
         now: u64,
     },
     /// The routing frames still queued in the conversation are sealed again in the group's present
@@ -929,17 +936,18 @@ pub(super) fn group_op(
             GroupReply::Due(due_deliveries(c, now, &recipients)?)
         }
         GroupOp::UnreachableDue { now } => GroupReply::Unreachable(due_recipients(c, now)?),
-        GroupOp::Pending { recipient } => {
-            GroupReply::Due(pending_deliveries(c, conversation, recipient)?)
+        GroupOp::Pending { recipient, now } => {
+            GroupReply::Due(pending_deliveries(c, conversation, recipient, now)?)
         }
         GroupOp::Delivered {
             recipient,
             kind,
             epoch,
             outcome,
+            present,
             now,
         } => {
-            delivered(c, conversation, recipient, kind, epoch, outcome, now, fault)?;
+            delivered(c, conversation, recipient, kind, epoch, outcome, &present, now, fault)?;
             GroupReply::Done
         }
         GroupOp::HoldPeers => {
@@ -1496,6 +1504,8 @@ fn apply(
             arrival.sender_peer != identity.peer,
             None,
         )?;
+        // Whoever made it has this device's last Commit.
+        let_welcomes_go(&tx, conversation, row.epoch, arrival.now)?;
         give(&tx, identity, local, conversation, arrival.peer, &added, arrival.now, giving)?;
         finish(tx, fault)?;
         return Ok(Outcome::Ack);
@@ -1898,6 +1908,8 @@ fn own_commit(
     }
     if let Some(welcome) = &committed.welcome {
         let frame = welcome_frame(&tx, identity, conversation, welcome, now)?;
+        // Only members that were in the group before can have made another Commit.
+        let at = if members.is_empty() { now } else { now.saturating_add(WELCOME_HOLD_MS) };
         for installation in &added {
             deliver(
                 &tx,
@@ -1906,7 +1918,7 @@ fn own_commit(
                 DELIVER_WELCOME,
                 committed.epoch,
                 &frame,
-                now,
+                at,
             )?;
         }
     }
@@ -2011,19 +2023,27 @@ fn unjoined(tx: &Transaction<'_>, conversation: ConversationId, peer: PeerId) ->
 /// At most this many queued deliveries go ahead of one application message.
 pub(super) const PENDING_LIMIT: i64 = 8;
 
+/// Condition: no Welcome for `device` in `conversation` (two columns) waits (`WELCOME_HOLD_MS`) at the
+/// scheduler time `now` (a parameter).
+pub(super) fn no_welcome_waits(conversation: &str, device: &str, now: &str) -> String {
+    format!("NOT EXISTS(SELECT 1 FROM mls_delivery w WHERE w.conversation={conversation} AND w.recipient_install={device} AND w.kind={DELIVER_WELCOME} AND w.attempts=0 AND w.next_retry_at_ms>{now})")
+}
+
 fn pending_deliveries(
     c: &Connection,
     conversation: ConversationId,
     recipient: InstallationId,
+    now: u64,
 ) -> R<Vec<DueDelivery>> {
     let mut q = c
-        .prepare("SELECT kind,epoch,body FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2 ORDER BY epoch,kind DESC LIMIT ?3")
+        .prepare(&format!("SELECT kind,epoch,body FROM mls_delivery WHERE conversation=?1 AND recipient_install=?2 AND {} ORDER BY epoch,kind DESC LIMIT ?3", no_welcome_waits("?1", "?2", "?4")))
         .map_err(sql)?;
     q.query_map(
         params![
             conversation.0.as_slice(),
             recipient.0.as_slice(),
-            PENDING_LIMIT
+            PENDING_LIMIT,
+            integer(now)?
         ],
         |r| {
             Ok(DueDelivery {
@@ -2040,6 +2060,41 @@ fn pending_deliveries(
     .map_err(sql)
 }
 
+/// The Welcomes of this device's Commits up to `epoch` that wait go now.
+fn let_welcomes_go(tx: &Transaction<'_>, conversation: ConversationId, epoch: u64, now: u64) -> R<()> {
+    tx.execute(
+        "UPDATE mls_delivery SET next_retry_at_ms=?3 WHERE conversation=?1 AND epoch<=?2 AND kind=?4 AND attempts=0 AND next_retry_at_ms>?3",
+        params![conversation.0.as_slice(), integer(epoch)?, integer(now)?, DELIVER_WELCOME],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// Whether this device's Commit that led to `epoch` stays, as far as it can tell: every device in `present`
+/// has acknowledged it, and one of the other account, if any was in the group before.
+fn is_heard(tx: &Transaction<'_>, conversation: ConversationId, epoch: u64, present: &[InstallationId]) -> R<bool> {
+    let Some(row) = group_row(tx, conversation)? else {
+        return Ok(false);
+    };
+    let queued = |kind: u8| -> R<Vec<InstallationId>> {
+        tx.prepare("SELECT recipient_install FROM mls_delivery WHERE conversation=?1 AND epoch=?2 AND kind=?3")
+            .and_then(|mut q| {
+                q.query_map(params![conversation.0.as_slice(), epoch as i64, kind], |r| Ok(InstallationId(bytes(r, 0)?)))?
+                    .collect()
+            })
+            .map_err(sql)
+    };
+    let (lacking, new) = (queued(DELIVER_COMMIT)?, queued(DELIVER_WELCOME)?);
+    let peer: [u8; 32] = tx
+        .query_row("SELECT peer FROM conversation WHERE id=?1", params![conversation.0.as_slice()], |r| bytes(r, 0))
+        .map_err(sql)?;
+    let provider = MlsProvider::new(KvStore::load_scope(tx, conversation.0)?);
+    let mut theirs = membership::peer_installations(&provider, &row.group_id, PeerId(peer))?;
+    theirs.retain(|i| !new.contains(i));
+    Ok(!lacking.iter().any(|i| present.contains(i))
+        && (theirs.is_empty() || theirs.iter().any(|i| !lacking.contains(i))))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn delivered(
     c: &mut Connection,
@@ -2048,6 +2103,7 @@ fn delivered(
     kind: u8,
     epoch: u64,
     outcome: Delivery,
+    present: &[InstallationId],
     now: u64,
     fault: Fault,
 ) -> R<()> {
@@ -2085,6 +2141,9 @@ fn delivered(
                     )
                     .map_err(sql)?;
                 }
+            }
+            if kind == DELIVER_COMMIT && outcome == Delivery::Acked && is_heard(&tx, conversation, epoch, present)? {
+                let_welcomes_go(&tx, conversation, epoch, now)?;
             }
         }
         Delivery::Retry | Delivery::Refused => {

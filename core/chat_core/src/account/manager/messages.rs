@@ -1687,6 +1687,9 @@ impl Manager {
                         && self
                             .lacks_commit(conversation, pending.peer, recipient, epoch, request)
                             .await?;
+                    if class == CLASS_NO_GROUP {
+                        self.note_welcome_waits(conversation, pending.peer, recipient, request).await?;
+                    }
                     if pending.receipt.is_none() {
                         self.message_db(
                             MessageDbOp::AttemptOutcome(result.key, None, None, false),

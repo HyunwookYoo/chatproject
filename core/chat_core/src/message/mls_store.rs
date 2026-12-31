@@ -504,7 +504,8 @@ pub(super) fn revive_capped(c: &mut Connection, key: MessageKey, fault: Fault) -
 }
 
 /// Everything of a 1:1 conversation that waits for its next try is due now. A frame whose turn is
-/// sooner keeps it, and none loses its count.
+/// sooner keeps it, and none loses its count. A Welcome before its first try waits for something else
+/// (`mls_group::WELCOME_HOLD_MS`).
 pub(super) fn wake(
     c: &mut Connection,
     conversation: ConversationId,
@@ -512,9 +513,14 @@ pub(super) fn wake(
     fault: Fault,
 ) -> R<()> {
     let tx = c.transaction().map_err(sql)?;
-    for table in ["outbox", "receipt_job", "mls_delivery", "push_delivery"] {
+    for (table, but) in [
+        ("outbox", ""),
+        ("receipt_job", ""),
+        ("mls_delivery", " AND NOT(kind=2 AND attempts=0)"),
+        ("push_delivery", ""),
+    ] {
         tx.execute(
-            &format!("UPDATE {table} SET next_retry_at_ms=?2 WHERE conversation=?1 AND next_retry_at_ms>?2"),
+            &format!("UPDATE {table} SET next_retry_at_ms=?2 WHERE conversation=?1 AND next_retry_at_ms>?2{but}"),
             params![conversation.0.as_slice(), integer(now)?],
         )
         .map_err(sql)?;

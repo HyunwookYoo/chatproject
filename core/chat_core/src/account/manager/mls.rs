@@ -1226,6 +1226,7 @@ impl Manager {
             kind,
             epoch,
             outcome,
+            present: self.mls_sessions().iter().map(|s| s.grant.installation).collect(),
             now,
         };
         self.group_db(conversation, op, request).await?;
@@ -1238,7 +1239,7 @@ impl Manager {
         let Some(peer) = self.conversation_peer(conversation, self.local()?.keys.peer_id()) else {
             return Ok(());
         };
-        // A text that `lacks_commit` held back opens now.
+        // A text that `lacks_commit` held back, or that came before its Welcome, opens now.
         if joined && self.messages.mls.lacking.remove(&(conversation, recipient)).is_some() {
             self.wake_peer(peer, request).await?;
         }
@@ -1409,7 +1410,7 @@ impl Manager {
             return Ok(Vec::new());
         }
         match self
-            .group_db(conversation, GroupOp::Pending { recipient }, request)
+            .group_db(conversation, GroupOp::Pending { recipient, now: self.schedule_now() }, request)
             .await?
         {
             GroupReply::Due(rows) => Ok(rows),
@@ -2254,7 +2255,7 @@ impl Manager {
         epoch: u64,
         request: Request,
     ) -> Result<bool, CoreError> {
-        let queued = GroupOp::Pending { recipient: device };
+        let queued = GroupOp::Pending { recipient: device, now: self.schedule_now() };
         if !self.is_behind(conversation, epoch, request).await
             || !matches!(
                 self.group_db(conversation, queued, request).await?,
@@ -2274,6 +2275,30 @@ impl Manager {
             self.new_epoch(conversation, peer, false, request).await?;
         }
         Ok(true)
+    }
+
+    /// `device` of the contact `peer` has no group for a text. If its Welcome waits here
+    /// (`mls_group::WELCOME_HOLD_MS`), the text goes when it has joined.
+    pub(super) async fn note_welcome_waits(
+        &mut self,
+        conversation: ConversationId,
+        peer: PeerId,
+        device: InstallationId,
+        request: Request,
+    ) -> Result<(), CoreError> {
+        let now = self.schedule_now();
+        let mut queued = [0, 0];
+        for (count, at) in queued.iter_mut().zip([now, i64::MAX as u64]) {
+            let op = GroupOp::Pending { recipient: device, now: at };
+            if let GroupReply::Due(rows) = self.group_db(conversation, op, request).await? {
+                *count = rows.len();
+            }
+        }
+        if queued[0] == 0 && queued[1] > 0 {
+            let found = Lacking { peer, epoch: 0, since: now, asked: false };
+            self.messages.mls.lacking.entry((conversation, device)).or_insert(found);
+        }
+        Ok(())
     }
 
     /// Whether a device at `epoch` of the conversation's group is behind this one.
@@ -2319,7 +2344,7 @@ impl Manager {
         epoch: u64,
         request: Request,
     ) -> Result<bool, CoreError> {
-        let op = GroupOp::Pending { recipient: device };
+        let op = GroupOp::Pending { recipient: device, now: self.schedule_now() };
         Ok(matches!(
             self.group_db(conversation, op, request).await?,
             GroupReply::Due(rows)
@@ -3549,14 +3574,16 @@ impl Manager {
                 }
                 let mls = &mut self.messages.mls;
                 let known = mls.known.get(&(conversation, sender_install)).copied();
+                // The log has a Welcome before its maker lets it go (`mls_group::WELCOME_HOLD_MS`).
+                let logged = matches!(via, Via::Mailbox { .. });
                 let known = known.filter(|(_, of)| match of {
                     HashFor::Welcome(hash) => *hash == ct_hash,
                     HashFor::Join => mls
                         .join_key_packages
                         .get(&conversation)
-                        .is_some_and(|key_package| is_welcome_for(&welcome, key_package)),
+                        .is_some_and(|key_package| !logged && is_welcome_for(&welcome, key_package)),
                 });
-                let Some(learned @ (first_commit_hash, _)) = known else {
+                let Some((first_commit_hash, _)) = known else {
                     // Learn the group's first-Commit hash from the sender; its next attempt
                     // is joined. A logged Welcome has no sender to ask: the sender's own
                     // delivery of it is joined instead.
@@ -3577,7 +3604,6 @@ impl Manager {
                     }
                     return Ok(MlsReply::Busy);
                 };
-                mls.known.remove(&(conversation, sender_install));
                 let peer = match welcome_from {
                     WelcomeFrom::Contact(peer) => peer,
                     WelcomeFrom::OwnDevice => match self
@@ -3585,16 +3611,7 @@ impl Manager {
                         .await?
                     {
                         Ok(peer) => peer,
-                        Err(reply) => {
-                            // Waiting for a record: the learned hash is still good next time.
-                            if reply == MlsReply::Busy {
-                                self.messages
-                                    .mls
-                                    .known
-                                    .insert((conversation, sender_install), learned);
-                            }
-                            return Ok(reply);
-                        }
+                        Err(reply) => return Ok(reply),
                     },
                 };
                 let op = GroupOp::Join {
@@ -3612,6 +3629,8 @@ impl Manager {
                 else {
                     return Ok(MlsReply::Busy);
                 };
+                // Until here the Welcome may come again, and the hash is good for it.
+                self.messages.mls.known.remove(&(conversation, sender_install));
                 match outcome {
                     Outcome::Held(lookup) => self.note_hold(lookup),
                     Outcome::Joined => {
