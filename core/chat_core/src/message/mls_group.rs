@@ -40,7 +40,7 @@ pub(crate) const DELIVER_WELCOME: u8 = 2;
 /// Shorter than the time a device waits after its `JoinRequest` (`JOIN_WAIT_MS`), or it would ask again.
 ///
 /// A Welcome that waits has `next_retry_at_ms` ahead of now and no attempt yet, unlike any other row.
-pub(super) const WELCOME_HOLD_MS: u64 = 8_000;
+pub(crate) const WELCOME_HOLD_MS: u64 = 8_000;
 /// This installation keeps at most this many unused KeyPackages (the private keys of the ones
 /// it handed out); beyond that the oldest are deleted.
 pub(crate) const KEY_PACKAGES_TOTAL: usize = 64;

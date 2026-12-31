@@ -3468,7 +3468,10 @@ impl Manager {
                     giving: self.giving(),
                 };
                 match self.group_db(conversation, op, request).await? {
-                    GroupReply::Committed(Committed::Done { .. }) => MlsReply::Accepted,
+                    GroupReply::Committed(Committed::Done { .. }) => {
+                        self.queue_welcome_later();
+                        MlsReply::Accepted
+                    }
                     GroupReply::Committed(Committed::Held(lookup)) => {
                         self.note_hold(lookup);
                         MlsReply::Busy

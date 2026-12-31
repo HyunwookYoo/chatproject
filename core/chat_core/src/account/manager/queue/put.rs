@@ -43,6 +43,7 @@
 use super::*;
 use super::super::messages::Reach;
 use crate::message::group_store::queue::QueueItem;
+use crate::message::mls_group::WELCOME_HOLD_MS;
 use crate::message::queue_store::{Queued, SEND_BODY_JSON, SEND_ITEM_JSON, frame_hash};
 
 /// How often the standing pass runs while nothing asks for it sooner: the outbox's longest gap
@@ -57,6 +58,8 @@ pub(super) struct Put {
     sending: BTreeSet<Option<MessageKey>>,
     /// The scheduler time the standing pass runs next.
     standing_at: u64,
+    /// It runs then too: a Welcome waited, and the passes before left its device out.
+    welcome_at: Option<u64>,
     /// The last standing request left a device out: the pass comes again at once if that
     /// request stored something.
     standing_rest: bool,
@@ -272,14 +275,21 @@ impl Manager {
         self.messages.queue.put.standing_at = 0;
     }
 
+    /// A Welcome was made that waits (`WELCOME_HOLD_MS`): the standing pass runs when that is over.
+    pub(in crate::account::manager) fn queue_welcome_later(&mut self) {
+        let at = self.schedule_now().saturating_add(WELCOME_HOLD_MS);
+        self.messages.queue.put.welcome_at = Some(at);
+    }
+
     /// The standing pass, when it is due: what is still queued for each device without a
     /// session goes into its queue. Again after `STANDING_EVERY_MS`, or at once when a device
     /// was left out and the request stored something (`queue_sent`).
     pub(super) async fn queue_standing(&mut self, request: Request) {
         let now = self.schedule_now();
         let put = &self.messages.queue.put;
+        let waited = put.welcome_at.is_some_and(|at| at <= now);
         if self.messages.queue.server.is_none()
-            || now < put.standing_at
+            || now < put.standing_at && !waited
             || put.sending.contains(&None)
         {
             return;
@@ -294,6 +304,7 @@ impl Manager {
             .await;
         let put = &mut self.messages.queue.put;
         put.standing_at = now.saturating_add(STANDING_EVERY_MS);
+        put.welcome_at = put.welcome_at.filter(|_| !waited);
         put.standing_rest = !all;
     }
 

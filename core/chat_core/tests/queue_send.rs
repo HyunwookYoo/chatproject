@@ -952,6 +952,28 @@ async fn commit_with_no_text_after_it_goes_into_the_queue() {
     );
 }
 
+/// A1 asks B1 to let it in again and goes off while its Welcome waits for B2 (`WELCOME_HOLD_MS`). The
+/// Welcome goes into A1's queue when the wait is over, and A1 is in the group though B1 is off.
+#[tokio::test]
+async fn welcome_goes_into_the_queue_when_its_wait_is_over() {
+    let (a1, b1, _net, conv, server) = announced_with(&[B1, B2]).await;
+    let queue = active(&a1).await.remove(0);
+    let epoch = adds_b2(&b1, &a1, conv).await;
+    settle!([&a1, &b1], state(&a1, conv).await.group_epoch == Some(epoch));
+    let asks = b1.clock.monotonic_ms();
+    assert!(a1.account.mls_test_rejoin(b1.peer).await.unwrap());
+    settle!([&a1], state(&b1, conv).await.group_epoch == Some(epoch + 1));
+    off(&a1, &[&b1]).await;
+    let welcome = delivery_entry(&b1, conv, &a1, 2, epoch + 1, &queue).await;
+    settle!([&b1], server.stored(queue.queue_id).contains(&welcome));
+    let took = b1.clock.monotonic_ms() - asks;
+    assert!((8_000..20_000).contains(&took), "it went after {took} ms");
+    let _b1 = stop(b1);
+
+    online(&a1).await;
+    settle!([&a1], state(&a1, conv).await.group_epoch == Some(epoch + 1));
+}
+
 /// Review I1: A1 takes B1's text from its queue while B1 is off and reads it. Its `Delivered`
 /// receipt and then its `Read` receipt go into B1's queue, and B1, coming on while A1 is off,
 /// sees the text read.
