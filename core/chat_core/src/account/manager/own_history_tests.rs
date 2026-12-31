@@ -918,3 +918,19 @@ async fn a_change_stays_above_the_list_of_a_device_whose_clock_was_ahead() {
         }
     }
 }
+
+/// The network refused my renewal, and an earlier version held that in Conflict. It is none: the accepted list
+/// counts again, and the renewal is signed again.
+#[tokio::test]
+async fn a_refused_renewal_that_was_saved_as_a_conflict_is_none() {
+    let mut local = linked_fixture();
+    wait_for(&mut local, "renewal");
+    local.records.pending[0].status = PacketStatus::Held;
+    local.records.state = PublicationState::Conflict;
+    let saved = local.records.pending[0].signed.hash;
+    let mut h = Harness::new(local, None).await;
+    assert!(!h.manager.local_authorized());
+    assert_eq!(refresh(&mut h).await, Ok(()));
+    assert!(h.manager.local_authorized());
+    assert!(last_sent(&h).hash != saved);
+}

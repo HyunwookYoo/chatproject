@@ -19,7 +19,8 @@ pub(super) const KEEP_ALIVE_S: u64 = 3600;
 pub(super) const KEEP_ALIVE_JITTER_S: u64 = 600;
 
 /// `KEEP_ALIVE_S` less a random part of `KEEP_ALIVE_JITTER_S`: the wait before my observed
-/// record is put again, and before a record in conflict is looked up again.
+/// record is put again, and before a record in conflict, or one whose renewal was refused, is
+/// looked up again.
 pub(super) fn keep_alive_delay() -> Duration {
     let jitter = getrandom::u64().unwrap_or(0) % (KEEP_ALIVE_JITTER_S + 1);
     Duration::from_secs(KEEP_ALIVE_S - jitter)
@@ -32,9 +33,7 @@ pub(super) enum Attempt {
     /// This device may not publish now (the clock, membership).
     Blocked,
     /// My record is in conflict. `reconcile` holds every lookup while it is, so only the user's
-    /// `Resolve` or `RepublishAccepted` ends it, or, after a refused renewal with no signed
-    /// record behind it (`PublishRetry::recheck`), a lookup that finds another device's renewal.
-    /// Any lookup ends one that is none by M3 5.1 (`drop_old_conflict`).
+    /// `Resolve` or `RepublishAccepted` ends it. Any lookup ends one that is none by M3 5.1 (`drop_old_conflict`).
     Conflict,
     Published,
     Observed,
@@ -66,8 +65,10 @@ pub(super) struct PublishRetry {
     ended: Option<tokio::time::Instant>,
     /// The packet this device last put, and when it is put again.
     kept: Option<Kept>,
-    /// The attempt that ends next follows a refused renewal (`recheck`).
-    recheck: bool,
+    /// The network refused the renewal of the attempt that ends next (`refused`).
+    refused: bool,
+    /// It refused the one before too, with no list found since: the looks are far apart.
+    quiet: bool,
     /// The attempts look for the list of a pending import.
     pub(super) import: bool,
     /// The put that ends next is looked up at once (`confirm_at_once`).
@@ -79,8 +80,8 @@ impl PublishRetry {
     }
     /// How long until the next attempt after one that ended as `attempt`; `None` once my record
     /// is observed, which is put again (`keep_alive`) and never looked up on a schedule.
-    /// `quiet` is the wait in conflict (`keep_alive_delay`), but for the first fast delay right
-    /// after `recheck`.
+    /// `quiet` is the wait in conflict and after a renewal that was refused again
+    /// (`keep_alive_delay`).
     pub(super) fn finish(
         &mut self,
         attempt: Attempt,
@@ -89,15 +90,15 @@ impl PublishRetry {
         quiet: Duration,
     ) -> Option<Duration> {
         self.ended = Some(ended);
-        let recheck = std::mem::take(&mut self.recheck);
+        let refused = std::mem::take(&mut self.refused);
         let at_once = std::mem::take(&mut self.at_once);
         let step = match attempt {
             Attempt::Observed | Attempt::Blocked | Attempt::Conflict => {
                 self.streak = None;
                 self.done = 0;
+                self.quiet = false;
                 return match attempt {
                     Attempt::Observed => None,
-                    Attempt::Conflict if recheck => Some(Duration::from_secs(FAST_DELAYS_S[0])),
                     Attempt::Conflict => Some(quiet),
                     _ => Some(Duration::from_secs(STEADY_DELAY_S)),
                 };
@@ -113,6 +114,14 @@ impl PublishRetry {
         streak.put |= attempt == Attempt::Published;
         streak.step = step;
         if back {
+            self.done = 0;
+        }
+        if attempt == Attempt::Published {
+            self.quiet = false;
+        } else if refused {
+            if std::mem::replace(&mut self.quiet, true) {
+                return Some(quiet);
+            }
             self.done = 0;
         }
         if at_once && attempt == Attempt::Published {
@@ -137,11 +146,14 @@ impl PublishRetry {
     pub(super) fn reset(&mut self) {
         self.done = 0;
     }
-    /// The network refused my renewal as not the most recent: if the attempt that ends next
-    /// ends in conflict, my record is looked up again after the first fast delay. Once: the
-    /// conflict wait after that is `quiet` again.
-    pub(super) fn recheck(&mut self) {
-        self.recheck = true;
+    /// The network refused my renewal as not the most recent: my record is looked up again after the
+    /// first fast delay. Once: if that renewal is refused too, the next look waits `quiet`.
+    pub(super) fn refused(&mut self) {
+        self.refused = true;
+    }
+    /// Whether the renewals are refused again and again.
+    pub(super) fn is_quiet(&self) -> bool {
+        self.quiet
     }
     /// This device put the packet `hash` at `now`, or set out to: it is put again `delay` later.
     pub(super) fn kept(&mut self, hash: [u8; 32], now: u64, delay: Duration) {
@@ -349,6 +361,27 @@ mod tests {
         end(&mut r, Attempt::Unanswered, 1000);
         assert_eq!(end(&mut r, Attempt::Conflict, 1003), Some(QUIET.as_secs()));
         assert_eq!(r.progress(1003), None);
+    }
+
+    #[test]
+    fn a_refused_renewal_is_looked_up_soon_once_and_then_seldom() {
+        let mut r = PublishRetry::default();
+        r.start(1000);
+        let end_refused = |r: &mut PublishRetry| {
+            r.refused();
+            end(r, Attempt::Unanswered, 1000)
+        };
+        end(&mut r, Attempt::Unanswered, 1000);
+        assert_eq!(end_refused(&mut r), Some(3));
+        assert_eq!([(); 3].map(|()| end_refused(&mut r)), [Some(QUIET.as_secs()); 3]);
+        // No answer at all: the fast looks, which put nothing.
+        assert_eq!(end(&mut r, Attempt::Unanswered, 1000), Some(5));
+        assert_eq!(end_refused(&mut r), Some(QUIET.as_secs()));
+        // A renewal that got through, or a list that was found, starts it anew.
+        for good in [Attempt::Published, Attempt::Observed] {
+            end(&mut r, good, 1000);
+            assert_eq!(end_refused(&mut r), Some(3));
+        }
     }
 
     #[test]

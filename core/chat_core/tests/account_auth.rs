@@ -1467,15 +1467,18 @@ async fn received_revoke_with_pending(removes_receiver: bool) {
 #[tokio::test]
 async fn publish_conflict_without_signed_evidence_closes_and_denies_account_grants() {
     let (a, b, backend) =
-        pair_with(packet(1, &[11], 1, NEARLY_DUE, NOW + 600, NEARLY_DUE * 1_000_000)).await;
+        pair_with(packet(1, &[11, 12], 1, NEARLY_DUE, NOW + 600, NEARLY_DUE * 1_000_000)).await;
     a.account.connect_account(b.peer).await.unwrap();
-    let accepted = backend.packets.lock().unwrap().remove(&a.peer).unwrap();
     *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordConflict);
-    a.clock.advance_seconds(120);
+    // A change of the list: a refused renewal is no conflict.
+    let mut others = a.view().await.devices.into_iter().map(|d| d.installation_id);
+    let own = a.view().await.installation;
+    let other = others.find(|id| Some(*id) != own).unwrap();
     assert_eq!(
-        a.account.refresh_record(a.peer).await.unwrap_err().code,
+        a.account.revoke_device(other).await.unwrap_err().code,
         ErrorCode::RecordConflict
     );
+    let accepted = backend.packets.lock().unwrap().remove(&a.peer).unwrap();
     let view = a.view().await;
     assert_eq!(
         view.publication.state,
@@ -1540,10 +1543,10 @@ async fn publish_conflict_without_signed_evidence_closes_and_denies_account_gran
     a.account.connect_account(b.peer).await.unwrap();
 }
 
-/// A renewal the network refuses as not the most recent, with no signed record to show for it:
-/// the record goes to Conflict at once, as before, and is looked up again soon (the first fast
-/// delay), once. That lookup finds the accepted record again, which leaves the Conflict, and no
-/// fast lookups follow; the hourly wait applies. Before, the next lookup was an hour away.
+/// A renewal the network refuses as not the most recent, with no signed record to show for it: the
+/// record is looked up again soon (the first fast delay), once. That lookup finds the accepted record
+/// again, its renewal is refused again, and no fast lookups follow; the hourly wait applies. It is no
+/// conflict: the accepted record is still good.
 #[tokio::test]
 async fn a_refused_renewal_is_looked_up_again_soon_once() {
     use chat_core::account::PublicationState;
@@ -1558,7 +1561,7 @@ async fn a_refused_renewal_is_looked_up_again_soon_once() {
     a.clock.advance_seconds(120);
     assert_eq!(
         a.account.refresh_record(peer).await.unwrap_err().code,
-        ErrorCode::RecordConflict
+        ErrorCode::RecordUnavailable
     );
     let lookups = || backend.lookups.lock().unwrap().iter().filter(|p| **p == peer).count();
     let refused = lookups();
@@ -1569,17 +1572,18 @@ async fn a_refused_renewal_is_looked_up_again_soon_once() {
     })
     .await
     .expect("no lookup soon after the refused renewal");
-    let view = a.view().await;
-    assert_eq!(view.publication.state, PublicationState::Conflict);
-    assert!(view.publication.conflict.is_none());
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert_eq!(lookups(), refused + 1, "one lookup, not a run of fast ones");
+    assert_eq!(backend.publishes.lock().unwrap().len(), 2, "one put for each look");
+    let publication = a.view().await.publication;
+    assert_eq!((publication.state, publication.pending_count), (PublicationState::LocalBlocked, 0));
+    assert!(publication.conflict.is_none());
+    assert!(publication.progress.unwrap().next_at >= NOW + 120 + 3000, "the next look is seldom");
 }
 
-/// A renewal the network refused as not the most recent, held in Conflict with no signed
-/// record: the lookup soon after finds another device's renewal of the accepted list at a
-/// higher seq, takes it, drops the refused renewal, and the account is Active again with no
-/// user action. Before, that renewal was held as a list conflict the user had to confirm.
+/// A renewal the network refused as not the most recent: the lookup soon after finds another device's
+/// renewal of the accepted list at a higher seq, takes it, and the account is Active again with no
+/// user action. The sessions go on meanwhile.
 #[tokio::test]
 async fn a_refused_renewal_yields_to_another_devices_renewal() {
     use chat_core::account::{AccountPhase, PublicationState, record_hash};
@@ -1590,9 +1594,9 @@ async fn a_refused_renewal_yields_to_another_devices_renewal() {
     a.clock.advance_seconds(120);
     assert_eq!(
         a.account.refresh_record(a.peer).await.unwrap_err().code,
-        ErrorCode::RecordConflict
+        ErrorCode::RecordUnavailable
     );
-    assert_eq!(a.view().await.phase, AccountPhase::Conflict);
+    assert_eq!(a.view().await.phase, AccountPhase::LocalReady);
     let published = backend.publishes.lock().unwrap().len();
     let renewal = packet(1, &[11], 1, NOW + 121, NOW + 721, (NOW + 121) * 1_000_000);
     backend.packets.lock().unwrap().insert(a.peer, renewal.clone());
@@ -1600,14 +1604,16 @@ async fn a_refused_renewal_yields_to_another_devices_renewal() {
     let view = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let view = a.view().await;
-            if view.phase != AccountPhase::Conflict {
+            if view.phase != AccountPhase::LocalReady {
                 return view;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("still in conflict");
+    .expect("the renewal was not found");
+    let ended = |e: &CoreEvent| matches!(e, CoreEvent::AccountAuthChanged { ready: false, .. });
+    assert!(!a.events.0.lock().unwrap().iter().any(ended));
     assert_eq!(view.phase, AccountPhase::Active);
     assert_eq!(view.publication.state, PublicationState::Observed);
     assert_eq!(view.publication.accepted_hash, Some(record_hash(&renewal)));

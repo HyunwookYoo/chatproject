@@ -5,7 +5,7 @@ use super::{
     PublicationView, RecoveryDisplay,
     creation::Creation,
     derive_device,
-    publication::{Action, PacketOperation, PacketStatus, RecordState},
+    publication::{Action, PacketStatus, RecordState},
     random_secret, recovery,
     storage::{KeyProtector, schema::AccountState},
 };
@@ -1947,9 +1947,9 @@ impl Manager {
     }
     /// After every turn, from my record as it stands: an observed one has no attempt ahead and
     /// is put again when due (`keep_alive`). Any other has its next attempt at most a minute
-    /// away, as the 60 s tick had it, or `KEEP_ALIVE_S` in conflict. That covers a record a
-    /// command took out of observed (a revoke, a resolve, a pair flow) whose confirming lookup
-    /// no attempt has scheduled.
+    /// away, as the 60 s tick had it, or `KEEP_ALIVE_S` in conflict and after refused renewals.
+    /// That covers a record a command took out of observed (a revoke, a resolve, a pair flow) whose
+    /// confirming lookup no attempt has scheduled.
     fn tend_record(&mut self) {
         if self.publishing.is_some() {
             return;
@@ -1958,10 +1958,11 @@ impl Manager {
             self.next_publish = None;
             return self.keep_alive();
         }
-        let conflict = self
-            .local()
-            .is_ok_and(|l| l.records.state == PublicationState::Conflict);
-        let longest = Duration::from_secs(if conflict {
+        let quiet = self.local().is_ok_and(|l| {
+            l.records.state == PublicationState::Conflict
+                || l.records.pending.is_empty() && self.publish_retry.is_quiet()
+        });
+        let longest = Duration::from_secs(if quiet {
             publish_retry::KEEP_ALIVE_S
         } else {
             publish_retry::STEADY_DELAY_S
@@ -2467,14 +2468,14 @@ impl Manager {
                         pending.status = PacketStatus::Held;
                     }
                     records.state = PublicationState::Conflict;
-                    // Only renewals refused, and no signed record behind it: look again soon,
-                    // once. A lookup that finds another device's renewal ends the Conflict.
-                    if records.conflict.is_none()
-                        && records.pending.iter().all(|p| p.operation == PacketOperation::Renew)
-                    {
-                        self.publish_retry.recheck();
-                    }
+                    // Only renewals refused: the network has a newer list, or did until lately. Look
+                    // again soon, once. Till a lookup finds it the accepted record counts.
+                    let dropped = records.drop_refused_renewals();
                     self.commit_records(records, request).await?;
+                    if dropped {
+                        self.publish_retry.refused();
+                        return Err(unavailable(ErrorCode::RecordUnavailable));
+                    }
                 }
                 return Err(error);
             }

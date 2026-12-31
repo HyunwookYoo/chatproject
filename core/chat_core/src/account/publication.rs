@@ -20,8 +20,6 @@ pub(crate) const RENEW_AFTER_SECONDS: u64 = 23 * 3600;
 /// A change of the list goes at least this far above every seq seen: more than a renewal of the list
 /// before it gains in 57 days.
 const CHANGE_STEP: u64 = 5_000_000;
-/// A renewal that the network refused this long ago is signed again if a lookup finds nothing.
-const REFUSED_SECONDS: u64 = 1800;
 
 pub struct AccountServices {
     pub(crate) backend: Option<Arc<dyn RecordBackend>>,
@@ -458,15 +456,15 @@ impl RecordState {
     }
     /// Nothing of mine waits but renewals of the accepted record, ready to put. A renewal
     /// carries no change to the list, so one that another device's renewal overtakes is
-    /// dropped, not held. A renewal the network refused is held (`reconcile_publication`) and
-    /// does not count here (`only_refused_renewals`).
+    /// dropped, not held. One the network refused does not count here (`only_refused_renewals`).
     fn only_renewals_pending(&self) -> bool {
         self.pending
             .iter()
             .all(|p| p.operation == PacketOperation::Renew && p.status == PacketStatus::Ready)
     }
     /// All that waits of mine is renewals the network refused as not the most recent: held, in
-    /// Conflict, with no signed record behind it (`reconcile_publication`).
+    /// Conflict, with no signed record behind it. Only until `drop_refused_renewals`, but earlier
+    /// versions saved it.
     fn only_refused_renewals(&self) -> bool {
         self.state == PublicationState::Conflict
             && !self.pending.is_empty()
@@ -474,6 +472,17 @@ impl RecordState {
                 .pending
                 .iter()
                 .all(|p| p.operation == PacketOperation::Renew && p.status == PacketStatus::Held)
+    }
+    /// Drops renewals that the network refused, and the Conflict that they left. Whether it did. They
+    /// carry no change, and the accepted record is as good as after a lookup without an answer: the
+    /// device goes on with it, and signs it again at the next look (M3 5.1).
+    pub(crate) fn drop_refused_renewals(&mut self) -> bool {
+        let refused = self.conflict.is_none() && self.only_refused_renewals();
+        if refused {
+            self.pending.clear();
+            self.state = PublicationState::LocalBlocked;
+        }
+        refused
     }
     /// Another of my devices renewed the accepted record: no change of mine is pending
     /// (`only_renewals_pending`, or `only_refused_renewals`) and `found` renews the accepted
@@ -582,13 +591,15 @@ impl RecordState {
     }
     /// Ends a held conflict that is none (`is_history`, `is_replaced`), as earlier versions saved
     /// it. What was held with it goes out as it was signed, a revoke after its notification, so a
-    /// packet that the network had refused is refused again.
+    /// packet that the network had refused is refused again. Refused renewals that an earlier version
+    /// held in Conflict are dropped.
     pub(crate) fn drop_old_conflict(
         &mut self,
         local: &LocalAccount,
         now: u64,
     ) -> Result<(), CoreError> {
         let Some(held) = self.conflict.clone() else {
+            self.drop_refused_renewals();
             return Ok(());
         };
         if self.is_replaced(&held, now) {
@@ -980,14 +991,6 @@ impl RecordState {
                 return Err(error);
             }
             return Ok(());
-        }
-        // The devices with the newer list may be gone for good, and the network forgets it then.
-        if absent
-            && self.only_refused_renewals()
-            && (self.pending.iter())
-                .all(|p| now >= p.signed.record.issued_at.saturating_add(REFUSED_SECONDS))
-        {
-            self.pending.clear();
         }
         if !self.pending.is_empty() {
             if self.pending.iter().any(|p| p.status == PacketStatus::Held) {

@@ -205,8 +205,8 @@ async fn a_contact_goes_on_after_the_last_renewal_of_an_app_that_went_by_the_clo
     }
 }
 
-/// The network refuses A2's renewal, as a node has a newer list, but A2 never finds that list. Its devices go off
-/// for good and the network forgets it. A2 puts its renewal then.
+/// The network refuses A2's renewal, as a node has a newer list, but A2 never finds that list. It tries once more
+/// at each look. The devices with the newer list go off for good, and the network forgets it: A2's renewal goes out.
 #[tokio::test]
 async fn a_renewal_that_was_refused_goes_out_once_the_network_forgot_the_newer_list() {
     let away = away_with(&listed(&[A1, A2], NOW)).await;
@@ -215,19 +215,17 @@ async fn a_renewal_that_was_refused_goes_out_once_the_network_forgot_the_newer_l
     net.keeps_newest.store(true, Ordering::SeqCst);
     net.misses.store(true, Ordering::SeqCst);
     let a2 = start_as_at(A, away, net.clone(), now).await;
-    settle!([] as [&Fixture; 0], a2.view().await.publication.state == PublicationState::Conflict);
-    // The network is not asked more often for it.
-    pass(&[&a2], 60).await;
-    assert_eq!(puts(&net).len(), 1);
-    a2.clock.advance_seconds(HOUR).unwrap();
-    // The hourly look of a conflict goes by the real clock: the test asks for it.
-    settle!([&a2], {
-        let _ = a2.account.refresh_record(a2.peer).await;
-        puts(&net).len() == 2
-    });
-    pass(&[&a2], 60).await;
-    assert_eq!(puts(&net).len(), 2);
-    assert_eq!(a2.view().await.publication.state, PublicationState::Conflict);
+    // The first put, and the one of the quick look after it.
+    settle!([] as [&Fixture; 0], puts(&net).len() == 2);
+    // The hourly look goes by the real clock: the test asks for it. The old list is over by the last one.
+    for hours in [1, 7 * 24] {
+        a2.clock.advance_seconds(hours * HOUR).unwrap();
+        let before = puts(&net).len();
+        assert_eq!(a2.account.refresh_record(a2.peer).await.unwrap_err().code, ErrorCode::RecordUnavailable);
+        assert_eq!(puts(&net).len(), before + 1);
+        let publication = a2.view().await.publication;
+        assert_eq!((publication.state, publication.pending_count), (PublicationState::LocalBlocked, 0));
+    }
 
     forget(&net);
     net.misses.store(false, Ordering::SeqCst);
@@ -351,4 +349,45 @@ async fn a_device_linked_meanwhile_stays_in() {
     b1.account.refresh_record(peer_of(A)).await.unwrap();
     text(&b1, &a1, 4, &[&c]).await;
     assert!(state(&b1, conv).await.members.contains(&c_id));
+}
+
+/// With real cores. A2 comes back after a day. Its lookups miss, and the network refuses its renewal, as a node has
+/// a newer list. While its own list is good, a text goes out all the same: A1 may only have renewed the list with
+/// the app before 2026-12-31, or linked A3. If A1 took A2 out, the contact takes nothing. Once a lookup finds the
+/// newer list, A2 takes the renewal, and asks about a change.
+#[tokio::test]
+async fn a_text_goes_out_while_the_renewal_is_refused() {
+    for newer in [[A1, A2].as_slice(), &[A1, A2, A3], &[A1]] {
+        let (mut a, b1, net, _) = accounts_with(&[A2], listed(&[A1, A2], NOW), week_record(B, &[B1])).await;
+        net.keeps_newest.store(true, Ordering::SeqCst);
+        let a2 = a.remove(0);
+        text(&a2, &b1, 1, &[]).await;
+        let away = stop(a2);
+        let list = listed(newer, NOW + 23 * HOUR);
+        publish(&net, A, &list);
+        b1.clock.advance_seconds(DAY).unwrap();
+        settle!([&b1], b1.account.refresh_record(peer_of(A)).await.is_ok());
+
+        net.misses.store(true, Ordering::SeqCst);
+        let a2 = start_as_at(A, away, net.clone(), NOW + DAY).await;
+        settle!([] as [&Fixture; 0], !puts(&net).is_empty());
+        link(&a2, &b1).await;
+        let key = send(&a2, &b1, 2, "text 2").await.key;
+        let both = [&a2, &b1];
+        if newer.contains(&A2) {
+            settle!(both, delivery(&a2, key).await == DeliveryState::Delivered);
+            text(&b1, &a2, 3, &[]).await;
+        } else {
+            pass(&both, 60).await;
+            assert!(message(&b1, key).await.is_none());
+        }
+        assert_eq!(held(&net).as_bytes(), list.as_bytes());
+
+        net.misses.store(false, Ordering::SeqCst);
+        settle!(both, {
+            let _ = a2.account.refresh_record(a2.peer).await;
+            if newer == [A1, A2] { accepts(&a2, &list).await } else { asks_about(&a2, &list).await }
+        });
+        assert_eq!(a2.view().await.publication.left_out, !newer.contains(&A2));
+    }
 }
