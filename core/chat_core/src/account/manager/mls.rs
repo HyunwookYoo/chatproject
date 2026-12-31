@@ -37,6 +37,7 @@ use crate::message::wire::{Frame, RejectReason};
 use crate::mls::{
     group::{
         CLASS_FUTURE_EPOCH, CLASS_NO_GROUP, CLASS_OTHER, CLASS_OUT_OF_ORDER, inspect_key_package,
+        is_welcome_for,
     },
     identity::{MlsCredential, verify_leaf},
     wire::{MlsFrame, MlsReply},
@@ -146,6 +147,16 @@ struct Outside {
     asks: u32,
 }
 
+/// The one Welcome that a first-Commit hash is used for. The device that told the hash may have another
+/// group by the next one.
+#[derive(Clone, Copy)]
+enum HashFor {
+    /// The Welcome with this SHA-256.
+    Welcome([u8; 32]),
+    /// The answer to the last `JoinRequest`: made for the KeyPackage in `join_key_packages`.
+    Join,
+}
+
 /// KeyPackages being collected for one `sync_members` Commit.
 struct Collect {
     peer: PeerId,
@@ -176,9 +187,9 @@ pub(crate) struct Runtime {
     /// (`copy_until_joined`). Kept while one waits, and gone with the contact, which gets none then.
     pub(super) joined: BTreeMap<ConversationId, tokio::sync::watch::Sender<()>>,
     phases: BTreeMap<ConversationId, Phase>,
-    /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation;
-    /// each is used for one Welcome from that installation.
-    known: BTreeMap<(ConversationId, InstallationId), [u8; 32]>,
+    /// First-Commit hashes from `GroupInfo` replies, by conversation and answering installation,
+    /// each with the Welcome from that installation it is for.
+    known: BTreeMap<(ConversationId, InstallationId), ([u8; 32], HashFor)>,
     learning: BTreeSet<(ConversationId, InstallationId)>,
     /// Hash of the Welcome each conversation's group was joined with, to tell a resent Welcome
     /// from a competing one for the same epoch.
@@ -345,6 +356,8 @@ pub(super) enum Task {
     Learn {
         conversation: ConversationId,
         installation: InstallationId,
+        /// SHA-256 of the Welcome it is for.
+        welcome: [u8; 32],
     },
     Deliver {
         conversation: ConversationId,
@@ -1680,12 +1693,9 @@ impl Manager {
             first_commit_hash,
             ..
         }) = result
+            && found.is_none_or(|(_, best)| first_commit_hash < best)
         {
-            mls.known
-                .insert((conversation, installation), first_commit_hash);
-            if found.is_none_or(|(_, best)| first_commit_hash < best) {
-                *found = Some((installation, first_commit_hash));
-            }
+            *found = Some((installation, first_commit_hash));
         }
         if !waiting.is_empty() {
             return Ok(());
@@ -1696,7 +1706,7 @@ impl Manager {
         else {
             return Ok(());
         };
-        if let Some((via, _)) = found {
+        if let Some((via, first_commit_hash)) = found {
             // Join the group that exists (the smaller first-Commit hash if two answered).
             let Some(session) = self.mls_session_for(via) else {
                 self.idle(conversation);
@@ -1717,10 +1727,9 @@ impl Manager {
                 self.idle(conversation);
                 return Ok(());
             };
-            self.messages
-                .mls
-                .join_key_packages
-                .insert(conversation, key_package.clone());
+            let mls = &mut self.messages.mls;
+            mls.join_key_packages.insert(conversation, key_package.clone());
+            mls.known.insert((conversation, via), (first_commit_hash, HashFor::Join));
             let since = self.schedule_now();
             self.messages
                 .mls
@@ -3104,6 +3113,7 @@ impl Manager {
             Task::Learn {
                 conversation,
                 installation,
+                ..
             } => {
                 self.messages
                     .mls
@@ -3205,6 +3215,7 @@ impl Manager {
             Task::Learn {
                 conversation,
                 installation,
+                welcome,
             } => {
                 if let Ok(MlsReply::GroupInfo {
                     exists: true,
@@ -3215,7 +3226,7 @@ impl Manager {
                     self.messages
                         .mls
                         .known
-                        .insert((conversation, installation), first_commit_hash);
+                        .insert((conversation, installation), (first_commit_hash, HashFor::Welcome(welcome)));
                 }
                 Ok(())
             }
@@ -3536,12 +3547,16 @@ impl Manager {
                 if self.messages.mls.joined_with.get(&conversation) == Some(&ct_hash) {
                     return Ok(MlsReply::Ack { ct_hash });
                 }
-                let Some(first_commit_hash) = self
-                    .messages
-                    .mls
-                    .known
-                    .remove(&(conversation, sender_install))
-                else {
+                let mls = &mut self.messages.mls;
+                let known = mls.known.get(&(conversation, sender_install)).copied();
+                let known = known.filter(|(_, of)| match of {
+                    HashFor::Welcome(hash) => *hash == ct_hash,
+                    HashFor::Join => mls
+                        .join_key_packages
+                        .get(&conversation)
+                        .is_some_and(|key_package| is_welcome_for(&welcome, key_package)),
+                });
+                let Some(learned @ (first_commit_hash, _)) = known else {
                     // Learn the group's first-Commit hash from the sender; its next attempt
                     // is joined. A logged Welcome has no sender to ask: the sender's own
                     // delivery of it is joined instead.
@@ -3556,11 +3571,13 @@ impl Manager {
                         let task = Task::Learn {
                             conversation,
                             installation: sender_install,
+                            welcome: ct_hash,
                         };
                         self.launch(session, body, task, request);
                     }
                     return Ok(MlsReply::Busy);
                 };
+                mls.known.remove(&(conversation, sender_install));
                 let peer = match welcome_from {
                     WelcomeFrom::Contact(peer) => peer,
                     WelcomeFrom::OwnDevice => match self
@@ -3574,7 +3591,7 @@ impl Manager {
                                 self.messages
                                     .mls
                                     .known
-                                    .insert((conversation, sender_install), first_commit_hash);
+                                    .insert((conversation, sender_install), learned);
                             }
                             return Ok(reply);
                         }

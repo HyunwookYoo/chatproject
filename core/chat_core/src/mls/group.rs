@@ -297,6 +297,18 @@ pub(crate) fn join(p: &MlsProvider, welcome: &[u8], verify: LeafVerifier<'_>) ->
     })
 }
 
+/// Whether `welcome` was made for `key_package`.
+pub(crate) fn is_welcome_for(welcome: &[u8], key_package: &[u8]) -> bool {
+    let crypto = openmls_rust_crypto::RustCrypto::default();
+    let asked = parse_key_package(&crypto, key_package).ok().and_then(|kp| kp.hash_ref(&crypto).ok());
+    let Ok(MlsMessageBodyIn::Welcome(welcome)) =
+        MlsMessageIn::tls_deserialize_exact(welcome).map(MlsMessageIn::extract)
+    else {
+        return false;
+    };
+    asked.is_some_and(|asked| welcome.secrets().iter().any(|secrets| secrets.new_member() == asked))
+}
+
 /// Pads and encrypts `message` for the group (`MlsMessageOut` TLS).
 pub(crate) fn seal(
     p: &MlsProvider,

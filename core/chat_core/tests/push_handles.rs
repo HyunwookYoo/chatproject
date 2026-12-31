@@ -687,6 +687,33 @@ async fn group_made_after_a_rejoin_tells_what_the_lost_one_did_not() {
     }
 }
 
+/// B1 has asked for the first-Commit hash of A1's group when A1 leaves that group and makes another.
+/// B1 joins the new one with the hash of the new one.
+#[tokio::test]
+async fn a_hash_learned_for_a_lost_group_is_not_used_for_the_next_one() {
+    let (a1, b1, _net, conv) = setup(&[B1]).await;
+    let all = [&a1, &b1];
+    grouped(&a1, &b1, conv).await;
+    let a1_id = installation(&a1).await;
+    groups_apart(&a1, &b1, &all, conv, None, a1.peer).await;
+    b1.account.storage_test_fixture().messages().await.unwrap().mls_drop_group(conv).await.unwrap();
+    let asked = async || {
+        let sent = b1.account.mls_test_sent_frames_to(a1_id).await.unwrap();
+        sent.iter().filter(|label| *label == "group_query").count()
+    };
+    let before = asked().await;
+    for f in all {
+        f.account.mls_test_hold_delivery(false).await.unwrap();
+    }
+    // No clock moves meanwhile, so the Welcome does not come a second time.
+    while asked().await == before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(a1.account.mls_test_rejoin(b1.peer).await.unwrap());
+    settle!(all, agreed(&a1, &b1, conv).await);
+}
+
 /// B1 has A1's handle from a group they had. A1 turns push off while each of them has a group of its
 /// own, and A1's is the one that is lost. B1 still learns that it must not push to A1 any more.
 #[tokio::test]

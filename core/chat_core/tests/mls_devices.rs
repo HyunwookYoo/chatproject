@@ -1323,6 +1323,46 @@ async fn an_unknown_kind_17_command_is_answered_and_the_session_stays() {
     assert!(reply.unwrap() == MlsReply::GroupsSpoken);
 }
 
+/// A1 opens the conversation, deletes B before B1 took the Welcome, and adds B again. B1 has learned the
+/// first-Commit hash of the group that is gone. It joins the new group with the new group's.
+#[tokio::test]
+async fn a_contact_that_was_added_again_joins_with_the_hash_of_the_new_group() {
+    let (a1, b1, _net, conv) = setup(&[B1]).await;
+    let all = [&a1, &b1];
+    let id = installation(&a1).await;
+    ensure(&a1, b1.peer).await;
+    settle!(all, sent_to(&b1, id, "group_query").await > 0);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(state(&b1, conv).await.group_id.is_none(), "B1 took the first Welcome already");
+    a1.account.delete_contact(b1.peer).await.unwrap();
+    assert!(state(&a1, conv).await.group_id.is_none());
+    befriend(&a1, &b1).await;
+    ensure(&a1, b1.peer).await;
+    settle!(all, state(&b1, conv).await.group_id.is_some());
+    settle!(all, agreed(&a1, &b1, conv).await);
+}
+
+/// B1 asked who has the group and sent its `JoinRequest` to A1. Before the Welcome leaves A1, A1 has
+/// another group. B1 joins that one with its own hash, not with the one A1 told before.
+#[tokio::test]
+async fn a_hash_learned_for_a_join_is_not_used_for_another_group() {
+    let (a1, b1, _net, conv) = setup(&[B1]).await;
+    let all = [&a1, &b1];
+    grouped(&a1, &b1, conv).await;
+    a1.account.mls_test_hold_delivery(true).await.unwrap();
+    let (ma, mb) = (a1.account.storage_test_fixture(), b1.account.storage_test_fixture());
+    let (ma, mb) = (ma.messages().await.unwrap(), mb.messages().await.unwrap());
+    mb.mls_drop_group(conv).await.unwrap();
+    settle!(all, ensure(&b1, a1.peer).await == GroupState::Joining);
+    settle!(all, state(&a1, conv).await.deliveries.iter().any(|d| d.1 == 2));
+    ma.mls_drop_group(conv).await.unwrap();
+    let key_package = mb.mls_key_package().await.unwrap();
+    ma.mls_create_group(conv, b1.peer, vec![key_package], NOW * 1000).await.unwrap();
+    a1.account.mls_test_hold_delivery(false).await.unwrap();
+    settle!(all, state(&b1, conv).await.group_id.is_some());
+    settle!(all, agreed(&a1, &b1, conv).await);
+}
+
 /// `connect_account(A)` on B1 with A1 ready and A2 presenting another record of A's than the
 /// one B1 holds: the conflict takes every session with A out of use, so the call fails instead
 /// of reporting A connected.
