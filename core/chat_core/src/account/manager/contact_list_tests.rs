@@ -391,3 +391,38 @@ fn a_question_that_is_dropped_leaves_the_accepted_list_good() {
         assert_eq!(held.floor, accepted.seq, "{by_lookup}");
     }
 }
+
+/// The accepted list is over. A list with a lower seq counts only if it is that same list, signed later and
+/// still good, and names nobody who is out.
+#[tokio::test]
+async fn a_list_that_is_over_goes_on_with_a_later_renewal_of_itself() {
+    let cases = ["renewed", "accepted is good", "over too", "other devices", "generation", "left"];
+    for case in cases {
+        let (mut local, contact, accepted) = fixture();
+        let peer = contact.keys.peer_id();
+        let mut record = accepted.record.clone();
+        (record.issued_at, record.expires_at) = (1900, 3000);
+        match case {
+            "over too" => record.expires_at = 2100,
+            "other devices" => record.devices = vec![device(50)],
+            "generation" => record.generation = Generation([9; 16]),
+            "left" => local.contacts[0].left = vec![record.devices[0].installation_id],
+            _ => {}
+        }
+        let found = signed(&contact.keys, &record, OLD_SEQ);
+        let mut h = Harness::new(local, Some(found.packet.clone())).await;
+        let now = if case == "accepted is good" { 1950 } else { 2200 };
+        h.clock.set_unix_seconds(now);
+        let result = h.remote_record(peer).await.map(|r| r.hash).map_err(|e| e.code);
+        h.reload().await;
+        let local = h.manager.local().unwrap();
+        let held = &local.remote[0];
+        assert!(held.conflict.is_none(), "{case}");
+        if case == "renewed" {
+            assert_eq!((held.accepted.hash, held.floor), (found.hash, found.seq));
+        } else {
+            assert_eq!((held.accepted.hash, held.floor), (accepted.hash, accepted.seq), "{case}");
+            assert_eq!(result.is_ok(), case == "accepted is good", "{case}");
+        }
+    }
+}

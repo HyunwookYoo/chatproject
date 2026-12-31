@@ -3,7 +3,7 @@ use super::{
     InstallationId, PeerId, RecordFuture, RevocationNotifier, RevokeIntent,
     auth::{self, AuthGrant},
     clock::Clock,
-    publication::{Recipient, SignedRecord},
+    publication::{Recipient, SignedRecord, same_shape},
     wire,
 };
 use crate::group::roster::rank;
@@ -82,10 +82,20 @@ impl RemoteRecord {
         found.hash != self.accepted.hash
             && (found.seq < self.accepted.seq || lists(found, &out.revoked))
     }
+    /// The accepted list is over, and `found` is that list signed again later. Its seq can be lower: a
+    /// device with an app before 2026-12-31 renewed by the clock, and is gone (M3 5.1).
+    fn goes_on(&self, found: &SignedRecord, now: u64, out: &Out) -> bool {
+        self.accepted.record.is_expired(now)
+            && !found.record.is_expired(now)
+            && same_shape(found, &self.accepted, &[])
+            && !lists(found, &out.revoked)
+            && !lists(found, &out.left)
+    }
     fn weigh(&self, found: &SignedRecord, now: u64, out: &Out) -> News {
-        if found.hash == self.accepted.hash || self.is_old(found, out) {
+        let goes_on = self.goes_on(found, now, out);
+        if found.hash == self.accepted.hash || self.is_old(found, out) && !goes_on {
             News::Nothing
-        } else if found.seq > self.accepted.seq
+        } else if (found.seq > self.accepted.seq || goes_on)
             && self.continues(found)
             && !lists(found, &out.left)
             && found.current(now)
@@ -106,7 +116,11 @@ impl RemoteRecord {
         matches!(self.weigh(found, now, out), News::Newer) && self.conflict.as_ref().is_none_or(ends)
     }
     fn accept(&mut self, found: SignedRecord) {
-        self.floor = self.floor.max(found.seq);
+        self.floor = if found.seq < self.accepted.seq {
+            found.seq
+        } else {
+            self.floor.max(found.seq)
+        };
         self.accepted = found;
         self.conflict = None;
     }

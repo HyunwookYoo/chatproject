@@ -552,6 +552,7 @@ async fn stale_lookup_ineligible_remote_authority_keeps_strict_path() {
         let remote = local_fixture(2);
         let mut accepted = remote.records.accepted.as_ref().unwrap().record.clone();
         let candidate = signed(&remote.keys, &accepted, OLD_SEQ);
+        let renewed = candidate.hash;
         if case == "accepted_expired" {
             accepted.expires_at = NOW;
         }
@@ -582,6 +583,8 @@ async fn stale_lookup_ineligible_remote_authority_keeps_strict_path() {
             match case {
                 // The held older copy is dropped, and the accepted record is still good.
                 "retained" => Ok(accepted),
+                // The same list, and still good.
+                "accepted_expired" => Ok(renewed),
                 // Nothing new, but no authority from a record that is not valid now.
                 _ => Err(ErrorCode::AccountRestricted),
             },
