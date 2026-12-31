@@ -582,11 +582,12 @@ impl AccountHandle {
         }
         Ok(summary)
     }
-    /// False also when the account cannot be used now: nothing goes then.
+    /// False also when the account cannot be used now: nothing goes then. An actor too busy to take the
+    /// question has not said no.
     async fn push_handles_waiting(&self, since: u64) -> bool {
         self.send(|reply| Command::Push(PushCommand::HandlesWaiting { since, reply }))
             .await
-            .unwrap_or(false)
+            .unwrap_or_else(|error| error.code == ErrorCode::Busy)
     }
 }
 
@@ -1646,8 +1647,10 @@ impl Manager {
     }
 
     async fn push_dial(&mut self, now: u64, reachable: &[InstallationId], request: Request) {
+        // While the network is off a dial could not run, and it would put off the next one.
+        let online = self.shared.network.online();
         let push = &mut self.messages.push;
-        if !push.left || now < push.dial_check_at {
+        if !push.left || !online || now < push.dial_check_at {
             return;
         }
         push.dial_check_at = now.saturating_add(DIAL_CHECK_MS);

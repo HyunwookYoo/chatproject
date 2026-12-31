@@ -1131,10 +1131,28 @@ enum First {
     CheckDone,
 }
 
-/// A1's network is off, and the background job runs `later_ms` after its first handle was due. B1 has the
-/// handle when the job ends, the job ends as soon as it has, and the network is off again.
-async fn job_gives_the_contact_the_handle(first: First, later_ms: u64) {
-    let row = format!("{first:?} +{later_ms} ms");
+/// Moves the clocks at the speed of real time until it is dropped. The hold of a background job runs in
+/// real time and the pause between dials by these clocks, so a job only shows with both at one speed
+/// whether its dial comes in time (`settle!` moves the clocks about 20 times as fast).
+fn real_time(devices: &[&Fixture]) -> tokio_util::task::AbortOnDropHandle<()> {
+    let clocks: Vec<_> = devices.iter().map(|d| d.clock.clone()).collect();
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut last = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now = tokio::time::Instant::now();
+            for clock in &clocks {
+                clock.advance_monotonic_ms((now - last).as_millis() as u64);
+            }
+            last = now;
+        }
+    }))
+}
+
+/// A1's network is off and B1's is on. The background job runs `later` after its first handle was due, and
+/// 2 s after what came first if that is `CheckDone`. B1 has the handle when the job ends, the job ends
+/// as soon as it has, and the network is off again.
+async fn job_gives_the_contact_the_handle(first: First, later: Duration) {
     let (a1, b1, net, conv) = setup(&[B1]).await;
     grouped(&a1, &b1, conv).await;
     let proxy = proxy(&net);
@@ -1143,61 +1161,65 @@ async fn job_gives_the_contact_the_handle(first: First, later_ms: u64) {
         .push_set_token(Platform::Fcm, "token-a1".into())
         .await
         .unwrap();
-    for f in [&a1, &b1] {
-        f.slot.network().unwrap().execute(NetworkOp::Stop).await.unwrap();
-    }
+    a1.slot.network().unwrap().execute(NetworkOp::Stop).await.unwrap();
+    let _time = real_time(&[&a1, &b1]);
+    let still: [&Fixture; 0] = [];
 
     a1.account.message_test_hold_tick(first == First::Job).await.unwrap();
     proxy.hold(first == First::CheckRunning);
     a1.account.push_configure(config(Some(Platform::Fcm))).unwrap();
     match first {
         First::Job => {}
-        First::CheckRunning => settle!([&a1], proxy.handle_requests().len() == 1),
-        First::CheckDone => settle!([&a1], !push_state(&a1).await.deliveries.is_empty()),
+        First::CheckRunning => settle!(still, proxy.handle_requests().len() == 1),
+        First::CheckDone => {
+            settle!(still, !push_state(&a1).await.deliveries.is_empty());
+            a1.clock.advance_monotonic_ms(later.as_millis() as u64);
+            // A1 looks after its queue meanwhile, with the network off.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     }
     let account = a1.account.clone();
+    let now = NOW * 1000 + 1 + later.as_millis() as u64;
     let job = tokio::spawn(async move {
-        account
-            .push_renew_background(NOW * 1000 + later_ms, Duration::from_secs(30))
-            .await
+        let begun = tokio::time::Instant::now();
+        let done = account.push_renew_background(now, Duration::from_secs(30)).await;
+        done.map(|_| begun.elapsed())
     });
-    // The job's command is with the actor before anything else goes on.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    a1.account.push_status().await.unwrap();
+    match first {
+        First::Job => settle!(still, proxy.handle_requests().len() == 1),
+        // The job's command is with the actor before the check ends.
+        First::CheckRunning => tokio::time::sleep(Duration::from_millis(300)).await,
+        First::CheckDone => {}
+    }
     proxy.hold(false);
     a1.account.message_test_hold_tick(false).await.unwrap();
 
-    until_online(&a1).await;
-    let online_at = tokio::time::Instant::now();
-    online(&b1).await;
-    link(&a1, &b1).await;
-    settle!([&a1, &b1], job.is_finished());
+    let took = job.await.unwrap().unwrap();
+    assert!(peer_handle(&b1, conv, a1_id).await.flatten().is_some(), "not sent in {took:?}");
+    assert!(push_state(&a1).await.deliveries.is_empty());
     // It may hold the network for 10 s.
-    assert!(online_at.elapsed() < Duration::from_secs(9), "{row}: held on");
-    job.await.unwrap().unwrap();
-    assert_eq!(network_state(&a1).await, NetworkState::Stopped, "{row}");
-    assert_eq!(proxy.handle_requests().len(), 1, "{row}");
-    assert!(push_state(&a1).await.deliveries.is_empty(), "{row}");
-    assert!(peer_handle(&b1, conv, a1_id).await.flatten().is_some(), "{row}");
+    assert!(took < Duration::from_secs(9), "held on for {took:?}");
+    assert_eq!(network_state(&a1).await, NetworkState::Stopped);
+    assert_eq!(proxy.handle_requests().len(), 1);
 }
 
 /// The handle leaves the phone in the background job, whoever sealed it.
 #[tokio::test]
 async fn background_job_sends_the_handle_it_issued() {
-    job_gives_the_contact_the_handle(First::Job, 1).await;
+    job_gives_the_contact_the_handle(First::Job, Duration::ZERO).await;
 }
 #[tokio::test]
 async fn background_job_sends_the_handle_of_a_running_check() {
-    job_gives_the_contact_the_handle(First::CheckRunning, 1).await;
+    job_gives_the_contact_the_handle(First::CheckRunning, Duration::ZERO).await;
 }
 #[tokio::test]
 async fn background_job_sends_the_handle_of_a_check_before_it() {
-    job_gives_the_contact_the_handle(First::CheckDone, 1).await;
+    job_gives_the_contact_the_handle(First::CheckDone, Duration::ZERO).await;
 }
 /// So does one that was issued with the network off the day before, as after a new token.
 #[tokio::test]
 async fn background_job_sends_the_handle_of_the_day_before() {
-    job_gives_the_contact_the_handle(First::CheckDone, 24 * 3_600_000).await;
+    job_gives_the_contact_the_handle(First::CheckDone, Duration::from_secs(86_400)).await;
 }
 
 /// B1 is off for days. The jobs of the first two days hold the network for its handle, the later ones do not.
