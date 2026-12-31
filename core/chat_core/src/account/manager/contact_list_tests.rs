@@ -426,3 +426,29 @@ async fn a_list_that_is_over_goes_on_with_a_later_renewal_of_itself() {
         }
     }
 }
+
+/// The accepted list went on with a renewal that has a lower seq. A list with a higher seq that is over, the one from
+/// before or one with another device, does not take its place.
+#[tokio::test]
+async fn a_list_that_is_over_does_not_replace_a_good_one() {
+    for with_another in [false, true] {
+        let (local, contact, accepted) = fixture();
+        let peer = contact.keys.peer_id();
+        let mut record = accepted.record.clone();
+        (record.issued_at, record.expires_at) = (1900, 3000);
+        let good = signed(&contact.keys, &record, OLD_SEQ);
+        let mut h = Harness::new(local, Some(good.packet.clone())).await;
+        h.clock.set_unix_seconds(2200);
+        assert!(h.remote_record(peer).await.unwrap().hash == good.hash);
+        let mut over = accepted.clone();
+        if with_another {
+            let mut record = accepted.record.clone();
+            record.devices = listing([record.devices.clone(), vec![device(77)]].concat());
+            over = signed(&contact.keys, &record, OLD_SEQ + 5);
+        }
+        *h.backend.lookup.lock().unwrap() = Some(over.packet.clone());
+        assert!(h.remote_record(peer).await.unwrap().hash == good.hash, "{with_another}");
+        let local = h.manager.local().unwrap();
+        assert!(local.remote[0].conflict.is_none() && !local.contacts[0].new_device, "{with_another}");
+    }
+}

@@ -9,6 +9,7 @@ use super::*;
 use crate::account::auth;
 use crate::account::connection::NO_PLACE;
 use crate::account::manager::mls::{CardRelay, DIAL_RETRY_MS, DialFor, LOOKUP_RETRY_MS};
+use crate::account::publication::same_shape;
 use crate::group::{GROUP_LINKS, MAX_GROUP_LINKS};
 use crate::mls::wire::{MlsFrame, MlsReply};
 use iroh::endpoint::Connection;
@@ -822,10 +823,14 @@ impl Manager {
         let groups = self.messages.group.groups.iter().flat_map(BTreeMap::values);
         let given = groups.filter_map(|known| known.records.get(&peer));
         let revoked = self.revoked_of(peer);
-        let newest = held.chain(given);
-        let newest = newest.max_by_key(|record| rank(record, &revoked))?;
+        let known: Vec<_> = held.chain(given).collect();
+        let newest = known.iter().max_by_key(|record| rank(record, &revoked))?;
         let now = self.services.clock.unix_seconds();
-        (newest.current(now) && !newest.record.is_expired(now)).then_some(newest)
+        // If it is over, the same list signed later can have a lower seq (`RemoteRecord::goes_on`).
+        let good = known.iter().filter(|record| {
+            record.current(now) && !record.record.is_expired(now) && same_shape(record, newest, &[])
+        });
+        good.max_by_key(|record| rank(record, &revoked)).copied()
     }
     /// The record that a device of `peer` is dialed under for a group. That of somebody who has no leaf
     /// here, perhaps because another branch gave it, may be only in the group.

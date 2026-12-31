@@ -309,6 +309,24 @@ async fn a_record_without_a_good_successor_is_seldom_looked_up() {
         .await;
 }
 
+/// The last list of the contact (1) that the group has came from an app that renewed it by the clock, and is over.
+/// The good renewal of another app has a lower number (M3 5.1). The group reaches the contact under that one.
+#[tokio::test]
+async fn a_group_goes_on_after_the_last_renewal_of_an_app_that_went_by_the_clock() {
+    let mut net = GroupNet::new(&[&[0], &[1]]).await;
+    let good = net.records[&2].clone();
+    let over = packet(2, &[101], 2, NOW - 700, NOW - 100, (NOW + 5) * 1_000_000);
+    net.records.insert(2, over);
+    net.befriended(0, 1).await;
+    net.found(&[0, 1]).await;
+    let account = &net.core(0).account;
+    account.refresh_record(net.core(1).peer).await.unwrap();
+    assert_eq!(accepted(&net, 0, 1).await, chat_core::account::record_hash(&good));
+    net.core(0).route(net.core(1)).await;
+    account.group_test_dials(true).await.unwrap();
+    net.pass_until(async || net.with(0).await == BTreeSet::from([1])).await;
+}
+
 /// The record of another person (1) is no good any more. A lookup that fails says nothing about it,
 /// so the next one is not later for that. Another network starts the waits over.
 #[tokio::test]

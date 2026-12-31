@@ -100,6 +100,10 @@ impl RemoteRecord {
             && !lists(found, &out.left)
             && found.current(now)
         {
+            // Since a renewal can have a lower seq, a list with a higher one can be over earlier.
+            if found.record.is_expired(now) && !self.accepted.record.is_expired(now) {
+                return News::Nothing;
+            }
             News::Newer
         } else {
             News::Question
