@@ -157,6 +157,7 @@ class UiPairClient extends ScreenClient {
   List<a.PairResumeView> resumes = [];
   Completer<void>? commandWait;
   Completer<a.PairDisplay>? beginWait;
+  int? expiry;
   final canceled = <List<int>>[];
   @override
   a.AccountView view() {
@@ -189,7 +190,7 @@ class UiPairClient extends ScreenClient {
       transaction: beganResume ?? scanTransaction,
       phase: phase,
       sas: 'ABCD-EFGH',
-      expiresAt: BigInt.from(9999999999),
+      expiresAt: BigInt.from(expiry ?? 9999999999),
       disclosurePossible: disclosed,
     );
     emit();
@@ -1321,15 +1322,18 @@ void expandedTests() {
       },
     );
   }
-  const retry = '두 기기가 인터넷에 연결되어 있고 앱이 최신인지 보고 새 QR로 다시 시도해 주세요.';
+  const unverified =
+      '이 QR로 연결하지 못했어요. 상대 기기의 기기 연결 화면에서 새 QR을 띄워 주세요. '
+      '계속 안 되면 두 기기의 인터넷과 앱 업데이트를 확인해 주세요.';
+  const unresumed = '선택한 연결을 확인하지 못했어요. 상대 기기의 새 QR로 다시 시도해 주세요.';
   for (final (role, code, resumes, shown) in [
-    (a.PairRole.new_, r.ErrorCode.authFailed, false, true),
-    (a.PairRole.new_, r.ErrorCode.authFailed, true, true),
-    (a.PairRole.new_, r.ErrorCode.recordUnavailable, false, true),
-    (a.PairRole.existing, r.ErrorCode.authFailed, false, true),
+    (a.PairRole.new_, r.ErrorCode.authFailed, false, unverified),
+    (a.PairRole.new_, r.ErrorCode.authFailed, true, unresumed),
+    (a.PairRole.new_, r.ErrorCode.recordUnavailable, false, unverified),
+    (a.PairRole.existing, r.ErrorCode.authFailed, false, unverified),
     // Its own list, before it met the new device.
-    (a.PairRole.existing, r.ErrorCode.recordUnavailable, false, false),
-    (a.PairRole.new_, r.ErrorCode.storageFull, false, false),
+    (a.PairRole.existing, r.ErrorCode.recordUnavailable, false, null),
+    (a.PairRole.new_, r.ErrorCode.storageFull, false, null),
   ]) {
     testWidgets('a scan that fails with ${code.name} on the ${role.name} '
         'device says what to do resume=$resumes', (t) async {
@@ -1344,24 +1348,147 @@ void expandedTests() {
       await hit(t, '상대 QR 스캔 또는 붙여넣기');
       await t.enterText(find.byType(TextField), 'PUBLIC_INVALID_PAIR_FIXTURE');
       await hit(t, '입력 확인');
-      final told = find.text('상대 기기를 확인하지 못했어요. $retry');
-      expect(told, shown ? findsOneWidget : findsNothing);
+      for (final text in [unverified, unresumed]) {
+        expect(find.text(text), text == shown ? findsOneWidget : findsNothing);
+      }
       expect(find.text('QR 표시'), findsOneWidget);
     });
   }
+  const cut =
+      '상대 기기와의 연결이 끊겼어요. 두 기기가 인터넷에 연결되어 있고 앱이 최신인지 보고 새 QR로 다시 시도해 주세요.';
+  const expiredText = 'QR이 만료됐어요. 새 QR로 다시 연결해 주세요.';
   testWidgets('a device whose code goes away because the other one ended the '
       'link says what to do', (t) async {
     final c = UiPairClient()..phase = a.AccountPhase.active;
     await mountPair(t, c);
     await hit(t, 'QR 표시');
-    const told = '상대 기기와의 연결이 끊겼어요. $retry';
-    expect(find.text(told), findsNothing);
+    expect(find.text(cut), findsNothing);
     c.pairing = null;
     c.emit();
     await t.pumpAndSettle();
-    expect(find.text(told), findsOneWidget);
+    expect(find.text(cut), findsOneWidget);
     await hit(t, '새 QR로 다시 시작');
-    expect(find.text(told), findsNothing);
+    expect(find.text(cut), findsNothing);
+  });
+  const resumable = '상대 기기와의 연결이 끊겼어요. 내 기기에서 중단된 기기 연결 재개를 눌러 주세요.';
+  for (final (role, phase, account, resumes, told) in [
+    // The transaction is stored, the keys are not.
+    (
+      a.PairRole.new_,
+      a.PairPhase.comparing,
+      a.AccountPhase.pendingImport,
+      false,
+      resumable,
+    ),
+    (
+      a.PairRole.existing,
+      a.PairPhase.disclosurePossible,
+      a.AccountPhase.active,
+      false,
+      resumable,
+    ),
+    // This screen resumes the link already.
+    (
+      a.PairRole.new_,
+      a.PairPhase.comparing,
+      a.AccountPhase.pendingImport,
+      true,
+      cut,
+    ),
+  ]) {
+    for (final expired in [false, true]) {
+      testWidgets(
+        'a link cut at ${phase.name} on the ${role.name} device names '
+        'the way on resume=$resumes expired=$expired',
+        (t) async {
+          final tx = Uint8List.fromList(List.filled(16, 8));
+          final resume = a.PairResumeView(transaction: tx, role: role);
+          final c = UiPairClient()
+            ..role = role
+            ..phase = role == a.PairRole.new_
+                ? a.AccountPhase.candidate
+                : a.AccountPhase.active;
+          await mountPair(t, c, resume: resumes ? resume : null);
+          await hit(t, 'QR 표시');
+          c
+            ..phase = account
+            ..scanTransaction = tx
+            ..resumes = [resume]
+            ..expiry = expired ? 1 : null
+            ..paired(phase, c.beganDirection!);
+          await t.pumpAndSettle();
+          c.pairing = null;
+          c.emit();
+          await t.pumpAndSettle();
+          final shown = expired && resumes ? expiredText : told;
+          for (final text in [cut, resumable, expiredText]) {
+            expect(
+              find.text(text),
+              text == shown ? findsOneWidget : findsNothing,
+            );
+          }
+        },
+      );
+    }
+  }
+  for (final phase in [a.PairPhase.comparing, a.PairPhase.awaitingApproval]) {
+    testWidgets('a QR that expires at ${phase.name} says so on the device that '
+        'scanned it', (t) async {
+      final c = UiPairClient()..phase = a.AccountPhase.active;
+      await mountPair(t, c);
+      await hit(t, '상대 QR 스캔 또는 붙여넣기');
+      await t.enterText(find.byType(TextField), 'PUBLIC_INVALID_PAIR_FIXTURE');
+      await hit(t, '입력 확인');
+      c
+        ..expiry = 1
+        ..paired(phase, a.PairDirection.newDisplays);
+      // The core ends the session before the timer of the screen looks.
+      c.pairing = null;
+      c.emit();
+      await t.pumpAndSettle();
+      expect(find.text(expiredText), findsOneWidget);
+      expect(find.text(cut), findsNothing);
+    });
+  }
+  testWidgets('a QR that expires while the keys are on their way is resumed', (
+    t,
+  ) async {
+    final c = UiPairClient()..phase = a.AccountPhase.active;
+    await mountPair(t, c);
+    await hit(t, '상대 QR 스캔 또는 붙여넣기');
+    await t.enterText(find.byType(TextField), 'PUBLIC_INVALID_PAIR_FIXTURE');
+    await hit(t, '입력 확인');
+    c
+      ..expiry = 1
+      ..scanTransaction = Uint8List.fromList(List.filled(16, 8))
+      ..resumes = [
+        a.PairResumeView(
+          transaction: c.scanTransaction!,
+          role: a.PairRole.existing,
+        ),
+      ]
+      ..paired(a.PairPhase.disclosurePossible, a.PairDirection.newDisplays);
+    await t.pump(const Duration(seconds: 2));
+    await t.pumpAndSettle();
+    expect(find.text(resumable), findsOneWidget);
+    expect(find.text(expiredText), findsNothing);
+  });
+  testWidgets('a code refused here is not called a cut link', (t) async {
+    final c = UiPairClient()..phase = a.AccountPhase.active;
+    await mountPair(t, c);
+    await hit(t, 'QR 표시');
+    c.commandWait = Completer<void>();
+    await t.ensureVisible(find.text('코드가 달라요'));
+    await t.tap(find.text('코드가 달라요'));
+    await t.pump();
+    c.pairing = null;
+    c.emit();
+    await t.pump();
+    expect(find.text(cut), findsNothing);
+    c.commandWait!.complete();
+    await t.pumpAndSettle();
+    expect(find.text(cut), findsNothing);
+    expect(c.matches, 1);
   });
   for (final matching in [true, false]) {
     testWidgets(

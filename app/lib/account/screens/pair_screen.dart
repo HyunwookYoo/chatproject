@@ -16,7 +16,16 @@ bool pendingImportStored(a.AccountView view) =>
     view.phase == a.AccountPhase.pendingImport &&
     view.publication.accepted != null;
 
-const _retry = '두 기기가 인터넷에 연결되어 있고 앱이 최신인지 보고 새 QR로 다시 시도해 주세요.';
+const _cut =
+    '상대 기기와의 연결이 끊겼어요. 두 기기가 인터넷에 연결되어 있고 앱이 최신인지 보고 새 QR로 다시 시도해 주세요.';
+const _resumable = '상대 기기와의 연결이 끊겼어요. 내 기기에서 중단된 기기 연결 재개를 눌러 주세요.';
+const _expired = 'QR이 만료됐어요. 새 QR로 다시 연결해 주세요.';
+
+/// The core has one code for a QR of another kind, an expired one and a failed
+/// check of the other device. This is true for all of them.
+const _unverified =
+    '이 QR로 연결하지 못했어요. 상대 기기의 기기 연결 화면에서 새 QR을 띄워 주세요. '
+    '계속 안 되면 두 기기의 인터넷과 앱 업데이트를 확인해 주세요.';
 
 class PairScreen extends StatefulWidget {
   const PairScreen({
@@ -94,14 +103,43 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _expiry = Timer.periodic(const Duration(seconds: 1), (_) {
       final expires = _display?.expiresAt ?? _pair?.expiresAt;
-      if (expires != null &&
-          BigInt.from(DateTime.now().millisecondsSinceEpoch ~/ 1000) >=
-              expires &&
-          !_leaving) {
+      if (_isPast(expires) && !_leaving) {
+        final error = _isResumable() ? _resumable : _expired;
         unawaited(_abandon());
-        if (mounted) setState(() => _error = 'QR이 만료됐어요. 새 QR로 다시 연결해 주세요.');
+        if (mounted) setState(() => _error = error);
       }
     });
+  }
+
+  bool _isPast(BigInt? expires) =>
+      expires != null &&
+      BigInt.from(DateTime.now().millisecondsSinceEpoch ~/ 1000) >= expires;
+
+  /// The keys may be on their way. A new QR on this screen cannot finish that link.
+  bool _isResumable() =>
+      widget.resume == null &&
+      (model.snapshot?.pairResumes.any(
+            (resume) => _role == a.PairRole.new_
+                ? resume.role == _role
+                : listEquals(resume.transaction, _seen?.transaction),
+          ) ??
+          false);
+
+  /// The core ended the link, and no command of this screen did that.
+  void _checkEnded() {
+    if (_flow == null ||
+        _pending != null ||
+        model.snapshot?.pair != null ||
+        model.snapshot?.phase == a.AccountPhase.locked ||
+        _seen == null ||
+        _seen!.phase == a.PairPhase.waitingQr) {
+      return;
+    }
+    _error = _isResumable()
+        ? _resumable
+        : _isPast(_seen!.expiresAt)
+        ? _expired
+        : _cut;
   }
 
   void _changed() {
@@ -112,12 +150,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
       _transferred = _seen;
       _letGo();
     }
-    if (_flow != null &&
-        pair == null &&
-        _seen?.phase == a.PairPhase.comparing &&
-        model.snapshot?.phase != a.AccountPhase.locked) {
-      _error = '상대 기기와의 연결이 끊겼어요. $_retry';
-    }
+    _checkEnded();
     if (_entryRole == a.PairRole.new_ &&
         !_enteredActive &&
         model.snapshot?.phase == a.AccountPhase.active) {
@@ -293,12 +326,12 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   }
 
   String? _scanError() => switch (model.errorCode) {
-    rust.ErrorCode.authFailed => '상대 기기를 확인하지 못했어요. $_retry',
     // An existing device says this of its own list, before it meets the other one.
     rust.ErrorCode.recordUnavailable when _role == a.PairRole.new_ =>
-      '상대 기기를 확인하지 못했어요. $_retry',
+      _unverified,
     _ when widget.resume != null =>
       '선택한 연결을 확인하지 못했어요. 상대 기기의 새 QR로 다시 시도해 주세요.',
+    rust.ErrorCode.authFailed => _unverified,
     _ => null,
   };
 
@@ -319,6 +352,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     setState(() {
       _pending = null;
       if (ok && !approve) _confirmed = matches;
+      if (matches) _checkEnded();
     });
     if (ok && !matches) {
       // Clear this ceremony before forgetting its ownership.
