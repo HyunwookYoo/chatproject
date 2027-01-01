@@ -949,10 +949,13 @@ impl RecordState {
         // The lookup found the accepted record itself: the network holds it.
         let mut holds_accepted = false;
         if let Some(found) = found {
-            let exact = self
-                .pending
-                .iter()
-                .position(|p| p.signed.hash == found.hash && p.status == PacketStatus::Ready);
+            // One that a device showed before (`accept_own`) may still have its notice to send. A
+            // device that got the list no longer has the session that the notice goes to.
+            let shown = self.accepted.as_ref().is_some_and(|a| a.hash == found.hash);
+            let exact = self.pending.iter().position(|p| {
+                p.signed.hash == found.hash
+                    && (p.status == PacketStatus::Ready || shown && p.status != PacketStatus::Held)
+            });
             if self.conflict.is_some() {
                 return Err(self.hold(found, now));
             }
@@ -1858,6 +1861,12 @@ mod tests {
             assert!(records.accepted.as_ref().unwrap().hash == found.hash, "{case}");
             assert_eq!((records.pending.len(), records.state), (0, PublicationState::Observed), "{case}");
         }
+        // The network has it although the notice is still out: the packet has nothing left to do.
+        let mut noticed = records.clone();
+        noticed.pending[0].status = PacketStatus::AwaitingNotification;
+        let found = Lookup::Found(mine.packet.clone());
+        noticed.reconcile(found, &local, 1003, Action::Refresh).unwrap();
+        assert_eq!((noticed.pending.len(), noticed.state), (0, PublicationState::Observed));
         // The network refuses it: another device put a newer one.
         records.pending[0].status = PacketStatus::Held;
         records.state = PublicationState::Conflict;
