@@ -1134,12 +1134,26 @@ async fn a_renewed_list_from_a_device_that_missed_the_revoke_is_no_conflict() {
 
     // The notice comes again with the next look, before the list that it finds.
     let answers = async {
-        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-        let notice = read_control(&mut recv).await;
-        assert!(notice == tombstones[0].to_frame()[4..], "the list came before the notice");
-        send_control(&mut send, &notice).await;
-        let (_send, mut recv) = conn.accept_bi().await.unwrap();
-        read_control(&mut recv).await
+        // The PC also asks for what the tablet has (kind 18), which gets no answer here.
+        let mut asked = vec![];
+        loop {
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let body = read_control(&mut recv).await;
+            if body == tombstones[0].to_frame()[4..] {
+                send_control(&mut send, &body).await;
+                break;
+            }
+            assert_eq!(body[2], 18, "the list came before the notice");
+            asked.push((send, recv));
+        }
+        loop {
+            let (send, mut recv) = conn.accept_bi().await.unwrap();
+            let body = read_control(&mut recv).await;
+            if body[2] == 2 {
+                break body;
+            }
+            asked.push((send, recv));
+        }
     };
     let (found, list) = tokio::join!(pc.account.refresh_record(peer), answers);
     found.unwrap();
