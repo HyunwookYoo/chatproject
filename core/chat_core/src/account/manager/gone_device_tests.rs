@@ -170,32 +170,86 @@ async fn any_other_list_asks_as_before() {
     }
 }
 
-/// The person restored the account elsewhere, so a question about that list waits here. A device of the
-/// account as it was before does not put its own list in the place of the question.
+/// A question about another generation waits: the account was restored elsewhere, or the holder of a lost
+/// device made that up. A shorter list of the generation here is the new question, also after more looks
+/// and a restart, so the person can confirm it. Then the next shorter list is taken again.
 #[tokio::test]
-async fn a_shorter_list_does_not_end_the_question_about_another_generation() {
+async fn after_another_generation_the_person_is_asked_about_a_shorter_list() {
     for way in ["lookup", "shown"] {
-        let mut local = three();
-        let record = local.records.accepted.as_ref().unwrap().record.clone();
-        let restored = IdentityRecord { generation: Generation([9; 16]), devices: vec![device(44)], ..record };
-        let restored = signed(&local.keys, &restored, LATER - 1);
-        save_conflict(&mut local, &restored);
-        let found = without_42(&local);
-        let accepted = local.records.accepted.as_ref().unwrap().hash;
-        let mut h = Harness::new(local, Some(found.packet.clone())).await;
-        for _ in 0..3 {
-            if way == "lookup" {
-                assert_eq!(refresh(&mut h).await, Err(ErrorCode::RecordConflict));
-            } else {
-                let request = h.manager.ready().unwrap();
-                let shown = h.manager.apply_record_change(&found, request).await;
-                assert_eq!(shown.unwrap_err().code, ErrorCode::RecordConflict);
+        for other in [vec![44], vec![41, 42], vec![41, 42, 1]] {
+            let case = format!("{way}, {other:?}");
+            let mut local = three();
+            let mine = me(&local);
+            // 1 stands for this device.
+            let devices = other.iter().map(|d| if *d == 1 { mine.clone() } else { device(*d) }).collect();
+            let record = local.records.accepted.as_ref().unwrap().record.clone();
+            let restored = IdentityRecord { generation: Generation([9; 16]), ..listing(&record, devices) };
+            let restored = signed(&local.keys, &restored, LATER - 1);
+            save_conflict(&mut local, &restored);
+            let found = without_42(&local);
+            let accepted = local.records.accepted.as_ref().unwrap().hash;
+            let mut h = Harness::new(local, Some(found.packet.clone())).await;
+            for look in 0..3 {
+                let result = if way == "lookup" {
+                    refresh(&mut h).await
+                } else {
+                    let request = h.manager.ready().unwrap();
+                    h.manager.apply_record_change(&found, request).await.map_err(|e| e.code)
+                };
+                assert_eq!(result, Err(ErrorCode::RecordConflict), "{case}, look {look}");
+                h.reload().await;
+                let records = &h.manager.local().unwrap().records;
+                assert!(records.accepted.as_ref().unwrap().hash == accepted, "{case}, look {look}");
+                assert!(records.conflict.as_ref().unwrap().hash == found.hash, "{case}, look {look}");
+                assert!(!h.manager.view().publication.left_out, "{case}, look {look}");
+            }
+            h.manager.publication(Action::Confirm(found.hash)).await.unwrap();
+            h.reload().await;
+            assert!(h.manager.local_authorized(), "{case}");
+            assert_eq!(h.manager.view().publication.gone, [gone(42, NOW)], "{case}");
+
+            // The confirm signs the list again, and the next change goes above that.
+            let local = h.manager.local().unwrap();
+            let next = list(local, vec![mine], local.records.allocated_seq.max(LATER) + 1);
+            finds(&h, &next);
+            assert_eq!(refresh(&mut h).await, Ok(()), "{case}");
+            let records = &h.manager.local().unwrap().records;
+            assert!(records.accepted.as_ref().unwrap().hash == next.hash && records.conflict.is_none(), "{case}");
+        }
+    }
+}
+
+/// A lost phone signs a list of another generation between the question that leaves it out and its own
+/// shorter list. That does not open the way for it.
+#[tokio::test]
+async fn another_generation_in_between_brings_nobody_back() {
+    for way in ["lookup", "shown"] {
+        for other in [vec![], vec![41, 42]] {
+            let mut local = three();
+            let mine = me(&local);
+            let first = list(&local, vec![mine.clone(), device(41), device(44)], LATER - 2);
+            save_conflict(&mut local, &first);
+            let devices = [vec![mine.clone()], other.iter().map(|d| device(*d)).collect()].concat();
+            let between = IdentityRecord { generation: Generation([9; 16]), ..listing(&first.record, devices) };
+            let between = signed(&local.keys, &between, LATER - 1);
+            let back = list(&local, vec![mine, device(42)], LATER);
+            let accepted = local.records.accepted.as_ref().unwrap().hash;
+            let mut h = Harness::new(local, None).await;
+            for (look, found) in [&between, &back, &back, &back].into_iter().enumerate() {
+                finds(&h, found);
+                let result = if way == "lookup" {
+                    refresh(&mut h).await
+                } else {
+                    let request = h.manager.ready().unwrap();
+                    h.manager.apply_record_change(found, request).await.map_err(|e| e.code)
+                };
+                assert_eq!(result, Err(ErrorCode::RecordConflict), "{way}, {other:?}, look {look}");
+                h.reload().await;
+                let records = &h.manager.local().unwrap().records;
+                assert!(records.accepted.as_ref().unwrap().hash == accepted, "{way}, {other:?}, look {look}");
+                assert!(records.conflict.as_ref().unwrap().hash == found.hash, "{way}, {other:?}, look {look}");
             }
         }
-        let records = &h.manager.local().unwrap().records;
-        assert!(records.accepted.as_ref().unwrap().hash == accepted, "{way}");
-        assert!(records.conflict.as_ref().unwrap().hash == restored.hash, "{way}");
-        assert!(h.manager.view().publication.left_out, "{way}");
     }
 }
 

@@ -4658,12 +4658,9 @@ impl Manager {
             && (signed.hash == previous.hash || records.is_history(signed))
             || records.accept_own(signed, self.services.clock.unix_seconds())
             || records.lists_revoked(&signed.record)
+            || records.take_shorter(signed, self.local()?, self.services.clock.unix_seconds())
         {
             Ok(())
-        } else if let Some(taken) =
-            records.take_shorter(signed, self.local()?, self.services.clock.unix_seconds())
-        {
-            taken
         } else {
             records.ask(signed.clone());
             Err(unavailable(ErrorCode::RecordConflict))

@@ -265,7 +265,7 @@ pub(crate) struct RecordState {
     pub(crate) state: PublicationState,
     /// `PublicationView::gone`, at most `MAX_GONE`.
     pub(crate) gone: Vec<GoneDevice>,
-    /// `conflict` took the place of a question that left out a device which it names (`ask`). Only the
+    /// `conflict` took the place of a question that said something else (`ask`, `returns_to`). Only the
     /// person ends it. It says nothing without a conflict.
     pub(crate) brings_back: bool,
 }
@@ -559,19 +559,21 @@ impl RecordState {
             })
             && self.pending.iter().all(fits)
     }
-    /// The list that waits as a question left out a device of mine which `found` names again. Both are
-    /// signed by the account key: one of them comes from the device that is out. A question from before
-    /// the accepted list says nothing (`is_history`).
+    /// The list that waits as a question left out a device of mine which `found` names again, or is of
+    /// another generation. Both are signed by the account key, and the person has to say which one is
+    /// good. A question from before the accepted list says nothing (`is_history`).
     fn returns_to(&self, found: &SignedRecord) -> bool {
         let (Some(held), Some(accepted)) = (&self.conflict, &self.accepted) else {
             return false;
         };
         let held_out = |d| found.record.devices.contains(d) && !held.record.devices.contains(d);
-        !self.is_history(held) && accepted.record.devices.iter().any(held_out)
+        !self.is_history(held)
+            && (held.record.generation != found.record.generation
+                || accepted.record.devices.iter().any(held_out))
     }
     /// Asks the person about `found`, unless the question that waits is about a newer list. Only the
-    /// newest list can be confirmed, so it takes the place of an older one, but not what that said about
-    /// a lost device.
+    /// newest list can be confirmed, so it takes the place of an older one. That the older one said
+    /// something else stays with it (`brings_back`).
     pub(crate) fn ask(&mut self, found: SignedRecord) {
         self.observed_seq = self.observed_seq.max(found.seq);
         if self.conflict.as_ref().is_none_or(|c| found.seq >= c.seq) {
@@ -583,31 +585,26 @@ impl RecordState {
         }
         self.state = PublicationState::Conflict;
     }
-    /// Takes `found` without a question if it `only_leaves_out`. An older question about a list of this
-    /// generation ends with that, unless `found` brings back a device that the question left out
-    /// (`returns_to`, `brings_back`). None for every other list. A question about another generation
-    /// stays, and is the error: the account was restored, and `found` is from before that.
+    /// Takes `found` without a question if it `only_leaves_out`. An older question ends with that, unless
+    /// it says something else (`returns_to`, `brings_back`). Whether it took `found`.
     pub(crate) fn take_shorter(
         &mut self,
         found: &SignedRecord,
         local: &LocalAccount,
         now: u64,
-    ) -> Option<Result<(), CoreError>> {
-        if !self.only_leaves_out(found, local, now) {
-            return None;
-        }
-        if self.conflict.as_ref().is_some_and(|c| c.record.generation != self.generation) {
-            return Some(Err(conflict()));
-        }
-        if self.conflict.is_some() && self.brings_back || self.returns_to(found) {
-            return None;
+    ) -> bool {
+        if !self.only_leaves_out(found, local, now)
+            || self.conflict.is_some() && self.brings_back
+            || self.returns_to(found)
+        {
+            return false;
         }
         self.observed_seq = found.seq;
         self.accepted = Some(found.clone());
         self.conflict = None;
         self.pending.clear();
         self.state = PublicationState::Observed;
-        Some(Ok(()))
+        true
     }
     /// No conflict is held, and `found` is current, newer than anything observed, and of the
     /// accepted shape (`same_shape`).
@@ -760,9 +757,7 @@ impl RecordState {
             self.take_replaced(held, local, now)?;
         } else if self.renews_before_revoke(&held, now) {
             self.take_before_revoke(held, local, now)?;
-        } else if let Some(taken) = self.take_shorter(&held, local, now) {
-            taken?;
-        } else if !self.is_history(&held) {
+        } else if !self.take_shorter(&held, local, now) && !self.is_history(&held) {
             return Ok(());
         }
         self.conflict = None;
@@ -1121,9 +1116,7 @@ impl RecordState {
         let mut holds_accepted = false;
         if let Some(found) = found {
             // Taken, it is the accepted record below.
-            if let Some(taken) = self.take_shorter(&found, local, now) {
-                taken?;
-            }
+            self.take_shorter(&found, local, now);
             // It may still have a notice to send. Those who missed that learn of the revoke by the list.
             let exact = self
                 .pending
