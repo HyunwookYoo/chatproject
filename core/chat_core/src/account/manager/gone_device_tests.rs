@@ -299,16 +299,24 @@ async fn the_marks_stay_until_the_person_closes_them() {
 }
 
 /// The person confirms a question whose list leaves a device out. The question does not name that one, so
-/// the mark does.
+/// the mark does. A device whose key was exchanged went out too, though its id is still in the list.
 #[tokio::test]
 async fn a_confirmed_list_marks_what_it_leaves_out() {
     for found in [true, false] {
-        let mut local = three();
-        let changed = list(&local, vec![me(&local), device(41), device(44)], LATER);
-        save_conflict(&mut local, &changed);
-        let mut h = Harness::new(local, found.then(|| changed.packet.clone())).await;
-        h.manager.publication(Action::Confirm(changed.hash)).await.unwrap();
-        assert_eq!(h.manager.view().publication.gone, [gone(42, NOW)], "found {found}");
+        for what in ["left out", "another key", "another kind"] {
+            let mut local = three();
+            let in_its_place = match what {
+                "left out" => device(44),
+                "another key" => RecordDevice { transport_public_key: device(45).transport_public_key, ..device(42) },
+                _ => RecordDevice { kind: DeviceKind::Mobile, ..device(42) },
+            };
+            let changed = list(&local, vec![me(&local), device(41), in_its_place], LATER);
+            save_conflict(&mut local, &changed);
+            let mut h = Harness::new(local, found.then(|| changed.packet.clone())).await;
+            h.manager.publication(Action::Confirm(changed.hash)).await.unwrap();
+            let marks = if what == "another kind" { vec![] } else { vec![gone(42, NOW)] };
+            assert_eq!(h.manager.view().publication.gone, marks, "{what}, found {found}");
+        }
     }
 }
 

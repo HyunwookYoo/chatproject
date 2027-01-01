@@ -835,7 +835,13 @@ impl RecordState {
         let (Some(before), Some(accepted)) = (&before.accepted, &self.accepted) else {
             return;
         };
-        let lists = |id| accepted.record.devices.iter().any(|d| d.installation_id == id);
+        // With another key it is another device.
+        let lists = |left: &RecordDevice| {
+            accepted.record.devices.iter().any(|d| {
+                d.installation_id == left.installation_id
+                    && d.transport_public_key == left.transport_public_key
+            })
+        };
         let left: Vec<_> = before
             .record
             .devices
@@ -843,7 +849,7 @@ impl RecordState {
             .filter(|d| {
                 let id = d.installation_id;
                 id != local.device.installation_id()
-                    && !lists(id)
+                    && !lists(d)
                     && !self.tombstones.iter().any(|t| t.target_installation == id)
             })
             .cloned()
