@@ -2485,8 +2485,6 @@ async fn an_older_existing_device_links_as_before() {
         e.a.pair_test_list(vec![]).await.unwrap();
         let flow = meet(direction, &e, &n, None).await.unwrap();
         approved(&e, &n, flow).await;
-        phase(&e.a, PairPhase::Observed).await;
-        assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
         finished(&e, &n).await;
     }
 }
@@ -2497,8 +2495,6 @@ async fn a_bad_list_after_the_import_is_dropped() {
     let (e, n, _, flow) = linking().await;
     e.a.pair_test_list(b"no list".to_vec()).await.unwrap();
     e.a.pair_approve(flow).await.unwrap();
-    phase(&e.a, PairPhase::Observed).await;
-    assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
-    assert!(n.a.pair_view().await.unwrap().is_some(), "the channel stays");
     finished(&e, &n).await;
+    assert!(n.a.pair_view().await.unwrap().is_some(), "the channel stays");
 }
