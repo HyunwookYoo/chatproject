@@ -8,7 +8,7 @@ import 'chat.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `handle`, `id`, `open_in`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `assert_receiver_is_total_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 Future<void> openAccount() => RustLib.instance.api.crateApiAccountOpenAccount();
 
@@ -91,6 +91,10 @@ Future<void> dismissNewDevice({
   peer: peer,
   shown: shown,
 );
+
+/// Closes the marks `shown` of the devices that went out. One that came since then stays.
+Future<void> dismissGoneDevices({required List<GoneDevice> shown}) =>
+    RustLib.instance.api.crateApiAccountDismissGoneDevices(shown: shown);
 
 /// Deletes the contact on this device; history stays (invite consent spec 13).
 Future<void> deleteContact({required List<int> peer}) =>
@@ -357,6 +361,33 @@ class DeviceView {
           kind == other.kind;
 }
 
+/// A device that went out of the account without the person taking it out on this device.
+class GoneDevice {
+  final Uint8List installationId;
+  final DeviceKind kind;
+
+  /// When this device learned of it (unix seconds).
+  final BigInt at;
+
+  const GoneDevice({
+    required this.installationId,
+    required this.kind,
+    required this.at,
+  });
+
+  @override
+  int get hashCode => installationId.hashCode ^ kind.hashCode ^ at.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is GoneDevice &&
+          runtimeType == other.runtimeType &&
+          installationId == other.installationId &&
+          kind == other.kind &&
+          at == other.at;
+}
+
 class InvitePreview {
   final Uint8List peerId;
   final DeviceView installation;
@@ -529,6 +560,9 @@ class PublicationView {
   final int pendingCount;
   final List<RevocationView> pendingNotifications;
 
+  /// The devices that went out, each until the person closes its mark, the last one at the end.
+  final List<GoneDevice> gone;
+
   /// Set while my record is not yet observed (first-publish spec 4.3).
   final PublishProgress? progress;
 
@@ -547,6 +581,7 @@ class PublicationView {
     required this.tombstones,
     required this.pendingCount,
     required this.pendingNotifications,
+    required this.gone,
     this.progress,
   });
 
@@ -566,6 +601,7 @@ class PublicationView {
       tombstones.hashCode ^
       pendingCount.hashCode ^
       pendingNotifications.hashCode ^
+      gone.hashCode ^
       progress.hashCode;
 
   @override
@@ -587,6 +623,7 @@ class PublicationView {
           tombstones == other.tombstones &&
           pendingCount == other.pendingCount &&
           pendingNotifications == other.pendingNotifications &&
+          gone == other.gone &&
           progress == other.progress;
 }
 

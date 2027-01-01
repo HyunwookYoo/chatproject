@@ -29,6 +29,7 @@ account.AccountView view(
     tombstones: [],
     pendingCount: 0,
     pendingNotifications: [],
+    gone: [],
   ),
   disclosurePossible: false,
   pendingPairTransactions: [],
@@ -56,6 +57,9 @@ class FakeAccountClient implements AccountClient {
     dismissed.add((List.of(peer), List.of(shown)));
     if (commandError != null) throw commandError!;
   }
+
+  @override
+  Future<void> dismissGoneDevices(List<account.GoneDevice> shown) async {}
 
   Object? openError;
   Object? commandError;

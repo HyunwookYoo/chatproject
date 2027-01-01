@@ -9,6 +9,7 @@ import '../../history/history_tile.dart';
 import '../../message/message_model.dart' show hasConversations;
 import '../../src/rust/api/account.dart' as a;
 import '../account_model.dart';
+import '../gone_devices_notice.dart';
 import '../public_id.dart';
 import '../publish_status.dart';
 import '../record_review.dart';
@@ -242,6 +243,7 @@ class _DevicesScreenState extends State<DevicesScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                GoneDevicesNotice(model: model),
                 Text(
                   '${view.devices.length} / 5대',
                   style: Theme.of(context).textTheme.headlineSmall,

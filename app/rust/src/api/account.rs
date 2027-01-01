@@ -70,6 +70,14 @@ pub struct RevocationView {
     pub nonce: Vec<u8>,
     pub issued_at: u64,
 }
+/// A device that went out of the account without the person taking it out on this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoneDevice {
+    pub installation_id: Vec<u8>,
+    pub kind: DeviceKind,
+    /// When this device learned of it (unix seconds).
+    pub at: u64,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicationView {
     pub can_republish_accepted: bool,
@@ -88,6 +96,8 @@ pub struct PublicationView {
     pub tombstones: Vec<RevocationView>,
     pub pending_count: u32,
     pub pending_notifications: Vec<RevocationView>,
+    /// The devices that went out, each until the person closes its mark, the last one at the end.
+    pub gone: Vec<GoneDevice>,
     /// Set while my record is not yet observed (first-publish spec 4.3).
     pub progress: Option<PublishProgress>,
 }
@@ -351,6 +361,11 @@ pub async fn dismiss_new_device(peer: Vec<u8>, shown: Vec<u8>) -> Result<(), Cor
         .dismiss_new_device(chat_core::account::PeerId(id(peer)?), id(shown)?)
         .await
         .map_err(Into::into)
+}
+/// Closes the marks `shown` of the devices that went out. One that came since then stays.
+pub async fn dismiss_gone_devices(shown: Vec<GoneDevice>) -> Result<(), CoreError> {
+    let shown = shown.into_iter().map(TryInto::try_into).collect::<Result<_, CoreError>>()?;
+    handle()?.dismiss_gone_devices(shown).await.map_err(Into::into)
 }
 /// Deletes the contact on this device; history stays (invite consent spec 13).
 pub async fn delete_contact(peer: Vec<u8>) -> Result<(), CoreError> {

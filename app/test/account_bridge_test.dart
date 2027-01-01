@@ -41,6 +41,14 @@ class _SecretReplyApi implements RustLibApi {
     dismissed = (List.of(peer), List.of(shown));
   }
 
+  List<account.GoneDevice>? closed;
+  @override
+  Future<void> crateApiAccountDismissGoneDevices({
+    required List<account.GoneDevice> shown,
+  }) async {
+    closed = shown;
+  }
+
   @override
   Future<void> crateApiAccountConfirmRemoteRecord({
     required List<int> peer,
@@ -127,6 +135,13 @@ void main() {
     expect(await model.dismissNewDevice(peer, hash), isTrue);
     expect(api.dismissed!.$1, peer);
     expect(api.dismissed!.$2, hash);
+    final gone = account.GoneDevice(
+      installationId: Uint8List(32),
+      kind: account.DeviceKind.mobile,
+      at: BigInt.one,
+    );
+    expect(await model.dismissGoneDevices([gone]), isTrue);
+    expect(api.closed, [gone]);
     expect(await model.confirmRemoteRecord(peer, hash), isTrue);
     expect(api.confirmedRemote!.$1, peer);
     expect(api.confirmedRemote!.$2, hash);

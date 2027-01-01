@@ -89,6 +89,16 @@ class ScreenClient implements AccountClient {
     check();
   }
 
+  List<a.GoneDevice> gone = [];
+  final closed = <a.GoneDevice>[];
+  @override
+  Future<void> dismissGoneDevices(List<a.GoneDevice> shown) async {
+    check();
+    closed.addAll(shown);
+    gone = [...gone.where((device) => !shown.contains(device))];
+    emit();
+  }
+
   int nudged = 0;
   Completer<void>? nudgeWait;
   @override
@@ -119,6 +129,7 @@ class ScreenClient implements AccountClient {
       tombstones: [],
       pendingCount: 1,
       pendingNotifications: [],
+      gone: gone,
       progress: progress,
     ),
     disclosurePossible: false,

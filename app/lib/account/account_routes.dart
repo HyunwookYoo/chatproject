@@ -16,6 +16,7 @@ import '../message/message_model.dart' show hasConversations;
 import '../push/push_model.dart';
 import '../src/rust/api/account.dart' as a;
 import 'account_model.dart';
+import 'gone_devices_notice.dart';
 import 'new_device_notice.dart';
 import 'publish_status.dart';
 import 'sensitive_screen.dart';
@@ -566,6 +567,7 @@ class _AccountRoutesState extends State<AccountRoutes>
   Widget _contacts(a.AccountView view) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
+      GoneDevicesNotice(model: model, onDevices: _devices),
       TextButton(onPressed: _devices, child: const Text('내 기기')),
       if (widget.mailbox case final MailboxModel mailbox)
         TextButton(

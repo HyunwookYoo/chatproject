@@ -361,8 +361,25 @@ impl From<chat_core::account::PublicationView> for crate::api::account::Publicat
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            gone: v.gone.into_iter().map(Into::into).collect(),
             progress: v.progress.map(Into::into),
         }
+    }
+}
+impl From<chat_core::account::GoneDevice> for crate::api::account::GoneDevice {
+    fn from(v: chat_core::account::GoneDevice) -> Self {
+        Self { installation_id: v.installation_id.0.to_vec(), kind: v.kind.into(), at: v.at }
+    }
+}
+impl TryFrom<crate::api::account::GoneDevice> for chat_core::account::GoneDevice {
+    type Error = CoreError;
+    fn try_from(v: crate::api::account::GoneDevice) -> Result<Self, Self::Error> {
+        use crate::api::account::DeviceKind as K;
+        let kind = match v.kind {
+            K::Desktop => chat_core::account::DeviceKind::Desktop,
+            K::Mobile => chat_core::account::DeviceKind::Mobile,
+        };
+        Ok(Self { installation_id: chat_core::account::InstallationId(crate::api::message::id(v.installation_id)?), kind, at: v.at })
     }
 }
 impl From<chat_core::account::PublishProgress> for crate::api::account::PublishProgress {
@@ -409,6 +426,19 @@ mod tests {
         assert_eq!(absent.sas, None);
     }
 
+    #[test]
+    fn a_gone_device_crosses_the_bridge_and_back() {
+        use crate::api::account as f;
+        use chat_core::account as c;
+        for (kind, shown) in [(c::DeviceKind::Desktop, f::DeviceKind::Desktop), (c::DeviceKind::Mobile, f::DeviceKind::Mobile)] {
+            let gone = c::GoneDevice { installation_id: c::InstallationId([7; 32]), kind, at: 1000 };
+            let view = f::PublicationView::from(c::PublicationView { gone: vec![gone], ..Default::default() });
+            assert_eq!(view.gone, [f::GoneDevice { installation_id: vec![7; 32], kind: shown, at: 1000 }]);
+            assert_eq!(c::GoneDevice::try_from(view.gone[0].clone()).unwrap(), gone);
+        }
+        let short = f::GoneDevice { installation_id: vec![7; 31], kind: f::DeviceKind::Mobile, at: 1000 };
+        assert!(c::GoneDevice::try_from(short).is_err());
+    }
     #[test]
     fn publish_progress_crosses_the_bridge() {
         use chat_core::account as c;

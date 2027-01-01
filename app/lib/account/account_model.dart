@@ -301,6 +301,8 @@ class AccountModel extends ChangeNotifier {
       ?.acceptedHash;
   Future<bool> dismissNewDevice(List<int> peer, List<int> shown) =>
       _command(() => client.dismissNewDevice(peer, shown));
+  Future<bool> dismissGoneDevices(List<account.GoneDevice> shown) =>
+      _command(() => client.dismissGoneDevices(shown));
   Future<bool> renameContact(List<int> peer, String name) =>
       _command(() => client.renameContact(peer, name));
   Future<bool> deleteContact(List<int> peer) =>
@@ -476,5 +478,6 @@ account.AccountView lockedAccountView(
     tombstones: [],
     pendingCount: 0,
     pendingNotifications: [],
+    gone: [],
   ),
 );

@@ -63,6 +63,7 @@ class _RevokedClient extends ScreenClient {
         tombstones: [],
         pendingCount: 0,
         pendingNotifications: [],
+        gone: [],
       ),
       disclosurePossible: false,
       pendingPairTransactions: [],

@@ -134,6 +134,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FormerMember dco_decode_former_member(dynamic raw);
 
   @protected
+  GoneDevice dco_decode_gone_device(dynamic raw);
+
+  @protected
   GroupMember dco_decode_group_member(dynamic raw);
 
   @protected
@@ -183,6 +186,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<FormerMember> dco_decode_list_former_member(dynamic raw);
+
+  @protected
+  List<GoneDevice> dco_decode_list_gone_device(dynamic raw);
 
   @protected
   List<GroupMember> dco_decode_list_group_member(dynamic raw);
@@ -501,6 +507,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   FormerMember sse_decode_former_member(SseDeserializer deserializer);
 
   @protected
+  GoneDevice sse_decode_gone_device(SseDeserializer deserializer);
+
+  @protected
   GroupMember sse_decode_group_member(SseDeserializer deserializer);
 
   @protected
@@ -554,6 +563,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<FormerMember> sse_decode_list_former_member(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<GoneDevice> sse_decode_list_gone_device(SseDeserializer deserializer);
 
   @protected
   List<GroupMember> sse_decode_list_group_member(SseDeserializer deserializer);
@@ -943,6 +955,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_former_member(FormerMember self, SseSerializer serializer);
 
   @protected
+  void sse_encode_gone_device(GoneDevice self, SseSerializer serializer);
+
+  @protected
   void sse_encode_group_member(GroupMember self, SseSerializer serializer);
 
   @protected
@@ -1005,6 +1020,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_former_member(
     List<FormerMember> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_gone_device(
+    List<GoneDevice> self,
     SseSerializer serializer,
   );
 

@@ -385,6 +385,7 @@ a.PublicationView retainedPublication({
     tombstones: [],
     pendingCount: 0,
     pendingNotifications: [],
+    gone: [],
   );
 }
 
@@ -623,6 +624,7 @@ void expandedTests() {
         tombstones: [],
         pendingCount: 1,
         pendingNotifications: [],
+        gone: [],
       );
       final c = UiPairClient()
         ..phase = a.AccountPhase.conflict
@@ -739,6 +741,7 @@ void expandedTests() {
           tombstones: [],
           pendingCount: 1,
           pendingNotifications: [],
+          gone: [],
         );
       await mountPair(t, c, devices: true, scale: 2);
       expect(find.textContaining('신뢰하는 기기를 통해 다시 연결'), findsNothing);
@@ -810,6 +813,7 @@ void expandedTests() {
             tombstones: [],
             pendingCount: 1,
             pendingNotifications: [],
+            gone: [],
           );
         await mountPair(t, c, devices: true);
         expect(find.text('검토할 현재 공개 목록'), findsOneWidget);
@@ -1804,6 +1808,7 @@ void expandedTests() {
       tombstones: [],
       pendingCount: 0,
       pendingNotifications: [],
+      gone: [],
     );
     c.emit();
     await t.pumpAndSettle();
@@ -1834,6 +1839,7 @@ void expandedTests() {
     tombstones: [],
     pendingCount: 0,
     pendingNotifications: [],
+    gone: [],
   );
 
   /// The window loses the focus and gets it back. The screen hides and cancels its flow.
@@ -2231,6 +2237,7 @@ void expandedTests() {
         tombstones: [],
         pendingCount: 1,
         pendingNotifications: [],
+        gone: [],
         progress: a.PublishProgress(
           step: a.PublishStep.noAnswer,
           since: BigInt.zero,

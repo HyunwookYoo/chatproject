@@ -199,6 +199,7 @@ class ActiveAccountClient implements AccountClient {
       tombstones: [],
       pendingCount: 0,
       pendingNotifications: [],
+      gone: [],
     ),
     disclosurePossible: false,
     pendingPairTransactions: [],
