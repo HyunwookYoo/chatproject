@@ -500,12 +500,13 @@ async fn finish(
     let packet = payload(&read_auth_frame(recv, 1100, gate.is_some()).await?, 2)?;
     check_gate(gate.as_deref())?;
     let exchanged = SignedRecord::decode(&packet, expected)?;
-    // Identity-signature/canonical evidence survives a denied installation proof.
-    *evidence = Some(exchanged.clone());
-    // It got the list. This device gives it no proof and no session.
+    // It got the list. This device gives it no proof and no session, and takes nothing from it: it may
+    // send the same list back.
     if revoked {
         return Err(AuthCheck::Grant.refuse());
     }
+    // Identity-signature/canonical evidence survives a denied installation proof.
+    *evidence = Some(exchanged.clone());
     // An old record of another account gives nothing here, so it may also have expired.
     if expected == local.keys.peer_id() || exchanged.seq >= record.seq {
         super::parse_record(&exchanged.packet, expected, clock.unix_seconds())?;

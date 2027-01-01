@@ -1,7 +1,7 @@
 #![cfg(all(feature = "test-hooks", debug_assertions))]
 use chat_core::account::{
     AccountHandle, AccountServices, AccountView, DeviceKind, Generation, IdentityRecord, Lookup,
-    PeerId, RecordBackend, RecordDevice, RecordFuture, Secret32, StoreId,
+    PeerId, PublicationState, RecordBackend, RecordDevice, RecordFuture, Secret32, StoreId,
     clock::FakeClock,
     derive_account, derive_device, record_packet, sign_cert,
     storage::{KeyProtector, Store, StoredPlaintext},
@@ -1240,12 +1240,13 @@ async fn a_revoked_device_gets_the_new_list_and_nothing_else() {
         let cert = sign_cert(&keys, &phone, DeviceKind::Desktop, NOW).unwrap();
         let hello = raw_hello(peer, Generation([4; 16]), &cert, &[88; 32]);
         // It shows the list of before (also before it reads anything), one that it renewed, one that it
-        // made up, or none at all.
+        // made up, the new one that it just got, or none at all.
         let at = NOW + 50;
         let renewed = packet(4, &[31, 33], 4, at, at + 600, NOW * 1_000_000 + 50);
         let made_up = packet(4, &[31, 33], 4, at, at + 600, (at + 100) * 1_000_000);
         let old = || Some(all.clone());
-        for (first, shown) in [(true, old()), (false, old()), (false, Some(renewed)), (false, Some(made_up)), (false, None)] {
+        let echo = Some(new.clone());
+        for (first, shown) in [(true, old()), (false, old()), (false, Some(renewed)), (false, Some(made_up)), (false, echo), (false, None)] {
             let (_endpoint, conn) = silent_from(&pc, 33).await;
             let (mut send, mut recv) = conn.open_bi().await.unwrap();
             send_control(&mut send, &control(0, &hello)).await;
@@ -1271,6 +1272,96 @@ async fn a_revoked_device_gets_the_new_list_and_nothing_else() {
         }
         assert!(pc.account.mls_test_sessions().await.unwrap().1.is_empty());
     }
+}
+
+/// The PC's own new list, shown back, is no sign that the network has it: the PC goes on putting it.
+#[tokio::test]
+async fn a_list_that_is_only_shown_is_still_put() {
+    for (case, shower) in [("revoked", 33), ("own", 34), ("own session", 34), ("own before the notice", 34)] {
+        let all = packet(4, &[31, 33, 34], 4, NOW, NOW + 600, NOW * 1_000_000);
+        let peer = derive_account(&Secret32::from([4; 32])).unwrap().peer_id();
+        let backend = Arc::new(Backend {
+            packets: Mutex::new(BTreeMap::from([(peer, all.clone())])),
+            ..Default::default()
+        });
+        let pc = Fixture::new(4, 31, &all, backend.clone()).await;
+        // This device takes no notice, so the new list may not be put yet.
+        let before_notice = case == "own before the notice";
+        let silent = if before_notice { Some(raw_peer(&pc, 4, 34, all.clone()).await) } else { None };
+        *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
+        let phone = derive_device(Secret32::from([33; 32])).unwrap();
+        assert!(pc.account.revoke_device(phone.installation_id()).await.is_err());
+        drop(silent);
+        let new = list_for(&pc, 4, 33).await;
+        assert_ne!(new.as_bytes(), all.as_bytes());
+
+        if case == "own session" {
+            let (_endpoint, conn) = raw_peer(&pc, 4, shower, all.clone()).await;
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send_control(&mut send, &control(2, new.as_bytes())).await;
+            read_control(&mut recv).await;
+        } else if case == "revoked" {
+            shows(&pc, 4, shower, &new).await;
+        } else {
+            // It goes away in the middle of the handshake.
+            let before = pc.view().await.publication.observed_seq;
+            let keys = derive_account(&Secret32::from([4; 32])).unwrap();
+            let tablet = derive_device(Secret32::from([shower; 32])).unwrap();
+            let cert = sign_cert(&keys, &tablet, DeviceKind::Desktop, NOW).unwrap();
+            let (_endpoint, conn) = silent_from(&pc, shower).await;
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send_control(&mut send, &control(0, &raw_hello(peer, Generation([4; 16]), &cert, &[88; 32]))).await;
+            read_control(&mut recv).await;
+            read_control(&mut recv).await;
+            send_control(&mut send, &control(2, new.as_bytes())).await;
+            read_control(&mut recv).await;
+            conn.close(0u32.into(), b"");
+            settle(async || pc.view().await.publication.observed_seq != before).await;
+        }
+        let view = pc.view().await.publication;
+        assert!(view.conflict.is_none(), "{case}");
+        // The phone is no device that the PC listens to.
+        let taken = view.accepted.unwrap().devices.iter().all(|d| d.installation_id != phone.installation_id());
+        assert_eq!(taken, shower == 34, "{case}");
+        assert_eq!((view.state, view.pending_count), (PublicationState::Pending, 1), "{case}");
+        assert_eq!(view.pending_notifications.len(), usize::from(before_notice), "{case}");
+
+        *backend.publish_error.lock().unwrap() = None;
+        if before_notice {
+            assert!(backend.publishes.lock().unwrap().is_empty());
+            continue;
+        }
+        pc.account.refresh_record(peer).await.unwrap();
+        assert!(backend.packets.lock().unwrap()[&peer].as_bytes() == new.as_bytes(), "{case}");
+        assert_eq!(pc.view().await.publication.state, PublicationState::Pending, "{case}");
+        pc.account.refresh_record(peer).await.unwrap();
+        let view = pc.view().await.publication;
+        assert_eq!((view.state, view.pending_count), (PublicationState::Observed, 0), "{case}");
+    }
+}
+async fn settle(done: impl AsyncFn() -> bool) {
+    let work = async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), work).await.expect("it did not settle");
+}
+/// The list that a device gets when it says hello.
+async fn list_for(to: &Fixture, seed: u8, device_seed: u8) -> SignedPacket {
+    let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
+    let device = derive_device(Secret32::from([device_seed; 32])).unwrap();
+    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
+    let (_endpoint, conn) = silent_from(to, device_seed).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = raw_hello(keys.peer_id(), Generation([seed; 16]), &cert, &[88; 32]);
+    send_control(&mut send, &control(0, &hello)).await;
+    read_control(&mut recv).await;
+    let list = read_control(&mut recv).await;
+    let mut d = minicbor::Decoder::new(&list);
+    assert_eq!((d.array().unwrap(), d.u8().unwrap(), d.u8().unwrap()), (Some(3), 1, 2));
+    // pkarr puts the time of its last look before the packet.
+    SignedPacket::deserialize(&[&[0; 8], d.bytes().unwrap()].concat()).unwrap()
 }
 
 /// A device dials with this record, and stays until it is refused.

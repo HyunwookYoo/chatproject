@@ -470,13 +470,18 @@ impl RecordState {
     pub(crate) fn same_shape(&self, found: &SignedRecord, base: &SignedRecord) -> bool {
         same_shape(found, base, &self.tombstones)
     }
+    /// `pending` says nothing beyond the accepted record: it renews that, or is that (`accept_own`).
+    fn changes_nothing(&self, pending: &PacketIntent) -> bool {
+        pending.operation == PacketOperation::Renew
+            || self.accepted.as_ref().is_some_and(|a| a.hash == pending.signed.hash)
+    }
     /// Nothing of mine waits but renewals of the accepted record, ready to put. A renewal
     /// carries no change to the list, so one that another device's renewal overtakes is
     /// dropped, not held. One the network refused does not count here (`only_refused_renewals`).
     fn only_renewals_pending(&self) -> bool {
         self.pending
             .iter()
-            .all(|p| p.operation == PacketOperation::Renew && p.status == PacketStatus::Ready)
+            .all(|p| self.changes_nothing(p) && p.status == PacketStatus::Ready)
     }
     /// All that waits of mine is renewals the network refused as not the most recent: held, in
     /// Conflict, with no signed record behind it. Only until `drop_refused_renewals`, but earlier
@@ -487,7 +492,7 @@ impl RecordState {
             && self
                 .pending
                 .iter()
-                .all(|p| p.operation == PacketOperation::Renew && p.status == PacketStatus::Held)
+                .all(|p| self.changes_nothing(p) && p.status == PacketStatus::Held)
     }
     /// Drops renewals that the network refused, and the Conflict that they left. Whether it did. They
     /// carry no change, and the accepted record is as good as after a lookup without an answer: the
@@ -646,26 +651,27 @@ impl RecordState {
                 .as_ref()
                 .is_some_and(|accepted| found.seq < accepted.seq && self.same_shape(found, accepted))
     }
-    /// Takes my own record `signed` as the accepted one when it is my exact pending packet or a
-    /// renewal (`is_renewal`), current and not older than anything observed; true when it did.
-    /// Never sets a conflict: the caller decides what any other record means.
+    /// Takes my own record `signed`, which a device showed, as the accepted one when it is my exact
+    /// pending packet or a renewal (`is_renewal`), current and not older than anything observed; true
+    /// when it did. Never sets a conflict: the caller decides what any other record means. My packet
+    /// still waits after it, for its notice and its put: that a device has it is no sign that the
+    /// network does.
     pub(crate) fn accept_own(&mut self, signed: &SignedRecord, now: u64) -> bool {
         let exact = self
             .pending
             .iter()
-            .position(|p| p.signed.hash == signed.hash && p.status == PacketStatus::Ready);
+            .any(|p| p.signed.hash == signed.hash && p.status != PacketStatus::Held);
         if !(self.conflict.is_none()
             && signed.seq >= self.observed_seq
-            && (exact.is_some() || self.is_renewal(signed, now))
+            && (exact || self.is_renewal(signed, now))
             && signed.current(now))
         {
             return false;
         }
         self.observed_seq = signed.seq;
         self.accepted = Some(signed.clone());
-        match exact {
-            Some(index) => drop(self.pending.remove(index)),
-            None => self.pending.clear(),
+        if !exact {
+            self.pending.clear();
         }
         self.state = if self.pending.is_empty() {
             PublicationState::Observed
@@ -1794,6 +1800,49 @@ mod tests {
             ErrorCode::RecordConflict
         );
         assert_eq!(changing.pending.len(), 1);
+    }
+    /// My own change, shown back, is accepted and still waits for its put. It changes nothing more, so
+    /// another device's renewal of it takes its place, shown or found.
+    #[test]
+    fn a_change_that_was_shown_back_waits_until_a_lookup_finds_it_or_a_renewal_of_it() {
+        let local = local();
+        let mut records = local.records.clone();
+        let mut record = records.first_record(&local);
+        record.issued_at = 1000;
+        record.expires_at = 2000;
+        let signed = |record: &IdentityRecord, seq| {
+            SignedRecord::new(record_packet(&local.keys, record, seq).unwrap(), local.keys.peer_id()).unwrap()
+        };
+        records.accepted = Some(signed(&record, 1_000_000_000));
+        records.observed_seq = 1_000_000_000;
+        records.allocated_seq = 1_000_000_000;
+        records.allocate(&local, record, PacketOperation::Add, None, 1001).unwrap();
+        let mine = records.pending[0].signed.clone();
+        assert!(records.accept_own(&mine, 1003));
+        assert!(records.accepted.as_ref().unwrap().hash == mine.hash && records.confirmed_base().is_err());
+        assert_eq!((records.pending.len(), records.state), (1, PublicationState::Pending));
+        let restored = RecordState::decode(&records.encode(), local.keys.peer_id()).unwrap();
+        assert!(restored.encode() == records.encode());
+
+        let mut other = mine.record.clone();
+        (other.issued_at, other.expires_at) = (1002, 2002);
+        let renewal = signed(&other, mine.seq + 1);
+        for (case, found) in [("mine", &mine), ("renewal", &renewal), ("renewal shown", &renewal)] {
+            let mut records = records.clone();
+            if case == "renewal shown" {
+                assert!(records.accept_own(found, 1003));
+            } else {
+                let found = Lookup::Found(found.packet.clone());
+                records.reconcile(found, &local, 1003, Action::Refresh).unwrap();
+            }
+            assert!(records.accepted.as_ref().unwrap().hash == found.hash, "{case}");
+            assert_eq!((records.pending.len(), records.state), (0, PublicationState::Observed), "{case}");
+        }
+        // The network refuses it: another device put a newer one.
+        records.pending[0].status = PacketStatus::Held;
+        records.state = PublicationState::Conflict;
+        assert!(records.drop_refused_renewals());
+        assert!(records.pending.is_empty());
     }
     /// A renewal of mine the network refused (held, in Conflict, no signed record behind it)
     /// yields to another device's renewal shown at authentication, as it does to one a lookup
