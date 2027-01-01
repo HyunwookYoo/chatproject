@@ -50,6 +50,10 @@ async fn breaks(f: &Fixture) {
 async fn knows(f: &Fixture) -> Vec<Installation> {
     f.view().await.publication.tombstones.iter().map(|t| t.target_installation).collect()
 }
+/// The devices that `f` marks as gone.
+async fn marks(f: &Fixture) -> Vec<Installation> {
+    f.view().await.publication.gone.iter().map(|g| g.installation_id).collect()
+}
 async fn no_question(f: &Fixture) {
     let view = f.view().await.publication;
     assert!(view.conflict.is_none() && view.state != PublicationState::Conflict, "{:?}", view.state);
@@ -101,8 +105,8 @@ async fn a_device_lost_for_good_does_not_hold_up_a_revoke() {
     text(&b1, &a2, 2, &[]).await;
 }
 
-/// The tablet comes back after the list is out. It asks the person about the new list, as a device that
-/// was off at the revoke does, and goes on after the confirm. The PC has nothing to ask.
+/// The tablet comes back after the list is out. It goes on by itself, and marks the phone until the person
+/// closes that. The PC, where the person took the phone out, has no mark.
 #[tokio::test]
 async fn a_device_that_comes_back_learns_of_the_revoke() {
     for (after, misses) in [(HOUR, false), (HOUR, true), (DAY, false), (DAY, true), (8 * DAY, false)] {
@@ -125,24 +129,83 @@ async fn a_device_that_comes_back_learns_of_the_revoke() {
         net.misses.store(misses, Ordering::SeqCst);
         let a3 = start_as_at(A, tablet, net.clone(), now).await;
         link(&a3, &a2).await;
-        let _ = a3.account.mailbox_sync_now().await;
-        settle!([&a2, &a3], a3.view().await.publication.conflict.is_some());
-        let list = a3.view().await.publication;
-        assert_eq!(list.conflict.unwrap().devices.len(), 2);
-        assert!(!list.left_out);
-        a3.account.confirm_record_conflict(list.conflict_hash.unwrap()).await.unwrap();
-        a3.account.refresh_record(a3.peer).await.unwrap();
-        net.misses.store(false, Ordering::SeqCst);
-        a2.account.refresh_record(a2.peer).await.unwrap();
-        meet(&a3, &a2).await;
-        no_question(&a2).await;
-        no_question(&a3).await;
         link(&a3, &b1).await;
         link(&a2, &b1).await;
-        b1.account.refresh_record(a2.peer).await.unwrap();
+        let _ = a3.account.mailbox_sync_now().await;
+        let start = Instant::now();
+        until("the tablet goes on", async || {
+            for f in [&a2, &a3, &b1] {
+                f.clock.advance_monotonic_ms(50);
+            }
+            no_question(&a3).await;
+            a3.view().await.devices.len() == 2 && own_session(&a3, &a2).await
+        })
+        .await;
+        println!("  the tablet went on after {:?}", start.elapsed());
+        assert!(!a3.view().await.publication.left_out);
         text(&a3, &b1, 1, &[&a2]).await;
+        text(&b1, &a3, 2, &[&a2]).await;
+        assert!(!reaches(&a3, A1).await);
         assert_eq!(listed(&net, now), ids(&[A2, A3]));
+        assert!(marks(&a2).await.is_empty());
+
+        // The mark is there after a restart too, until the person closes it.
+        let a3 = start_as_at(A, stop(a3), net.clone(), now).await;
+        let gone = a3.view().await.publication.gone;
+        assert_eq!(gone.len(), 1);
+        assert_eq!((gone[0].installation_id, gone[0].at), (id_of(A1), now));
+        a3.account.dismiss_gone_devices(gone).await.unwrap();
+        let a3 = start_as_at(A, stop(a3), net.clone(), now).await;
+        assert!(marks(&a3).await.is_empty());
+        let _ = a3.account.refresh_record(a3.peer).await;
+        assert!(marks(&a3).await.is_empty());
+        for f in [&a2, &a3] {
+            no_question(f).await;
+        }
     }
+}
+
+/// The PC revoked the phone while the tablet and the contact were off. Who has the phone signs a list of
+/// the phone and the tablet above that. Decided on 2027-01-02: the tablet goes on with it, and the mark
+/// names the PC. The person looks, and takes the phone out on the tablet. Then it stays out.
+#[tokio::test]
+async fn a_lost_phone_that_takes_the_pc_out_leaves_a_mark() {
+    let (mut a, b1, net) = of_a(&[A1, A2, A3]).await;
+    let (a1, a2, a3) = (a.remove(0), a.remove(0), a.remove(0));
+    let (phone, tablet, contact) = (stop(a1), stop(a3), stop(b1));
+    a2.account.revoke_device(id_of(A1)).await.unwrap();
+    a2.account.refresh_record(a2.peer).await.unwrap();
+    assert_eq!(listed(&net, NOW), ids(&[A2, A3]));
+
+    // The phone stays in a network of its own, where it does not learn that it is out.
+    let own = Arc::new(Backend::default());
+    publish(&own, A, &week(A, &[A1, A2, A3], NOW, NOW * 1_000_000));
+    let now = NOW + 60;
+    let a1 = start_as_at(A, phone, own.clone(), now).await;
+    a1.account.refresh_record(a1.peer).await.unwrap();
+    a1.account.revoke_device(id_of(A2)).await.unwrap();
+    let list = own.packets.lock().unwrap()[&peer_of(A)].clone();
+    publish(&net, A, &list);
+    assert_eq!(listed(&net, now), ids(&[A1, A3]));
+
+    let a3 = start_as_at(A, tablet, net.clone(), now).await;
+    until("the tablet takes the list", async || a3.view().await.devices.len() == 2).await;
+    no_question(&a3).await;
+    assert_eq!(marks(&a3).await, [id_of(A2)]);
+
+    a3.account.refresh_record(a3.peer).await.unwrap();
+    a3.account.revoke_device(id_of(A1)).await.unwrap();
+    assert_eq!(listed(&net, now), ids(&[A3]));
+    assert_eq!(marks(&a3).await, [id_of(A2)], "the phone went out here");
+    a3.account.refresh_record(a3.peer).await.unwrap();
+    // The phone signs its list once more.
+    publish(&net, A, &week(A, &[A1, A3], now, (now + 60) * 1_000_000));
+    a3.account.refresh_record(a3.peer).await.unwrap_err();
+    assert_eq!(a3.view().await.devices.len(), 1);
+    assert!(!reaches(&a3, A1).await);
+    let b1 = start_as_at(B, contact, net.clone(), now).await;
+    link(&a3, &b1).await;
+    assert!(!reaches(&b1, A1).await);
 }
 
 /// Only the answer of the tablet is lost. It knows of the revoke and has nothing to ask.

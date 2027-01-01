@@ -1,7 +1,7 @@
 //! Durable publication policy. All effects are committed by the account actor.
 use super::{
-    Generation, IdentityRecord, InstallationId, Lookup, PeerId, PublishIntent, RecordBackend,
-    RecordDevice, RecordRoutes, RevocationNotifier, RevokeIntent,
+    DeviceKind, Generation, IdentityRecord, InstallationId, Lookup, PeerId, PublishIntent,
+    RecordBackend, RecordDevice, RecordRoutes, RevocationNotifier, RevokeIntent,
     clock::{Clock, SystemClock},
     record::parse_stored_record,
     record_hash, record_packet,
@@ -20,6 +20,8 @@ pub(crate) const RENEW_AFTER_SECONDS: u64 = 23 * 3600;
 /// A change of the list goes at least this far above every seq seen: more than a renewal of the list
 /// before it gains in 57 days.
 const CHANGE_STEP: u64 = 5_000_000;
+/// So many devices that went out are kept. An account has five at most.
+const MAX_GONE: usize = 16;
 
 pub struct AccountServices {
     pub(crate) backend: Option<Arc<dyn RecordBackend>>,
@@ -129,6 +131,14 @@ pub struct PublishProgress {
     /// The next automatic attempt (unix seconds).
     pub next_at: u64,
 }
+/// A device that went out of the account without the person taking it out on this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoneDevice {
+    pub installation_id: InstallationId,
+    pub kind: DeviceKind,
+    /// When this device learned of it (unix seconds).
+    pub at: u64,
+}
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublicationView {
     /// Actor-computed presentation hint; the command rechecks every guard.
@@ -150,6 +160,8 @@ pub struct PublicationView {
     pub tombstones: Vec<RevokeIntent>,
     pub pending_count: usize,
     pub pending_notifications: Vec<RevokeIntent>,
+    /// The devices that went out, each until the person closes its mark, the last one at the end.
+    pub gone: Vec<GoneDevice>,
     /// Set by the account actor while my record is not yet observed.
     pub progress: Option<PublishProgress>,
 }
@@ -170,6 +182,7 @@ impl Default for PublicationView {
             tombstones: vec![],
             pending_count: 0,
             pending_notifications: vec![],
+            gone: vec![],
             progress: None,
         }
     }
@@ -250,6 +263,8 @@ pub(crate) struct RecordState {
     pub(crate) tombstones: Vec<RevokeIntent>,
     pub(crate) pending: Vec<PacketIntent>,
     pub(crate) state: PublicationState,
+    /// `PublicationView::gone`, at most `MAX_GONE`.
+    pub(crate) gone: Vec<GoneDevice>,
 }
 /// Why a lookup was held (stderr, tests and harness builds only: never in a release).
 #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
@@ -368,6 +383,7 @@ impl RecordState {
             tombstones: vec![],
             pending: vec![],
             state: PublicationState::LocalBlocked,
+            gone: vec![],
         })
     }
     pub(crate) fn view(&self) -> PublicationView {
@@ -396,6 +412,7 @@ impl RecordState {
                         .cloned()
                 })
                 .collect(),
+            gone: self.gone.clone(),
             progress: None,
         }
     }
@@ -513,6 +530,52 @@ impl RecordState {
     pub(crate) fn is_renewal(&self, found: &SignedRecord, now: u64) -> bool {
         (self.only_renewals_pending() || self.only_refused_renewals())
             && self.renews_accepted(found, now)
+    }
+    /// `found` is the accepted list without one or more of the other devices: another device of mine
+    /// took them out, and there is nothing to decide here (M3 5.1). It names this device, adds and
+    /// changes none, and has none that this device revoked. What waits of mine is a renewal, or a
+    /// revoke that `found` has in it already. It is older than `found` too, or says the same: else the
+    /// network may have it, and it would bring a device back.
+    fn only_leaves_out(&self, found: &SignedRecord, local: &LocalAccount, now: u64) -> bool {
+        let fits = |p: &PacketIntent| {
+            (self.changes_nothing(p)
+                || matches!(p.operation, PacketOperation::Revoke | PacketOperation::Resolve))
+                && (p.signed.seq < found.seq || p.signed.record.devices == found.record.devices)
+        };
+        found.seq >= self.observed_seq
+            && found.current(now)
+            && !found.record.is_expired(now)
+            && self.can_publish(&found.record, local)
+            && self.accepted.as_ref().is_some_and(|accepted| {
+                let before = &accepted.record;
+                accepted.seq < found.seq
+                    && before.generation == found.record.generation
+                    && found.record.devices.len() < before.devices.len()
+                    && found.record.devices.iter().all(|d| before.devices.contains(d))
+            })
+            && self.pending.iter().all(fits)
+    }
+    /// Takes `found` without a question if it `only_leaves_out`, in the place of any question about a
+    /// list of this generation: that one is older. None for every other list. A question about another
+    /// generation stays, and is the error: the account was restored, and `found` is from before that.
+    pub(crate) fn take_shorter(
+        &mut self,
+        found: &SignedRecord,
+        local: &LocalAccount,
+        now: u64,
+    ) -> Option<Result<(), CoreError>> {
+        if !self.only_leaves_out(found, local, now) {
+            return None;
+        }
+        if self.conflict.as_ref().is_some_and(|c| c.record.generation != self.generation) {
+            return Some(Err(conflict()));
+        }
+        self.observed_seq = found.seq;
+        self.accepted = Some(found.clone());
+        self.conflict = None;
+        self.pending.clear();
+        self.state = PublicationState::Observed;
+        Some(Ok(()))
     }
     /// No conflict is held, and `found` is current, newer than anything observed, and of the
     /// accepted shape (`same_shape`).
@@ -648,10 +711,10 @@ impl RecordState {
         }
         Ok(())
     }
-    /// Ends a held conflict that is none (`is_history`, `is_replaced`, `renews_before_revoke`), as
-    /// earlier versions saved it. What was held with it goes out as it was signed, so a packet that the
-    /// network had refused is refused again. Refused renewals that an earlier version held in Conflict
-    /// are dropped.
+    /// Ends a held conflict that is none (`is_history`, `is_replaced`, `renews_before_revoke`,
+    /// `only_leaves_out`), as earlier versions saved it. What was held with it goes out as it was
+    /// signed, so a packet that the network had refused is refused again. Refused renewals that an
+    /// earlier version held in Conflict are dropped.
     pub(crate) fn drop_old_conflict(
         &mut self,
         local: &LocalAccount,
@@ -665,6 +728,8 @@ impl RecordState {
             self.take_replaced(held, local, now)?;
         } else if self.renews_before_revoke(&held, now) {
             self.take_before_revoke(held, local, now)?;
+        } else if let Some(taken) = self.take_shorter(&held, local, now) {
+            taken?;
         } else if !self.is_history(&held) {
             return Ok(());
         }
@@ -731,6 +796,41 @@ impl RecordState {
                 && !held.record.is_expired(now)
                 && self.can_publish(&held.record, local)
         }) && self.pending.iter().all(|p| self.changes_nothing(p))
+    }
+    /// Marks the devices that the accepted list has lost since `before`. This device knows of no
+    /// revoke of them: its own needs no mark, and a notice made one.
+    pub(crate) fn mark_left_out(&mut self, before: &Self, local: &LocalAccount, now: u64) {
+        let (Some(before), Some(accepted)) = (&before.accepted, &self.accepted) else {
+            return;
+        };
+        let lists = |id| accepted.record.devices.iter().any(|d| d.installation_id == id);
+        let left: Vec<_> = before
+            .record
+            .devices
+            .iter()
+            .filter(|d| {
+                let id = d.installation_id;
+                id != local.device.installation_id()
+                    && !lists(id)
+                    && !self.tombstones.iter().any(|t| t.target_installation == id)
+            })
+            .cloned()
+            .collect();
+        for device in &left {
+            self.mark_gone(device, now);
+        }
+    }
+    /// Marks `device` as gone since `now`, until the person closes that. The oldest mark gives way.
+    pub(crate) fn mark_gone(&mut self, device: &RecordDevice, now: u64) {
+        self.gone.retain(|g| g.installation_id != device.installation_id);
+        if self.gone.len() == MAX_GONE {
+            self.gone.remove(0);
+        }
+        self.gone.push(GoneDevice {
+            installation_id: device.installation_id,
+            kind: device.kind,
+            at: now,
+        });
     }
     fn owns(&self, record: &IdentityRecord, local: &LocalAccount) -> bool {
         record.generation == self.generation
@@ -989,6 +1089,10 @@ impl RecordState {
         // The lookup found the accepted record itself: the network holds it.
         let mut holds_accepted = false;
         if let Some(found) = found {
+            // Taken, it is the accepted record below.
+            if let Some(taken) = self.take_shorter(&found, local, now) {
+                taken?;
+            }
             // It may still have a notice to send. Those who missed that learn of the revoke by the list.
             let exact = self
                 .pending
@@ -1184,7 +1288,8 @@ impl RecordState {
 
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::new(Vec::new());
-        e.array(9)
+        // The marks came later. Without one the data is what an older version wrote.
+        e.array(if self.gone.is_empty() { 9 } else { 10 })
             .unwrap()
             .u8(1)
             .unwrap()
@@ -1241,6 +1346,14 @@ impl RecordState {
                 e.null().unwrap();
             }
         }
+        if !self.gone.is_empty() {
+            e.array(self.gone.len() as u64).unwrap();
+            for device in &self.gone {
+                e.array(3).unwrap().bytes(&device.installation_id.0).unwrap();
+                wire::put_kind(&mut e, device.kind);
+                e.u64(device.at).unwrap();
+            }
+        }
         e.into_writer()
     }
     pub(crate) fn decode(input: &[u8], peer: PeerId) -> Result<Self, CoreError> {
@@ -1248,8 +1361,8 @@ impl RecordState {
             return Err(wire::invalid());
         }
         let mut d = Decoder::new(input);
-        wire::array(&mut d, 9)?;
-        if wire::uint(&mut d)? != 1 {
+        let fields = bounded_array(&mut d, 10)?;
+        if fields < 9 || wire::uint(&mut d)? != 1 {
             return Err(wire::invalid());
         }
         let generation = Generation(wire::bytes(&mut d)?);
@@ -1367,6 +1480,21 @@ impl RecordState {
                 recipients,
             });
         }
+        let mut gone: Vec<GoneDevice> = vec![];
+        if fields == 10 {
+            for _ in 0..bounded_array(&mut d, MAX_GONE as u64)? {
+                wire::array(&mut d, 3)?;
+                let device = GoneDevice {
+                    installation_id: InstallationId(wire::bytes(&mut d)?),
+                    kind: wire::kind(&mut d)?,
+                    at: wire::uint(&mut d)?,
+                };
+                if gone.iter().any(|g| g.installation_id == device.installation_id) {
+                    return Err(wire::invalid());
+                }
+                gone.push(device);
+            }
+        }
         let result = Self {
             generation,
             accepted,
@@ -1376,6 +1504,7 @@ impl RecordState {
             tombstones,
             pending,
             state,
+            gone,
         };
         wire::canonical(input, &result.encode())?;
         Ok(result)

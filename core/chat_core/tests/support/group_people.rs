@@ -81,10 +81,13 @@ impl GroupNet {
             dir: None,
         });
     }
-    /// The device goes by the record that its account has in the network now.
+    /// The device goes by the record that its account has in the network now. It asks only about a device
+    /// that came.
     async fn renew(&self, n: usize) {
         let (account, own) = (&self.core(n).account, self.id(n).peer);
-        assert!(account.refresh_record(own).await.is_err());
+        if account.refresh_record(own).await.is_ok() {
+            return;
+        }
         let signed = self.backend.packets.lock().unwrap()[&own].clone();
         let hash = chat_core::account::record_hash(&signed);
         account.confirm_record_conflict(hash).await.unwrap();

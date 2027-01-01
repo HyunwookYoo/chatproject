@@ -2152,7 +2152,7 @@ async fn an_expired_add_to_a_longer_list_is_dropped() {
     e.a.revoke_device(n.a.snapshot().await.unwrap().installation.unwrap()).await.unwrap();
     refresh(&e).await.unwrap();
     assert_eq!(confirm_list(&n).await, Err(ErrorCode::AccountRestricted));
-    assert_eq!(confirm_list(&third).await, Ok(()));
+    assert_eq!(refresh(&third).await, Ok(()));
     assert!(n.a.discard_pending_import().await.is_err());
     assert!(n.a.pair_begin(PairDirection::NewDisplays, None).await.is_err());
 

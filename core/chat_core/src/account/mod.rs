@@ -19,7 +19,7 @@ mod wire;
 pub use devices::{RevocationNotifier, RevokeIntent};
 pub use pkarr_backend::{Lookup, PkarrBackend, RecordBackend, RecordFuture};
 pub use record_routes::RecordRoutes;
-pub use publication::{AccountServices, PublicationState, PublicationView, PublishProgress, PublishStep};
+pub use publication::{AccountServices, GoneDevice, PublicationState, PublicationView, PublishProgress, PublishStep};
 
 pub use certificate::{InstallationCert, sign_cert, verify_cert};
 pub use record::{

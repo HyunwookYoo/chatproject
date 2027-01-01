@@ -501,7 +501,8 @@ fn tombstones(state: StoredPlaintext) -> Vec<chat_core::account::RevokeIntent> {
         d.skip().unwrap();
     }
     let mut records = minicbor::Decoder::new(d.bytes().unwrap());
-    assert_eq!(records.array().unwrap(), Some(9));
+    // The device that took the notice has a mark too.
+    assert!(matches!(records.array().unwrap(), Some(9 | 10)));
     for _ in 0..7 {
         records.skip().unwrap();
     }

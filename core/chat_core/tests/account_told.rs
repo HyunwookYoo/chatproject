@@ -26,6 +26,10 @@ async fn real_time(what: &str, devices: &[&Fixture], done: impl AsyncFn() -> boo
 async fn is_left_out(f: &Fixture) -> bool {
     f.view().await.publication.left_out
 }
+/// The devices that `f` marks as gone.
+async fn marks(f: &Fixture) -> Vec<Installation> {
+    f.view().await.publication.gone.iter().map(|g| g.installation_id).collect()
+}
 async fn sessions(f: &Fixture) -> usize {
     f.account.mls_test_sessions().await.unwrap().1.len()
 }
@@ -92,7 +96,7 @@ async fn a_phone_that_was_off_learns_it_when_it_meets_the_pc() {
     }
 }
 
-/// The tablet A3 is connected when the PC revokes the phone.
+/// The tablet A3 is connected when the PC revokes the phone. It has a mark, and the PC has none.
 #[tokio::test]
 async fn a_third_device_that_is_connected_has_nothing_to_ask() {
     let (mut a, b1, net, _conv) = accounts(&[A1, A2, A3], &[B1]).await;
@@ -105,10 +109,17 @@ async fn a_third_device_that_is_connected_has_nothing_to_ask() {
     assert_eq!(tombstones.iter().map(|t| t.target_installation).collect::<Vec<_>>(), [id_of(A1)]);
     meet(&a2, &a3).await;
     only_the_phone_is_out(&a1, &[&a2, &a3, &b1]).await;
+    assert_eq!(marks(&a3).await, [id_of(A1)]);
+    assert!(marks(&a2).await.is_empty());
+    let a3 = restarted(A, a3, &net, &[&a2]).await;
+    let gone = a3.view().await.publication.gone;
+    assert_eq!(gone.iter().map(|g| g.installation_id).collect::<Vec<_>>(), [id_of(A1)]);
+    a3.account.dismiss_gone_devices(gone).await.unwrap();
+    assert!(marks(&a3).await.is_empty());
 }
 
-/// The tablet A3 was off when the PC revoked the phone. It learns of the new list from the PC, asks the
-/// person as after a lookup, and takes no old list from the phone. The person confirms it there.
+/// The tablet A3 was off when the PC revoked the phone. It learns of the new list from the PC, takes it
+/// without a question, and takes no old list from the phone.
 #[tokio::test]
 async fn a_third_device_that_was_off_learns_of_the_new_list_at_the_meeting() {
     let (mut a, b1, net, _conv) = accounts(&[A1, A2, A3], &[B1]).await;
@@ -120,13 +131,16 @@ async fn a_third_device_that_was_off_learns_of_the_new_list_at_the_meeting() {
     let a3 = start_as(A, tablet, net.clone()).await;
     link(&a3, &a2).await;
     a3.account.mailbox_sync_now().await.unwrap();
-    real_time("a tablet came back", &[&a2, &a3], async || {
-        a3.view().await.publication.conflict_hash == new
+    let took = real_time("a tablet came back", &[&a2, &a3], async || {
+        a3.view().await.publication.accepted_hash == new && own_session(&a3, &a2).await
     })
     .await;
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    assert_eq!(a3.view().await.phase, AccountPhase::Active);
     assert!(!is_left_out(&a3).await);
+    assert_eq!(marks(&a3).await, [id_of(A1)]);
 
-    // The phone comes back too. It meets the tablet with the list of before, then the PC.
+    // The phone comes back too. It meets the tablet with the list of before, and may learn it there.
     let a1 = start_as(A, phone, net.clone()).await;
     link(&a1, &a3).await;
     let before = (a2.view().await.publication, a3.view().await.publication);
@@ -134,14 +148,11 @@ async fn a_third_device_that_was_off_learns_of_the_new_list_at_the_meeting() {
     let after = (a2.view().await.publication, a3.view().await.publication);
     assert!(before.0 == after.0 && before.1 == after.1);
     link(&a1, &a2).await;
-    a1.account.mailbox_sync_now().await.unwrap();
+    let _ = a1.account.mailbox_sync_now().await;
     real_time("the phone came back", &[&a1, &a2, &a3], async || is_left_out(&a1).await).await;
     assert!(a2.view().await.publication == before.0 && a3.view().await.publication == before.1);
 
-    // No lookup finds the list. The tablet takes the one that the person saw, and is one of the two again.
-    a3.account.confirm_record_conflict(new.unwrap()).await.unwrap();
-    assert_eq!(a3.view().await.publication.accepted_hash, new);
-    meet(&a3, &a2).await;
+    // No lookup finds the list. The tablet is one of the two.
     link(&a3, &b1).await;
     text(&a3, &b1, 1, &[&a2]).await;
     text(&b1, &a3, 2, &[&a2]).await;

@@ -153,6 +153,7 @@ fn local_fixture(seed: u8) -> LocalAccount {
         ],
         pending: vec![],
         state: PublicationState::Observed,
+        gone: vec![],
     };
     local
 }

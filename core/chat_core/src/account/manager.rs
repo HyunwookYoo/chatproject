@@ -177,6 +177,7 @@ enum Command {
     Contacts(oneshot::Sender<Result<Vec<super::ContactView>, CoreError>>),
     ConfirmSafety(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
     DismissNewDevice(PeerId, [u8; 32], oneshot::Sender<Result<(), CoreError>>),
+    DismissGoneDevices(Vec<super::GoneDevice>, oneshot::Sender<Result<(), CoreError>>),
     RenameContact(PeerId, String, oneshot::Sender<Result<(), CoreError>>),
     DeleteContact(PeerId, oneshot::Sender<Result<(), CoreError>>),
     Connect(PeerId, oneshot::Sender<Result<(), CoreError>>),
@@ -304,6 +305,7 @@ impl Command {
             | Self::RepublishAccepted(_, reply)
             | Self::ConfirmSafety(_, _, reply)
             | Self::DismissNewDevice(_, _, reply)
+            | Self::DismissGoneDevices(_, reply)
             | Self::RenameContact(_, _, reply)
             | Self::DeleteContact(_, reply) => {
                 let _ = reply.send(Err(error));
@@ -565,6 +567,11 @@ impl AccountHandle {
     /// may have a device that nobody saw yet.
     pub async fn dismiss_new_device(&self, peer: PeerId, shown: [u8; 32]) -> Result<(), CoreError> {
         self.send(|reply| Command::DismissNewDevice(peer, shown, reply)).await
+    }
+    /// The person closed the marks `shown` of the devices that went out (`PublicationView::gone`). One
+    /// that came since then stays.
+    pub async fn dismiss_gone_devices(&self, shown: Vec<super::GoneDevice>) -> Result<(), CoreError> {
+        self.send(|reply| Command::DismissGoneDevices(shown, reply)).await
     }
     /// The person calls `peer` `name` from now on, on this and every other device of the account
     /// (`manager/names.rs`). An empty name is refused.
@@ -1161,6 +1168,7 @@ impl Manager {
                     tombstones: vec![],
                     pending: vec![],
                     state: PublicationState::LocalBlocked,
+                    gone: vec![],
                 };
                 AccountState::PendingImport(Box::new(PendingImport {
                     device: p.device,
@@ -1628,6 +1636,7 @@ impl Manager {
                         Command::Contacts(reply) => {let result=self.contact_views();let _=reply.send(result);}
                         Command::ConfirmSafety(peer,digest,reply) => {let result=self.confirm_safety(peer,digest).await;let _=reply.send(result);}
                         Command::DismissNewDevice(peer,shown,reply) => {let result=self.dismiss_new_device(peer,shown).await;let _=reply.send(result);}
+                        Command::DismissGoneDevices(shown,reply) => {let result=self.dismiss_gone_devices(shown).await;let _=reply.send(result);}
                         Command::RenameContact(peer,name,reply) => {let result=self.rename_contacts(vec![(peer,name)]).await;let _=reply.send(result);}
                         Command::DeleteContact(peer,reply) => {let result=self.delete_contact(peer).await;let _=reply.send(result);}
                         Command::Connect(peer,reply) => {self.auth.connects.push_back(super::connection::Connecting::new(peer,queued.ticket,reply));}
@@ -2101,9 +2110,11 @@ impl Manager {
             }
         }
     }
-    async fn commit_records(&mut self, records: RecordState, request: Request) -> Result<(), CoreError> {
+    async fn commit_records(&mut self, mut records: RecordState, request: Request) -> Result<(), CoreError> {
         self.ensure_ready(request)?;
-        let old_accepted = self.local()?.records.accepted.as_ref().map(|r| r.hash);
+        let old = self.local()?;
+        records.mark_left_out(&old.records, old, self.services.clock.unix_seconds());
+        let old_accepted = old.records.accepted.as_ref().map(|r| r.hash);
         if self.local()?.records.encode() == records.encode() {
             // Nothing to store; only what is kept in memory may differ.
             if let Some(AccountState::Active(local)) = &mut self.state {
@@ -4648,6 +4659,10 @@ impl Manager {
             || records.lists_revoked(&signed.record)
         {
             Ok(())
+        } else if let Some(taken) =
+            records.take_shorter(signed, self.local()?, self.services.clock.unix_seconds())
+        {
+            taken
         } else {
             // As in `hold`, an older record does not take the place of a held conflict.
             records.observed_seq = records.observed_seq.max(signed.seq);
@@ -4771,6 +4786,12 @@ impl Manager {
             }
             if records.tombstones.len() >= 256 {
                 return Err(unavailable(ErrorCode::StorageFull));
+            }
+            let (target, mut devices) = (intent.target_installation, record.record.devices.iter());
+            if target != local.device.installation_id()
+                && let Some(device) = devices.find(|d| d.installation_id == target)
+            {
+                records.mark_gone(device, self.services.clock.unix_seconds());
             }
             records.tombstones.push(intent);
             // Preserve exact signed packets and receipt obligations, but never
@@ -5088,6 +5109,12 @@ impl Manager {
         };
         contact.new_device = false;
         self.commit_contacts(contacts, request).await
+    }
+    async fn dismiss_gone_devices(&mut self, shown: Vec<super::GoneDevice>) -> Result<(), CoreError> {
+        let request = self.ready()?;
+        let mut records = self.local()?.records.clone();
+        records.gone.retain(|g| !shown.contains(g));
+        self.commit_records(records, request).await
     }
 }
 

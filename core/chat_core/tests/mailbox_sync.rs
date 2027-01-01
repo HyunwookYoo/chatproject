@@ -801,7 +801,7 @@ async fn own_device_renewal_found_by_lookup_keeps_the_account_active() {
 
     // A newer record with other devices is still a list change for the user to confirm.
     let issued = NOW + 23 * 3600 + 120;
-    publish(&net, A, &packet(A, &[A2], A, issued, issued + 600, issued * 1_000_000));
+    publish(&net, A, &packet(A, &[A2, A3], A, issued, issued + 600, issued * 1_000_000));
     let changed = a2.account.refresh_record(a2.peer).await.unwrap_err();
     assert_eq!(changed.code, ErrorCode::RecordConflict);
 }

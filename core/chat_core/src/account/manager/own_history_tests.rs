@@ -706,7 +706,7 @@ async fn no_other_conflict_can_be_replaced() {
             "another recovery" => {
                 record = IdentityRecord { generation: Generation([8; 16]), devices: vec![device(60)], ..record }
             }
-            _ => record.devices.retain(|d| *d != device(41)),
+            _ => record = listing(&record, [record.devices.clone(), vec![device(44)]].concat()),
         }
         match case {
             "an add waits" => wait_for(&mut local, "add"),
@@ -949,6 +949,8 @@ async fn of_two_recoveries_that_press_at_once_one_goes_on() {
 
 #[path = "erase_tests.rs"]
 mod erase_tests;
+#[path = "gone_device_tests.rs"]
+mod gone_device_tests;
 
 /// Another device, whose clock is ahead, changed the list. This one takes device 41 out before its own clock is
 /// that far. The other one did not see it and renews its list after `away`: that stays below the removal.

@@ -581,6 +581,7 @@ mod awaited_tests {
                     tombstones: vec![],
                     pending: vec![],
                     state: PublicationState::Conflict,
+                    gone: vec![],
                 },
             };
             assert_eq!(import.awaited().err().map(|e| e.code), ends, "{name}");

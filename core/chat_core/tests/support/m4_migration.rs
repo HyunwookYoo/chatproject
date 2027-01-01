@@ -59,6 +59,7 @@ pub fn migration_states() -> Vec<Option<StoredPlaintext>> {
         tombstones: vec![],
         pending: vec![],
         state: PublicationState::LocalBlocked,
+        gone: vec![],
     };
     let candidate =
         AccountState::Candidate(derive_device(Secret32::from([18; 32])).unwrap()).encode();
@@ -91,6 +92,7 @@ pub fn migration_states() -> Vec<Option<StoredPlaintext>> {
         tombstones: vec![],
         pending: vec![],
         state: PublicationState::Conflict,
+        gone: vec![],
     };
     records.pending.push(PacketIntent {
         signed: signed(&keys, &device, generation, 12),
@@ -294,6 +296,7 @@ pub fn mls_account(own: (u8, u8), other: (u8, u8)) -> MlsAccount {
         tombstones: vec![],
         pending: vec![],
         state: PublicationState::Observed,
+        gone: vec![],
     };
     let remote = RemoteRecord {
         peer: remote_keys.peer_id(),
@@ -369,6 +372,7 @@ pub fn group_account(seed: u8, own: u8, devices: &[u8], seq: u64) -> (StoredPlai
         tombstones: vec![],
         pending: vec![],
         state: PublicationState::Observed,
+        gone: vec![],
     };
     let state = AccountState::Active(Box::new(LocalAccount {
         keys,

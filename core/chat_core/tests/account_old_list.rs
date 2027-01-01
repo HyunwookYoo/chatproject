@@ -73,7 +73,8 @@ async fn link_new_device(old: &Fixture, net: &Arc<Backend>) -> Fixture {
 }
 
 /// The list changed a minute after A2 last saw it. For days no lookup finds the newer list, only nothing or the
-/// old one. Then A2 meets the newer one on the network, whose nodes refuse A2's, and asks about it.
+/// old one. Then A2 meets the newer one on the network, whose nodes refuse A2's. It asks about it, but
+/// takes one that is good and only lost a device.
 #[tokio::test]
 async fn an_old_list_never_goes_above_the_newer_one() {
     for away in [22 * HOUR, DAY, 5 * DAY, 8 * DAY, 30 * DAY] {
@@ -97,6 +98,13 @@ async fn an_old_list_never_goes_above_the_newer_one() {
                 net.keeps_newest.store(true, Ordering::SeqCst);
                 publish(&net, A, &new);
                 a2.clock.advance_seconds(HOUR).unwrap();
+                let now = now + HOUR;
+                if after.len() < before.len() && now < NOW + 60 + WEEK {
+                    // It takes the list and renews it.
+                    settle!([] as [&Fixture; 0], accepts(&a2, &held(&net)).await && issued(&held(&net), now) == now);
+                    assert_eq!(a2.view().await.devices.len(), after.len(), "{case}");
+                    continue;
+                }
                 settle!([] as [&Fixture; 0], asks_about(&a2, &new).await);
                 assert_eq!(held(&net).as_bytes(), new.as_bytes(), "{case}");
             }
