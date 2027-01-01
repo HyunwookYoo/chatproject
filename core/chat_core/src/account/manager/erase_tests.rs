@@ -174,16 +174,98 @@ async fn every_other_answer_keeps_the_account() {
     }
 }
 
-/// The person knows that the device is out, but no list says it now.
+/// The other device handed the list over, and the lookup finds nothing or an old list (2027-01-01).
 #[tokio::test]
-async fn what_was_seen_before_is_not_enough() {
+async fn a_list_that_was_handed_over_lets_it_go() {
+    for case in ["nothing", "the_old_list", "told_twice", "after_a_restart"] {
+        let mut local = linked_fixture();
+        let (old, list) = (local.records.accepted.clone().unwrap(), without_me(&local));
+        if case == "told_twice" {
+            let told = revoke(&local, &me(&local));
+            local.records.tombstones.push(told);
+        }
+        let mut h = Harness::new(local, (case == "the_old_list").then(|| old.packet.clone())).await;
+        let request = h.manager.ready().unwrap();
+        let _ = h.manager.apply_record_change(&list, request).await;
+        if case == "after_a_restart" {
+            h.reload().await;
+        }
+        assert!(offers(&h), "{case}");
+        assert_eq!(erase(&mut h).await, Ok(()), "{case}");
+        assert!(began(&h), "{case}");
+    }
+}
+
+/// A list that was handed over counts for no more than one that a lookup found.
+#[tokio::test]
+async fn no_other_list_that_was_handed_over_lets_it_go() {
+    for case in [
+        "has_me",
+        "has_my_key",
+        "names_a_device_that_i_revoked",
+        "as_old_as_my_accepted_list",
+        "older",
+        "expired",
+        "not_the_newest",
+        "no_answer",
+        "linked_again_meanwhile",
+        "told_without_a_list",
+    ] {
+        let mut local = linked_fixture();
+        let mut list = without_me(&local);
+        let mut code = ErrorCode::RecordUnavailable;
+        match case {
+            "has_me" => {
+                let devices = vec![me(&local), device(41), device(44)];
+                list = list_of(&local, devices, ACCEPTED_SEQ + 1);
+            }
+            "has_my_key" => {
+                let mut other = me(&local);
+                other.installation_id = device(47).installation_id;
+                list = list_of(&local, vec![device(41), other], ACCEPTED_SEQ + 1);
+            }
+            "names_a_device_that_i_revoked" => {
+                list = list_of(&local, vec![device(41), device(43)], ACCEPTED_SEQ + 1);
+            }
+            "as_old_as_my_accepted_list" => list = list_of(&local, vec![device(41)], ACCEPTED_SEQ),
+            "older" => list = list_of(&local, vec![device(41)], OLD_SEQ),
+            "told_without_a_list" => {
+                let told = revoke(&local, &me(&local));
+                local.records.tombstones.push(told);
+            }
+            _ => {}
+        }
+        let mut h = Harness::new(local, None).await;
+        let request = h.manager.ready().unwrap();
+        if case != "told_without_a_list" {
+            let _ = h.manager.apply_record_change(&list, request).await;
+        }
+        let local = h.manager.local().unwrap();
+        let again = list_of(local, vec![me(local), device(41)], ACCEPTED_SEQ + 2);
+        match case {
+            "expired" => h.clock.set_unix_seconds(2001),
+            "not_the_newest" => {
+                let _ = h.manager.apply_record_change(&again, request).await;
+            }
+            "no_answer" => h.backend.unavailable.store(true, Ordering::SeqCst),
+            "linked_again_meanwhile" => {
+                finds(&h, &again);
+                code = ErrorCode::AccountRestricted;
+            }
+            _ => {}
+        }
+        refused(&mut h, code, case).await;
+    }
+}
+
+/// What a lookup finds counts for more than what was seen before.
+#[tokio::test]
+async fn a_newer_list_keeps_the_account() {
     let mut local = linked_fixture();
     let list = without_me(&local);
     save_conflict(&mut local, &list);
     let mut h = Harness::new(local, None).await;
     assert!(offers(&h));
-    refused(&mut h, ErrorCode::RecordUnavailable, "nothing found").await;
-    finds(&h, &list);
     h.backend.unavailable.store(true, Ordering::SeqCst);
     refused(&mut h, ErrorCode::RecordUnavailable, "no answer").await;
     h.backend.unavailable.store(false, Ordering::SeqCst);
@@ -192,10 +274,13 @@ async fn what_was_seen_before_is_not_enough() {
     let again = list_of(local, vec![me(local), device(41)], ACCEPTED_SEQ + 2);
     finds(&h, &again);
     refused(&mut h, ErrorCode::AccountRestricted, "linked again").await;
-    // The list expires while the lookup is out.
-    finds(&h, &list);
-    *h.backend.clock_after_lookup.lock().unwrap() = Some((h.clock.clone(), 2001));
-    refused(&mut h, ErrorCode::AccountRestricted, "expired by now").await;
+    // The list expires while the lookup is out, whether that finds it or nothing.
+    for (found, code) in [(true, ErrorCode::AccountRestricted), (false, ErrorCode::RecordUnavailable)] {
+        h.clock.set_unix_seconds(NOW);
+        *h.backend.lookup.lock().unwrap() = found.then(|| list.packet.clone());
+        *h.backend.clock_after_lookup.lock().unwrap() = Some((h.clock.clone(), 2001));
+        refused(&mut h, code, "expired by now").await;
+    }
 }
 
 /// A recovery has the right to replace the list that leaves this device out.

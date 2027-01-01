@@ -32,6 +32,9 @@ class AccountModel extends ChangeNotifier {
     rust.ErrorCode.recordUnavailable
         when snapshot?.publication.canReplaceConflict == true =>
       '기기 목록을 찾지 못했어요. 잠시 뒤 다시 눌러 주세요.',
+    // The screen says that the account took this device out. There is no list to confirm.
+    rust.ErrorCode.recordConflict when snapshot?.publication.leftOut == true =>
+      null,
     final code => accountErrorMessage(code),
   };
 

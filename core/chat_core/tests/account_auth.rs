@@ -1,7 +1,7 @@
 #![cfg(all(feature = "test-hooks", debug_assertions))]
 use chat_core::account::{
     AccountHandle, AccountServices, AccountView, DeviceKind, Generation, IdentityRecord, Lookup,
-    PeerId, RecordBackend, RecordDevice, RecordFuture, Secret32, StoreId,
+    PeerId, PublicationState, RecordBackend, RecordDevice, RecordFuture, Secret32, StoreId,
     clock::FakeClock,
     derive_account, derive_device, record_packet, sign_cert,
     storage::{KeyProtector, Store, StoredPlaintext},
@@ -1207,6 +1207,213 @@ async fn future_remote_observation_never_becomes_cache_authority_after_clock_cat
     assert!(a.account.refresh_record(b.peer).await.is_err());
 }
 
+/// A device that the PC revoked gets the signed list without it, and nothing else. It is blocked at once,
+/// whatever it does.
+#[tokio::test]
+async fn a_revoked_device_gets_the_new_list_and_nothing_else() {
+    for seen in [false, true] {
+        let all = packet(4, &[31, 33], 4, NOW, NOW + 600, NOW * 1_000_000);
+        let keys = derive_account(&Secret32::from([4; 32])).unwrap();
+        let peer = keys.peer_id();
+        let backend = Arc::new(Backend {
+            packets: Mutex::new(BTreeMap::from([(peer, all.clone())])),
+            ..Default::default()
+        });
+        let pc = Fixture::new(4, 31, &all, backend.clone()).await;
+        let (endpoint, conn) = raw_peer(&pc, 4, 33, all.clone()).await;
+        let phone = derive_device(Secret32::from([33; 32])).unwrap();
+        // The phone holds its session and answers nothing, also not what the PC asks at the start.
+        while tokio::time::timeout(Duration::from_millis(500), conn.accept_bi()).await.is_ok_and(|s| s.is_ok()) {}
+        let start = tokio::time::Instant::now();
+        pc.account.revoke_device(phone.installation_id()).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        let (_, sessions) = pc.account.mls_test_sessions().await.unwrap();
+        assert!(sessions.is_empty());
+        assert!(closed_by_peer(&conn.accept_bi().await.expect_err("it was sent something")));
+        // The PC dials it once to show it the list, and that dial gives it no more than its own would.
+        let cert = sign_cert(&keys, &phone, DeviceKind::Desktop, NOW).unwrap();
+        let hello = raw_hello(peer, Generation([4; 16]), &cert, &[88; 32]);
+        let told = tokio::time::timeout(Duration::from_secs(5), endpoint.accept()).await;
+        let told = told.expect("the PC did not dial").unwrap().await.unwrap();
+        let (mut send, mut recv) = told.accept_bi().await.unwrap();
+        read_control(&mut recv).await;
+        send_control(&mut send, &control(0, &hello)).await;
+        let list = read_control(&mut recv).await;
+        send_control(&mut send, &control(2, all.as_bytes())).await;
+        let rest = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(64)).await;
+        assert!(rest.unwrap().is_ok_and(|rest| rest.is_empty()), "it got more than the list");
+        assert!(closed_by_peer(&told.closed().await));
+        drop((conn, told, endpoint));
+        if seen {
+            pc.account.refresh_record(peer).await.unwrap();
+        }
+        let new = backend.packets.lock().unwrap()[&peer].clone();
+        assert_ne!(new.as_bytes(), all.as_bytes());
+        assert!(list == control(2, new.as_bytes()), "the dial showed another list");
+        let before = pc.view().await.publication;
+
+        // It shows the list of before (also before it reads anything), one that it renewed, one that it
+        // made up, the new one that it just got, or none at all.
+        let at = NOW + 50;
+        let renewed = packet(4, &[31, 33], 4, at, at + 600, NOW * 1_000_000 + 50);
+        let made_up = packet(4, &[31, 33], 4, at, at + 600, (at + 100) * 1_000_000);
+        let old = || Some(all.clone());
+        let echo = Some(new.clone());
+        for (first, shown) in [(true, old()), (false, old()), (false, Some(renewed)), (false, Some(made_up)), (false, echo), (false, None)] {
+            let (_endpoint, conn) = silent_from(&pc, 33).await;
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send_control(&mut send, &control(0, &hello)).await;
+            if first {
+                send_control(&mut send, &control(2, all.as_bytes())).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let (shown_peer, ..) = hello_parts(&read_control(&mut recv).await);
+            assert_eq!(shown_peer, peer);
+            let list = read_control(&mut recv).await;
+            assert!(list == control(2, new.as_bytes()), "it got another list");
+            // The PC answers others while this one is silent.
+            let view = tokio::time::timeout(Duration::from_secs(1), pc.view()).await;
+            assert!(view.unwrap().publication == before);
+            let Some(shown) = shown else { continue };
+            if !first {
+                send_control(&mut send, &control(2, shown.as_bytes())).await;
+            }
+            let rest = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(64)).await;
+            assert!(rest.unwrap().is_ok_and(|rest| rest.is_empty()), "it got more than the list");
+            assert!(closed_by_peer(&conn.closed().await));
+            assert!(pc.view().await.publication == before);
+        }
+        assert!(pc.account.mls_test_sessions().await.unwrap().1.is_empty());
+    }
+}
+
+/// The PC's own new list, shown back, is no sign that the network has it: the PC goes on putting it.
+#[tokio::test]
+async fn a_list_that_is_only_shown_is_still_put() {
+    for (case, shower) in [("revoked", 33), ("own", 34), ("own session", 34), ("own before the notice", 34)] {
+        let all = packet(4, &[31, 33, 34], 4, NOW, NOW + 600, NOW * 1_000_000);
+        let peer = derive_account(&Secret32::from([4; 32])).unwrap().peer_id();
+        let backend = Arc::new(Backend {
+            packets: Mutex::new(BTreeMap::from([(peer, all.clone())])),
+            ..Default::default()
+        });
+        let pc = Fixture::new(4, 31, &all, backend.clone()).await;
+        // This device takes no notice, so the new list may not be put yet.
+        let before_notice = case == "own before the notice";
+        let silent = if before_notice { Some(raw_peer(&pc, 4, 34, all.clone()).await) } else { None };
+        *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
+        let phone = derive_device(Secret32::from([33; 32])).unwrap();
+        assert!(pc.account.revoke_device(phone.installation_id()).await.is_err());
+        drop(silent);
+        let new = list_for(&pc, 4, 33).await;
+        assert_ne!(new.as_bytes(), all.as_bytes());
+
+        if case == "own session" {
+            let (_endpoint, conn) = raw_peer(&pc, 4, shower, all.clone()).await;
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send_control(&mut send, &control(2, new.as_bytes())).await;
+            read_control(&mut recv).await;
+        } else if case == "revoked" {
+            shows(&pc, 4, shower, &new).await;
+        } else {
+            // It goes away in the middle of the handshake.
+            let before = pc.view().await.publication.observed_seq;
+            let keys = derive_account(&Secret32::from([4; 32])).unwrap();
+            let tablet = derive_device(Secret32::from([shower; 32])).unwrap();
+            let cert = sign_cert(&keys, &tablet, DeviceKind::Desktop, NOW).unwrap();
+            let (_endpoint, conn) = silent_from(&pc, shower).await;
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send_control(&mut send, &control(0, &raw_hello(peer, Generation([4; 16]), &cert, &[88; 32]))).await;
+            read_control(&mut recv).await;
+            read_control(&mut recv).await;
+            send_control(&mut send, &control(2, new.as_bytes())).await;
+            read_control(&mut recv).await;
+            conn.close(0u32.into(), b"");
+            settle(async || pc.view().await.publication.observed_seq != before).await;
+        }
+        let view = pc.view().await.publication;
+        assert!(view.conflict.is_none(), "{case}");
+        // The phone is no device that the PC listens to.
+        let taken = view.accepted.unwrap().devices.iter().all(|d| d.installation_id != phone.installation_id());
+        assert_eq!(taken, shower == 34, "{case}");
+        assert_eq!((view.state, view.pending_count), (PublicationState::Pending, 1), "{case}");
+        assert_eq!(view.pending_notifications.len(), usize::from(before_notice), "{case}");
+
+        *backend.publish_error.lock().unwrap() = None;
+        if before_notice {
+            assert!(backend.publishes.lock().unwrap().is_empty());
+            continue;
+        }
+        pc.account.refresh_record(peer).await.unwrap();
+        assert!(backend.packets.lock().unwrap()[&peer].as_bytes() == new.as_bytes(), "{case}");
+        assert_eq!(pc.view().await.publication.state, PublicationState::Pending, "{case}");
+        pc.account.refresh_record(peer).await.unwrap();
+        let view = pc.view().await.publication;
+        assert_eq!((view.state, view.pending_count), (PublicationState::Observed, 0), "{case}");
+    }
+}
+/// The tablet took the phone out of the list too. It shows its renewal to the PC, whose own list is not out
+/// yet, and the connection breaks. That is no answer to a list, so the PC has nothing to ask.
+#[tokio::test]
+async fn a_dial_that_breaks_after_the_list_makes_no_conflict() {
+    let all = packet(4, &[31, 33, 34], 4, NOW, NOW + 600, NOW * 1_000_000);
+    let keys = derive_account(&Secret32::from([4; 32])).unwrap();
+    let peer = keys.peer_id();
+    let backend = Arc::new(Backend {
+        packets: Mutex::new(BTreeMap::from([(peer, all.clone())])),
+        ..Default::default()
+    });
+    let pc = Fixture::new(4, 31, &all, backend.clone()).await;
+    *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
+    let phone = derive_device(Secret32::from([33; 32])).unwrap();
+    assert!(pc.account.revoke_device(phone.installation_id()).await.is_err());
+    let before = pc.view().await.publication;
+
+    let tablet = raw_endpoint(&pc, 34).await;
+    let device = derive_device(Secret32::from([34; 32])).unwrap();
+    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
+    pc.account.mailbox_sync_now().await.unwrap();
+    let dialed = tokio::time::timeout(Duration::from_secs(10), tablet.accept()).await;
+    let conn = dialed.expect("the PC did not dial").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+    read_control(&mut recv).await;
+    send_control(&mut send, &control(0, &raw_hello(peer, Generation([4; 16]), &cert, &[88; 32]))).await;
+    read_control(&mut recv).await;
+    let at = NOW + 200;
+    let renewal = packet(4, &[31, 34], 4, at, at + 600, at * 1_000_000);
+    send_control(&mut send, &control(2, renewal.as_bytes())).await;
+    // The PC took the list for a renewal, and gives its proof.
+    read_control(&mut recv).await;
+    let (settled, _) = pc.account.mls_test_sessions().await.unwrap();
+    conn.close(0u32.into(), b"");
+    settle(async || pc.account.mls_test_sessions().await.unwrap().0 > settled).await;
+    assert!(pc.view().await.publication == before);
+}
+async fn settle(done: impl AsyncFn() -> bool) {
+    let work = async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), work).await.expect("it did not settle");
+}
+/// The list that a device gets when it says hello.
+async fn list_for(to: &Fixture, seed: u8, device_seed: u8) -> SignedPacket {
+    let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
+    let device = derive_device(Secret32::from([device_seed; 32])).unwrap();
+    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
+    let (_endpoint, conn) = silent_from(to, device_seed).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = raw_hello(keys.peer_id(), Generation([seed; 16]), &cert, &[88; 32]);
+    send_control(&mut send, &control(0, &hello)).await;
+    read_control(&mut recv).await;
+    let list = read_control(&mut recv).await;
+    let mut d = minicbor::Decoder::new(&list);
+    assert_eq!((d.array().unwrap(), d.u8().unwrap(), d.u8().unwrap()), (Some(3), 1, 2));
+    // pkarr puts the time of its last look before the packet.
+    SignedPacket::deserialize(&[&[0; 8], d.bytes().unwrap()].concat()).unwrap()
+}
+
 /// A device dials with this record, and stays until it is refused.
 async fn shows(to: &Fixture, seed: u8, device_seed: u8, signed: &SignedPacket) {
     let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
@@ -1242,20 +1449,8 @@ fn raw_hello(
     minicbor::Encoder::new(&mut hello).bytes(nonce).unwrap();
     hello
 }
-// A separately owned loopback installation performs the actual exporter proof,
-// then can exercise controls a normal revoked target is deliberately not sent.
-async fn raw_peer(
-    receiver: &Fixture,
-    seed: u8,
-    device_seed: u8,
-    signed: SignedPacket,
-) -> (iroh::Endpoint, iroh::endpoint::Connection) {
-    use ed25519_dalek::{Signer, SigningKey};
-    let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
-    let device = derive_device(Secret32::from([device_seed; 32])).unwrap();
-    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
-    let peer = keys.peer_id();
-    let record = chat_core::account::parse_record(&signed, peer, NOW).unwrap();
+/// The endpoint of a device that `receiver` can dial.
+async fn raw_endpoint(receiver: &Fixture, device_seed: u8) -> iroh::Endpoint {
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(iroh::SecretKey::from_bytes(&derive_seed(
             device_seed,
@@ -1289,6 +1484,23 @@ async fn raw_peer(
         .account_target_for_test(ticket)
         .await
         .unwrap();
+    endpoint
+}
+// A separately owned loopback installation performs the actual exporter proof,
+// then can exercise controls a normal revoked target is deliberately not sent.
+async fn raw_peer(
+    receiver: &Fixture,
+    seed: u8,
+    device_seed: u8,
+    signed: SignedPacket,
+) -> (iroh::Endpoint, iroh::endpoint::Connection) {
+    use ed25519_dalek::{Signer, SigningKey};
+    let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
+    let device = derive_device(Secret32::from([device_seed; 32])).unwrap();
+    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
+    let peer = keys.peer_id();
+    let record = chat_core::account::parse_record(&signed, peer, NOW).unwrap();
+    let endpoint = raw_endpoint(receiver, device_seed).await;
     let raw = endpoint.clone();
     let task = tokio::spawn(async move {
         let conn = raw.accept().await.unwrap().await.unwrap();

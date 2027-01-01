@@ -910,7 +910,7 @@ async fn a_saved_conflict_with_an_older_packet_heals_when_a_lookup_gets_no_answe
 }
 
 /// A real conflict stays, with its own evidence, whichever way an older copy of the accepted
-/// record comes in after it.
+/// record comes in after it. A confirm takes it only if it is newer and lists this device.
 #[tokio::test]
 async fn an_older_packet_does_not_end_or_replace_another_conflict() {
     for case in ["membership", "generation", "equal"] {
@@ -935,6 +935,10 @@ async fn an_older_packet_does_not_end_or_replace_another_conflict() {
         local.records.state = PublicationState::Conflict;
         let mut h = Harness::new(local, Some(older.packet.clone())).await;
         for step in ["confirm", "authentication", "refresh", "refresh again"] {
+            // The person can take this one (`own_history_tests.rs`).
+            if (case, step) == ("membership", "confirm") {
+                continue;
+            }
             let result = match step {
                 "confirm" => h.manager.publication(Action::Confirm(held.hash)).await,
                 "authentication" => {

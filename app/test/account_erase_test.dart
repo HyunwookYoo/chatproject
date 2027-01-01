@@ -19,6 +19,7 @@ import 'support/fake_push.dart';
 
 const _released = '이 기기는 계정에서 해제됐어요';
 const _button = '이 기기를 지우고 다시 연결';
+const _changed = '다른 기기에서 목록이 바뀌었어요. 현재 목록을 확인해 주세요.';
 const _noRights =
     '이 기기가 현재 목록에 없어요. 목록 확인으로 권한을 되찾을 수 없어요. 신뢰하는 기기를 통해 다시 연결하거나 복구 방법을 확인해 주세요.';
 
@@ -107,6 +108,18 @@ class _RevokedClient extends ScreenClient {
     return view();
   }
 
+  int looks = 0;
+
+  /// What the core answers while it holds another list.
+  @override
+  Future<void> refreshRecord(List<int> peer) async {
+    looks++;
+    throw const r.CoreError(
+      code: r.ErrorCode.recordConflict,
+      detail: 'fixture',
+    );
+  }
+
   @override
   Future<int> unsentTexts() async {
     if (countError case final error?) throw error;
@@ -166,6 +179,22 @@ void main() {
     expect(find.text('목록 충돌'), findsNothing);
     expect(find.text(_noRights), findsNothing);
     expect(find.text('이 목록 확인'), findsNothing);
+  });
+
+  testWidgets('a look at the list adds no question to the notice', (t) async {
+    final client = _RevokedClient();
+    await devices(t, client);
+    await press(t, '목록 다시 확인');
+    expect(client.looks, 1);
+    expect(find.text(_released), findsOneWidget);
+    expect(find.text(_changed), findsNothing);
+
+    client
+      ..leftOut = false
+      ..emit();
+    await t.pumpAndSettle();
+    await press(t, '목록 다시 확인');
+    expect(find.text(_changed), findsOneWidget);
   });
 
   testWidgets('nothing goes without the second press', (t) async {
