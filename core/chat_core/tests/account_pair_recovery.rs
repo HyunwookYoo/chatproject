@@ -2489,6 +2489,49 @@ async fn an_older_existing_device_links_as_before() {
     }
 }
 
+/// The new device never saw itself in the list, and was taken out of it since. Its lookup at the
+/// resume finds that, so the list from before, which the other device still has, does not count.
+#[tokio::test]
+async fn a_handed_list_older_than_the_one_found_at_the_resume_does_not_count() {
+    use chat_core::account::record_packet;
+    /// Finds nothing, but for one lookup.
+    #[derive(Default)]
+    struct Once(Mutex<Option<pkarr::SignedPacket>>);
+    impl RecordBackend for Once {
+        fn lookup(&self, _: PeerId) -> RecordFuture<'_, Lookup> {
+            let found = self.0.lock().unwrap().take();
+            Box::pin(async { Ok(found.map_or(Lookup::CompletedAbsent, Lookup::Found)) })
+        }
+        fn publish<'a>(&'a self, _: &'a pkarr::SignedPacket) -> RecordFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let (keys, net, e, _) = known_account().await;
+    let alone = e.a.snapshot().await.unwrap().publication.accepted.unwrap();
+    let seen = Arc::new(Once::default());
+    let n = Fixture::new(false, seen.clone()).await;
+    let flow = meet(PairDirection::ExistingDisplays, &e, &n, None).await.unwrap();
+    e.a.pair_test_list(vec![]).await.unwrap();
+    approved(&e, &n, flow).await;
+    phase(&e.a, PairPhase::Observed).await;
+    let tx = n.a.snapshot().await.unwrap().pending_pair_transactions[0];
+    n.a.request_suspend();
+    settled(&n.a).await;
+    n.a.request_resume();
+    settled(&n.a).await;
+
+    let both = net.packets.lock().unwrap()[&keys.peer_id()].as_bytes().to_vec();
+    e.a.pair_test_list(both).await.unwrap();
+    let newer = record_packet(&keys, &alone, (NOW + 60) * 1_000_000).unwrap();
+    *seen.0.lock().unwrap() = Some(newer.clone());
+    let flow = meet(PairDirection::ExistingDisplays, &e, &n, Some(tx)).await.unwrap();
+    assert!(seen.0.lock().unwrap().is_none(), "a lookup found the newer list");
+    approved(&e, &n, flow).await;
+    phase(&e.a, PairPhase::Observed).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+}
+
 /// A bad list after the import changes nothing: the new device goes on looking.
 #[tokio::test]
 async fn a_bad_list_after_the_import_is_dropped() {

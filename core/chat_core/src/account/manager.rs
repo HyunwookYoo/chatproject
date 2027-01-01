@@ -5441,7 +5441,11 @@ impl Manager {
                         && s.transferred()
                         && s.channel
                             .as_ref()
-                            .is_some_and(|c| c.conn.stable_id() == connection)
+                            .is_some_and(|c| {
+                                // A newer list from the lookup of this device decides.
+                                c.conn.stable_id() == connection
+                                    && c.existing_record.as_ref().is_some_and(|r| r.seq <= list.seq)
+                            })
                 });
                 if here && let Ok(request) = self.ready() {
                     let found = Ok(super::Lookup::Found(list.packet));
