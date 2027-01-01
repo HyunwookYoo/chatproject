@@ -18,6 +18,12 @@ pub(crate) enum Input {
         connection: usize,
         body: Result<Vec<u8>, CoreError>,
     },
+    /// A signed list of the account from the existing device (`channel::list_reader`).
+    List {
+        flow: FlowId,
+        connection: usize,
+        list: Box<crate::account::SignedRecord>,
+    },
 }
 pub(crate) struct Runtime {
     #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -26,6 +32,8 @@ pub(crate) struct Runtime {
     pub reached: Option<super::PairTestStop>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub bytes: (usize, usize),
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
+    pub list: Option<Vec<u8>>,
     pub send: mpsc::Sender<Input>,
     pub input: mpsc::Receiver<Input>,
     pub current: Option<Session>,
@@ -40,6 +48,8 @@ impl Default for Runtime {
             reached: None,
             #[cfg(all(feature = "test-hooks", debug_assertions))]
             bytes: (0, 0),
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            list: None,
             send,
             input,
             current: None,

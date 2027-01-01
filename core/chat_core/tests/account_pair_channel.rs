@@ -933,6 +933,8 @@ async fn cached_existing_record_cannot_replace_fresh_pair_authority() {
             .await
             .unwrap();
     let n = Fixture::new(false, Arc::new(Backend::default())).await;
+    // An existing device of an older version: no list but the one of the lookup.
+    e.a.pair_test_list(vec![]).await.unwrap();
     n.route_to(&e).await;
     assert!(n.a.pair_scan(d.qr.clone()).await.is_err());
     assert_eq!(

@@ -2,18 +2,23 @@
 use super::wire::{self, Preface, Qr, Role};
 use crate::CoreError;
 use crate::account::{
-    DeviceKeys, InstallationCert, Lookup, RecordBackend, clock::Clock, parse_record, verify_cert,
-    wire::invalid,
+    DeviceKeys, InstallationCert, Lookup, MAX_ACCOUNT_PACKET_BYTES, PeerId, RecordBackend,
+    SignedRecord, clock::Clock, verify_cert, wire::invalid,
 };
 use hkdf::Hkdf;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 pub(crate) const MAX_FRAME: usize = 65535;
 pub(crate) const MAX_PLAIN: usize = 16 * 1024;
+/// A lookup that takes longer does not hold up a new device that was handed a list. A DHT client
+/// that has just started answers in about 3 s.
+const LOOKUP_WAIT: Duration = Duration::from_secs(5);
+/// How long the handed list may be behind the certificate, which is sent at the same time.
+const LIST_WAIT: Duration = Duration::from_secs(2);
 pub(crate) struct Channel {
     pub conn: Connection,
     send: SendStream,
@@ -22,7 +27,7 @@ pub(crate) struct Channel {
     pub hash: [u8; 32],
     pub sas: String,
     pub candidate_kind: Option<crate::account::DeviceKind>,
-    pub existing_record: Option<crate::account::publication::SignedRecord>,
+    pub existing_record: Option<SignedRecord>,
 }
 impl Drop for Channel {
     fn drop(&mut self) {
@@ -49,6 +54,44 @@ pub(crate) async fn write_frame(send: &mut SendStream, body: &[u8]) -> Result<()
         .await
         .map_err(|_| invalid())?;
     send.write_all(body).await.map_err(|_| invalid())
+}
+/// Gives the other device a signed list, on a stream of its own. The frames of the pairing stream
+/// are read in a fixed order, and an app from before 2027-01-01 does not look at this one. The
+/// account signed the list and the handshake proved the connection, so Noise is not needed here.
+pub(crate) fn hand_list(conn: &Connection, list: Vec<u8>) {
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        if let Ok(mut send) = conn.open_uni().await {
+            let _ = write_frame(&mut send, &list).await;
+            let _ = send.finish();
+        }
+    });
+}
+async fn handed_list(conn: &Connection, peer: PeerId) -> Result<SignedRecord, CoreError> {
+    let mut recv = conn.accept_uni().await.map_err(|_| invalid())?;
+    SignedRecord::decode(&read_frame(&mut recv, MAX_ACCOUNT_PACKET_BYTES).await?, peer)
+}
+/// The list that shows whether the existing device is still in the account. One that the lookup
+/// finds decides. The handed one counts if the lookup finds nothing or gets no answer.
+async fn current_list(
+    backend: &dyn RecordBackend,
+    conn: &Connection,
+    peer: PeerId,
+) -> Result<SignedRecord, CoreError> {
+    let found = tokio::select! {biased;
+        found = backend.lookup(peer) => found,
+        Ok(list) = async {
+            tokio::time::sleep(LOOKUP_WAIT).await;
+            handed_list(conn, peer).await
+        } => return Ok(list),
+    };
+    if let Ok(Lookup::Found(packet)) = found {
+        return SignedRecord::new(packet, peer);
+    }
+    match tokio::time::timeout(LIST_WAIT, handed_list(conn, peer)).await {
+        Ok(Ok(list)) => Ok(list),
+        _ => Err(found.err().unwrap_or_else(invalid)),
+    }
 }
 impl Channel {
     pub(super) async fn send(&mut self, plain: &[u8]) -> Result<usize, CoreError> {
@@ -143,6 +186,8 @@ pub(crate) struct Establish<'a> {
     pub prepared: Prepared,
     pub device: &'a DeviceKeys,
     pub cert: Option<&'a InstallationCert>,
+    /// The list that the existing device hands over.
+    pub list: Option<Vec<u8>>,
     pub backend: Arc<dyn RecordBackend>,
     pub clock: &'a dyn Clock,
 }
@@ -153,6 +198,7 @@ pub(crate) async fn establish(args: Establish<'_>) -> Result<(Channel, RecvStrea
         prepared,
         device,
         cert,
+        list,
         backend,
         clock,
     } = args;
@@ -230,6 +276,9 @@ pub(crate) async fn establish(args: Establish<'_>) -> Result<(Channel, RecvStrea
         &hash,
         &prologue_hash,
     )?;
+    if let Some(list) = list {
+        hand_list(&channel.conn, list);
+    }
     channel
         .send(&cert.map(InstallationCert::to_bytes).unwrap_or_else(|| {
             vec![
@@ -250,21 +299,16 @@ pub(crate) async fn establish(args: Establish<'_>) -> Result<(Channel, RecvStrea
         {
             return Err(invalid());
         }
-        let Lookup::Found(packet) = backend.lookup(peer).await? else {
-            return Err(invalid());
-        };
+        let list = current_list(&*backend, &channel.conn, peer).await?;
         // Authority is evaluated at acceptance, after the final network await.
         // The clock may have advanced or rolled back during lookup/handshake.
         let now = clock.unix_seconds();
         if cert.created_at > now.saturating_add(300) {
             return Err(invalid());
         }
-        let record = parse_record(&packet, peer, now)?;
-        if !crate::account::publication::SignedRecord::new(packet.clone(), peer)?.current(now) {
-            return Err(invalid());
-        }
-        if record.is_expired(now)
-            || !record.devices.iter().any(|d| {
+        if !list.current(now)
+            || list.record.is_expired(now)
+            || !list.record.devices.iter().any(|d| {
                 d.installation_id == cert.installation_id
                     && d.transport_public_key == cert.transport_public_key
                     && d.kind == cert.kind
@@ -272,9 +316,7 @@ pub(crate) async fn establish(args: Establish<'_>) -> Result<(Channel, RecvStrea
         {
             return Err(invalid());
         }
-        channel.existing_record = Some(crate::account::publication::SignedRecord::new(
-            packet, peer,
-        )?);
+        channel.existing_record = Some(list);
     } else {
         channel.candidate_kind = Some(match certificate.as_slice() {
             [0x82, 1, 0] => crate::account::DeviceKind::Desktop,
@@ -291,6 +333,27 @@ fn sas(hash: &[u8; 32], psk: &[u8; 32]) -> Result<String, CoreError> {
         .map_err(|_| invalid())?;
     let code = data_encoding::BASE32_NOPAD.encode(&*bytes);
     Ok(format!("{}-{}", &code[..4], &code[4..]))
+}
+/// Passes on the lists that the existing device hands over after the handshake.
+pub(crate) fn list_reader(
+    conn: Connection,
+    peer: PeerId,
+    flow: crate::account::FlowId,
+    input: mpsc::Sender<super::session::Input>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            let list = tokio::select! {biased;_=cancel.cancelled()=>break,list=handed_list(&conn,peer)=>list};
+            let Ok(list) = list else { break };
+            let message = super::session::Input::List {
+                flow,
+                connection: conn.stable_id(),
+                list: Box::new(list),
+            };
+            tokio::select! {biased;_=cancel.cancelled()=>break,result=input.send(message)=>if result.is_err(){break}}
+        }
+    });
 }
 pub(crate) fn reader(
     mut recv: RecvStream,

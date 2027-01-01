@@ -43,6 +43,8 @@ struct Backend {
     older: Mutex<Option<(usize, pkarr::SignedPacket)>>,
     /// Every put is refused: the network holds a more recent record.
     refuse_publish: std::sync::atomic::AtomicBool,
+    /// The next put is stored and gets no answer.
+    stores_unanswered: std::sync::atomic::AtomicBool,
     publication_packets: Mutex<Vec<Vec<u8>>>,
 }
 impl RecordBackend for Backend {
@@ -101,6 +103,9 @@ impl RecordBackend for Backend {
                 .lock()
                 .unwrap()
                 .insert(PeerId(p.as_bytes()[..32].try_into().unwrap()), p.clone());
+            if self.stores_unanswered.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(CoreError::new(chat_core::ErrorCode::RecordUnavailable, "no answer"));
+            }
             Ok(())
         })
     }
@@ -1401,6 +1406,8 @@ async fn finished(e: &Fixture, n: &Fixture) {
 async fn a_cancel_after_completion_harms_neither_side() {
     for by_existing in [true, false] {
         let (e, n, _, f) = linking().await;
+        // The new device has to look for the list, which takes a second.
+        e.a.pair_test_list(vec![]).await.unwrap();
         e.a.pair_approve(f).await.unwrap();
         phase(&e.a, PairPhase::Observed).await;
         assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
@@ -1421,6 +1428,7 @@ async fn a_cancel_after_completion_harms_neither_side() {
 #[tokio::test]
 async fn a_new_device_finishes_after_the_connection_ended() {
     let (e, n, _, f) = linking().await;
+    e.a.pair_test_list(vec![]).await.unwrap();
     e.a.pair_approve(f).await.unwrap();
     phase(&e.a, PairPhase::Observed).await;
     e.a.request_suspend();
@@ -2214,4 +2222,283 @@ async fn a_device_in_the_list_is_observed_when_the_lookup_finds_nothing() {
     .await
     .unwrap();
     assert_eq!(packets(&seen.net).len(), 3);
+}
+
+/// The network as a device sees it whose DHT client has just started: the first `silent` lookups
+/// find nothing, or get no answer at all if `hangs`, though the list is there.
+struct Cold {
+    net: Arc<Backend>,
+    silent: std::sync::atomic::AtomicUsize,
+    hangs: bool,
+}
+impl Cold {
+    fn new(net: &Arc<Backend>, silent: usize, hangs: bool) -> Arc<Self> {
+        Arc::new(Self { net: net.clone(), silent: silent.into(), hangs })
+    }
+}
+impl RecordBackend for Cold {
+    fn lookup(&self, p: PeerId) -> RecordFuture<'_, Lookup> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let silent = self.silent.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok();
+        match (silent, self.hangs) {
+            (true, true) => Box::pin(std::future::pending()),
+            (true, false) => Box::pin(async { Ok(Lookup::CompletedAbsent) }),
+            _ => self.net.lookup(p),
+        }
+    }
+    fn publish<'a>(&'a self, p: &'a pkarr::SignedPacket) -> RecordFuture<'a, ()> {
+        self.net.publish(p)
+    }
+}
+const DIRECTIONS: [PairDirection; 2] = [PairDirection::NewDisplays, PairDirection::ExistingDisplays];
+/// The two devices reach each other over a new QR. An error if the new device refuses the other.
+async fn meet(
+    direction: PairDirection,
+    e: &Fixture,
+    n: &Fixture,
+    tx: Option<TxId>,
+) -> Result<FlowId, ErrorCode> {
+    let (owner, scanner) = if direction == PairDirection::NewDisplays { (n, e) } else { (e, n) };
+    let d = owner.a.pair_begin(direction, tx).await.unwrap();
+    scanner.route_to(owner).await;
+    scanner.a.pair_scan(d.qr.clone()).await.map_err(|error| error.code)?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            // The existing device sees the code before the new one has checked it.
+            let scanned = scanner.a.pair_view().await.unwrap();
+            if scanned.is_none() {
+                return Err(ErrorCode::AuthFailed);
+            }
+            if owner.a.pair_view().await.unwrap().is_some_and(|v| v.sas.is_some()) {
+                return Ok(d.flow);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the new device accepts or refuses")
+}
+async fn approved(e: &Fixture, n: &Fixture, flow: FlowId) {
+    confirm_wait(e, n, flow).await;
+    e.a.pair_approve(flow).await.unwrap();
+}
+
+/// No lookup of the new device finds the list, or gets an answer. The existing device hands it over.
+#[tokio::test]
+async fn a_device_links_though_no_lookup_finds_the_list() {
+    for direction in DIRECTIONS {
+        for hangs in [false, true] {
+            let net = Arc::new(Backend::default());
+            let e = Fixture::new(true, net.clone()).await;
+            let n = Fixture::new(false, Cold::new(&net, usize::MAX, hangs)).await;
+            let started = std::time::Instant::now();
+            let flow = meet(direction, &e, &n, None).await.unwrap();
+            let met = started.elapsed();
+            approved(&e, &n, flow).await;
+            let started = std::time::Instant::now();
+            finished(&e, &n).await;
+            eprintln!("{direction:?} hangs={hangs}: code after {met:?}, active after {:?}", started.elapsed());
+            assert!(started.elapsed() < Duration::from_secs(3), "no wait for the lookups");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_device_links_when_its_first_lookups_find_nothing() {
+    for silent in 1..=4 {
+        let net = Arc::new(Backend::default());
+        let e = Fixture::new(true, net.clone()).await;
+        let n = Fixture::new(false, Cold::new(&net, silent, false)).await;
+        let flow = meet(PairDirection::ExistingDisplays, &e, &n, None).await.unwrap();
+        approved(&e, &n, flow).await;
+        finished(&e, &n).await;
+    }
+}
+
+/// A link that broke off before or after the import goes on with a new QR.
+#[tokio::test]
+async fn a_broken_off_link_resumes_though_no_lookup_finds_the_list() {
+    for direction in DIRECTIONS {
+        for stop in [PairTestStop::NBeforeImport, PairTestStop::NAfterImport] {
+            let net = Arc::new(Backend::default());
+            let e = Fixture::new(true, net.clone()).await;
+            let n = Fixture::new(false, Cold::new(&net, usize::MAX, false)).await;
+            let flow = meet(direction, &e, &n, None).await.unwrap();
+            n.a.pair_test_stop(stop).await.unwrap();
+            approved(&e, &n, flow).await;
+            reached(&n.a, stop).await;
+            let tx = n.a.snapshot().await.unwrap().pending_pair_transactions[0];
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while e.a.pair_view().await.unwrap().is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let flow = meet(direction, &e, &n, Some(tx)).await.unwrap();
+            approved(&e, &n, flow).await;
+            finished(&e, &n).await;
+        }
+    }
+}
+
+/// The connection ended before the list with the new device went out. A resumed link hands it over.
+#[tokio::test]
+async fn a_resumed_link_hands_over_a_list_that_is_out_already() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for direction in DIRECTIONS {
+        let net = Arc::new(Backend::default());
+        let e = Fixture::new(true, net.clone()).await;
+        let n = Fixture::new(false, Cold::new(&net, usize::MAX, false)).await;
+        let flow = meet(direction, &e, &n, None).await.unwrap();
+        net.hold_publish.store(true, SeqCst);
+        approved(&e, &n, flow).await;
+        phase(&e.a, PairPhase::PublishPending).await;
+        let tx = n.a.snapshot().await.unwrap().pending_pair_transactions[0];
+        n.a.request_suspend();
+        settled(&n.a).await;
+        net.hold_publish.store(false, SeqCst);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !e.a.snapshot().await.unwrap().pending_pair_transactions.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        n.a.request_resume();
+        settled(&n.a).await;
+        assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+        let flow = meet(direction, &e, &n, Some(tx)).await.unwrap();
+        approved(&e, &n, flow).await;
+        finished(&e, &n).await;
+    }
+}
+
+/// The put got no answer but is stored. The list goes over once the next lookup shows that.
+#[tokio::test]
+async fn a_list_whose_put_got_no_answer_is_handed_over() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let net = Arc::new(Backend::default());
+    let e = Fixture::new(true, net.clone()).await;
+    let n = Fixture::new(false, Cold::new(&net, usize::MAX, false)).await;
+    let flow = meet(PairDirection::ExistingDisplays, &e, &n, None).await.unwrap();
+    net.stores_unanswered.store(true, SeqCst);
+    approved(&e, &n, flow).await;
+    finished(&e, &n).await;
+}
+
+/// An account with a known key, and a new device that no lookup helps.
+async fn known_account() -> (chat_core::account::AccountKeys, Arc<Backend>, Fixture, Fixture) {
+    use chat_core::account::{derive_account, encode_recovery};
+    let net = Arc::new(Backend::default());
+    let e = Fixture::new(false, net.clone()).await;
+    let entropy = Secret32::from([42; 32]);
+    e.a.recover(encode_recovery(&entropy).unwrap(), true).await.unwrap();
+    let keys = derive_account(&entropy).unwrap();
+    e.a.refresh_record(keys.peer_id()).await.unwrap();
+    let n = Fixture::new(false, Cold::new(&net, usize::MAX, false)).await;
+    (keys, net, e, n)
+}
+
+#[tokio::test]
+async fn a_handed_list_passes_the_checks_of_one_from_a_lookup() {
+    use chat_core::account::{IdentityRecord, InstallationId, derive_account, record_packet};
+    const DAY: u64 = 24 * 3600;
+    let (keys, _, e, n) = known_account().await;
+    let good = e.a.snapshot().await.unwrap().publication.accepted.unwrap();
+    let signed = |record: &IdentityRecord, seconds: u64| {
+        record_packet(&keys, record, seconds * 1_000_000).unwrap().as_bytes().to_vec()
+    };
+    let expired = IdentityRecord { issued_at: NOW - 8 * DAY, expires_at: NOW - DAY, ..good.clone() };
+    let early = IdentityRecord { issued_at: NOW + 301, expires_at: NOW + DAY, ..good.clone() };
+    let mut without = good.clone();
+    without.devices[0].installation_id = InstallationId([9; 32]);
+    let mut other_transport = good.clone();
+    other_transport.devices[0].transport_public_key = [9; 32];
+    let mut other_kind = good.clone();
+    other_kind.devices[0].kind = chat_core::account::DeviceKind::Mobile;
+    let stranger = derive_account(&Secret32::from([43; 32])).unwrap();
+    let mut forged = signed(&good, NOW);
+    forged[40] ^= 1;
+    for (name, list) in [
+        ("none", vec![]),
+        ("expired", signed(&expired, NOW - 8 * DAY)),
+        ("from the future", signed(&early, NOW)),
+        ("seq from the future", signed(&good, NOW + 301)),
+        ("without the device", signed(&without, NOW)),
+        ("with another transport key", signed(&other_transport, NOW)),
+        ("with another kind", signed(&other_kind, NOW)),
+        ("of another account", record_packet(&stranger, &good, NOW * 1_000_000).unwrap().as_bytes().to_vec()),
+        ("with a bad signature", forged),
+        ("too long", vec![7; 1001]),
+        ("no list at all", b"no list".to_vec()),
+    ] {
+        e.a.pair_test_list(list).await.unwrap();
+        for direction in DIRECTIONS {
+            assert!(meet(direction, &e, &n, None).await.is_err(), "a list {name}");
+            assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::Candidate, "a list {name}");
+            for f in [&e, &n] {
+                if let Some(pair) = f.a.pair_view().await.unwrap() {
+                    f.a.pair_cancel(pair.flow).await.unwrap();
+                }
+            }
+        }
+    }
+    e.a.pair_test_list(signed(&good, NOW)).await.unwrap();
+    meet(PairDirection::ExistingDisplays, &e, &n, None).await.unwrap();
+}
+
+/// What the lookup finds decides, whatever the other device hands over.
+#[tokio::test]
+async fn a_list_that_the_lookup_finds_decides() {
+    use chat_core::account::{InstallationId, record_packet};
+    let (keys, net, e, _) = known_account().await;
+    let good = e.a.snapshot().await.unwrap().publication.accepted.unwrap();
+    let mut without = good.clone();
+    without.devices[0].installation_id = InstallationId([9; 32]);
+    let found = Arc::new(Backend::default());
+    let n = Fixture::new(false, found.clone()).await;
+    for (name, seconds) in [("newer", NOW + 60), ("older", NOW - 60)] {
+        let list = record_packet(&keys, &without, seconds * 1_000_000).unwrap();
+        found.packets.lock().unwrap().insert(keys.peer_id(), list);
+        for direction in DIRECTIONS {
+            assert!(meet(direction, &e, &n, None).await.is_err(), "a {name} list without the device");
+            for f in [&e, &n] {
+                if let Some(pair) = f.a.pair_view().await.unwrap() {
+                    f.a.pair_cancel(pair.flow).await.unwrap();
+                }
+            }
+        }
+    }
+    let good = net.packets.lock().unwrap()[&keys.peer_id()].clone();
+    found.packets.lock().unwrap().insert(keys.peer_id(), good);
+    meet(PairDirection::ExistingDisplays, &e, &n, None).await.unwrap();
+}
+
+/// An existing device of an older version hands nothing over. Its link goes as it did.
+#[tokio::test]
+async fn an_older_existing_device_links_as_before() {
+    for direction in DIRECTIONS {
+        let net = Arc::new(Backend::default());
+        let e = Fixture::new(true, net.clone()).await;
+        let n = Fixture::new(false, net).await;
+        e.a.pair_test_list(vec![]).await.unwrap();
+        let flow = meet(direction, &e, &n, None).await.unwrap();
+        approved(&e, &n, flow).await;
+        phase(&e.a, PairPhase::Observed).await;
+        assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+        finished(&e, &n).await;
+    }
+}
+
+/// A bad list after the import changes nothing: the new device goes on looking.
+#[tokio::test]
+async fn a_bad_list_after_the_import_is_dropped() {
+    let (e, n, _, flow) = linking().await;
+    e.a.pair_test_list(b"no list".to_vec()).await.unwrap();
+    e.a.pair_approve(flow).await.unwrap();
+    phase(&e.a, PairPhase::Observed).await;
+    assert_eq!(n.a.snapshot().await.unwrap().phase, AccountPhase::PendingImport);
+    assert!(n.a.pair_view().await.unwrap().is_some(), "the channel stays");
+    finished(&e, &n).await;
 }

@@ -148,6 +148,8 @@ enum Command {
     PairTestBytes(oneshot::Sender<Result<(usize,usize),CoreError>>),
     #[cfg(all(feature="test-hooks",debug_assertions))]
     PairTestReached(oneshot::Sender<Result<Option<super::PairTestStop>,CoreError>>),
+    #[cfg(all(feature="test-hooks",debug_assertions))]
+    PairTestList(Vec<u8>,oneshot::Sender<Result<(),CoreError>>),
     DiscardPending(oneshot::Sender<Result<(),CoreError>>),
     Erase(Option<PathBuf>,oneshot::Sender<Result<(),CoreError>>),
     UnsentTexts(oneshot::Sender<Result<u32,CoreError>>),
@@ -255,6 +257,8 @@ impl Command {
             Self::PairTestBytes(reply)=>{let _=reply.send(Err(error));}
             #[cfg(all(feature="test-hooks",debug_assertions))]
             Self::PairTestReached(reply)=>{let _=reply.send(Err(error));}
+            #[cfg(all(feature="test-hooks",debug_assertions))]
+            Self::PairTestList(_,reply)=>{let _=reply.send(Err(error));}
             Self::DiscardPending(reply)|Self::Erase(_,reply)=>{let _=reply.send(Err(error));}
             Self::UnsentTexts(reply)=>{let _=reply.send(Err(error));}
             Self::PairBegin(_,_,reply)=>{let _=reply.send(Err(error));}
@@ -365,6 +369,10 @@ impl AccountHandle {
     pub async fn pair_test_bytes(&self)->Result<(usize,usize),CoreError>{self.send(Command::PairTestBytes).await}
     #[cfg(all(feature="test-hooks",debug_assertions))]
     pub async fn pair_test_reached(&self)->Result<Option<super::PairTestStop>,CoreError>{self.send(Command::PairTestReached).await}
+    /// Hands `bytes` to the new device of a link in place of a list, or nothing if empty: an app
+    /// from before 2027-01-01.
+    #[cfg(all(feature="test-hooks",debug_assertions))]
+    pub async fn pair_test_list(&self,bytes:Vec<u8>)->Result<(),CoreError>{self.send(|reply|Command::PairTestList(bytes,reply)).await}
     pub(crate) fn open(
         runtime: &tokio::runtime::Handle,
         root: &Path,
@@ -1250,9 +1258,36 @@ impl Manager {
         if let Some(s) = &mut self.pair.current {
             s.phase = Some(super::PairPhase::ReceiptVerified);
         }
+        // A resumed link: the list can have the device already.
+        if let Some(accepted) = &self.local()?.records.accepted {
+            self.hand_over(accepted);
+        }
         // The transfer is over. The schedule looks the list up, adds the device and publishes.
         self.publish_now();
         Ok(())
+    }
+    /// What a new device gets of my signed `list`.
+    fn handed(&self, list: &super::SignedRecord) -> Option<Vec<u8>> {
+        #[cfg(all(feature = "test-hooks", debug_assertions))]
+        if let Some(list) = &self.pair.list {
+            return (!list.is_empty()).then(|| list.clone());
+        }
+        Some(list.packet.as_bytes().to_vec())
+    }
+    /// Gives `list` to the new device that has just stored the keys, if the list has it: its own
+    /// lookups can miss the list for minutes.
+    fn hand_over(&self, list: &super::SignedRecord) {
+        let session = self.pair.current.as_ref().filter(|s| s.transferred());
+        if let Some(channel) = session.and_then(|s| s.channel.as_ref())
+            && channel.remote.role == super::pair::wire::Role::New
+            && list.record.devices.iter().any(|d| {
+                d.installation_id == channel.remote.installation
+                    && d.transport_public_key == channel.remote.transport
+            })
+            && let Some(list) = self.handed(list)
+        {
+            super::pair::channel::hand_list(&channel.conn, list);
+        }
     }
     fn publish_now(&mut self) {
         self.publish_retry.reset();
@@ -1551,6 +1586,8 @@ impl Manager {
                         Command::PairTestBytes(reply)=>{let _=reply.send(Ok(self.pair.bytes));}
                         #[cfg(all(feature="test-hooks",debug_assertions))]
                         Command::PairTestReached(reply)=>{let _=reply.send(Ok(self.pair.reached));}
+                        #[cfg(all(feature="test-hooks",debug_assertions))]
+                        Command::PairTestList(list,reply)=>{self.pair.list=Some(list);let _=reply.send(Ok(()));}
                         Command::DiscardPending(reply)=>{let result=self.discard_pending().await;let _=reply.send(result);}
                         Command::Erase(push_dir,reply)=>{
                             let result=self.erase(push_dir).await;
@@ -2104,6 +2141,7 @@ impl Manager {
             self.auth
                 .registry
                 .sync_record(record, self.auth.cancel.child_token());
+            self.hand_over(record);
         }
         result
     }
@@ -2479,6 +2517,7 @@ impl Manager {
                 }
                 return Err(error);
             }
+            self.hand_over(&intent.signed);
             let now = self.services.clock.unix_seconds();
             self.publish_retry
                 .kept(intent.signed.hash, now, publish_retry::keep_alive_delay());
@@ -5289,6 +5328,11 @@ impl Manager {
             } else {
                 None
             };
+            let list = if local_role == Role::Existing {
+                self.local()?.records.accepted.as_ref().and_then(|list| self.handed(list))
+            } else {
+                None
+            };
             let (channel, recv) = self
                 .service(
                     request,
@@ -5298,6 +5342,7 @@ impl Manager {
                         prepared,
                         device,
                         cert,
+                        list,
                         backend,
                         clock: &*self.services.clock,
                     })),
@@ -5325,6 +5370,15 @@ impl Manager {
                 self.pair.send.clone(),
                 session.cancel.clone(),
             );
+            if let Some(peer) = channel.remote.existing {
+                channel::list_reader(
+                    conn.clone(),
+                    peer,
+                    session.qr.flow,
+                    self.pair.send.clone(),
+                    session.cancel.clone(),
+                );
+            }
             session.channel = Some(channel);
             Ok(())
         }
@@ -5372,6 +5426,28 @@ impl Manager {
                     };
                     if result.is_err() {
                         self.pair.current = None;
+                    }
+                }
+            }
+            // Counts like one that the lookup of a pending import found. One that does not finish
+            // the link is dropped, and the lookups go on.
+            Input::List {
+                flow,
+                connection,
+                list,
+            } => {
+                let here = self.pair.current.as_ref().is_some_and(|s| {
+                    s.qr.flow == flow
+                        && s.transferred()
+                        && s.channel
+                            .as_ref()
+                            .is_some_and(|c| c.conn.stable_id() == connection)
+                });
+                if here && let Ok(request) = self.ready() {
+                    let found = Ok(super::Lookup::Found(list.packet));
+                    let result = self.refresh_import(request, found).await;
+                    if result.is_ok() {
+                        self.attempt_ended(&result);
                     }
                 }
             }
