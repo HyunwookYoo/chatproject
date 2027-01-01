@@ -32,6 +32,8 @@ struct Backend {
     packets: Mutex<BTreeMap<PeerId, SignedPacket>>,
     offline: AtomicBool,
     publish_error: Mutex<Option<ErrorCode>>,
+    /// How long a put takes.
+    put_takes: Mutex<Duration>,
     publishes: Mutex<Vec<SignedPacket>>,
     lookup_holds: Mutex<BTreeMap<PeerId,Arc<tokio::sync::Notify>>>,
     lookup_starts: Mutex<Vec<PeerId>>,
@@ -140,6 +142,8 @@ impl RecordBackend for Backend {
     fn publish<'a>(&'a self, packet: &'a SignedPacket) -> RecordFuture<'a, ()> {
         Box::pin(async move {
             self.publishes.lock().unwrap().push(packet.clone());
+            let takes = *self.put_takes.lock().unwrap();
+            tokio::time::sleep(takes).await;
             if let Some(code) = *self.publish_error.lock().unwrap() {
                 return Err(CoreError::new(code, "injected publish failure"));
             }

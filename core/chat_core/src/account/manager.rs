@@ -2425,9 +2425,14 @@ impl Manager {
                 );
             }
         }
+        // The commit forgets the relay of a device that is out.
+        let relays = self.auth.relays.clone();
         // Includes observed floors and conflicting signed evidence on Err.
         self.commit_records(records, request).await?;
         result?;
+        if let Action::Revoke(target) = action {
+            self.tell_revoked(target, &relays);
+        }
         let backend = self.services.backend()?;
         let pending = self.local()?.records.pending.clone();
         for intent in pending {
@@ -2497,6 +2502,40 @@ impl Manager {
         }
         // A publish ACK is deliberately not an observation or completion.
         Ok(())
+    }
+    /// Shows `target`, which this device just revoked and blocked, the list without it, once and on a dial
+    /// of its own. The notice and the put that follow may take 10 s each, and the actor takes no dial of
+    /// that device meanwhile. Nothing waits for how this ends: the device asks by itself too.
+    fn tell_revoked(
+        &self,
+        target: InstallationId,
+        relays: &std::collections::BTreeMap<iroh::EndpointId, iroh::RelayUrl>,
+    ) {
+        let Some(AccountState::Active(local)) = self.copy_state() else { return };
+        let transport = local.records.tombstones.iter().find(|t| t.target_installation == target);
+        let id = transport.and_then(|t| iroh::EndpointId::from_bytes(&t.target_transport).ok());
+        let (Some(id), Some(record)) = (id, local.records.accepted.clone()) else { return };
+        let to = relays.get(&id).cloned().into_iter();
+        let to = to.fold(iroh::EndpointAddr::from(id), iroh::EndpointAddr::with_relay_url);
+        let network = self.shared.network.clone();
+        let clock = self.services.clock.clone();
+        let cancel = self.auth.cancel.child_token();
+        tokio::spawn(async move {
+            let work = async {
+                let conn = network.dial_account(to).await?;
+                let (own, mut shown) = (local.keys.peer_id(), None);
+                // It never gives a grant to a device that is out.
+                let refused =
+                    super::auth::authenticate(conn.clone(), own, &local, &record, &*clock, &mut shown, None, None);
+                let refused = refused.await.map(|_| ());
+                conn.close(0u32.into(), b"account authentication failed");
+                refused
+            };
+            tokio::select! {biased;
+                _ = cancel.cancelled() => {},
+                _ = tokio::time::timeout(Duration::from_secs(10), work) => {},
+            }
+        });
     }
     fn retry_open(&mut self) -> Result<u64, CoreError> {
         let previous = *self.shared.requests.borrow();

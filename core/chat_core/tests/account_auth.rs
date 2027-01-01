@@ -1229,16 +1229,28 @@ async fn a_revoked_device_gets_the_new_list_and_nothing_else() {
         let (_, sessions) = pc.account.mls_test_sessions().await.unwrap();
         assert!(sessions.is_empty());
         assert!(closed_by_peer(&conn.accept_bi().await.expect_err("it was sent something")));
-        drop((conn, endpoint));
+        // The PC dials it once to show it the list, and that dial gives it no more than its own would.
+        let cert = sign_cert(&keys, &phone, DeviceKind::Desktop, NOW).unwrap();
+        let hello = raw_hello(peer, Generation([4; 16]), &cert, &[88; 32]);
+        let told = tokio::time::timeout(Duration::from_secs(5), endpoint.accept()).await;
+        let told = told.expect("the PC did not dial").unwrap().await.unwrap();
+        let (mut send, mut recv) = told.accept_bi().await.unwrap();
+        read_control(&mut recv).await;
+        send_control(&mut send, &control(0, &hello)).await;
+        let list = read_control(&mut recv).await;
+        send_control(&mut send, &control(2, all.as_bytes())).await;
+        let rest = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(64)).await;
+        assert!(rest.unwrap().is_ok_and(|rest| rest.is_empty()), "it got more than the list");
+        assert!(closed_by_peer(&told.closed().await));
+        drop((conn, told, endpoint));
         if seen {
             pc.account.refresh_record(peer).await.unwrap();
         }
         let new = backend.packets.lock().unwrap()[&peer].clone();
         assert_ne!(new.as_bytes(), all.as_bytes());
+        assert!(list == control(2, new.as_bytes()), "the dial showed another list");
         let before = pc.view().await.publication;
 
-        let cert = sign_cert(&keys, &phone, DeviceKind::Desktop, NOW).unwrap();
-        let hello = raw_hello(peer, Generation([4; 16]), &cert, &[88; 32]);
         // It shows the list of before (also before it reads anything), one that it renewed, one that it
         // made up, the new one that it just got, or none at all.
         let at = NOW + 50;

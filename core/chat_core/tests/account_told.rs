@@ -148,3 +148,35 @@ async fn a_third_device_that_was_off_learns_of_the_new_list_at_the_meeting() {
     only_the_phone_is_out(&a1, &[&a2, &a3, &b1]).await;
     assert!(a2.view().await.publication == before.0);
 }
+
+/// On a real network the put of the list takes seconds, and the notice waits for a device whose link is
+/// lost. The phone waits for neither.
+#[tokio::test]
+async fn a_phone_learns_it_before_the_notice_and_the_put_are_over() {
+    for (lost, put) in [(false, 3), (false, 10), (true, 0)] {
+        let (mut a, _b1, net, _conv) = accounts(&[A1, A2, A3], &[B1]).await;
+        let (a1, a2, a3) = (a.remove(0), a.remove(0), a.remove(0));
+        meet(&a2, &a3).await;
+        meet(&a2, &a1).await;
+        if lost {
+            a2.account.mailbox_test_mute(id_of(A3)).await.unwrap();
+        }
+        *net.put_takes.lock().unwrap() = Duration::from_secs(put);
+        let start = Instant::now();
+        let revoke = async {
+            let _ = a2.account.revoke_device(id_of(A1)).await;
+            start.elapsed()
+        };
+        let learn = async {
+            // The lookup of the revoke goes before.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            net.misses.store(true, Ordering::SeqCst);
+            real_time("before the put", &[&a1, &a2, &a3], async || is_left_out(&a1).await).await;
+            start.elapsed()
+        };
+        let (revoked, learned) = tokio::join!(revoke, learn);
+        println!("link lost {lost}, put {put} s: the revoke took {revoked:?}, the phone knew after {learned:?}");
+        assert!(revoked > Duration::from_millis(2_900) && learned < Duration::from_millis(2_500), "{learned:?}");
+        assert!(!reaches(&a2, A1).await && sessions(&a1).await == 0);
+    }
+}
