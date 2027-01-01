@@ -166,6 +166,79 @@ void main() {
       },
     );
   }
+  Future<void> run(MessageFixture fixture, Duration timeout) =>
+      runMessageScenario(
+        fixture.controller,
+        fixture.participants.values.toList(),
+        restart: (old, {bool freshStore = false}) async {
+          if (freshStore) {
+            fixture.generations[old.name] = fixture.generations[old.name]! + 1;
+            fixture.active[old.name] = false;
+            fixture.contacts[old.name] = false;
+            fixture.rows.clear();
+            fixture.received.clear();
+          }
+          return fixture.join(old.name);
+        },
+        evidence: (stage, data) {
+          fixture.stages.add(stage);
+          if (stage == 'receiver_commit_progress') {
+            fixture.progress.add(data['sender_clock_advance_seconds']);
+          }
+        },
+        timeout: timeout,
+      );
+  // GitHub, 2027-01-01: the text was put off for some seconds, and the clock
+  // that A puts it off by stood still.
+  test('a text that is put off goes as the sender clock moves on', () async {
+    final fixture = MessageFixture(putOff: 2);
+    await fixture.start();
+    try {
+      await run(fixture, const Duration(seconds: 10));
+      // The first text, the text after the jump, and the one after the loss.
+      expect(fixture.senderClock, [1, 1, 300, 1, 1, 300]);
+      expect(fixture.progress.toSet(), {300, 301, 302});
+      expect(fixture.stages.last, 'durable_ack_and_read');
+    } finally {
+      await fixture.close();
+    }
+  });
+  for (final (phase, fixture, clock) in [
+    // It moves for the whole wait.
+    ('contact_delivered', MessageFixture(putOff: 99), [1, 1]),
+    ('receiver_commit', MessageFixture(commitLost: true), [300]),
+  ]) {
+    test('a deadline of $phase notes the outbox and the groups', () async {
+      await fixture.start();
+      failureFacts.clear();
+      try {
+        await expectLater(
+          run(fixture, const Duration(milliseconds: 2800)),
+          throwsA(
+            isA<ScenarioDeadline>()
+                .having(
+                  (e) => e.message,
+                  'text',
+                  'Message scenario deadline: $phase',
+                )
+                .having((e) => e.participant, 'participant', 'a'),
+          ),
+        );
+        // Not a second more once the text is out.
+        expect(fixture.senderClock, clock);
+        for (final side in ['sender', 'receiver']) {
+          expect(failureFacts.keys, contains('m4_outbox_attempt_$side'));
+          expect(failureFacts.keys, contains('m4_outbox_due_$side'));
+          expect(failureFacts.keys, contains('m4_deliveries_$side'));
+          expect(failureFacts.keys, contains('m4_group_$side'));
+        }
+        expect(safeFacts(failureFacts, loadSafeFacts()), failureFacts);
+      } finally {
+        failureFacts.clear();
+        await fixture.close();
+      }
+    });
+  }
   // Nightly runs: after A's restart its row stayed Queued for 45 s with a live
   // connection, and the summary said nothing of why.
   test(
@@ -473,11 +546,23 @@ class MessageFixture {
     this.introductions = 1,
     this.introducedAlias,
     this.retransmitLost = false,
+    this.putOff = 0,
+    this.commitLost = false,
   });
   final bool loseStore;
 
   /// A's retransmission after the lost `Ack` never lands.
   final bool retransmitLost;
+
+  /// How many more seconds A's clock has to move on, once both are online and
+  /// connected, before A sends the first text of a chat.
+  final int putOff;
+
+  /// A writes the text after the jump of its clock, and B never stores it.
+  final bool commitLost;
+
+  /// What A's clock was moved on by, in order.
+  final senderClock = <int>[];
 
   /// Accepting an invite also adds the recipient to the inviter's contacts
   /// under the sent name, with a `contact_introduced` event, as the core does.
@@ -497,6 +582,7 @@ class MessageFixture {
   final sockets = <WebSocket>[];
   final participants = <String, Participant>{};
   final stages = <String>[];
+  final progress = <Object?>[];
   final offline = {'a': false, 'b': false};
   final networkStarted = {'a': false, 'b': false};
   final active = {'a': false, 'b': false};
@@ -672,14 +758,33 @@ class MessageFixture {
         case 'clock_advance':
           final seconds = args['seconds'] as int;
           expect(seconds, greaterThanOrEqualTo(1));
+          if (name == 'a') senderClock.add(seconds);
+          if (name == 'a' && seconds == 1) {
+            for (final row in rows) {
+              final left = row['put_off'] as int;
+              if (left == 0 || offline.values.any((v) => v)) continue;
+              row['put_off'] = left - 1;
+              if (left > 1) continue;
+              if (held) {
+                row['state'] = 'SentDirect';
+                consumed = true;
+                payloadWrites[name] = payloadWrites[name]! + 1;
+                received.add(jsonEncode(row['key']));
+              } else {
+                row['state'] = 'Delivered';
+              }
+            }
+          }
           // A restored outbox can retain a second-attempt 2s backoff after
           // acquiring while its reopened transport was still stopped.
           if (name == 'a' && seconds >= 2) {
             if (!offline.values.any((v) => v) &&
                 contacts.values.every((v) => v)) {
               for (final row in rows) {
+                if (row['put_off'] != 0) continue;
                 if (row['state'] == 'Queued' || row['state'] == 'SentDirect') {
                   payloadWrites[name] = payloadWrites[name]! + 1;
+                  if (commitLost) continue;
                   received.add(jsonEncode(row['key']));
                   if (held && !consumed) {
                     row['state'] = 'SentDirect';
@@ -712,7 +817,8 @@ class MessageFixture {
             'lamport': rows.length + 1,
             'sent_at_ms': 1800000000000,
             'outgoing': true,
-            'state': offline.values.any((v) => v)
+            'put_off': putOff,
+            'state': offline.values.any((v) => v) || putOff > 0
                 ? 'Queued'
                 : contacts['b']!
                 ? 'Delivered'

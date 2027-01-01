@@ -40,16 +40,50 @@ Future<void> runMessageScenario(
 
   Future<Map<String, Object?>> snapshot(Participant p) async =>
       object(await call(p, 'account_local_snapshot'));
+  Future<Object?> facts(
+    Participant p,
+    String op, [
+    Map<String, Object?> args = const {},
+  ]) => p.call(
+    op,
+    args,
+    timeout: const Duration(seconds: 5),
+    failOnTimeout: false,
+  );
+  // Whether A's row of the text waits, was tried or is under way, both sides'
+  // groups, and how each side's sessions with the other account ended.
+  Future<void> noteText(Map<String, Object?> key) async {
+    for (final (side, p) in [('sender', a), ('receiver', b)]) {
+      await noteOutbox(
+        side,
+        () => facts(p, 'message_local_test_outbox_facts', {'key': key}),
+      );
+      await noteGroup(
+        side,
+        () => facts(p, 'message_local_test_group_facts', {
+          'conversation': key['conversation'],
+          'key': p == a ? key : null,
+        }),
+        scenario: 'm4',
+      );
+    }
+  }
+
+  // A deadline also notes the facts about the text `noted`. `eachSecond` runs
+  // once for each second of the wait.
   Future<Map<String, Object?>> until(
     Future<Map<String, Object?>> Function() read,
     bool Function(Map<String, Object?>) matches,
     String phase, {
     String Function(Map<String, Object?>) observe = observedView,
+    Map<String, Object?>? noted,
+    Future<void> Function()? eachSecond,
   }) async {
     final name = 'Message scenario deadline: $phase';
     final took = Stopwatch()..start();
     final deadline = DateTime.now().add(timeout);
     String? last;
+    var seconds = 0;
     while (DateTime.now().isBefore(deadline)) {
       try {
         final view = await read();
@@ -58,6 +92,10 @@ Future<void> runMessageScenario(
           noteWait(name, took.elapsedMilliseconds);
           return view;
         }
+        if (eachSecond != null && took.elapsed.inSeconds > seconds) {
+          seconds++;
+          await eachSecond();
+        }
       } on RpcError catch (error) {
         if (error.code != 'NotAvailable') rethrow;
         last = observedView(error);
@@ -65,12 +103,17 @@ Future<void> runMessageScenario(
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
     noteWait(name, took.elapsedMilliseconds);
+    if (noted != null) await noteText(noted);
     throw ScenarioDeadline(
       name,
       lastView: last,
       participant: who,
     );
   }
+
+  // The controlled clocks stand still: what the sender puts off for some
+  // seconds goes only if its clock moves on while the scenario waits for it.
+  Future<void> senderSecond() => call(a, 'clock_advance', {'seconds': 1});
 
   // `phase` names which create a deadline was (the first or the fresh-store one).
   Future<Map<String, Object?>> create(Participant p, String phase) async {
@@ -157,8 +200,10 @@ Future<void> runMessageScenario(
     Participant p,
     Map<String, Object?> key,
     Set<String> states,
-    String phase,
-  ) async {
+    String phase, {
+    bool noted = false,
+    Future<void> Function()? eachSecond,
+  }) async {
     final result = await until(
       () => page(p, key['conversation']),
       (v) => (v['items'] as List).any(
@@ -171,6 +216,8 @@ Future<void> runMessageScenario(
             .where((item) => same((item as Map)['key'], key))
             .firstOrNull,
       ),
+      noted: noted ? key : null,
+      eachSecond: eachSecond,
     );
     return object(
       (result['items'] as List).singleWhere(
@@ -196,10 +243,14 @@ Future<void> runMessageScenario(
     }),
   );
   final introKey = object(introSent['key']);
-  final reached = await state(a, introKey, {
-    'Delivered',
-    'Blocked',
-  }, 'contact_delivered');
+  final reached = await state(
+    a,
+    introKey,
+    {'Delivered', 'Blocked'},
+    'contact_delivered',
+    noted: true,
+    eachSecond: senderSecond,
+  );
   require(
     introSent['state'] != 'Blocked' && reached['state'] == 'Delivered',
     'contact_never_blocked',
@@ -339,11 +390,14 @@ Future<void> runMessageScenario(
   await call(a, 'account_local_connect_account', {'peer': bPeer});
   await wakeSenderBackoff();
   String? lastProgress;
+  var waited = 0;
+  Object? written = 0;
   await until(
     () async {
       final receiver = await page(b, key['conversation']);
       final sender = (await page(a, key['conversation']))['items'] as List;
       final writes = object(await call(a, 'message_local_test_write_counts'));
+      written = writes['payload_writes'];
       final view = await snapshot(a);
       final progress = <String, Object?>{
         for (final state in ['Queued', 'Blocked', 'SentDirect', 'Failed'])
@@ -353,7 +407,7 @@ Future<void> runMessageScenario(
                     same((item as Map)['key'], key) && item['state'] == state,
               )
               .length,
-        'sender_clock_advance_seconds': 300,
+        'sender_clock_advance_seconds': 300 + waited,
         'payload_writes': writes['payload_writes'],
         'response_writes': writes['response_writes'],
         'ready_contacts': (view['contacts'] as List)
@@ -372,6 +426,14 @@ Future<void> runMessageScenario(
     },
     (v) => (v['items'] as List).any((item) => same((item as Map)['key'], key)),
     'receiver_commit',
+    noted: key,
+    // Not once the text is out: B's `Ack` is held, and this could make the text
+    // due again before A is killed (`first_actual_payload`).
+    eachSecond: () async {
+      if (written != 0) return;
+      waited++;
+      await senderSecond();
+    },
   );
   await call(b, 'clock_advance', {'seconds': 1});
   final checkpoints = object(await call(b, 'message_local_test_ack_loss_wait'));
@@ -421,34 +483,9 @@ Future<void> runMessageScenario(
   await call(a, 'account_local_connect_account', {'peer': bPeer});
   await wakeSenderBackoff();
   try {
-    await state(a, key, {'Delivered'}, 'retransmit_delivered');
+    await state(a, key, {'Delivered'}, 'retransmit_delivered', noted: true);
   } on ScenarioDeadline {
-    // Whether A's row waits, was tried or is under way, how each side's
-    // sessions with the other account ended, and whether B answered again.
-    Future<Object?> facts(
-      Participant p,
-      String op, [
-      Map<String, Object?> args = const {},
-    ]) => p.call(
-      op,
-      args,
-      timeout: const Duration(seconds: 5),
-      failOnTimeout: false,
-    );
-    for (final (side, p) in [('sender', a), ('receiver', b)]) {
-      await noteOutbox(
-        side,
-        () => facts(p, 'message_local_test_outbox_facts', {'key': key}),
-      );
-      await noteGroup(
-        side,
-        () => facts(p, 'message_local_test_group_facts', {
-          'conversation': key['conversation'],
-          'key': p == a ? key : null,
-        }),
-        scenario: 'm4',
-      );
-    }
+    // Whether B answered again.
     Object? writes;
     try {
       writes = await facts(b, 'message_local_test_write_counts');
