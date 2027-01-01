@@ -199,6 +199,59 @@ async fn a_shorter_list_does_not_end_the_question_about_another_generation() {
     }
 }
 
+/// A question waits about a list that leaves a device out, and a newer and shorter list names that device
+/// again: whoever has the lost device signed it. That stays a question, however often this device looks.
+/// A shorter list that brings nobody back ends the question.
+#[tokio::test]
+async fn a_shorter_list_does_not_bring_back_what_the_question_leaves_out() {
+    for way in ["lookup", "shown"] {
+        for what in ["another one", "this one", "nobody", "nobody, old question"] {
+            let case = format!("{way}, {what} comes back");
+            let mut local = three();
+            let mine = me(&local);
+            let (held, then) = match what {
+                "another one" => (list(&local, vec![mine.clone(), device(41), device(44)], LATER - 1), vec![mine, device(42)]),
+                "this one" => (list(&local, vec![device(41), device(44)], LATER - 1), vec![mine, device(42)]),
+                "nobody" => (list(&local, vec![mine.clone(), device(41), device(44)], LATER - 1), vec![mine, device(41)]),
+                // An earlier version saved it. It is from before the accepted list.
+                _ => (list(&local, vec![mine.clone(), device(42)], ACCEPTED_SEQ - 1), vec![mine, device(41)]),
+            };
+            let asks = !what.starts_with("nobody");
+            save_conflict(&mut local, &held);
+            let accepted = local.records.accepted.as_ref().unwrap().hash;
+            let mut h = Harness::new(local, None).await;
+            let mut newest = [0; 32];
+            // The same list twice, a newer one, and then a lookup that finds nothing.
+            for (look, seq) in [LATER, LATER, LATER + 1, LATER + 1].into_iter().enumerate() {
+                let found = list(h.manager.local().unwrap(), then.clone(), seq);
+                newest = found.hash;
+                *h.backend.lookup.lock().unwrap() = (look < 3).then(|| found.packet.clone());
+                let result = if way == "shown" && look < 3 {
+                    let request = h.manager.ready().unwrap();
+                    h.manager.apply_record_change(&found, request).await.map_err(|e| e.code)
+                } else {
+                    refresh(&mut h).await
+                };
+                let wanted = if asks { Err(ErrorCode::RecordConflict) } else { Ok(()) };
+                assert_eq!(result, wanted, "{case}, look {look}");
+                h.reload().await;
+            }
+            let records = &h.manager.local().unwrap().records;
+            if !asks {
+                assert!(records.conflict.is_none(), "{case}");
+                assert_eq!(h.manager.view().publication.gone, [gone(42, NOW)], "{case}");
+                continue;
+            }
+            // It asks about the newest list, so the person can answer.
+            assert!(records.accepted.as_ref().unwrap().hash == accepted, "{case}");
+            assert!(records.conflict.as_ref().unwrap().hash == newest, "{case}");
+            assert!(h.manager.view().publication.gone.is_empty(), "{case}");
+            h.manager.publication(Action::Confirm(newest)).await.unwrap();
+            assert_eq!(h.manager.view().publication.gone, [gone(41, NOW)], "{case}");
+        }
+    }
+}
+
 /// The device that went out signs the list from before again, above every number. That is a question.
 #[tokio::test]
 async fn a_device_that_went_out_does_not_come_back_by_an_old_list() {
@@ -285,4 +338,27 @@ fn marks_are_stored_only_when_there_are_some() {
     assert!(bad(&[0x80]));
     assert!(bad(&[&[0x82], one, one].concat()));
     assert!(!bad(&[&[0x81], one].concat()));
+}
+
+/// That a question brings a device back is stored with it, with marks or without, and never without a question.
+#[test]
+fn what_a_question_brings_back_is_stored_with_it() {
+    for marks in [0, 1] {
+        let mut local = three();
+        let peer = local.keys.peer_id();
+        local.records.gone = vec![gone(43, NOW); marks];
+        let first = list(&local, vec![me(&local), device(41)], LATER);
+        let then = list(&local, vec![me(&local), device(42)], LATER + 1);
+        let plain = local.records.encode();
+        local.records.brings_back = true;
+        assert_eq!(local.records.encode(), plain);
+        local.records.ask(first);
+        assert!(!RecordState::decode(&local.records.encode(), peer).unwrap().brings_back);
+        local.records.ask(then);
+        let bytes = local.records.encode();
+        let read = RecordState::decode(&bytes, peer).unwrap();
+        assert!(read.brings_back && read.gone == local.records.gone);
+        // No other form of it is valid.
+        assert!(RecordState::decode(&[&bytes[..bytes.len() - 1], &[0xf4]].concat(), peer).is_err());
+    }
 }

@@ -1169,6 +1169,7 @@ impl Manager {
                     pending: vec![],
                     state: PublicationState::LocalBlocked,
                     gone: vec![],
+                    brings_back: false,
                 };
                 AccountState::PendingImport(Box::new(PendingImport {
                     device: p.device,
@@ -4664,15 +4665,7 @@ impl Manager {
         {
             taken
         } else {
-            // As in `hold`, an older record does not take the place of a held conflict.
-            records.observed_seq = records.observed_seq.max(signed.seq);
-            if records.conflict.as_ref().is_none_or(|c| signed.seq >= c.seq) {
-                records.conflict = Some(signed.clone());
-            }
-            records.state = PublicationState::Conflict;
-            for pending in &mut records.pending {
-                pending.status = PacketStatus::Held;
-            }
+            records.ask(signed.clone());
             Err(unavailable(ErrorCode::RecordConflict))
         };
         self.commit_records(records, request).await?;

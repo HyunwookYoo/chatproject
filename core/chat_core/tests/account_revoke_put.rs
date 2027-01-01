@@ -208,6 +208,46 @@ async fn a_lost_phone_that_takes_the_pc_out_leaves_a_mark() {
     assert!(!reaches(&b1, A1).await);
 }
 
+/// The person took the lost phone out on the PC and linked a new one. The tablet comes back and asks about
+/// the new phone. Before the person answers, who has the lost phone signs a list of it and the tablet above
+/// that. The tablet still asks, after many looks and a restart, and has no session with the lost phone.
+#[tokio::test]
+async fn a_lost_phone_does_not_answer_the_question_of_the_tablet() {
+    const NEW: u8 = 21;
+    let (mut a, _b1, net) = of_a(&[A1, A2, A3]).await;
+    let (a1, a2, a3) = (a.remove(0), a.remove(0), a.remove(0));
+    let (phone, _pc, tablet) = (stop(a1), stop(a2), stop(a3));
+    let now = NOW + 60;
+    publish(&net, A, &week(A, &[A2, A3, NEW], now, now * 1_000_000));
+    let a3 = start_as_at(A, tablet, net.clone(), now).await;
+    let asks = async |f: &Fixture, devices: &[u8]| {
+        let list = f.view().await.publication;
+        list.state == PublicationState::Conflict
+            && list.conflict.is_some_and(|c| c.devices.iter().map(|d| d.installation_id).collect::<Vec<_>>() == ids(devices))
+    };
+    until("the tablet asks", async || asks(&a3, &[A2, A3, NEW]).await).await;
+
+    let list = week(A, &[A1, A3], now, (now + 1) * 1_000_000);
+    publish(&net, A, &list);
+    let own = Arc::new(Backend::default());
+    publish(&own, A, &list);
+    let a1 = start_as_at(A, phone, own, now).await;
+    let mut a3 = a3;
+    for round in 0..3 {
+        for _ in 0..3 {
+            a3.account.refresh_record(a3.peer).await.unwrap_err();
+            link(&a1, &a3).await;
+            let _ = a1.account.mailbox_sync_now().await;
+            pass(&[&a1, &a3], 5).await;
+            assert!(asks(&a3, &[A1, A3]).await, "round {round}");
+            let (_, sessions) = a3.account.mls_test_sessions().await.unwrap();
+            assert!(sessions.iter().all(|(id, _)| *id != id_of(A1)), "round {round}");
+        }
+        a3 = start_as_at(A, stop(a3), net.clone(), now).await;
+    }
+    assert!(marks(&a3).await.is_empty());
+}
+
 /// Only the answer of the tablet is lost. It knows of the revoke and has nothing to ask.
 #[tokio::test]
 async fn a_device_whose_answer_was_lost_has_nothing_to_ask() {

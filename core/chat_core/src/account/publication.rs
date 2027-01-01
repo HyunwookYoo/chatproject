@@ -265,6 +265,9 @@ pub(crate) struct RecordState {
     pub(crate) state: PublicationState,
     /// `PublicationView::gone`, at most `MAX_GONE`.
     pub(crate) gone: Vec<GoneDevice>,
+    /// `conflict` took the place of a question that left out a device which it names (`ask`). Only the
+    /// person ends it. It says nothing without a conflict.
+    pub(crate) brings_back: bool,
 }
 /// Why a lookup was held (stderr, tests and harness builds only: never in a release).
 #[cfg(any(test, all(feature = "test-hooks", debug_assertions)))]
@@ -384,6 +387,7 @@ impl RecordState {
             pending: vec![],
             state: PublicationState::LocalBlocked,
             gone: vec![],
+            brings_back: false,
         })
     }
     pub(crate) fn view(&self) -> PublicationView {
@@ -555,9 +559,34 @@ impl RecordState {
             })
             && self.pending.iter().all(fits)
     }
-    /// Takes `found` without a question if it `only_leaves_out`, in the place of any question about a
-    /// list of this generation: that one is older. None for every other list. A question about another
-    /// generation stays, and is the error: the account was restored, and `found` is from before that.
+    /// The list that waits as a question left out a device of mine which `found` names again. Both are
+    /// signed by the account key: one of them comes from the device that is out. A question from before
+    /// the accepted list says nothing (`is_history`).
+    fn returns_to(&self, found: &SignedRecord) -> bool {
+        let (Some(held), Some(accepted)) = (&self.conflict, &self.accepted) else {
+            return false;
+        };
+        let held_out = |d| found.record.devices.contains(d) && !held.record.devices.contains(d);
+        !self.is_history(held) && accepted.record.devices.iter().any(held_out)
+    }
+    /// Asks the person about `found`, unless the question that waits is about a newer list. Only the
+    /// newest list can be confirmed, so it takes the place of an older one, but not what that said about
+    /// a lost device.
+    pub(crate) fn ask(&mut self, found: SignedRecord) {
+        self.observed_seq = self.observed_seq.max(found.seq);
+        if self.conflict.as_ref().is_none_or(|c| found.seq >= c.seq) {
+            self.brings_back = self.conflict.is_some() && self.brings_back || self.returns_to(&found);
+            self.conflict = Some(found);
+        }
+        for pending in &mut self.pending {
+            pending.status = PacketStatus::Held;
+        }
+        self.state = PublicationState::Conflict;
+    }
+    /// Takes `found` without a question if it `only_leaves_out`. An older question about a list of this
+    /// generation ends with that, unless `found` brings back a device that the question left out
+    /// (`returns_to`, `brings_back`). None for every other list. A question about another generation
+    /// stays, and is the error: the account was restored, and `found` is from before that.
     pub(crate) fn take_shorter(
         &mut self,
         found: &SignedRecord,
@@ -569,6 +598,9 @@ impl RecordState {
         }
         if self.conflict.as_ref().is_some_and(|c| c.record.generation != self.generation) {
             return Some(Err(conflict()));
+        }
+        if self.conflict.is_some() && self.brings_back || self.returns_to(found) {
+            return None;
         }
         self.observed_seq = found.seq;
         self.accepted = Some(found.clone());
@@ -884,14 +916,7 @@ impl RecordState {
                 self.pending.is_empty(),
             );
         }
-        self.observed_seq = self.observed_seq.max(found.seq);
-        if self.conflict.as_ref().is_none_or(|c| found.seq >= c.seq) {
-            self.conflict = Some(found);
-        }
-        for pending in &mut self.pending {
-            pending.status = PacketStatus::Held;
-        }
-        self.state = PublicationState::Conflict;
+        self.ask(found);
         conflict()
     }
     /// The seq of my next packet. `renews`: it lists what this record lists, so it says nothing new and
@@ -1288,8 +1313,16 @@ impl RecordState {
 
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut e = Encoder::new(Vec::new());
-        // The marks came later. Without one the data is what an older version wrote.
-        e.array(if self.gone.is_empty() { 9 } else { 10 })
+        // The marks and `brings_back` came later. Without them the data is what an older version wrote.
+        let brings_back = self.conflict.is_some() && self.brings_back;
+        let fields = if brings_back {
+            11
+        } else if self.gone.is_empty() {
+            9
+        } else {
+            10
+        };
+        e.array(fields)
             .unwrap()
             .u8(1)
             .unwrap()
@@ -1346,13 +1379,16 @@ impl RecordState {
                 e.null().unwrap();
             }
         }
-        if !self.gone.is_empty() {
+        if fields > 9 {
             e.array(self.gone.len() as u64).unwrap();
             for device in &self.gone {
                 e.array(3).unwrap().bytes(&device.installation_id.0).unwrap();
                 wire::put_kind(&mut e, device.kind);
                 e.u64(device.at).unwrap();
             }
+        }
+        if brings_back {
+            e.bool(true).unwrap();
         }
         e.into_writer()
     }
@@ -1361,7 +1397,7 @@ impl RecordState {
             return Err(wire::invalid());
         }
         let mut d = Decoder::new(input);
-        let fields = bounded_array(&mut d, 10)?;
+        let fields = bounded_array(&mut d, 11)?;
         if fields < 9 || wire::uint(&mut d)? != 1 {
             return Err(wire::invalid());
         }
@@ -1481,7 +1517,7 @@ impl RecordState {
             });
         }
         let mut gone: Vec<GoneDevice> = vec![];
-        if fields == 10 {
+        if fields > 9 {
             for _ in 0..bounded_array(&mut d, MAX_GONE as u64)? {
                 wire::array(&mut d, 3)?;
                 let device = GoneDevice {
@@ -1495,6 +1531,7 @@ impl RecordState {
                 gone.push(device);
             }
         }
+        let brings_back = fields > 10 && d.bool().map_err(|_| wire::invalid())?;
         let result = Self {
             generation,
             accepted,
@@ -1505,6 +1542,7 @@ impl RecordState {
             pending,
             state,
             gone,
+            brings_back,
         };
         wire::canonical(input, &result.encode())?;
         Ok(result)

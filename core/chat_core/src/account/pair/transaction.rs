@@ -582,6 +582,7 @@ mod awaited_tests {
                     pending: vec![],
                     state: PublicationState::Conflict,
                     gone: vec![],
+                    brings_back: false,
                 },
             };
             assert_eq!(import.awaited().err().map(|e| e.code), ends, "{name}");
