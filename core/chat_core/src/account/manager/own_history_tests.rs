@@ -628,6 +628,70 @@ async fn a_press_with_a_wrong_clock_changes_nothing() {
     }
 }
 
+/// The person confirms a list that another own device showed, while the lookup does not find it: this
+/// device takes that signed list as it is, and signs nothing.
+#[tokio::test]
+async fn a_press_takes_the_list_that_is_held_when_the_lookup_finds_nothing_newer() {
+    for (case, taken) in [
+        ("nothing waits", true),
+        ("renewal", true),
+        ("add", false),
+        ("revoke", false),
+        ("resolve", false),
+        ("same seq", false),
+        ("a higher seq was seen", false),
+        ("expired", false),
+        ("without this device", false),
+        ("another recovery", false),
+        ("with a revoked device", false),
+    ] {
+        for answer in ["nothing", "older", "no answer"] {
+            let mut local = linked_fixture();
+            let accepted = local.records.accepted.clone().unwrap();
+            let mut record = accepted.record.clone();
+            record.devices.retain(|d| *d != device(41));
+            let mut seq = ACCEPTED_SEQ + 30;
+            match case {
+                "renewal" | "add" | "revoke" | "resolve" => wait_for(&mut local, case),
+                "same seq" => seq = ACCEPTED_SEQ,
+                "expired" => record.expires_at = NOW - 1,
+                "without this device" => record.devices = vec![device(41)],
+                "another recovery" => record.generation = Generation([8; 16]),
+                "with a revoked device" => record = listing(&record, [record.devices.clone(), vec![device(43)]].concat()),
+                _ => {}
+            }
+            let held = signed(&local.keys, &record, seq);
+            save_conflict(&mut local, &held);
+            if case == "a higher seq was seen" {
+                local.records.observed_seq += 1;
+            }
+            let older = if case == "same seq" { history(&local, "same") } else { accepted.clone() };
+            let found = (answer == "older").then_some(older.packet);
+            let mut h = Harness::new(local, found).await;
+            h.backend.unavailable.store(answer == "no answer", Ordering::SeqCst);
+            let result = confirm(&mut h, &held).await;
+            h.reload().await;
+            let publication = h.manager.view().publication;
+            assert_eq!((sent(&h), revoked(&h)), (0, if case == "revoke" { ids([41, 43]) } else { ids([43]) }));
+            if !taken || answer == "no answer" {
+                let refused = if answer == "no answer" { ErrorCode::RecordUnavailable } else { ErrorCode::RecordConflict };
+                assert_eq!(result, Err(refused), "{case} {answer}");
+                assert_eq!(publication.conflict_hash, Some(held.hash), "{case} {answer}");
+                assert_eq!(publication.accepted_hash, Some(accepted.hash), "{case} {answer}");
+                continue;
+            }
+            assert_eq!(result, Ok(()), "{case} {answer}");
+            assert_eq!((publication.accepted_hash, publication.conflict_hash), (Some(held.hash), None), "{case} {answer}");
+            assert_eq!((publication.state, publication.pending_count), (PublicationState::Pending, 0), "{case} {answer}");
+            assert!(h.manager.local_authorized(), "{case} {answer}");
+            // The next look puts the same packet, as that of any accepted list.
+            assert_eq!(refresh(&mut h).await, Ok(()), "{case} {answer}");
+            assert!(last_sent(&h).hash == held.hash, "{case} {answer}");
+            assert_eq!(h.manager.view().publication.state, PublicationState::Observed, "{case} {answer}");
+        }
+    }
+}
+
 /// Every other conflict is as it was: the person cannot replace the list.
 #[tokio::test]
 async fn no_other_conflict_can_be_replaced() {

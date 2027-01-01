@@ -680,6 +680,18 @@ impl RecordState {
         };
         true
     }
+    /// The person can take the conflicting list as it is, without a lookup that finds it: it is signed
+    /// with my account key and is the newest that this device saw, it lists this device and none that
+    /// this device revoked, and no change of mine waits that would have to follow it (M3 5.1).
+    fn can_take_held(&self, local: &LocalAccount, now: u64) -> bool {
+        self.conflict.as_ref().is_some_and(|held| {
+            held.seq >= self.observed_seq
+                && self.accepted.as_ref().is_some_and(|a| a.seq < held.seq)
+                && held.current(now)
+                && !held.record.is_expired(now)
+                && self.can_publish(&held.record, local)
+        }) && self.pending.iter().all(|p| self.changes_nothing(p))
+    }
     fn owns(&self, record: &IdentityRecord, local: &LocalAccount) -> bool {
         record.generation == self.generation
             && record.devices.iter().any(|d| {
@@ -878,6 +890,14 @@ impl RecordState {
         if let Action::Confirm(hash) = action {
             if self.conflict.as_ref().map(|r| r.hash) != Some(hash) {
                 return Err(conflict());
+            }
+            if found.as_ref().is_none_or(|f| self.conflict.as_ref().is_some_and(|c| f.seq < c.seq))
+                && self.can_take_held(local, now)
+            {
+                self.accepted = self.conflict.take();
+                self.pending.clear();
+                self.state = PublicationState::Pending;
+                return Ok(());
             }
             let Some(found) = found else {
                 return Err(if self.conflict.as_ref().is_some_and(|c| self.can_replace(c, now)) {

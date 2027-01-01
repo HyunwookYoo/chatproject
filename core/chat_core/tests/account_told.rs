@@ -108,10 +108,10 @@ async fn a_third_device_that_is_connected_has_nothing_to_ask() {
 }
 
 /// The tablet A3 was off when the PC revoked the phone. It learns of the new list from the PC, asks the
-/// person as after a lookup, and takes no old list from the phone.
+/// person as after a lookup, and takes no old list from the phone. The person confirms it there.
 #[tokio::test]
 async fn a_third_device_that_was_off_learns_of_the_new_list_at_the_meeting() {
-    let (mut a, _b1, net, _conv) = accounts(&[A1, A2, A3], &[B1]).await;
+    let (mut a, b1, net, _conv) = accounts(&[A1, A2, A3], &[B1]).await;
     let (a1, a2, a3) = (a.remove(0), a.remove(0), a.remove(0));
     let (phone, tablet) = (stop(a1), stop(a3));
     settle!([&a2], sessions(&a2).await <= 1);
@@ -137,4 +137,14 @@ async fn a_third_device_that_was_off_learns_of_the_new_list_at_the_meeting() {
     a1.account.mailbox_sync_now().await.unwrap();
     real_time("the phone came back", &[&a1, &a2, &a3], async || is_left_out(&a1).await).await;
     assert!(a2.view().await.publication == before.0 && a3.view().await.publication == before.1);
+
+    // No lookup finds the list. The tablet takes the one that the person saw, and is one of the two again.
+    a3.account.confirm_record_conflict(new.unwrap()).await.unwrap();
+    assert_eq!(a3.view().await.publication.accepted_hash, new);
+    meet(&a3, &a2).await;
+    link(&a3, &b1).await;
+    text(&a3, &b1, 1, &[&a2]).await;
+    text(&b1, &a3, 2, &[&a2]).await;
+    only_the_phone_is_out(&a1, &[&a2, &a3, &b1]).await;
+    assert!(a2.view().await.publication == before.0);
 }
