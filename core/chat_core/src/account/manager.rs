@@ -824,13 +824,25 @@ impl Manager {
         let request = self.ready()?;
         let peer = self.local()?.keys.peer_id();
         let backend = self.services.backend()?;
-        let super::Lookup::Found(packet) = self.service(request, backend.lookup(peer)).await? else {
-            return Err(unavailable(ErrorCode::RecordUnavailable));
+        let found = match self.service(request, backend.lookup(peer)).await? {
+            super::Lookup::Found(packet) => {
+                Some(super::publication::SignedRecord::new(packet, peer)?)
+            }
+            super::Lookup::CompletedAbsent => None,
         };
-        let found = super::publication::SignedRecord::new(packet, peer)?;
+        let refusal = if found.is_some() {
+            ErrorCode::AccountRestricted
+        } else {
+            ErrorCode::RecordUnavailable
+        };
         let local = self.local()?;
-        if !local.records.leaves_out(&found, local, self.services.clock.unix_seconds()) {
-            return Err(unavailable(ErrorCode::AccountRestricted));
+        let held = local.records.conflict.as_ref().or(local.records.accepted.as_ref());
+        // A lookup that finds nothing or an old list says nothing (M3 5.1). The newest list that this
+        // device holds goes on counting, which another own device handed over or a lookup found.
+        let list = found.as_ref().filter(|f| held.is_none_or(|h| f.seq >= h.seq)).or(held);
+        let now = self.services.clock.unix_seconds();
+        if !list.is_some_and(|list| local.records.leaves_out(list, local, now)) {
+            return Err(unavailable(refusal));
         }
         self.store.erase(push_dir).await
     }
