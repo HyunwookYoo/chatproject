@@ -2169,8 +2169,9 @@ fn delivered(
             if kind == DELIVER_COMMIT && outcome == Delivery::Acked && is_heard(&tx, conversation, epoch, present)? {
                 let_welcomes_go(&tx, conversation, epoch, now)?;
             }
-            // The device has the group now. A text that was tried at it too early does not wait for the end
-            // of its back-off. One tried only at other devices does: a try that they refuse doubles it.
+            // The device has the group now, or keeps one of its own. A text that was tried at it too early
+            // does not wait for the end of its back-off. One tried only at other devices does: a try that
+            // they refuse doubles it.
             if kind == DELIVER_WELCOME && outcome == Delivery::Acked {
                 tx.execute(
                     "UPDATE outbox SET next_retry_at_ms=?2 WHERE conversation=?1 AND dispatch_state=0 AND next_retry_at_ms>?2 AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=outbox.conversation AND m.sender_peer=outbox.sender_peer AND m.sender_install=outbox.sender_install AND m.msg_id=outbox.msg_id AND instr(m.attempted_receivers,?3)>0)",

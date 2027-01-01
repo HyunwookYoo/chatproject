@@ -231,7 +231,7 @@ Future<void> runMessageScenario(
   var aPeer = av['public_peer_id'], bPeer = bv['public_peer_id'];
   require(!same(aPeer, bPeer), 'distinct_accounts');
   // Only A adds B's invite. A's introduction makes B add A, so the text is
-  // never held for a contact B lacks and needs no retry.
+  // never held for a contact B lacks. It can need a retry if B joins late.
   await contact(b, a);
   await routes();
   await call(a, 'account_local_connect_account', {'peer': bPeer});
