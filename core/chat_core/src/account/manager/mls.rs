@@ -3161,9 +3161,9 @@ impl Manager {
                         self.member_dialed(answered, installation, evidence, dialed, request)
                             .await;
                     } else {
-                        // What an own device showed that this one got no session with counts as if
-                        // that device had dialed (`incoming_proof`).
-                        if dialed.is_err()
+                        // Another list of an own device counts as if that device had dialed
+                        // (`incoming_proof`). One that a broken connection left behind does not.
+                        if dialed.as_ref().is_err_and(|e| auth::AuthCheck::Record.refused(e))
                             && let Some(signed) = evidence
                             && self.local().is_ok_and(|local| local.keys.peer_id() == answered)
                         {

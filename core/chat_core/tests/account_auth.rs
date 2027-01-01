@@ -1339,6 +1339,43 @@ async fn a_list_that_is_only_shown_is_still_put() {
         assert_eq!((view.state, view.pending_count), (PublicationState::Observed, 0), "{case}");
     }
 }
+/// The tablet took the phone out of the list too. It shows its renewal to the PC, whose own list is not out
+/// yet, and the connection breaks. That is no answer to a list, so the PC has nothing to ask.
+#[tokio::test]
+async fn a_dial_that_breaks_after_the_list_makes_no_conflict() {
+    let all = packet(4, &[31, 33, 34], 4, NOW, NOW + 600, NOW * 1_000_000);
+    let keys = derive_account(&Secret32::from([4; 32])).unwrap();
+    let peer = keys.peer_id();
+    let backend = Arc::new(Backend {
+        packets: Mutex::new(BTreeMap::from([(peer, all.clone())])),
+        ..Default::default()
+    });
+    let pc = Fixture::new(4, 31, &all, backend.clone()).await;
+    *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
+    let phone = derive_device(Secret32::from([33; 32])).unwrap();
+    assert!(pc.account.revoke_device(phone.installation_id()).await.is_err());
+    let before = pc.view().await.publication;
+
+    let tablet = raw_endpoint(&pc, 34).await;
+    let device = derive_device(Secret32::from([34; 32])).unwrap();
+    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
+    pc.account.mailbox_sync_now().await.unwrap();
+    let dialed = tokio::time::timeout(Duration::from_secs(10), tablet.accept()).await;
+    let conn = dialed.expect("the PC did not dial").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+    read_control(&mut recv).await;
+    send_control(&mut send, &control(0, &raw_hello(peer, Generation([4; 16]), &cert, &[88; 32]))).await;
+    read_control(&mut recv).await;
+    let at = NOW + 200;
+    let renewal = packet(4, &[31, 34], 4, at, at + 600, at * 1_000_000);
+    send_control(&mut send, &control(2, renewal.as_bytes())).await;
+    // The PC took the list for a renewal, and gives its proof.
+    read_control(&mut recv).await;
+    let (settled, _) = pc.account.mls_test_sessions().await.unwrap();
+    conn.close(0u32.into(), b"");
+    settle(async || pc.account.mls_test_sessions().await.unwrap().0 > settled).await;
+    assert!(pc.view().await.publication == before);
+}
 async fn settle(done: impl AsyncFn() -> bool) {
     let work = async {
         while !done().await {
@@ -1399,20 +1436,8 @@ fn raw_hello(
     minicbor::Encoder::new(&mut hello).bytes(nonce).unwrap();
     hello
 }
-// A separately owned loopback installation performs the actual exporter proof,
-// then can exercise controls a normal revoked target is deliberately not sent.
-async fn raw_peer(
-    receiver: &Fixture,
-    seed: u8,
-    device_seed: u8,
-    signed: SignedPacket,
-) -> (iroh::Endpoint, iroh::endpoint::Connection) {
-    use ed25519_dalek::{Signer, SigningKey};
-    let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
-    let device = derive_device(Secret32::from([device_seed; 32])).unwrap();
-    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
-    let peer = keys.peer_id();
-    let record = chat_core::account::parse_record(&signed, peer, NOW).unwrap();
+/// The endpoint of a device that `receiver` can dial.
+async fn raw_endpoint(receiver: &Fixture, device_seed: u8) -> iroh::Endpoint {
     let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .secret_key(iroh::SecretKey::from_bytes(&derive_seed(
             device_seed,
@@ -1446,6 +1471,23 @@ async fn raw_peer(
         .account_target_for_test(ticket)
         .await
         .unwrap();
+    endpoint
+}
+// A separately owned loopback installation performs the actual exporter proof,
+// then can exercise controls a normal revoked target is deliberately not sent.
+async fn raw_peer(
+    receiver: &Fixture,
+    seed: u8,
+    device_seed: u8,
+    signed: SignedPacket,
+) -> (iroh::Endpoint, iroh::endpoint::Connection) {
+    use ed25519_dalek::{Signer, SigningKey};
+    let keys = derive_account(&Secret32::from([seed; 32])).unwrap();
+    let device = derive_device(Secret32::from([device_seed; 32])).unwrap();
+    let cert = sign_cert(&keys, &device, DeviceKind::Desktop, NOW).unwrap();
+    let peer = keys.peer_id();
+    let record = chat_core::account::parse_record(&signed, peer, NOW).unwrap();
+    let endpoint = raw_endpoint(receiver, device_seed).await;
     let raw = endpoint.clone();
     let task = tokio::spawn(async move {
         let conn = raw.accept().await.unwrap().await.unwrap();

@@ -204,6 +204,10 @@ impl AuthCheck {
     fn refuse(self) -> CoreError {
         CoreError::new(crate::ErrorCode::AuthFailed, self.detail())
     }
+    /// Whether `error` is this check's.
+    pub(crate) fn refused(self, error: &CoreError) -> bool {
+        error.detail == self.detail()
+    }
     /// A fixed short name (e2e facts).
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub fn name(self) -> &'static str {
@@ -325,13 +329,15 @@ pub(crate) struct Preface {
     pub(crate) send: SendStream,
     pub(crate) recv: RecvStream,
     pub(crate) hello: AuthHello,
+    /// An own device with a good certificate was sent this one's list.
+    told: bool,
 }
 pub(crate) async fn receive_preface(conn: &Connection) -> Result<Preface, CoreError> {
     conn.set_max_concurrent_uni_streams(0u32.into());
     conn.set_max_concurrent_bi_streams(4u32.into());
     let (send, mut recv) = conn.accept_bi().await.map_err(|_| wire::invalid())?;
     let hello = AuthHello::decode(&payload(&read_frame(&mut recv, 16384).await?, 0)?)?;
-    Ok(Preface { send, recv, hello })
+    Ok(Preface { send, recv, hello, told: false })
 }
 fn hello(local: &LocalIdentity) -> Result<AuthHello, CoreError> {
     let record = local.records.accepted.as_ref().ok_or_else(wire::invalid)?;
@@ -404,6 +410,7 @@ pub(crate) async fn authenticate(
         send,
         recv,
         hello: remote,
+        told: false,
     };
     let result = finish(
         &conn,
@@ -418,7 +425,7 @@ pub(crate) async fn authenticate(
         follow,
     )
     .await;
-    if result.is_err() && expected == local.keys.peer_id() {
+    if result.is_err() && preface.told {
         takes_list(preface.send).await;
     }
     result
@@ -448,7 +455,7 @@ pub(crate) async fn authenticate_incoming(
         follow,
     )
     .await;
-    if result.is_err() && peer == local.keys.peer_id() {
+    if result.is_err() && preface.told {
         takes_list(preface.send).await;
     }
     result
@@ -476,6 +483,7 @@ async fn finish(
         send,
         recv,
         hello: remote,
+        told,
     } = preface;
     if conn.alpn() != ALPN
         || remote.peer != expected
@@ -497,6 +505,7 @@ async fn finish(
         gate.as_deref(),
     )
     .await?;
+    *told = expected == local.keys.peer_id();
     let packet = payload(&read_auth_frame(recv, 1100, gate.is_some()).await?, 2)?;
     check_gate(gate.as_deref())?;
     let exchanged = SignedRecord::decode(&packet, expected)?;
