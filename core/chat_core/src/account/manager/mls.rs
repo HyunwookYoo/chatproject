@@ -3077,6 +3077,7 @@ impl Manager {
             && matches!(
                 event.task,
                 Task::Query { .. }
+                    | Task::Learn { .. }
                     | Task::KeyPackage { .. }
                     | Task::Dial { what: DialFor::Connect, .. }
             )
