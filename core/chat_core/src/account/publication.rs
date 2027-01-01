@@ -559,6 +559,36 @@ impl RecordState {
         self.accepted = Some(found);
         self.revoke_replaced(local, now)
     }
+    /// `found` is the accepted list as it was before my revoke that waits, renewed by a device that does
+    /// not know of the revoke: the same devices, so nothing that the person has to look at (M3 5.1).
+    fn renews_before_revoke(&self, found: &SignedRecord, now: u64) -> bool {
+        matches!(self.pending.as_slice(), [p] if p.revoke_nonce.is_some())
+            && found.current(now)
+            && found.seq >= self.observed_seq
+            && self.accepted.as_ref().is_some_and(|a| a.seq < found.seq && same_shape(found, a, &[]))
+    }
+    /// Takes `found` (`renews_before_revoke`) as the base of the revoke that waits, which is signed again
+    /// if it is not above that.
+    fn take_before_revoke(
+        &mut self,
+        found: SignedRecord,
+        local: &LocalAccount,
+        now: u64,
+    ) -> Result<(), CoreError> {
+        let old = self.clone();
+        self.observed_seq = found.seq;
+        self.accepted = Some(found);
+        if self.pending[0].signed.seq <= self.observed_seq {
+            let mine = self.pending.remove(0);
+            let signed = self.allocate(local, mine.signed.record, mine.operation, mine.revoke_nonce, now);
+            if let Err(error) = signed {
+                *self = old;
+                return Err(error);
+            }
+            self.pending[0].recipients = mine.recipients;
+        }
+        Ok(())
+    }
     /// The person can have my waiting recovery replace the conflicting list `found` too: the
     /// recovery signed its replacement before it found a list to replace. `found` may as well be
     /// another recovery of the account, so nothing but a confirm does this (M3 5.1).
@@ -610,10 +640,10 @@ impl RecordState {
         }
         Ok(())
     }
-    /// Ends a held conflict that is none (`is_history`, `is_replaced`), as earlier versions saved
-    /// it. What was held with it goes out as it was signed, a revoke after its notification, so a
-    /// packet that the network had refused is refused again. Refused renewals that an earlier version
-    /// held in Conflict are dropped.
+    /// Ends a held conflict that is none (`is_history`, `is_replaced`, `renews_before_revoke`), as
+    /// earlier versions saved it. What was held with it goes out as it was signed, so a packet that the
+    /// network had refused is refused again. Refused renewals that an earlier version held in Conflict
+    /// are dropped.
     pub(crate) fn drop_old_conflict(
         &mut self,
         local: &LocalAccount,
@@ -625,6 +655,8 @@ impl RecordState {
         };
         if self.is_replaced(&held, now) {
             self.take_replaced(held, local, now)?;
+        } else if self.renews_before_revoke(&held, now) {
+            self.take_before_revoke(held, local, now)?;
         } else if !self.is_history(&held) {
             return Ok(());
         }
@@ -949,13 +981,11 @@ impl RecordState {
         // The lookup found the accepted record itself: the network holds it.
         let mut holds_accepted = false;
         if let Some(found) = found {
-            // One that a device showed before (`accept_own`) may still have its notice to send. A
-            // device that got the list no longer has the session that the notice goes to.
-            let shown = self.accepted.as_ref().is_some_and(|a| a.hash == found.hash);
-            let exact = self.pending.iter().position(|p| {
-                p.signed.hash == found.hash
-                    && (p.status == PacketStatus::Ready || shown && p.status != PacketStatus::Held)
-            });
+            // It may still have a notice to send. Those who missed that learn of the revoke by the list.
+            let exact = self
+                .pending
+                .iter()
+                .position(|p| p.signed.hash == found.hash && p.status != PacketStatus::Held);
             if self.conflict.is_some() {
                 return Err(self.hold(found, now));
             }
@@ -983,6 +1013,8 @@ impl RecordState {
                 self.accepted = Some(found);
             } else if self.is_replaced(&found, now) {
                 self.take_replaced(found, local, now)?;
+            } else if self.renews_before_revoke(&found, now) {
+                self.take_before_revoke(found, local, now)?;
             } else {
                 return Err(self.hold(found, now));
             }
@@ -1636,10 +1668,38 @@ mod tests {
             .reconcile(Lookup::CompletedAbsent, &local, expiry, Action::Refresh)
             .unwrap();
         assert_eq!(records.pending[0].recipients, Some(expected.clone()));
-        // Explicit resolution retains the required receipts even though the
-        // changed authority can prevent them from being fulfilled automatically.
+        // So does the base renewed by a device that does not know of the revoke, above my packet or below.
         base.issued_at = expiry;
         base.expires_at = expiry + 600;
+        for (above, held) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut records = records.clone();
+            let mine = records.pending[0].signed.clone();
+            let seq = if above { mine.seq + 1 } else { mine.seq - 1 };
+            let renewal = record_packet(&local.keys, &base, seq).unwrap();
+            if held {
+                // As an app from before 2027-01-01 saved it.
+                records.hold(SignedRecord::new(renewal.clone(), local.keys.peer_id()).unwrap(), expiry);
+                records = RecordState::decode(&records.encode(), local.keys.peer_id()).unwrap();
+                records.drop_old_conflict(&local, expiry).unwrap();
+            } else {
+                records.reconcile(Lookup::Found(renewal.clone()), &local, expiry, Action::Refresh).unwrap();
+            }
+            assert!(records.conflict.is_none() && records.pending.len() == 1);
+            assert_eq!(records.accepted.as_ref().unwrap().hash, record_hash(&renewal));
+            let next = &records.pending[0];
+            assert!(next.signed.seq > seq && next.signed.record.devices == mine.record.devices);
+            assert_eq!(next.signed.hash == mine.hash, !above);
+            assert!(next.status == PacketStatus::AwaitingNotification && next.recipients == Some(expected.clone()));
+        }
+        // Explicit resolution retains the required receipts even though the
+        // changed authority can prevent them from being fulfilled automatically.
+        // Another device in the list is news, which only the person can judge.
+        base.devices.push(RecordDevice {
+            installation_id: InstallationId([12; 32]),
+            transport_public_key: [13; 32],
+            kind: local.cert.kind,
+        });
+        base.devices.sort_by_key(|d| d.installation_id);
         let conflict = record_packet(&local.keys, &base, (expiry + 1) * 1_000_000).unwrap();
         let hash = record_hash(&conflict);
         assert!(
