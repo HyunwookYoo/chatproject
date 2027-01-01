@@ -664,28 +664,18 @@ impl RevocationNotifier for Notifier {
                         "Recipients were not durably captured",
                     )
                 })?;
-            let recipients = {
-                let sessions = self.registry.0.lock().unwrap();
-                expected
-                    .iter()
-                    .map(|recipient| {
-                        sessions
-                            .iter()
-                            .find(|s| {
-                                (s.grant.installation, s.grant.transport) == *recipient
-                                    && eligible(s, intent, self.clock.unix_seconds())
-                            })
-                            .cloned()
-                            .ok_or_else(|| {
-                                CoreError::new(
-                                    ErrorCode::RecordUnavailable,
-                                    "Expected account receipt unavailable",
-                                )
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            for session in recipients {
+            // Side by side: one that does not answer takes no time from the others.
+            let sent = expected.iter().map(|recipient| async move {
+                let found = self.registry.0.lock().unwrap().iter().find(|s| {
+                    (s.grant.installation, s.grant.transport) == *recipient
+                        && eligible(s, intent, self.clock.unix_seconds())
+                }).cloned();
+                let session = found.ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::RecordUnavailable,
+                        "Expected account receipt unavailable",
+                    )
+                })?;
                 let expected = intent.to_frame();
                 let work = async {
                     let (mut send, mut recv) =
@@ -711,8 +701,9 @@ impl RevocationNotifier for Notifier {
                     .await
                     .map_err(|_| {
                         CoreError::new(ErrorCode::NetworkTimeout, "Account receipt timeout")
-                    })??;
-            }
+                    })?
+            });
+            futures_util::future::join_all(sent).await.into_iter().collect::<Result<(), _>>()?;
             Ok(())
         })
     }

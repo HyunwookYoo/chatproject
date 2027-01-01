@@ -2425,6 +2425,12 @@ impl Manager {
                 .kept(hash, now, publish_retry::keep_alive_delay());
             return Ok(());
         }
+        // Before the new list may count as found: a device that has the notice has nothing to ask about it.
+        // A new revoke does not wait for the notice of the last one.
+        let revokes = matches!(action, Action::Revoke(_));
+        if !revokes {
+            self.notify_revoked(request).await?;
+        }
         let mut records = self.local()?.records.clone();
         let result = match lookup {
             Ok(lookup) => records.reconcile(
@@ -2479,45 +2485,14 @@ impl Manager {
         if let Some((target, relays)) = leaving {
             self.tell_revoked(target, &relays);
         }
+        if revokes {
+            self.notify_revoked(request).await?;
+        }
         let backend = self.services.backend()?;
         let pending = self.local()?.records.pending.clone();
         for intent in pending {
             if intent.status == PacketStatus::Held {
                 continue;
-            }
-            if intent.status == PacketStatus::AwaitingNotification {
-                let Some(notifier) = self.services.notifier.clone() else {
-                    continue;
-                };
-                self.ensure_packet_time(&intent.signed, request).await?;
-                let revoke = self
-                    .local()?
-                    .records
-                    .tombstones
-                    .iter()
-                    .find(|t| Some(t.nonce) == intent.revoke_nonce)
-                    .cloned()
-                    .ok_or_else(|| unavailable(ErrorCode::StorageCorrupt))?;
-                let recipients = intent
-                    .recipients
-                    .clone()
-                    .ok_or_else(|| unavailable(ErrorCode::RecordUnavailable))?;
-                self.auth
-                    .registry
-                    .1
-                    .lock()
-                    .unwrap()
-                    .insert(revoke.nonce, recipients);
-                self.service(request, notifier.notify(&revoke)).await?;
-                let mut records = self.local()?.records.clone();
-                records
-                    .pending
-                    .iter_mut()
-                    .find(|p| p.signed.hash == intent.signed.hash)
-                    .unwrap()
-                    .status = PacketStatus::Ready;
-                self.commit_records(records, request).await?;
-                self.auth.registry.1.lock().unwrap().remove(&revoke.nonce);
             }
             // Only the exact committed packet can be retried at its sequence.
             self.ensure_packet_time(&intent.signed, request).await?;
@@ -2548,6 +2523,34 @@ impl Manager {
                 .kept(intent.signed.hash, now, publish_retry::keep_alive_delay());
         }
         // A publish ACK is deliberately not an observation or completion.
+        Ok(())
+    }
+    /// Tells the own devices that were connected at a revoke of it, before its list is put. One that does
+    /// not answer holds nothing up: the list goes out, and the notice is tried again until a lookup finds
+    /// that. After that the device learns of the revoke by the list, as one that was off does (M3 5.1).
+    async fn notify_revoked(&mut self, request: Request) -> Result<(), CoreError> {
+        let Some(notifier) = self.services.notifier.clone() else { return Ok(()) };
+        for intent in self.local()?.records.pending.clone() {
+            if intent.status != PacketStatus::AwaitingNotification {
+                continue;
+            }
+            let mut tombstones = self.local()?.records.tombstones.iter();
+            let revoke = tombstones
+                .find(|t| Some(t.nonce) == intent.revoke_nonce)
+                .cloned()
+                .ok_or_else(|| unavailable(ErrorCode::StorageCorrupt))?;
+            let recipients = intent.recipients.unwrap_or_default();
+            self.auth.registry.1.lock().unwrap().insert(revoke.nonce, recipients);
+            let told = self.service(request, notifier.notify(&revoke)).await;
+            self.auth.registry.1.lock().unwrap().remove(&revoke.nonce);
+            self.ensure_ready(request)?;
+            if told.is_ok() {
+                let mut records = self.local()?.records.clone();
+                let mut pending = records.pending.iter_mut();
+                pending.find(|p| p.signed.hash == intent.signed.hash).unwrap().status = PacketStatus::Ready;
+                self.commit_records(records, request).await?;
+            }
+        }
         Ok(())
     }
     /// Shows `target`, which this device just revoked and blocked, the list without it, once and on a dial

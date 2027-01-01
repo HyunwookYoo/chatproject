@@ -39,6 +39,8 @@ struct Backend {
     hold: Mutex<Option<Arc<Held>>>,
     /// The peers looked up, in order.
     lookups: Mutex<Vec<PeerId>>,
+    /// What every lookup finds, whatever was put since.
+    stale: Mutex<Option<SignedPacket>>,
 }
 /// Lookups of `peer`'s record notify `entered`, then wait until `release` is notified.
 struct Held {
@@ -65,6 +67,9 @@ impl RecordBackend for Backend {
                     ErrorCode::RecordUnavailable,
                     "offline fixture",
                 ));
+            }
+            if let Some(stale) = self.stale.lock().unwrap().clone() {
+                return Ok(Lookup::Found(stale));
             }
             Ok(self
                 .packets
@@ -1107,7 +1112,9 @@ async fn a_renewed_list_from_a_device_that_missed_the_revoke_is_no_conflict() {
         read_control(&mut recv).await;
     };
     let (revoked, ()) = tokio::join!(pc.account.revoke_device(phone), revoke);
-    assert!(revoked.is_err());
+    // The list went out without the answer.
+    revoked.unwrap();
+    assert_eq!(pc.view().await.publication.pending_notifications.len(), 1);
     let before = pc.view().await.publication;
     let tombstones = durable_tombstones(&pc.account.storage_test_fixture().handle).await;
     assert_eq!(tombstones[0].target_installation, phone);
@@ -1124,10 +1131,27 @@ async fn a_renewed_list_from_a_device_that_missed_the_revoke_is_no_conflict() {
     assert!(pc.view().await.publication == before, "the PC took the long list for news");
     assert_eq!(pc.account.mls_test_sessions().await.unwrap().1, sessions);
     assert!(conn.close_reason().is_none());
+
+    // The notice comes again with the next look, before the list that it finds.
+    let answers = async {
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let notice = read_control(&mut recv).await;
+        assert!(notice == tombstones[0].to_frame()[4..], "the list came before the notice");
+        send_control(&mut send, &notice).await;
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        read_control(&mut recv).await
+    };
+    let (found, list) = tokio::join!(pc.account.refresh_record(peer), answers);
+    found.unwrap();
+    assert!(list == control(2, list_for(&pc, 4, 33).await.as_bytes()));
+    let view = pc.view().await.publication;
+    assert_eq!((view.state, view.pending_count), (chat_core::account::PublicationState::Observed, 0));
 }
 
 #[tokio::test]
-async fn receiver_store_failure_keeps_real_notification_pending_and_never_publishes() {
+/// A notice that the receiver could not store does not count as taken, also after a restart. It holds up
+/// no put.
+async fn receiver_store_failure_keeps_real_notification_pending_and_the_list_goes_out() {
     let signed = packet(5, &[41, 42, 43], 5, NOW, NOW + 600, NOW * 1_000_000);
     let peer = derive_account(&Secret32::from([5; 32])).unwrap().peer_id();
     let backend = Arc::new(Backend {
@@ -1156,19 +1180,23 @@ async fn receiver_store_failure_keeps_real_notification_pending_and_never_publis
     c.account.connect_account(peer).await.unwrap();
     a.account.connect_account(peer).await.unwrap();
     b.account.storage_test_fixture().fault(chat_core::storage_fixture::CommitFault::BeforeCommit).await;
+    // The lookups go on finding the old list.
+    *backend.stale.lock().unwrap() = Some(signed.clone());
     let target = c.view().await.installation.unwrap();
-    assert!(a.account.revoke_device(target).await.is_err());
+    a.account.revoke_device(target).await.unwrap();
+    // The new list is out.
+    let list = backend.packets.lock().unwrap()[&peer].clone();
+    let list = chat_core::account::parse_record(&list, peer, NOW).unwrap();
+    assert!(list.devices.len() == 2 && list.devices.iter().all(|d| d.installation_id != target));
     assert_eq!(a.view().await.publication.pending_notifications.len(), 1);
-    assert_eq!(
-        backend.packets.lock().unwrap()[&peer].as_bytes(),
-        signed.as_bytes()
-    );
     assert_eq!(durable_tombstones(&a.account.storage_test_fixture().handle).await.len(), 1);
     assert_eq!(b.account.lifecycle_status(), 2);
     assert_eq!(tombstones(sql_store::snapshot_closed(b._dir.path(), support::protector(), &b.account.storage_test_fixture())).len(), 0);
     // A receiver that could not commit closes. Retrying must not silently
     // replace the original expected recipient with today's empty registry.
-    assert!(a.account.refresh_record(peer).await.is_err());
+    a.account.refresh_record(peer).await.unwrap();
+    assert_eq!(backend.publishes.lock().unwrap().len(), 2);
+    assert_eq!(a.view().await.publication.pending_notifications.len(), 1);
     a.account.request_suspend();
     tokio::time::timeout(Duration::from_secs(10), async {
         while a.account.lifecycle_status() == 1 {
@@ -1186,12 +1214,13 @@ async fn receiver_store_failure_keeps_real_notification_pending_and_never_publis
     .await
     .unwrap();
     a.account.snapshot().await.unwrap();
-    assert!(a.account.refresh_record(peer).await.is_err());
+    a.account.refresh_record(peer).await.unwrap();
     assert_eq!(a.view().await.publication.pending_notifications.len(), 1);
-    assert_eq!(
-        backend.packets.lock().unwrap()[&peer].as_bytes(),
-        signed.as_bytes()
-    );
+    // A lookup finds the new list. B learns of it by that from now on.
+    *backend.stale.lock().unwrap() = None;
+    a.account.refresh_record(peer).await.unwrap();
+    let view = a.view().await.publication;
+    assert_eq!((view.state, view.pending_count), (chat_core::account::PublicationState::Observed, 0));
 }
 #[tokio::test]
 async fn future_remote_observation_never_becomes_cache_authority_after_clock_catchup() {
@@ -1298,7 +1327,7 @@ async fn a_list_that_is_only_shown_is_still_put() {
             ..Default::default()
         });
         let pc = Fixture::new(4, 31, &all, backend.clone()).await;
-        // This device takes no notice, so the new list may not be put yet.
+        // This device does not answer the notice, which is still to be sent again.
         let before_notice = case == "own before the notice";
         let silent = if before_notice { Some(raw_peer(&pc, 4, 34, all.clone()).await) } else { None };
         *backend.publish_error.lock().unwrap() = Some(ErrorCode::RecordUnavailable);
@@ -1340,10 +1369,6 @@ async fn a_list_that_is_only_shown_is_still_put() {
         assert_eq!(view.pending_notifications.len(), usize::from(before_notice), "{case}");
 
         *backend.publish_error.lock().unwrap() = None;
-        if before_notice {
-            assert!(backend.publishes.lock().unwrap().is_empty());
-            continue;
-        }
         pc.account.refresh_record(peer).await.unwrap();
         assert!(backend.packets.lock().unwrap()[&peer].as_bytes() == new.as_bytes(), "{case}");
         assert_eq!(pc.view().await.publication.state, PublicationState::Pending, "{case}");

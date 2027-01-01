@@ -940,7 +940,7 @@ async fn legacy_a5_snapshot_is_rejected_without_file_modification() {
 }
 
 #[tokio::test]
-async fn revoke_is_durable_before_notification_and_failed_notification_blocks_publish() {
+async fn revoke_is_durable_before_notification_and_a_failed_notification_is_kept_and_blocks_no_publish() {
     use chat_core::account::{RevocationNotifier, RevokeIntent};
     use std::sync::atomic::{AtomicBool, Ordering};
     fn committed_notification(stored: &StoredPlaintext, intent: &RevokeIntent) -> bool {
@@ -986,7 +986,9 @@ async fn revoke_is_durable_before_notification_and_failed_notification_blocks_pu
         store: tokio::sync::watch::Sender<Option<chat_core::storage_fixture::Handle>>,
         clock: Arc<FakeClock>,
         fail: AtomicBool,
-        calls: Mutex<Vec<(RevokeIntent, StoredPlaintext)>>,
+        backend: Arc<Backend>,
+        /// With the number of puts before it.
+        calls: Mutex<Vec<(RevokeIntent, StoredPlaintext, usize)>>,
     }
     impl RevocationNotifier for Notifier {
         fn notify<'a>(&'a self, intent: &'a RevokeIntent) -> RecordFuture<'a, ()> {
@@ -1003,7 +1005,7 @@ async fn revoke_is_durable_before_notification_and_failed_notification_blocks_pu
                 self.calls
                     .lock()
                     .unwrap()
-                    .push((intent.clone(), stored));
+                    .push((intent.clone(), stored, self.backend.sent.lock().unwrap().len()));
                 if self.fail.load(Ordering::SeqCst) {
                     Err(CoreError::new(
                         ErrorCode::RecordUnavailable,
@@ -1023,6 +1025,7 @@ async fn revoke_is_durable_before_notification_and_failed_notification_blocks_pu
         store: tokio::sync::watch::channel(None).0,
         clock: clock.clone(),
         fail: AtomicBool::new(true),
+        backend: backend.clone(),
         calls: Mutex::new(vec![]),
     });
     let (slot, account) = open_services(
@@ -1061,21 +1064,17 @@ async fn revoke_is_durable_before_notification_and_failed_notification_blocks_pu
     f.refresh().await.unwrap();
     let before = f.account.storage_test_fixture().handle.load_account().await.unwrap().unwrap();
     let sent = f.backend.sent.lock().unwrap().len();
-    assert_eq!(
-        f.account
-            .revoke_device(target.installation_id)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::RecordUnavailable
-    );
+    f.account.revoke_device(target.installation_id).await.unwrap();
     let view = f.view().await;
     assert_eq!(view.publication.pending_notifications.len(), 1);
-    assert_eq!(f.backend.sent.lock().unwrap().len(), sent);
+    assert_eq!(f.backend.sent.lock().unwrap().len(), sent + 1);
+    let public = parse_record(&f.backend.last(), keys.peer_id(), 1_800_000_000).unwrap();
+    assert!(public.devices.iter().all(|d| d.installation_id != target.installation_id));
     let after = f.account.storage_test_fixture().handle.load_account().await.unwrap().unwrap();
     {
         let calls = notifier.calls.lock().unwrap();
-        let (intent, at_notification) = &calls[0];
+        let (intent, at_notification, puts) = &calls[0];
+        assert_eq!(*puts, sent, "the notice goes before the put");
         assert!(!committed_notification(&before, intent));
         let mut wrong = intent.clone();
         wrong.nonce[0] ^= 1;
@@ -1124,7 +1123,7 @@ async fn revoke_is_durable_before_notification_and_failed_notification_blocks_pu
     assert!(notifier.calls.lock().unwrap().len() >= 2);
     assert_eq!(
         backend.sent.lock().unwrap().len(),
-        sent,
+        sent + 1,
         "clock rollback during notification must block publication"
     );
     assert_eq!(resumed.publication.state, PublicationState::LocalBlocked);
