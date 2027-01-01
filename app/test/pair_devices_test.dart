@@ -211,9 +211,13 @@ class UiPairClient extends ScreenClient {
     );
   }
 
+  r.ErrorCode? scanFailure;
   @override
   Future<Uint8List> pairScan(String input) async {
     await commandWait?.future;
+    if (scanFailure case final code?) {
+      throw r.CoreError(code: code, detail: 'PUBLIC_SCAN_FIXTURE');
+    }
     paired(a.PairPhase.comparing, a.PairDirection.existingDisplays);
     return flow;
   }
@@ -1317,6 +1321,48 @@ void expandedTests() {
       },
     );
   }
+  const retry = '두 기기가 인터넷에 연결되어 있고 앱이 최신인지 보고 새 QR로 다시 시도해 주세요.';
+  for (final (role, code, resumes, shown) in [
+    (a.PairRole.new_, r.ErrorCode.authFailed, false, true),
+    (a.PairRole.new_, r.ErrorCode.authFailed, true, true),
+    (a.PairRole.new_, r.ErrorCode.recordUnavailable, false, true),
+    (a.PairRole.existing, r.ErrorCode.authFailed, false, true),
+    // Its own list, before it met the new device.
+    (a.PairRole.existing, r.ErrorCode.recordUnavailable, false, false),
+    (a.PairRole.new_, r.ErrorCode.storageFull, false, false),
+  ]) {
+    testWidgets('a scan that fails with ${code.name} on the ${role.name} '
+        'device says what to do resume=$resumes', (t) async {
+      final c = UiPairClient()
+        ..role = role
+        ..phase = role == a.PairRole.existing
+            ? a.AccountPhase.active
+            : a.AccountPhase.candidate
+        ..scanFailure = code;
+      final resume = a.PairResumeView(transaction: Uint8List(16), role: role);
+      await mountPair(t, c, resume: resumes ? resume : null);
+      await hit(t, '상대 QR 스캔 또는 붙여넣기');
+      await t.enterText(find.byType(TextField), 'PUBLIC_INVALID_PAIR_FIXTURE');
+      await hit(t, '입력 확인');
+      final told = find.text('상대 기기를 확인하지 못했어요. $retry');
+      expect(told, shown ? findsOneWidget : findsNothing);
+      expect(find.text('QR 표시'), findsOneWidget);
+    });
+  }
+  testWidgets('a device whose code goes away because the other one ended the '
+      'link says what to do', (t) async {
+    final c = UiPairClient()..phase = a.AccountPhase.active;
+    await mountPair(t, c);
+    await hit(t, 'QR 표시');
+    const told = '상대 기기와의 연결이 끊겼어요. $retry';
+    expect(find.text(told), findsNothing);
+    c.pairing = null;
+    c.emit();
+    await t.pumpAndSettle();
+    expect(find.text(told), findsOneWidget);
+    await hit(t, '새 QR로 다시 시작');
+    expect(find.text(told), findsNothing);
+  });
   for (final matching in [true, false]) {
     testWidgets(
       'selected resume scan validates exact public transaction matching=$matching',

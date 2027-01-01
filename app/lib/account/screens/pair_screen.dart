@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import '../../group/on_top.dart';
 import '../../src/rust/api/account.dart' as a;
+import '../../src/rust/api/chat.dart' as rust;
 import '../account_model.dart';
 import '../qr_input.dart';
 import '../public_id.dart';
@@ -14,6 +15,8 @@ import 'device_warning_screen.dart';
 bool pendingImportStored(a.AccountView view) =>
     view.phase == a.AccountPhase.pendingImport &&
     view.publication.accepted != null;
+
+const _retry = '두 기기가 인터넷에 연결되어 있고 앱이 최신인지 보고 새 QR로 다시 시도해 주세요.';
 
 class PairScreen extends StatefulWidget {
   const PairScreen({
@@ -108,6 +111,12 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     if (!_leaving && _transferred == null && _isTransferred()) {
       _transferred = _seen;
       _letGo();
+    }
+    if (_flow != null &&
+        pair == null &&
+        _seen?.phase == a.PairPhase.comparing &&
+        model.snapshot?.phase != a.AccountPhase.locked) {
+      _error = '상대 기기와의 연결이 끊겼어요. $_retry';
     }
     if (_entryRole == a.PairRole.new_ &&
         !_enteredActive &&
@@ -279,11 +288,19 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
       _scan = false;
       _flow = flow;
       _watch();
-      if (flow == null && widget.resume != null) {
-        _error = '선택한 연결을 확인하지 못했어요. 상대 기기의 새 QR로 다시 시도해 주세요.';
-      }
+      if (flow == null) _error = _scanError();
     });
   }
+
+  String? _scanError() => switch (model.errorCode) {
+    rust.ErrorCode.authFailed => '상대 기기를 확인하지 못했어요. $_retry',
+    // An existing device says this of its own list, before it meets the other one.
+    rust.ErrorCode.recordUnavailable when _role == a.PairRole.new_ =>
+      '상대 기기를 확인하지 못했어요. $_retry',
+    _ when widget.resume != null =>
+      '선택한 연결을 확인하지 못했어요. 상대 기기의 새 QR로 다시 시도해 주세요.',
+    _ => null,
+  };
 
   Future<void> _command(bool approve, {bool matches = true}) async {
     final flow = _flow;
