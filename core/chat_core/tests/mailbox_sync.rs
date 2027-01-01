@@ -1023,8 +1023,10 @@ async fn older_own_record_shown_at_auth_after_a_renewal_is_ignored() {
         assert!(started.elapsed() < Duration::from_secs(20), "A2 dials {a2_dials}: {:?}", started.elapsed());
         let (v1, v2) = (a1.view().await, a2.view().await);
         assert_eq!(v2.publication.accepted_hash, renewed);
-        assert_eq!(v1.publication.accepted_hash, renewed, "A1 observed its renewal");
-        assert_eq!(v1.phase, AccountPhase::Active);
+        assert_eq!(v1.publication.accepted_hash, renewed, "A1 took its renewal back");
+        // What A2 has is no sign that the network has it. A1 looks for itself.
+        a1.account.refresh_record(a1.peer).await.unwrap();
+        assert_eq!(a1.view().await.phase, AccountPhase::Active);
         // E2E 43728038578: the first authentication between them already succeeds, whichever
         // side holds the newer record; nothing waits for a refused attempt's aftermath.
         let (t1, t2) = (

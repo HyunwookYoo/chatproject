@@ -2425,12 +2425,20 @@ impl Manager {
                 );
             }
         }
-        // The commit forgets the relay of a device that is out.
-        let relays = self.auth.relays.clone();
+        // Only a device that is connected is told. A dial to one that is off reaches nobody, and would
+        // hold up a suspend that follows. The commit closes its session and forgets its relay.
+        let leaving = match action {
+            Action::Revoke(target)
+                if self.auth.registry.0.lock().unwrap().iter().any(|s| s.grant.installation == target) =>
+            {
+                Some((target, self.auth.relays.clone()))
+            }
+            _ => None,
+        };
         // Includes observed floors and conflicting signed evidence on Err.
         self.commit_records(records, request).await?;
         result?;
-        if let Action::Revoke(target) = action {
+        if let Some((target, relays)) = leaving {
             self.tell_revoked(target, &relays);
         }
         let backend = self.services.backend()?;

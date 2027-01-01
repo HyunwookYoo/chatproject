@@ -1222,7 +1222,8 @@ async fn a_revoked_device_gets_the_new_list_and_nothing_else() {
         let pc = Fixture::new(4, 31, &all, backend.clone()).await;
         let (endpoint, conn) = raw_peer(&pc, 4, 33, all.clone()).await;
         let phone = derive_device(Secret32::from([33; 32])).unwrap();
-        // The phone holds its session and answers nothing.
+        // The phone holds its session and answers nothing, also not what the PC asks at the start.
+        while tokio::time::timeout(Duration::from_millis(500), conn.accept_bi()).await.is_ok_and(|s| s.is_ok()) {}
         let start = tokio::time::Instant::now();
         pc.account.revoke_device(phone.installation_id()).await.unwrap();
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
