@@ -160,6 +160,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use iroh::endpoint::{Connection, RecvStream, SendStream, Side};
 use std::collections::BTreeSet;
 pub(crate) const ALPN: &[u8] = b"chatproject/account/1";
+/// How long an own device that is refused has to take this one's list.
+const TAKES_LIST: std::time::Duration = std::time::Duration::from_secs(3);
 pub(crate) type LocalIdentity = LocalAccount;
 
 /// Which check refused an account authentication, as the `AuthFailed` detail (fixed texts:
@@ -398,7 +400,12 @@ pub(crate) async fn authenticate(
         0,
     )?)?;
     check_gate(gate.as_deref())?;
-    finish(
+    let mut preface = Preface {
+        send,
+        recv,
+        hello: remote,
+    };
+    let result = finish(
         &conn,
         expected,
         local,
@@ -406,15 +413,15 @@ pub(crate) async fn authenticate(
         clock,
         evidence,
         own,
-        Preface {
-            send,
-            recv,
-            hello: remote,
-        },
+        &mut preface,
         gate,
         follow,
     )
-    .await
+    .await;
+    if result.is_err() && expected == local.keys.peer_id() {
+        takes_list(preface.send).await;
+    }
+    result
 }
 pub(crate) async fn authenticate_incoming(
     conn: &Connection,
@@ -426,20 +433,31 @@ pub(crate) async fn authenticate_incoming(
     follow: Option<&BTreeSet<InstallationId>>,
 ) -> Result<AuthGrant, CoreError> {
     let own = hello(local)?;
+    let peer = preface.hello.peer;
     write_frame(&mut preface.send, &envelope(0, &own.encode())).await?;
-    finish(
+    let result = finish(
         conn,
-        preface.hello.peer,
+        peer,
         local,
         record,
         clock,
         evidence,
         own,
-        preface,
+        &mut preface,
         None,
         follow,
     )
-    .await
+    .await;
+    if result.is_err() && peer == local.keys.peer_id() {
+        takes_list(preface.send).await;
+    }
+    result
+}
+/// Waits until an own device that is refused has this one's list, which tells it why. The close that
+/// follows would drop what is still on its way.
+async fn takes_list(mut send: SendStream) {
+    let _ = send.finish();
+    let _ = tokio::time::timeout(TAKES_LIST, send.stopped()).await;
 }
 #[allow(clippy::too_many_arguments)]
 async fn finish(
@@ -450,13 +468,13 @@ async fn finish(
     clock: &dyn Clock,
     evidence: &mut Option<SignedRecord>,
     own: AuthHello,
-    preface: Preface,
+    preface: &mut Preface,
     mut gate: Option<&mut super::manager::messages::ProofGate>,
     follow: Option<&BTreeSet<InstallationId>>,
 ) -> Result<AuthGrant, CoreError> {
     let Preface {
-        mut send,
-        mut recv,
+        send,
+        recv,
         hello: remote,
     } = preface;
     if conn.alpn() != ALPN
@@ -466,18 +484,28 @@ async fn finish(
         return Err(AuthCheck::Identity.refuse());
     }
     verify_cert(&remote.cert, expected).map_err(|_| AuthCheck::Certificate.refuse())?;
-    let own_record = local.records.accepted.as_ref().ok_or_else(wire::invalid)?;
+    let revoked = expected == local.keys.peer_id() && local.records.has_revoked(&remote.cert);
+    let own_record = if revoked {
+        local.records.without_revoked()
+    } else {
+        local.records.accepted.as_ref()
+    }
+    .ok_or_else(wire::invalid)?;
     write_auth_frame(
-        &mut send,
+        send,
         &envelope(2, own_record.packet.as_bytes()),
         gate.as_deref(),
     )
     .await?;
-    let packet = payload(&read_auth_frame(&mut recv, 1100, gate.is_some()).await?, 2)?;
+    let packet = payload(&read_auth_frame(recv, 1100, gate.is_some()).await?, 2)?;
     check_gate(gate.as_deref())?;
     let exchanged = SignedRecord::decode(&packet, expected)?;
     // Identity-signature/canonical evidence survives a denied installation proof.
     *evidence = Some(exchanged.clone());
+    // It got the list. This device gives it no proof and no session.
+    if revoked {
+        return Err(AuthCheck::Grant.refuse());
+    }
     // An old record of another account gives nothing here, so it may also have expired.
     if expected == local.keys.peer_id() || exchanged.seq >= record.seq {
         super::parse_record(&exchanged.packet, expected, clock.unix_seconds())?;
@@ -505,9 +533,9 @@ async fn finish(
         return Err(AuthCheck::Grant.refuse());
     }
     let context = if conn.side() == Side::Client {
-        context(&own, &remote)
+        context(&own, remote)
     } else {
-        context(&remote, &own)
+        context(remote, &own)
     };
     let message = proof_message(conn, &context)?;
     if let Some(gate) = gate.as_mut() {
@@ -521,8 +549,8 @@ async fn finish(
     if let Some(gate) = gate.as_ref() {
         gate.signature_write();
     }
-    write_auth_frame(&mut send, &envelope(1, &sig), gate.as_deref()).await?;
-    let sig: [u8; 64] = payload(&read_auth_frame(&mut recv, 80, gate.is_some()).await?, 1)?
+    write_auth_frame(send, &envelope(1, &sig), gate.as_deref()).await?;
+    let sig: [u8; 64] = payload(&read_auth_frame(recv, 80, gate.is_some()).await?, 1)?
         .try_into()
         .map_err(|_| wire::invalid())?;
     check_gate(gate.as_deref())?;

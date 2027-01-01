@@ -405,6 +405,22 @@ impl RecordState {
                 || t.target_transport == local.device.transport_public_key()
         })
     }
+    /// Whether this device revoked the one with `cert`.
+    pub(crate) fn has_revoked(&self, cert: &super::InstallationCert) -> bool {
+        self.tombstones.iter().any(|t| {
+            t.target_installation == cert.installation_id
+                || t.target_transport == cert.transport_public_key
+        })
+    }
+    /// The list that a device which this one revoked is shown: the signed one without it, also before
+    /// a lookup found that.
+    pub(crate) fn without_revoked(&self) -> Option<&SignedRecord> {
+        let waiting = self.pending.iter().filter(|p| p.status != PacketStatus::Held);
+        let mut signed = self.accepted.iter().chain(waiting.map(|p| &p.signed));
+        signed
+            .find(|s| !self.lists_revoked(&s.record))
+            .or(self.accepted.as_ref())
+    }
     pub(crate) fn can_publish(&self, record: &IdentityRecord, local: &LocalAccount) -> bool {
         self.owns(record, local) && !self.lists_revoked(record)
     }

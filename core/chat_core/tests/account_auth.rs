@@ -1207,6 +1207,72 @@ async fn future_remote_observation_never_becomes_cache_authority_after_clock_cat
     assert!(a.account.refresh_record(b.peer).await.is_err());
 }
 
+/// A device that the PC revoked gets the signed list without it, and nothing else. It is blocked at once,
+/// whatever it does.
+#[tokio::test]
+async fn a_revoked_device_gets_the_new_list_and_nothing_else() {
+    for seen in [false, true] {
+        let all = packet(4, &[31, 33], 4, NOW, NOW + 600, NOW * 1_000_000);
+        let keys = derive_account(&Secret32::from([4; 32])).unwrap();
+        let peer = keys.peer_id();
+        let backend = Arc::new(Backend {
+            packets: Mutex::new(BTreeMap::from([(peer, all.clone())])),
+            ..Default::default()
+        });
+        let pc = Fixture::new(4, 31, &all, backend.clone()).await;
+        let (endpoint, conn) = raw_peer(&pc, 4, 33, all.clone()).await;
+        let phone = derive_device(Secret32::from([33; 32])).unwrap();
+        // The phone holds its session and answers nothing.
+        let start = tokio::time::Instant::now();
+        pc.account.revoke_device(phone.installation_id()).await.unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        let (_, sessions) = pc.account.mls_test_sessions().await.unwrap();
+        assert!(sessions.is_empty());
+        assert!(closed_by_peer(&conn.accept_bi().await.expect_err("it was sent something")));
+        drop((conn, endpoint));
+        if seen {
+            pc.account.refresh_record(peer).await.unwrap();
+        }
+        let new = backend.packets.lock().unwrap()[&peer].clone();
+        assert_ne!(new.as_bytes(), all.as_bytes());
+        let before = pc.view().await.publication;
+
+        let cert = sign_cert(&keys, &phone, DeviceKind::Desktop, NOW).unwrap();
+        let hello = raw_hello(peer, Generation([4; 16]), &cert, &[88; 32]);
+        // It shows the list of before (also before it reads anything), one that it renewed, one that it
+        // made up, or none at all.
+        let at = NOW + 50;
+        let renewed = packet(4, &[31, 33], 4, at, at + 600, NOW * 1_000_000 + 50);
+        let made_up = packet(4, &[31, 33], 4, at, at + 600, (at + 100) * 1_000_000);
+        let old = || Some(all.clone());
+        for (first, shown) in [(true, old()), (false, old()), (false, Some(renewed)), (false, Some(made_up)), (false, None)] {
+            let (_endpoint, conn) = silent_from(&pc, 33).await;
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send_control(&mut send, &control(0, &hello)).await;
+            if first {
+                send_control(&mut send, &control(2, all.as_bytes())).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let (shown_peer, ..) = hello_parts(&read_control(&mut recv).await);
+            assert_eq!(shown_peer, peer);
+            let list = read_control(&mut recv).await;
+            assert!(list == control(2, new.as_bytes()), "it got another list");
+            // The PC answers others while this one is silent.
+            let view = tokio::time::timeout(Duration::from_secs(1), pc.view()).await;
+            assert!(view.unwrap().publication == before);
+            let Some(shown) = shown else { continue };
+            if !first {
+                send_control(&mut send, &control(2, shown.as_bytes())).await;
+            }
+            let rest = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(64)).await;
+            assert!(rest.unwrap().is_ok_and(|rest| rest.is_empty()), "it got more than the list");
+            assert!(closed_by_peer(&conn.closed().await));
+            assert!(pc.view().await.publication == before);
+        }
+        assert!(pc.account.mls_test_sessions().await.unwrap().1.is_empty());
+    }
+}
+
 /// A device dials with this record, and stays until it is refused.
 async fn shows(to: &Fixture, seed: u8, device_seed: u8, signed: &SignedPacket) {
     let keys = derive_account(&Secret32::from([seed; 32])).unwrap();

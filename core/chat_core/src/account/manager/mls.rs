@@ -3161,6 +3161,14 @@ impl Manager {
                         self.member_dialed(answered, installation, evidence, dialed, request)
                             .await;
                     } else {
+                        // What an own device showed that this one got no session with counts as if
+                        // that device had dialed (`incoming_proof`).
+                        if dialed.is_err()
+                            && let Some(signed) = evidence
+                            && self.local().is_ok_and(|local| local.keys.peer_id() == answered)
+                        {
+                            let _ = self.apply_record_change(&signed, request).await;
+                        }
                         self.dialed(answered, dialed).await;
                     }
                 }
