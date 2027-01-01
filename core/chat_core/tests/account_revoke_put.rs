@@ -228,6 +228,48 @@ async fn an_account_that_is_stuck_gets_out_of_it_by_itself() {
     }
 }
 
+/// The network refuses the put: a node has a list with a higher number, which the lookups after it miss.
+/// The PC signs the revoke again above its old number, so it goes out without the person. `times`: how many
+/// puts are refused. `restart`: the app starts again after each.
+#[tokio::test]
+async fn a_refused_revoke_goes_out_by_itself() {
+    let old = week(A, &[A1, A2, A3], NOW, NOW * 1_000_000);
+    let below = week(A, &[A1, A2, A3], NOW + 1, NOW * 1_000_000 + 1);
+    let above = week(A, &[A1, A2, A3], NOW + 1, (NOW + 60) * 1_000_000);
+    for (what, found) in [("below", Some(&below)), ("above", Some(&above)), ("accepted", Some(&old)), ("nothing", None)] {
+        for (times, restart) in [(1, false), (2, false), (2, true)] {
+            println!("{what}, refused {times} times, restart {restart}");
+            let (mut a, _b1, net) = of_a(&[A1, A2, A3]).await;
+            let (_a1, mut a2, _a3) = (a.remove(0), a.remove(0), a.remove(0));
+            *net.publish_error.lock().unwrap() = Some(ErrorCode::RecordConflict);
+            a2.account.revoke_device(id_of(A1)).await.unwrap_err();
+            if let Some(found) = found {
+                publish(&net, A, found);
+            }
+            net.misses.store(found.is_none(), Ordering::SeqCst);
+            for _ in 1..times {
+                if restart {
+                    a2 = start_as(A, stop(a2), net.clone()).await;
+                }
+                let _ = a2.account.refresh_record(a2.peer).await;
+                assert_eq!(a2.view().await.publication.state, PublicationState::Conflict);
+            }
+            *net.publish_error.lock().unwrap() = None;
+            if restart {
+                a2 = start_as(A, stop(a2), net.clone()).await;
+            } else {
+                a2.account.refresh_record(a2.peer).await.unwrap();
+            }
+            until("the list is out", async || listed(&net, NOW) == ids(&[A2, A3])).await;
+            no_question(&a2).await;
+            net.misses.store(false, Ordering::SeqCst);
+            a2.account.refresh_record(a2.peer).await.unwrap();
+            let view = a2.view().await.publication;
+            assert_eq!((view.state, view.pending_count), (PublicationState::Observed, 0));
+        }
+    }
+}
+
 /// The app ends, or is suspended, while the notice or the put is out. The list goes out at the next start.
 #[tokio::test]
 async fn a_revoke_that_is_cut_off_goes_on_at_the_next_start() {

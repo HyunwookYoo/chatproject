@@ -578,15 +578,23 @@ impl RecordState {
         let old = self.clone();
         self.observed_seq = found.seq;
         self.accepted = Some(found);
-        if self.pending[0].signed.seq <= self.observed_seq {
-            let mine = self.pending.remove(0);
-            let signed = self.allocate(local, mine.signed.record, mine.operation, mine.revoke_nonce, now);
-            if let Err(error) = signed {
-                *self = old;
-                return Err(error);
-            }
-            self.pending[0].recipients = mine.recipients;
+        if self.pending[0].signed.seq <= self.observed_seq
+            && let Err(error) = self.sign_revoke_again(local, now)
+        {
+            *self = old;
+            return Err(error);
         }
+        Ok(())
+    }
+    /// Signs my only waiting packet, a revoke, again above every seq seen.
+    fn sign_revoke_again(&mut self, local: &LocalAccount, now: u64) -> Result<(), CoreError> {
+        let mine = self.pending.remove(0);
+        let record = mine.signed.record.clone();
+        if let Err(error) = self.allocate(local, record, mine.operation, mine.revoke_nonce, now) {
+            self.pending.push(mine);
+            return Err(error);
+        }
+        self.pending[0].recipients = mine.recipients;
         Ok(())
     }
     /// The person can have my waiting recovery replace the conflicting list `found` too: the
@@ -1070,6 +1078,11 @@ impl RecordState {
             return Ok(());
         }
         if !self.pending.is_empty() {
+            // The network refused my revoke, or it lists a device that another one of mine revoked since.
+            // This lookup shows no list to ask the person about, so nobody but this device can go on.
+            if matches!(self.pending.as_slice(), [p] if p.revoke_nonce.is_some() && p.status == PacketStatus::Held) {
+                self.sign_revoke_again(local, now)?;
+            }
             if self.pending.iter().any(|p| p.status == PacketStatus::Held) {
                 return Err(conflict());
             }
@@ -1722,6 +1735,88 @@ mod tests {
             .unwrap();
         assert_eq!(records.pending[0].recipients, Some(expected));
         assert!(RecordState::decode(&records.encode(), local.keys.peer_id()).is_ok());
+    }
+    /// However a revoke came to be held: unless a lookup shows another list, which is a question, the next
+    /// one signs it again above everything seen.
+    #[test]
+    fn a_held_revoke_is_signed_again_or_becomes_a_question() {
+        let local = local();
+        let peer = local.keys.peer_id();
+        let device = |n: u8| RecordDevice {
+            installation_id: InstallationId([n; 32]),
+            transport_public_key: [n + 100; 32],
+            kind: local.cert.kind,
+        };
+        let (phone, tablet) = (device(4), device(5));
+        let mut base = local.records.first_record(&local);
+        base.devices.extend([phone.clone(), tablet.clone()]);
+        base.devices.sort_by_key(|d| d.installation_id);
+        (base.issued_at, base.expires_at) = (1000, 9000);
+        let list = |record: &IdentityRecord, seq| record_packet(&local.keys, record, seq).unwrap();
+        let old = list(&base, 1_000_000_000);
+        let mut records = local.records.clone();
+        records.accepted = Some(SignedRecord::new(old.clone(), peer).unwrap());
+        records.observed_seq = 1_000_000_000;
+        let revoke = Action::Revoke(phone.installation_id);
+        records.reconcile(Lookup::Found(old.clone()), &local, 1000, revoke).unwrap();
+        records.pending[0].recipients = Some(vec![(tablet.installation_id, tablet.transport_public_key)]);
+        let first = records.pending[0].signed.seq;
+
+        // As the actor does when the network refuses a put.
+        let refuse = |records: &mut RecordState| {
+            records.pending[0].status = PacketStatus::Held;
+            records.state = PublicationState::Conflict;
+            assert!(!records.drop_refused_renewals());
+        };
+        let above = list(&base, first + 9_000_000);
+        let below = list(&base, first + 9_000_001);
+        let looks = [Lookup::CompletedAbsent, Lookup::Found(above), Lookup::Found(below), Lookup::Found(old)];
+        // The last one is older than the accepted list by then. The actor makes an absence of that.
+        let mut now = 1001;
+        for (n, look) in looks.into_iter().enumerate() {
+            let look = if n == 3 { Lookup::CompletedAbsent } else { look };
+            // Refused twice, with a restart in between.
+            for _ in 0..2 {
+                refuse(&mut records);
+                let before = records.pending[0].clone();
+                records = RecordState::decode(&records.encode(), peer).unwrap();
+                now += 1;
+                records.drop_old_conflict(&local, now).unwrap();
+                records.reconcile(look.clone(), &local, now, Action::Refresh).unwrap();
+                let next = &records.pending[0];
+                assert!(records.conflict.is_none() && records.state == PublicationState::Pending, "{n}");
+                assert!(next.status == PacketStatus::AwaitingNotification && next.recipients == before.recipients);
+                assert!(next.signed.seq > before.signed.seq.max(records.observed_seq), "{n}");
+                assert!(next.signed.record.devices == before.signed.record.devices);
+            }
+        }
+
+        // The tablet is revoked by another device of mine. The packet that lists it is held.
+        let hash = records.accepted.as_ref().unwrap().hash;
+        let mut both = records.clone();
+        both.tombstones.push(RevokeIntent::sign(&local.keys, both.generation, hash, &tablet, now).unwrap());
+        both.restrict_pending(&local);
+        assert!(both.pending[0].status == PacketStatus::Held);
+        both.reconcile(Lookup::CompletedAbsent, &local, now, Action::Refresh).unwrap();
+        let devices = &both.pending[0].signed.record.devices;
+        assert!(devices.len() == 1 && devices[0].installation_id == local.device.installation_id());
+
+        // No room for a higher number now: nothing is lost, and the next look goes on.
+        refuse(&mut records);
+        let mut full = records.clone();
+        full.observed_seq = (now + 300) * 1_000_000;
+        let before = full.encode();
+        assert!(full.reconcile(Lookup::CompletedAbsent, &local, now, Action::Refresh).is_err());
+        assert!(full.encode() == before);
+        full.reconcile(Lookup::CompletedAbsent, &local, now + 1, Action::Refresh).unwrap();
+
+        // A list with another device is for the person.
+        base.devices.push(device(6));
+        base.devices.sort_by_key(|d| d.installation_id);
+        let other = list(&base, records.pending[0].signed.seq + 1);
+        assert!(records.reconcile(Lookup::Found(other.clone()), &local, now, Action::Refresh).is_err());
+        assert!(records.conflict.as_ref().unwrap().hash == record_hash(&other));
+        assert!(records.pending[0].status == PacketStatus::Held);
     }
     #[test]
     fn received_tombstone_holds_exact_packet_without_losing_receipt_obligation() {
