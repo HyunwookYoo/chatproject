@@ -533,6 +533,26 @@ pub(super) fn other_devices(local: &LocalAccount) -> Option<Vec<InstallationId>>
     Some(others)
 }
 
+/// The devices that this one keeps its log for: `other_devices`, and each one that has this account's keys
+/// and waits for the list with it, as long as that link can still be finished. Nothing goes to such a device
+/// before the list has it (`mailbox_peer`).
+fn log_readers(local: &LocalAccount) -> Option<Vec<InstallationId>> {
+    use crate::account::pair::transaction::Stage;
+    let mut readers = other_devices(local)?;
+    let records = &local.records;
+    let accepted = records.accepted.as_ref()?;
+    for link in local.pairs.existing.iter().filter(|t| t.stage != Stage::Observed) {
+        let Some(device) = link.receipt.as_ref().map(|r| r.installation) else { continue };
+        let put = records.pending.iter().any(|p| Some(p.signed.hash) == link.publication);
+        let revoked = records.tombstones.iter().any(|t| t.target_installation == device);
+        if (put || link.approves(accepted)) && !revoked && !readers.contains(&device) {
+            readers.push(device);
+        }
+    }
+    readers.sort();
+    Some(readers)
+}
+
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 pub(crate) enum MailboxTest {
     /// Sends one kind 18 request to `installation` and waits for the answer.
@@ -1659,6 +1679,29 @@ impl Manager {
         .then_some(session.grant.installation)
     }
 
+    /// New devices get a cursor at the head, revoked ones lose theirs (also right after the account
+    /// opens: `devices` starts empty).
+    pub(super) async fn place_cursors(&mut self, request: Request) -> Result<(), CoreError> {
+        let Some(others) = log_readers(self.local()?) else {
+            return Ok(());
+        };
+        if self.messages.mailbox.devices.as_ref() == Some(&others) {
+            return Ok(());
+        }
+        let op = MailboxDbOp::Devices {
+            others: others.clone(),
+            now: self.services.clock.wall_ms(),
+        };
+        self.mailbox_db(op, request).await?;
+        let mailbox = &mut self.messages.mailbox;
+        mailbox.devices = Some(others);
+        // Revoked devices' announcements went with them, and with them what they counted
+        // for in the verdict.
+        mailbox.mailboxes = None;
+        mailbox.verdict = None;
+        Ok(())
+    }
+
     /// One tick of own-device sync, with the message scheduler's poll: the device list and
     /// retention of the log, the mailbox role (uptime, `Announce` to newly ready own devices,
     /// `mailbox_ok`), due pulls, and `Notify` to devices behind this log's head.
@@ -1672,24 +1715,8 @@ impl Manager {
             return;
         }
         let own = local.keys.peer_id();
-        // New devices get a cursor at the head, revoked ones lose theirs (also right after
-        // the account opens: `devices` starts empty).
-        if let Some(others) = other_devices(local)
-            && self.messages.mailbox.devices.as_ref() != Some(&others)
-        {
-            let op = MailboxDbOp::Devices {
-                others: others.clone(),
-                now: self.services.clock.wall_ms(),
-            };
-            if self.mailbox_db(op, request).await.is_err() {
-                return;
-            }
-            let mailbox = &mut self.messages.mailbox;
-            mailbox.devices = Some(others);
-            // Revoked devices' announcements went with them, and with them what they counted
-            // for in the verdict.
-            mailbox.mailboxes = None;
-            mailbox.verdict = None;
+        if self.place_cursors(request).await.is_err() {
+            return;
         }
         let now = self.schedule_now();
         if now >= self.messages.mailbox.prune_at {

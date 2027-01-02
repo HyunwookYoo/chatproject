@@ -1266,6 +1266,8 @@ impl Manager {
         }
         l.revision = self.revision + 1;
         self.commit_pair_state(state, request).await?;
+        // What comes from here on is for the new device too. A failure is tried again at the next tick.
+        let _ = self.place_cursors(request).await;
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.pair_checkpoint(super::PairTestStop::EAfterReceipt)?;
         let local = self.local()?;
