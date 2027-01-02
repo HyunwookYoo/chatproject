@@ -108,6 +108,11 @@ pub(crate) fn message_group_id(message: &[u8]) -> Option<Vec<u8>> {
     protocol_message(message).map(|protocol| protocol.group_id().to_vec())
 }
 
+/// The epoch an MLS protocol message (TLS) was made in, read without processing it.
+pub(crate) fn message_epoch(message: &[u8]) -> Option<u64> {
+    protocol_message(message).map(|protocol| protocol.epoch().as_u64())
+}
+
 /// What an MLS protocol message (TLS) carries: `"commit"`, `"proposal"`, `"application"`, or
 /// `"unknown"` when it does not parse as one.
 pub(crate) fn content_kind(message: &[u8]) -> &'static str {

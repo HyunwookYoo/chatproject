@@ -1379,16 +1379,22 @@ impl Manager {
         if targets.is_empty() {
             return Ok(0);
         }
-        let MailboxDbReply::Conversations(unsealed) =
-            self.mailbox_db(MailboxDbOp::Unsealed, request).await?
+        let MailboxDbReply::Conversations(unsent) =
+            self.mailbox_db(MailboxDbOp::Unsent, request).await?
         else {
             return Err(unavailable(ErrorCode::InvalidMessage));
         };
         let now = self.schedule_now();
         let own = self.local()?.keys.peer_id();
-        for conversation in unsealed {
+        for conversation in unsent {
             // Without a group (or room in the queue) a row stays unsealed and is not handed over.
             let Some(peer) = self.conversation_peer(conversation, own) else { continue };
+            if !self.may_give(peer) {
+                continue;
+            }
+            // The mailbox may not know that a device is out, so it gets nothing that one could open. As in
+            // `unreached`, a contact that is not connected is not waited for.
+            self.take_out(conversation, peer, Some(super::mls::Wait::Connected), request).await;
             let seal = || MessageDbOp::SealPending(conversation, now);
             let _ = self.seal_in_group(conversation, peer, seal, request).await;
         }
@@ -1963,10 +1969,11 @@ impl Manager {
             }
             let ct_hash: [u8; 32] = Sha256::digest(&entry.ciphertext).into();
             let others = self.refused_by(entry.peer, &[]);
+            let out = self.handoff_out(key, entry.peer, request).await;
             let session = self
                 .mls_sessions()
                 .into_iter()
-                .filter(|s| s.grant.peer == entry.peer)
+                .filter(|s| s.grant.peer == entry.peer && !out.contains(&s.grant.installation))
                 .filter(|s| !others || !self.refuses_texts(s.grant.installation))
                 .min_by_key(|s| self.outdated_now(s.grant.installation));
             let Some(session) = session else {
@@ -1994,6 +2001,27 @@ impl Manager {
                 continue;
             };
             self.send_handoff(key, entry, ct_hash, session, request);
+        }
+    }
+
+    /// The devices of `peer` that get nothing of what `key` names: they are in its list here, but another
+    /// device took them out of the group, as its list is newer.
+    async fn handoff_out(
+        &mut self,
+        (origin, conversation, msg_id): HandoffKey,
+        peer: PeerId,
+        request: Request,
+    ) -> Vec<InstallationId> {
+        let devices = self.current_installations(peer);
+        let op = MailboxDbOp::HandoffOut {
+            origin,
+            conversation,
+            msg_id,
+            devices: devices.clone(),
+        };
+        match self.mailbox_db(op, request).await {
+            Ok(MailboxDbReply::Installations(out)) => out,
+            _ => devices,
         }
     }
 
@@ -2062,6 +2090,7 @@ impl Manager {
             id: msg_id,
         };
         let mut reached = reached.to_vec();
+        reached.extend(self.handoff_out((origin, conversation, msg_id), peer, request).await);
         let devices = self.current_installations(peer);
         reached.extend(devices.into_iter().filter(|i| self.drops_texts(*i)));
         let reach = super::messages::Reach {

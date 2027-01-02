@@ -459,8 +459,9 @@ fn forget(tx: &Transaction<'_>, conversation: ConversationId) -> R<()> {
 }
 
 /// Sent messages that no device acknowledged yet go back to "awaiting encryption", so they are
-/// sealed again in the group this device moves to (`SealPending`).
-fn unseal_unacked(tx: &Transaction<'_>, conversation: ConversationId) -> R<()> {
+/// sealed again in the group this device moves to, or in the one without a device that went out
+/// (`SealPending`).
+pub(super) fn unseal_unacked(tx: &Transaction<'_>, conversation: ConversationId) -> R<()> {
     tx.execute(
         "UPDATE outbox SET codec=3,wire=x'' WHERE conversation=?1 AND codec=2 AND EXISTS(SELECT 1 FROM message m WHERE m.conversation=outbox.conversation AND m.sender_peer=outbox.sender_peer AND m.sender_install=outbox.sender_install AND m.msg_id=outbox.msg_id AND m.delivered_at_ms IS NULL AND m.cancel_requested=0 AND m.outcome<>3)",
         params![conversation.0.as_slice()],
@@ -1635,6 +1636,9 @@ fn settle_applied(
     for removed in before.iter().filter(|i| !after.contains(i)) {
         drop_deliveries_to(tx, conversation, *removed)?;
     }
+    if before.iter().any(|i| !after.contains(i)) {
+        unseal_unacked(tx, conversation)?;
+    }
     if let Some(epoch) = abandoned {
         tx.execute(
             "DELETE FROM mls_delivery WHERE conversation=?1 AND epoch>=?2",
@@ -1913,6 +1917,9 @@ fn own_commit(
         }
         drop_deliveries_to(&tx, conversation, *removed)?;
     }
+    if remove.iter().any(|i| !added.contains(i)) {
+        unseal_unacked(&tx, conversation)?;
+    }
     let frame = commit_frame(
         &tx,
         identity,
@@ -2010,7 +2017,7 @@ fn due_recipients(c: &Connection, now: u64) -> R<Vec<(ConversationId, Installati
 }
 
 /// The installations holding a leaf in the conversation's group (none without a group).
-fn group_members(c: &Connection, conversation: ConversationId) -> R<Vec<InstallationId>> {
+pub(super) fn group_members(c: &Connection, conversation: ConversationId) -> R<Vec<InstallationId>> {
     let Some(row) = load_row(c, conversation)? else {
         return Ok(Vec::new());
     };

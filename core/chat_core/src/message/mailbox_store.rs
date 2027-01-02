@@ -15,7 +15,7 @@
 //! devices announced, and when this device last saw each; `mailbox_uptime`: this device's up
 //! periods while it is a mailbox) is kept here too (spec 8.4), with the M8 queue setting and
 //! this device's qualification (`queue_local`, M8 spec 5).
-use super::mls_group::sql;
+use super::mls_group::{group_members, group_row, sql};
 use super::mls_store::{Fault, finish, store_plain};
 use super::scheduler::retry_delay_capped;
 use super::store::{
@@ -32,7 +32,7 @@ use crate::mailbox::{
         page,
     },
 };
-use crate::mls::wire::MlsFrame;
+use crate::mls::{membership, wire::MlsFrame};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
@@ -357,9 +357,9 @@ pub(crate) enum MailboxDbOp {
     /// This account's devices recorded as mailboxes (`mailbox_device.mailbox = 1`), the only
     /// ones unsent ciphertexts are handed to (spec 7, Ruling 12).
     Mailboxes,
-    /// The conversations where this device has messages awaiting encryption (codec 3), to be
-    /// sealed (`SealPending`) before a handoff.
-    Unsealed,
+    /// The conversations where this device has messages in the outbox, to be sealed
+    /// (`SealPending`) before a handoff.
+    Unsent,
     /// The sealed ciphertexts (codec 2) of this device's messages that are not delivered,
     /// cancelled, failed or waiting for the peer's update, in send order (spec 7).
     HandoffRows,
@@ -378,6 +378,14 @@ pub(crate) enum MailboxDbOp {
     HandoffDue(u64),
     /// A session with `peer` is ready: its handed-off ciphertexts are due at `now`.
     HandoffWake { peer: PeerId, now: u64 },
+    /// Those of `devices` that are out of the group for which `origin` sealed what it handed over for
+    /// message `msg_id`. None of them if this device does not have the group as new as that.
+    HandoffOut {
+        origin: InstallationId,
+        conversation: ConversationId,
+        msg_id: MessageId,
+        devices: Vec<InstallationId>,
+    },
     /// How the attempt of the ciphertext hashing to `ct_hash` that `origin` handed over for
     /// message `msg_id` ended; `now` is scheduler time, `wall` the time notes carry.
     HandoffResult {
@@ -450,9 +458,10 @@ impl MailboxDbOp {
                 | Self::Met(_)
                 | Self::Text(_)
                 | Self::Mailboxes
-                | Self::Unsealed
+                | Self::Unsent
                 | Self::HandoffRows
                 | Self::HandoffDue(_)
+                | Self::HandoffOut { .. }
                 | Self::Local { .. }
                 | Self::QueueFacts { hourly: None, .. }
                 | Self::ServiceSettings
@@ -731,10 +740,10 @@ pub(super) fn mailbox_op(
                 .map(InstallationId)
                 .collect(),
         ),
-        MailboxDbOp::Unsealed => MailboxDbReply::Conversations(
+        MailboxDbOp::Unsent => MailboxDbReply::Conversations(
             column(
                 c,
-                "SELECT DISTINCT conversation FROM outbox WHERE sender_peer=?1 AND sender_install=?2 AND codec=3",
+                "SELECT DISTINCT conversation FROM outbox WHERE sender_peer=?1 AND sender_install=?2 AND codec IN (2,3)",
                 params![identity.peer.0.as_slice(), identity.installation.0.as_slice()],
             )?
             .into_iter()
@@ -787,6 +796,12 @@ pub(super) fn mailbox_op(
             finish(tx, fault)?;
             MailboxDbReply::Count(woken as u64)
         }
+        MailboxDbOp::HandoffOut {
+            origin,
+            conversation,
+            msg_id,
+            devices,
+        } => MailboxDbReply::Installations(handoff_out(c, (origin, conversation, msg_id), devices)?),
         MailboxDbOp::HandoffResult {
             origin,
             conversation,
@@ -1270,6 +1285,33 @@ fn handoff_due(c: &Connection, now: u64) -> R<MailboxDbReply> {
         .map(|at| at as u64)
     };
     Ok(MailboxDbReply::HandoffDue { jobs, next })
+}
+
+/// `MailboxDbOp::HandoffOut`.
+fn handoff_out(
+    c: &Connection,
+    (origin, conversation, msg_id): (InstallationId, ConversationId, MessageId),
+    mut devices: Vec<InstallationId>,
+) -> R<Vec<InstallationId>> {
+    let sealed: Option<Vec<u8>> = c
+        .query_row(
+            "SELECT ciphertext FROM mailbox_handoff WHERE origin_install=?1 AND conversation=?2 AND msg_id=?3",
+            params![origin.0.as_slice(), conversation.0.as_slice(), msg_id.0.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let (Some(sealed), Some(group)) = (sealed, group_row(c, conversation)?) else {
+        return Ok(Vec::new());
+    };
+    if membership::message_group_id(&sealed) != Some(group.group_id)
+        || membership::message_epoch(&sealed).is_none_or(|epoch| epoch > group.epoch)
+    {
+        return Ok(Vec::new());
+    }
+    let members = group_members(c, conversation)?;
+    devices.retain(|device| !members.contains(device));
+    Ok(devices)
 }
 
 /// Spec 7: an `Ack` delivers the message (whichever ciphertext of it was acked) and is noted

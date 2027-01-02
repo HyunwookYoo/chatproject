@@ -8,7 +8,7 @@
 //! store (and its provider) is dropped; the next operation loads a fresh one.
 use super::group_store::invite;
 use super::mailbox_store::{record_frame, record_note};
-use super::mls_group::{check_own, group_row, signer_of, someone_has_to_go, sql};
+use super::mls_group::{check_own, group_row, signer_of, someone_has_to_go, sql, unseal_unacked};
 use super::store::{
     ANSWER_KIND, INVITE_KIND, Identity, TEXT_KIND, MessageDbReply, OpenFrom, bump, bytes, cancel_row, commit, ensure_conversation, find, integer,
     invalid, missing, receipt_for, schedule_retry, target, touch, uint,
@@ -298,6 +298,13 @@ pub(super) fn seal_pending(
     let Some(group) = group_row(&tx, conversation)? else {
         return Ok(MessageDbReply::NeedGroup(conversation));
     };
+    let provider = MlsProvider::new(KvStore::load_scope(&tx, conversation.0)?);
+    if someone_has_to_go(&tx, identity, local, conversation, &provider, &group.group_id)? {
+        // What is sealed already opens on that device too: it is sealed again without it.
+        unseal_unacked(&tx, conversation)?;
+        finish(tx, fault)?;
+        return Ok(MessageDbReply::NeedGroup(conversation));
+    }
     let ids: Vec<[u8; 16]> = {
         let mut q = tx
             .prepare("SELECT o.msg_id FROM outbox o JOIN message m USING(conversation,sender_peer,sender_install,msg_id) WHERE o.conversation=?1 AND o.sender_peer=?2 AND o.sender_install=?3 AND o.codec=3 AND m.outgoing=1 AND m.cancel_requested=0 ORDER BY m.lamport,o.msg_id")
@@ -316,10 +323,6 @@ pub(super) fn seal_pending(
     };
     if ids.is_empty() {
         return Ok(MessageDbReply::Count(0));
-    }
-    let provider = MlsProvider::new(KvStore::load_scope(&tx, conversation.0)?);
-    if someone_has_to_go(&tx, identity, local, conversation, &provider, &group.group_id)? {
-        return Ok(MessageDbReply::NeedGroup(conversation));
     }
     let (signer, _) = signer_of(local);
     for id in &ids {
