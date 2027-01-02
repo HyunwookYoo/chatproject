@@ -202,7 +202,7 @@ async fn a_device_revoked_before_its_link_is_finished_gets_no_text() {
 /// finished any more. The log of the old device keeps nothing for it.
 #[tokio::test]
 async fn a_link_that_cannot_be_finished_keeps_no_texts() {
-    let (mut a, b1, net, conv) = accounts(&[A1, A2], &[B1]).await;
+    let (mut a, b1, net, _conv) = accounts(&[A1, A2], &[B1]).await;
     let (a1, a2) = (a.remove(0), a.remove(0));
     let new = approve(&a1, &net, Misses::All).await;
     let out = installation(&new).await;
@@ -217,5 +217,4 @@ async fn a_link_that_cannot_be_finished_keeps_no_texts() {
     pass(&[&a1, &b1], 20).await;
     a1.clock.advance_monotonic_ms(3_600_000);
     settle!([&a1], mailbox(&a1).await.entries.is_empty());
-    let _ = conv;
 }

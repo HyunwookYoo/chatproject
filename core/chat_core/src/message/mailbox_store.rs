@@ -301,8 +301,9 @@ pub(crate) enum MailboxDbOp {
     },
     /// Where the next pull from the holder starts.
     PullFrom(InstallationId),
-    /// The account's other devices that are not revoked: new ones get a cursor at the head,
-    /// revoked ones lose everything kept for them; then the log is pruned.
+    /// The account's other devices that read the log: those in its list, and one that is approved and
+    /// not in the list yet (`log_readers`). New ones get a cursor at the head, the others lose everything
+    /// kept for them; then the log is pruned.
     Devices {
         others: Vec<InstallationId>,
         now: u64,

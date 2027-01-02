@@ -150,7 +150,7 @@ pub(crate) struct Runtime {
     pub(super) head: u64,
     /// Per own device: the head it took from a `Notify`, and the next `Notify` to it.
     notified: BTreeMap<InstallationId, Notified>,
-    /// The other own devices last given to the store (`Devices`).
+    /// The readers of the log last given to the store (`Devices`): also one that is not in the list yet.
     pub(super) devices: Option<Vec<InstallationId>>,
     /// Scheduler time of the next prune.
     prune_at: u64,
