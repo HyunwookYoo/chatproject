@@ -92,10 +92,10 @@ const OUTDATED_MAX_MS: u64 = 3_600_000;
 /// another deletes its oldest. The store keeps at most `KEY_PACKAGES_TOTAL` in all.
 const KEY_PACKAGE_GAP_MS: u64 = 1_000;
 const KEY_PACKAGES_PER_ASKER: usize = 4;
-/// Another device of this account asks once for each chat when this one is new. It gets
-/// `KEY_PACKAGES_PER_OWN_DEVICE` at once, and one more whenever the oldest is this old: its Welcome may
-/// wait `WELCOME_HOLD_MS`.
-const OWN_KEY_PACKAGE_MS: u64 = 15_000;
+/// Another device of this account asks once for each chat when this one is new. It may hold
+/// `KEY_PACKAGES_PER_OWN_DEVICE` that no Welcome has used. The oldest gives way once it is this old: its
+/// Welcome waits `WELCOME_HOLD_MS`, and longer on a bad connection.
+const OWN_KEY_PACKAGE_MS: u64 = 120_000;
 /// A device moves a conversation's group to a new epoch on its own (an empty Commit, C1) at
 /// most this many times per `RECOVERY_WINDOW_MS`, so a sender cannot make it spin Commits.
 const RECOVERY_LIMIT: usize = 4;
@@ -3417,11 +3417,18 @@ impl Manager {
                 }
                 // Each KeyPackage keeps private keys here until it is used: an installation gets
                 // at most one per `KEY_PACKAGE_GAP_MS`, and only its newest few are kept. An own device
-                // gets many at once, and the oldest goes only after `OWN_KEY_PACKAGE_MS`.
+                // gets many at once, and an unused one goes only after `OWN_KEY_PACKAGE_MS`.
                 let asker = from.installation;
                 let own = self.local()?.keys.peer_id() == sender
                     && self.current_installations(sender).contains(&asker);
                 let mut handed = self.messages.mls.issued.get(&asker).cloned().unwrap_or_default();
+                if own && handed.len() >= KEY_PACKAGES_PER_OWN_DEVICE {
+                    let all = handed.iter().map(|(bytes, _)| bytes.clone()).collect();
+                    let op = GroupOp::UnusedKeyPackages(all);
+                    if let GroupReply::KeyPackages(unused) = self.group_db(NO_CONVERSATION, op, request).await? {
+                        handed.retain(|(bytes, _)| unused.contains(bytes));
+                    }
+                }
                 let (most, again) = if own {
                     let oldest = handed.front().filter(|_| handed.len() >= KEY_PACKAGES_PER_OWN_DEVICE);
                     (KEY_PACKAGES_PER_OWN_DEVICE, oldest.map(|(_, at)| at.saturating_add(OWN_KEY_PACKAGE_MS)))

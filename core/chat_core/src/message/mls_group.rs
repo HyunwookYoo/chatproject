@@ -74,6 +74,8 @@ pub(crate) enum GroupOp {
     /// The ones in `replace` (handed out earlier, not to be used) are deleted first, and only
     /// the newest `KEY_PACKAGES_TOTAL` are kept.
     NewKeyPackage { replace: Vec<Vec<u8>> },
+    /// Those of these KeyPackages of this installation that no Welcome has used yet.
+    UnusedKeyPackages(Vec<Vec<u8>>),
     /// The group's epoch and first-Commit hash, if the conversation has a group.
     Info,
     /// Creates the group and adds `members` (peer KeyPackages); queues a Welcome for each.
@@ -329,6 +331,7 @@ pub(crate) enum OwnWelcome {
 
 pub(crate) enum GroupReply {
     KeyPackage(Vec<u8>),
+    KeyPackages(Vec<Vec<u8>>),
     Created {
         group_id: Vec<u8>,
         first_commit_hash: [u8; 32],
@@ -739,6 +742,10 @@ pub(super) fn group_op(
             }
             finish(tx, fault)?;
             GroupReply::KeyPackage(key_package)
+        }
+        GroupOp::UnusedKeyPackages(handed) => {
+            let provider = MlsProvider::new(KvStore::load(c, GLOBAL)?);
+            GroupReply::KeyPackages(handed.into_iter().filter(|kp| group::has_key_package(&provider, kp)).collect())
         }
         GroupOp::Info => GroupReply::Info(load_row(c, conversation)?.map(|row| GroupInfo {
             epoch: row.epoch,

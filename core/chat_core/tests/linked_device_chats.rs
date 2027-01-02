@@ -98,6 +98,14 @@ async fn given(asker: &Fixture, of: &Fixture, times: usize) -> usize {
     given
 }
 
+/// What the PC used for a chat does not count: the phone gives it as much as before.
+#[tokio::test]
+async fn a_chat_that_is_done_makes_room_for_another() {
+    let (pc, phone, chats) = linked(1).await;
+    settle!([&pc, &phone], agreed(&phone, &pc, chats[0].0).await);
+    assert_eq!(given(&pc, &phone, 34).await, 32);
+}
+
 /// A new device gives each own device what it needs for 32 chats, and then no more until the first had time
 /// to be used. What a contact asks for takes nothing away from that. A revoked device gets nothing.
 #[tokio::test]
@@ -113,7 +121,7 @@ async fn an_own_device_gets_many_key_packages_and_a_contact_gets_few() {
     let kept = new.account.storage_test_fixture().mls_global_rows(None).await.unwrap();
     assert_eq!(kept.iter().filter(|label| *label == "KeyPackage").count(), 2 * 32 + 4);
     assert_eq!(given(&pc, &new, 2).await, 0);
-    new.clock.advance_monotonic_ms(4_500);
+    new.clock.advance_monotonic_ms(110_000);
     assert_eq!(given(&pc, &new, 34).await, 32);
 
     new.account.revoke_device(installation(&tablet).await).await.unwrap();
