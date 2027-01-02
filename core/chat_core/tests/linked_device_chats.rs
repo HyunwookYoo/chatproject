@@ -19,6 +19,10 @@ macro_rules! until {
 
 /// A PC with `chats` contacts, all off, and a phone that it just linked.
 async fn linked(chats: u8) -> (Fixture, Fixture, Vec<(ConversationId, PeerId)>) {
+    linked_but(chats, 0).await
+}
+/// As `linked`, but the phone's first `lost` requests for the log of the PC get no answer.
+async fn linked_but(chats: u8, lost: u32) -> (Fixture, Fixture, Vec<(ConversationId, PeerId)>) {
     let (mut a, b1, net, conv) = accounts(&[A2], &[B1]).await;
     let pc = a.remove(0);
     off(&b1, &[&pc]).await;
@@ -40,6 +44,7 @@ async fn linked(chats: u8) -> (Fixture, Fixture, Vec<(ConversationId, PeerId)>) 
         all.push((conv, contact.peer));
     }
     let phone = start_as(A, tempfile::tempdir().unwrap(), net).await;
+    phone.account.mailbox_test_fail_pulls(lost).await.unwrap();
     let shown = phone.account.pair_begin(PairDirection::NewDisplays, None).await.unwrap();
     pc.route(&phone).await;
     let flow = pc.account.pair_scan(shown.qr.clone()).await.unwrap();
@@ -85,6 +90,23 @@ async fn a_phone_that_cannot_use_its_welcome_gets_another() {
     let keys = "DELETE FROM mls_kv WHERE scope=zeroblob(32)";
     phone.account.storage_test_fixture().sql(keys).await.unwrap();
     settle!([&pc, &phone], agreed(&phone, &pc, chats[0].0).await);
+}
+
+/// On a slow link the way into the chat is there before the log of the PC. The phone does not know the
+/// contact's devices yet, and finds them without the log.
+#[tokio::test]
+async fn a_phone_without_the_log_gets_into_its_chats() {
+    let (pc, phone, chats) = linked_but(3, 1_000).await;
+    let start = pc.clock.monotonic_ms();
+    settle!([&pc, &phone], {
+        let mut all = true;
+        for (conv, _) in &chats {
+            all = all && agreed(&phone, &pc, *conv).await;
+        }
+        all
+    });
+    let took = pc.clock.monotonic_ms() - start;
+    assert!(took < 60_000, "it took {took} ms");
 }
 
 /// How many KeyPackages `of` gives to `asker`, which asks `times` times in a row.

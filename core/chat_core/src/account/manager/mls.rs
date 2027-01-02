@@ -3648,6 +3648,12 @@ impl Manager {
                         Err(reply) => return Ok(reply),
                     },
                 };
+                // A new device of mine may not know the contact's devices yet. The sender's next attempt is
+                // joined with them.
+                if !self.local()?.remote.iter().any(|r| r.peer == peer) {
+                    self.look_up(peer, request);
+                    return Ok(MlsReply::Busy);
+                }
                 let op = GroupOp::Join {
                     peer,
                     sender_peer: sender,
