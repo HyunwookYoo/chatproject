@@ -128,21 +128,13 @@ async fn grouped(a: &Fixture, b: &Fixture, conv: ConversationId) {
     );
 }
 
-/// `n` own Commits on `a` (adding and removing B's never-online device B2 in turn), each
-/// delivered to B1 before the next.
+/// `n` own Commits on `a` with nothing in them, each delivered to B1 before the next. None takes a
+/// device out, so what was sealed before stays as it is.
 async fn commits(a: &Fixture, b: &Fixture, conv: ConversationId, n: usize) {
     let messages = a.account.storage_test_fixture().messages().await.unwrap();
-    let b2 = derive_device(Secret32::from([B2; 32]))
-        .unwrap()
-        .installation_id();
-    for i in 0..n {
-        let (add, remove) = if i % 2 == 0 {
-            (vec![mls_detached_key_package(b.peer, [B2; 32])], vec![])
-        } else {
-            (vec![], vec![b2])
-        };
+    for _ in 0..n {
         let epoch = messages
-            .mls_commit(conv, b.peer, add, remove, NOW * 1000)
+            .mls_update(conv, b.peer, NOW * 1000)
             .await
             .unwrap()
             .expect("an own Commit");

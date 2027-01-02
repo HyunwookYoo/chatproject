@@ -508,11 +508,14 @@ async fn nothing_is_sealed_while_a_revoked_device_is_in_the_group() {
     assert_eq!(b.peer, mls_account((B.0, B.1 + 1), A).peer);
     a.f.handle.commit_account(revoked.state).await.unwrap();
     assert_eq!(a.m.mls_seal(waiting, NOW).await.unwrap(), None);
-    assert_eq!(a.m.mls_seal_pending(conversation, NOW).await.unwrap(), None);
-    assert_eq!(a.f.mls_outbox(waiting).await.unwrap().codec, Some(3));
     let again = a.m.mls_reencrypt(sealed, NOW + 1).await;
     assert_eq!(again.unwrap_err().code, ErrorCode::NotAvailable);
     assert_eq!(ciphertext(&a, sealed).await, before);
+    assert_eq!(a.m.mls_seal_pending(conversation, NOW).await.unwrap(), None);
+    // The old one opens on that device too, so it waits to be sealed again.
+    for key in [sealed, waiting] {
+        assert_eq!(a.f.mls_outbox(key).await.unwrap().codec, Some(3));
+    }
 }
 
 #[tokio::test]
