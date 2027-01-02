@@ -116,6 +116,15 @@ pub(crate) fn forget_key_package(p: &MlsProvider, bytes: &[u8]) -> R<()> {
         .map_err(|_| invalid("mls key package not deleted"))
 }
 
+/// Whether this installation still has the private keys of its KeyPackage `bytes`: a Welcome uses them up.
+pub(crate) fn has_key_package(p: &MlsProvider, bytes: &[u8]) -> bool {
+    let hash_ref = parse_key_package(p.crypto(), bytes).ok().and_then(|kp| kp.hash_ref(p.crypto()).ok());
+    hash_ref.is_some_and(|hash_ref| {
+        openmls_traits::storage::StorageProvider::key_package::<_, KeyPackageBundle>(p.storage(), &hash_ref)
+            .is_ok_and(|bundle| bundle.is_some())
+    })
+}
+
 pub(crate) fn parse_key_package(crypto: &impl OpenMlsCrypto, bytes: &[u8]) -> R<KeyPackage> {
     if bytes.len() > MAX_KEY_PACKAGE_BYTES {
         return Err(invalid("mls key package too large"));

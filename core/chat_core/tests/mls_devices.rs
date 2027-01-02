@@ -649,6 +649,42 @@ async fn the_join_goes_to_a_device_that_has_the_group() {
     }
 }
 
+/// B1 is away for long, and B2 has no group. Once B1 is back and writes, A2 asks as soon as it does after a
+/// first text.
+#[tokio::test]
+async fn questions_to_nobody_do_not_delay_the_next_text() {
+    let (a2, b1, net, conv) = left_without_a_welcome(&[B1, B2]).await;
+    let b2 = device(B, B2, &record(B, &[B1, B2], 0), &net).await;
+    b2.account.intro_test_hold(true).await.unwrap();
+    link(&b2, &a2).await;
+    befriend(&b2, &a2).await;
+    conversation(&b2, &a2).await;
+    b2.account.connect_account(a2.peer).await.unwrap();
+    let (ia2, ib1, ib2) = (installation(&a2).await, installation(&b1).await, installation(&b2).await);
+    send(&b1, &a2, 1, "to the device added last").await;
+    settle!([&a2, &b1, &b2], app_ciphertexts(&b1).await.len() >= 2);
+    let apart = async |apart: bool| {
+        a2.account.mls_test_bar(ib1, apart).await.unwrap();
+        b1.account.mls_test_bar(ia2, apart).await.unwrap();
+    };
+    apart(true).await;
+    a2.account.mls_test_close_session(ib1).await.unwrap();
+    settle!([&a2, &b1, &b2], sent_to(&a2, ib2, "group_query").await >= 1);
+    for _ in 0..5 {
+        a2.clock.advance_monotonic_ms(300_000);
+        idle(&[&a2, &b1, &b2], 3).await;
+    }
+    assert!(sent_to(&a2, ib2, "group_query").await >= 1);
+    apart(false).await;
+    b1.account.connect_account(a2.peer).await.unwrap();
+    let start = a2.clock.monotonic_ms();
+    let sent = send(&b1, &a2, 2, "back").await;
+    settle!([&a2, &b1, &b2], message(&a2, sent.key).await.is_some());
+    let took = a2.clock.monotonic_ms() - start;
+    assert!(took < 90_000, "it took {took} ms");
+    assert!(agreed(&a2, &b1, conv).await);
+}
+
 /// A2 fetches A1's log, with a text that is older than A2. That is no reason to ask for the group.
 #[tokio::test]
 async fn an_old_text_from_a_log_does_not_make_a_device_ask() {

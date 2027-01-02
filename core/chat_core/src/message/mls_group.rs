@@ -41,9 +41,12 @@ pub(crate) const DELIVER_WELCOME: u8 = 2;
 ///
 /// A Welcome that waits has `next_retry_at_ms` ahead of now and no attempt yet, unlike any other row.
 pub(crate) const WELCOME_HOLD_MS: u64 = 8_000;
+/// Each other device of this account may hold this many unused KeyPackages of this one.
+pub(crate) const KEY_PACKAGES_PER_OWN_DEVICE: usize = 32;
 /// This installation keeps at most this many unused KeyPackages (the private keys of the ones
-/// it handed out); beyond that the oldest are deleted.
-pub(crate) const KEY_PACKAGES_TOTAL: usize = 64;
+/// it handed out); beyond that the oldest are deleted. 64 are for contacts, the rest for the 4 other
+/// devices that an account may have.
+pub(crate) const KEY_PACKAGES_TOTAL: usize = 64 + 4 * KEY_PACKAGES_PER_OWN_DEVICE;
 /// Held Commits/Welcomes are capped per conversation and in total; the oldest go first.
 const HOLDS_PER_CONVERSATION: i64 = 32;
 const HOLDS_TOTAL: i64 = 1024;
@@ -71,6 +74,8 @@ pub(crate) enum GroupOp {
     /// The ones in `replace` (handed out earlier, not to be used) are deleted first, and only
     /// the newest `KEY_PACKAGES_TOTAL` are kept.
     NewKeyPackage { replace: Vec<Vec<u8>> },
+    /// Those of these KeyPackages of this installation that no Welcome has used yet.
+    UnusedKeyPackages(Vec<Vec<u8>>),
     /// The group's epoch and first-Commit hash, if the conversation has a group.
     Info,
     /// Creates the group and adds `members` (peer KeyPackages); queues a Welcome for each.
@@ -326,6 +331,7 @@ pub(crate) enum OwnWelcome {
 
 pub(crate) enum GroupReply {
     KeyPackage(Vec<u8>),
+    KeyPackages(Vec<Vec<u8>>),
     Created {
         group_id: Vec<u8>,
         first_commit_hash: [u8; 32],
@@ -737,6 +743,10 @@ pub(super) fn group_op(
             }
             finish(tx, fault)?;
             GroupReply::KeyPackage(key_package)
+        }
+        GroupOp::UnusedKeyPackages(handed) => {
+            let provider = MlsProvider::new(KvStore::load(c, GLOBAL)?);
+            GroupReply::KeyPackages(handed.into_iter().filter(|kp| group::has_key_package(&provider, kp)).collect())
         }
         GroupOp::Info => GroupReply::Info(load_row(c, conversation)?.map(|row| GroupInfo {
             epoch: row.epoch,

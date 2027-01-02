@@ -5,7 +5,8 @@
 //!   new KeyPackage and waits for the Welcome; otherwise it collects KeyPackages from those
 //!   devices and creates the group.
 //! * A device that gets a message of a group it is not in waits 30 s for the Welcome of whoever
-//!   added it, and then asks for the group in the same way (`poll_outside`, M9 spec 16).
+//!   added it, and then asks for the group in the same way (`poll_outside`, M9 spec 16). One whose
+//!   Welcome does not open asks at once.
 //! * `sync_members` keeps the group in step with both accounts' device lists: one own Commit at
 //!   a time, queued in `mls_delivery` for every other member installation (and a Welcome for
 //!   every added one) until each of them acknowledges it.
@@ -28,8 +29,8 @@ use crate::account::{
     connection::{Input, Session, unanswered},
 };
 use crate::message::mls_group::{
-    Committed, DELIVER_COMMIT, DELIVER_WELCOME, Delivery, DueDelivery, Giving, GroupOp, GroupReply, Outcome,
-    OwnWelcome, Plan,
+    Committed, DELIVER_COMMIT, DELIVER_WELCOME, Delivery, DueDelivery, Giving, GroupOp, GroupReply,
+    KEY_PACKAGES_PER_OWN_DEVICE, Outcome, OwnWelcome, Plan,
 };
 use crate::message::store::{MessageDbOp, MessageDbReply, OpenFrom, conversation_id};
 use crate::message::types::{BlockReason, ConversationId, MessageKey};
@@ -43,14 +44,14 @@ use crate::mls::{
     wire::{MlsFrame, MlsReply},
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How long a sent `JoinRequest` waits for its Welcome before the device asks again.
 const JOIN_WAIT_MS: u64 = 10_000;
 /// Pause before asking again when no device could help.
 const RETRY_MS: u64 = 2_000;
 /// How long the `Welcome` of whoever added this device may take before it asks another device.
-/// After each `JoinRequest` that brought none it waits twice as long, up to `WELCOME_WAIT_MAX_MS`.
+/// After each question that brought none it waits twice as long, up to `WELCOME_WAIT_MAX_MS`.
 const WELCOME_WAIT_MS: u64 = 30_000;
 const WELCOME_WAIT_MAX_MS: u64 = 300_000;
 /// Pause between two lookups of one account for the holds waiting on it.
@@ -91,6 +92,10 @@ const OUTDATED_MAX_MS: u64 = 3_600_000;
 /// another deletes its oldest. The store keeps at most `KEY_PACKAGES_TOTAL` in all.
 const KEY_PACKAGE_GAP_MS: u64 = 1_000;
 const KEY_PACKAGES_PER_ASKER: usize = 4;
+/// Another device of this account asks once for each chat when this one is new. It may hold
+/// `KEY_PACKAGES_PER_OWN_DEVICE` that no Welcome has used. The oldest gives way once it is this old: its
+/// Welcome waits `WELCOME_HOLD_MS`, and longer on a bad connection.
+const OWN_KEY_PACKAGE_MS: u64 = 120_000;
 /// A device moves a conversation's group to a new epoch on its own (an empty Commit, C1) at
 /// most this many times per `RECOVERY_WINDOW_MS`, so a sender cannot make it spin Commits.
 const RECOVERY_LIMIT: usize = 4;
@@ -138,13 +143,28 @@ enum Phase {
 }
 
 /// A conversation from which something came that this device cannot open, as it has no group there:
-/// somebody added it, and the `Welcome` is not here yet.
+/// somebody added it, and the `Welcome` is not here yet, or was of no use.
 struct Outside {
     peer: PeerId,
     /// When it asks who has the group (scheduler time).
     ask_at: u64,
-    /// How many `JoinRequest`s it sent.
+    /// How often it asked.
     asks: u32,
+    /// The last time, nobody said that they have the group.
+    nobody: bool,
+}
+
+impl Outside {
+    fn new(peer: PeerId, ask_at: u64) -> Self {
+        Self { peer, ask_at, asks: 0, nobody: false }
+    }
+    /// It asked at `now`, and asks again after a pause if it is still without the group then.
+    fn asked(&mut self, now: u64, nobody: bool) {
+        self.asks = self.asks.saturating_add(1);
+        let wait = WELCOME_WAIT_MS << self.asks.min(4);
+        self.ask_at = now.saturating_add(wait.min(WELCOME_WAIT_MAX_MS));
+        self.nobody = nobody;
+    }
 }
 
 /// First-Commit hashes that a device told, each for one Welcome from it. That device may have another group
@@ -249,8 +269,8 @@ pub(crate) struct Runtime {
     /// The KeyPackage sent with each conversation's last `JoinRequest`: deleted when the device
     /// asks again (it is not going to be used), so a join that keeps failing keeps one.
     join_key_packages: BTreeMap<ConversationId, Vec<u8>>,
-    /// KeyPackages handed to each asking installation (oldest first) and when it last got one.
-    issued: BTreeMap<InstallationId, (std::collections::VecDeque<Vec<u8>>, u64)>,
+    /// KeyPackages handed to each asking installation (oldest first) and when it got them.
+    issued: BTreeMap<InstallationId, VecDeque<(Vec<u8>, u64)>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) hold_delivery: bool,
     /// While true, the answers to this device's group setup requests (`GroupQuery`, and
@@ -1736,9 +1756,7 @@ impl Manager {
                 .phases
                 .insert(conversation, Phase::Joining { since });
             if let Some(outside) = self.messages.mls.outside.get_mut(&conversation) {
-                outside.asks = outside.asks.saturating_add(1);
-                let wait = WELCOME_WAIT_MS << outside.asks.min(4);
-                outside.ask_at = since.saturating_add(wait.min(WELCOME_WAIT_MAX_MS));
+                outside.asked(since, false);
             }
             let body = MlsFrame::JoinRequest {
                 conversation,
@@ -1749,10 +1767,12 @@ impl Manager {
             self.launch(&session, body, Task::Join { conversation }, request);
             return Ok(());
         }
-        // Nobody has a group. If there is nothing to seal, whatever comes next says whether to ask
-        // once more.
+        // Nobody has a group, or the answer got lost. If there is nothing to seal, it asks again later.
         if !self.messages.mls.wanted.contains_key(&conversation) {
-            self.messages.mls.outside.remove(&conversation);
+            let now = self.schedule_now();
+            if let Some(outside) = self.messages.mls.outside.get_mut(&conversation) {
+                outside.asked(now, true);
+            }
             return Ok(());
         }
         // Collect KeyPackages from every device that answered and create it.
@@ -2372,6 +2392,15 @@ impl Manager {
             Outcome::Held(_) => self.messages.mls.no_holds_since = None,
             // It may have taken out a device that a text waits for.
             Outcome::Ack => self.seal_waiting(conversation, request).await,
+            // A Welcome that does not open here, as its KeyPackage is gone. Its sender takes this device
+            // for a member and sends no other, so this device asks for one. More of them do not make it
+            // ask sooner.
+            Outcome::Failed { class: CLASS_OTHER, epoch: 0 }
+                if matches!(self.group_epoch(conversation, request).await, Ok(None)) =>
+            {
+                let since = Outside::new(peer, self.schedule_now());
+                self.messages.mls.outside.entry(conversation).or_insert(since);
+            }
             Outcome::Failed { .. } | Outcome::Removed | Outcome::Later => {}
         }
     }
@@ -3403,30 +3432,39 @@ impl Manager {
                     return Ok(answer.clone());
                 }
                 // Each KeyPackage keeps private keys here until it is used: an installation gets
-                // at most one per `KEY_PACKAGE_GAP_MS`, and only its newest few are kept.
+                // at most one per `KEY_PACKAGE_GAP_MS`, and only its newest few are kept. An own device
+                // gets many at once, and an unused one goes only after `OWN_KEY_PACKAGE_MS`.
                 let asker = from.installation;
-                let (handed, last) = self
-                    .messages
-                    .mls
-                    .issued
-                    .get(&asker)
-                    .cloned()
-                    .unwrap_or_default();
-                if !handed.is_empty() && now < last.saturating_add(KEY_PACKAGE_GAP_MS) {
+                let own = self.local()?.keys.peer_id() == sender
+                    && self.current_installations(sender).contains(&asker);
+                let mut handed = self.messages.mls.issued.get(&asker).cloned().unwrap_or_default();
+                if own && handed.len() >= KEY_PACKAGES_PER_OWN_DEVICE {
+                    let all = handed.iter().map(|(bytes, _)| bytes.clone()).collect();
+                    let op = GroupOp::UnusedKeyPackages(all);
+                    if let GroupReply::KeyPackages(unused) = self.group_db(NO_CONVERSATION, op, request).await? {
+                        handed.retain(|(bytes, _)| unused.contains(bytes));
+                    }
+                }
+                let (most, again) = if own {
+                    let oldest = handed.front().filter(|_| handed.len() >= KEY_PACKAGES_PER_OWN_DEVICE);
+                    (KEY_PACKAGES_PER_OWN_DEVICE, oldest.map(|(_, at)| at.saturating_add(OWN_KEY_PACKAGE_MS)))
+                } else {
+                    (KEY_PACKAGES_PER_ASKER, handed.back().map(|(_, at)| at.saturating_add(KEY_PACKAGE_GAP_MS)))
+                };
+                if again.is_some_and(|again| now < again) {
                     return Ok(MlsReply::Busy);
                 }
-                let mut handed = handed;
                 let mut replace = Vec::new();
-                while handed.len() >= KEY_PACKAGES_PER_ASKER {
-                    replace.extend(handed.pop_front());
+                while handed.len() >= most {
+                    replace.extend(handed.pop_front().map(|(bytes, _)| bytes));
                 }
                 match self
                     .group_db(NO_CONVERSATION, GroupOp::NewKeyPackage { replace }, request)
                     .await?
                 {
                     GroupReply::KeyPackage(bytes) => {
-                        handed.push_back(bytes.clone());
-                        self.messages.mls.issued.insert(asker, (handed, now));
+                        handed.push_back((bytes.clone(), now));
+                        self.messages.mls.issued.insert(asker, handed);
                         MlsReply::KeyPackage(bytes)
                     }
                     _ => MlsReply::Busy,
@@ -3626,6 +3664,12 @@ impl Manager {
                         Err(reply) => return Ok(reply),
                     },
                 };
+                // A new device of mine may not know the contact's devices yet. The sender's next attempt is
+                // joined with them.
+                if !self.local()?.remote.iter().any(|r| r.peer == peer) {
+                    self.look_up(peer, request);
+                    return Ok(MlsReply::Busy);
+                }
                 let op = GroupOp::Join {
                     peer,
                     sender_peer: sender,
@@ -3856,8 +3900,12 @@ impl Manager {
                 // A log may be older than this device, and may bring the `Welcome` further on.
                 if outside && matches!(via, Via::Direct(_)) {
                     let ask_at = self.schedule_now().saturating_add(WELCOME_WAIT_MS);
-                    let since = Outside { peer, ask_at, asks: 0 };
-                    self.messages.mls.outside.entry(conversation).or_insert(since);
+                    let outside = self.messages.mls.outside.entry(conversation);
+                    let outside = outside.or_insert(Outside::new(peer, ask_at));
+                    // Its sender has the group, so the pause of a question to others does not count.
+                    if outside.nobody {
+                        *outside = Outside::new(peer, ask_at.min(outside.ask_at));
+                    }
                 }
                 Ok(answer(Some(reply)))
             }

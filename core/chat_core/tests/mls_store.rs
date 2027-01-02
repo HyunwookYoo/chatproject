@@ -1184,15 +1184,15 @@ async fn a_group_leaves_no_private_keys_in_the_global_scope() {
     );
 }
 
-/// I1: at most 64 unused KeyPackages are kept; the oldest go first.
+/// I1: at most 192 unused KeyPackages are kept; the oldest go first.
 #[tokio::test]
 async fn unused_key_packages_are_capped_oldest_first() {
     let a = Side::new(A, B).await;
     let mut minted = Vec::new();
-    for _ in 0..70 {
+    for _ in 0..198 {
         minted.push(a.m.mls_key_package().await.unwrap());
     }
-    assert_eq!(key_packages(&a.f.mls_global_rows(None).await.unwrap()), 64);
+    assert_eq!(key_packages(&a.f.mls_global_rows(None).await.unwrap()), 192);
     // The newest still makes a group A can join; the oldest no longer does.
     let b = Side::new(B, A).await;
     let conversation = a.m.open_dm(a.peer, b.peer).await.unwrap().id;
