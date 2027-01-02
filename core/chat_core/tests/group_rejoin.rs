@@ -201,7 +201,7 @@ async fn the_key_of_a_rejoin_stays_for_7_days_too() {
     assert_eq!(net.own_keys(1).await, before);
 }
 
-/// Every new 1:1 conversation makes a KeyPackage, and of those only the newest 64 stay.
+/// Every new 1:1 conversation makes a KeyPackage, and of those only the newest 192 stay.
 #[tokio::test]
 async fn direct_key_packages_push_out_no_request() {
     let net = GroupNet::new(&[&[0], &[1]]).await;
@@ -209,7 +209,7 @@ async fn direct_key_packages_push_out_no_request() {
     let store = net.store(1);
     let join = net.asks_again(1, group, WALL).await;
     let messages = store.messages().await.unwrap();
-    for _ in 0..70 {
+    for _ in 0..198 {
         messages.mls_key_package().await.unwrap();
     }
     let kept = net.own_keys(1).await;
