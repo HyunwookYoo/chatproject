@@ -1,0 +1,110 @@
+#![cfg(all(feature = "test-hooks", debug_assertions))]
+// The shared harness carries helpers these tests do not use.
+#![allow(dead_code, unused_imports)]
+//! A person with many chats links a phone while the contacts are off. The phone is in every chat at once,
+//! and a chat whose way in was lost finds another one.
+include!("support/contact_network.rs");
+use chat_core::account::{AccountPhase, PairDirection, PairPhase};
+
+/// Waits in real time until `$cond`. No clock of a device moves here.
+macro_rules! until {
+    ($cond:expr) => {{
+        let start = tokio::time::Instant::now();
+        while !$cond {
+            assert!(start.elapsed() < Duration::from_secs(60), "never: {}", stringify!($cond));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }};
+}
+
+/// A PC with `chats` contacts, all off, and a phone that it just linked.
+async fn linked(chats: u8) -> (Fixture, Fixture, Vec<(ConversationId, PeerId)>) {
+    let (mut a, b1, net, conv) = accounts(&[A2], &[B1]).await;
+    let pc = a.remove(0);
+    off(&b1, &[&pc]).await;
+    let mut all = vec![(conv, b1.peer)];
+    for i in 1..chats {
+        let (account, seed) = (40 + i, 120 + i);
+        let own = record(account, &[seed], 0);
+        publish(&net, account, &own);
+        let contact = device(account, seed, &own, &net).await;
+        link(&pc, &contact).await;
+        befriend(&pc, &contact).await;
+        befriend(&contact, &pc).await;
+        pc.account.connect_account(contact.peer).await.unwrap();
+        let conv = conversation(&pc, &contact).await;
+        conversation(&contact, &pc).await;
+        ensure(&pc, contact.peer).await;
+        settle!([&pc, &contact], agreed(&pc, &contact, conv).await && state(&pc, conv).await.deliveries.is_empty());
+        off(&contact, &[&pc]).await;
+        all.push((conv, contact.peer));
+    }
+    let phone = start_as(A, tempfile::tempdir().unwrap(), net).await;
+    let shown = phone.account.pair_begin(PairDirection::NewDisplays, None).await.unwrap();
+    pc.route(&phone).await;
+    let flow = pc.account.pair_scan(shown.qr.clone()).await.unwrap();
+    let pair = async |f: &Fixture| f.account.pair_view().await.unwrap();
+    until!(pair(&phone).await.is_some_and(|v| v.sas.is_some()) && pair(&pc).await.is_some_and(|v| v.sas.is_some()));
+    for f in [&pc, &phone] {
+        f.account.pair_confirm_code(flow, true).await.unwrap();
+    }
+    until!(pair(&pc).await.is_some_and(|v| v.phase == PairPhase::AwaitingApproval));
+    pc.account.pair_approve(flow).await.unwrap();
+    until!(phone.view().await.phase == AccountPhase::Active);
+    link(&phone, &pc).await;
+    phone.account.mailbox_sync_now().await.unwrap();
+    (pc, phone, all)
+}
+
+/// The Welcomes for a new device that `f` has.
+async fn welcomes(f: &Fixture) -> usize {
+    let sql = "SELECT 1 FROM mls_delivery WHERE kind=2";
+    f.account.storage_test_fixture().sql(sql).await.unwrap().len()
+}
+
+/// No clock moves while the PC lets the phone in, so nothing there can wait.
+#[tokio::test]
+async fn a_new_phone_is_let_into_every_chat_at_once() {
+    let (pc, phone, chats) = linked(6).await;
+    until!(welcomes(&pc).await == chats.len());
+    settle!([&pc, &phone], {
+        let mut all = true;
+        for (conv, _) in &chats {
+            all = all && agreed(&phone, &pc, *conv).await;
+        }
+        all
+    });
+}
+
+/// How many KeyPackages `of` gives to `asker`, which asks `times` times in a row.
+async fn given(asker: &Fixture, of: &Fixture, times: usize) -> usize {
+    let id = installation(of).await;
+    let mut given = 0;
+    for _ in 0..times {
+        let answers = asker.account.mls_test_ask_key_package(of.peer).await.unwrap();
+        given += usize::from(answers.contains(&(id, true)));
+    }
+    given
+}
+
+/// A new device gives each own device what it needs for 32 chats, and then no more until the first had time
+/// to be used. What a contact asks for takes nothing away from that. A revoked device gets nothing.
+#[tokio::test]
+async fn an_own_device_gets_many_key_packages_and_a_contact_gets_few() {
+    let (mut a, b1, _net, _conv) = accounts(&[A1, A2, A3], &[B1]).await;
+    let (new, pc, tablet) = (a.remove(0), a.remove(0), a.remove(0));
+    assert_eq!(given(&pc, &new, 34).await, 32);
+    assert_eq!(given(&tablet, &new, 34).await, 32);
+    for _ in 0..10 {
+        assert_eq!(given(&b1, &new, 2).await, 1);
+        new.clock.advance_monotonic_ms(1_100);
+    }
+    let kept = new.account.storage_test_fixture().mls_global_rows(None).await.unwrap();
+    assert_eq!(kept.iter().filter(|label| *label == "KeyPackage").count(), 2 * 32 + 4);
+    assert_eq!(given(&pc, &new, 2).await, 0);
+    new.clock.advance_monotonic_ms(4_500);
+    assert_eq!(given(&pc, &new, 34).await, 32);
+
+    new.account.revoke_device(installation(&tablet).await).await.unwrap();
+    assert_eq!(given(&tablet, &new, 2).await, 0);
+}

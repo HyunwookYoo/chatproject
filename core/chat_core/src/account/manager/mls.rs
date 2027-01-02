@@ -28,8 +28,8 @@ use crate::account::{
     connection::{Input, Session, unanswered},
 };
 use crate::message::mls_group::{
-    Committed, DELIVER_COMMIT, DELIVER_WELCOME, Delivery, DueDelivery, Giving, GroupOp, GroupReply, Outcome,
-    OwnWelcome, Plan,
+    Committed, DELIVER_COMMIT, DELIVER_WELCOME, Delivery, DueDelivery, Giving, GroupOp, GroupReply,
+    KEY_PACKAGES_PER_OWN_DEVICE, Outcome, OwnWelcome, Plan,
 };
 use crate::message::store::{MessageDbOp, MessageDbReply, OpenFrom, conversation_id};
 use crate::message::types::{BlockReason, ConversationId, MessageKey};
@@ -43,7 +43,7 @@ use crate::mls::{
     wire::{MlsFrame, MlsReply},
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How long a sent `JoinRequest` waits for its Welcome before the device asks again.
 const JOIN_WAIT_MS: u64 = 10_000;
@@ -91,6 +91,10 @@ const OUTDATED_MAX_MS: u64 = 3_600_000;
 /// another deletes its oldest. The store keeps at most `KEY_PACKAGES_TOTAL` in all.
 const KEY_PACKAGE_GAP_MS: u64 = 1_000;
 const KEY_PACKAGES_PER_ASKER: usize = 4;
+/// Another device of this account asks once for each chat when this one is new. It gets
+/// `KEY_PACKAGES_PER_OWN_DEVICE` at once, and one more whenever the oldest is this old: its Welcome may
+/// wait `WELCOME_HOLD_MS`.
+const OWN_KEY_PACKAGE_MS: u64 = 15_000;
 /// A device moves a conversation's group to a new epoch on its own (an empty Commit, C1) at
 /// most this many times per `RECOVERY_WINDOW_MS`, so a sender cannot make it spin Commits.
 const RECOVERY_LIMIT: usize = 4;
@@ -249,8 +253,8 @@ pub(crate) struct Runtime {
     /// The KeyPackage sent with each conversation's last `JoinRequest`: deleted when the device
     /// asks again (it is not going to be used), so a join that keeps failing keeps one.
     join_key_packages: BTreeMap<ConversationId, Vec<u8>>,
-    /// KeyPackages handed to each asking installation (oldest first) and when it last got one.
-    issued: BTreeMap<InstallationId, (std::collections::VecDeque<Vec<u8>>, u64)>,
+    /// KeyPackages handed to each asking installation (oldest first) and when it got them.
+    issued: BTreeMap<InstallationId, VecDeque<(Vec<u8>, u64)>>,
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(super) hold_delivery: bool,
     /// While true, the answers to this device's group setup requests (`GroupQuery`, and
@@ -3403,30 +3407,32 @@ impl Manager {
                     return Ok(answer.clone());
                 }
                 // Each KeyPackage keeps private keys here until it is used: an installation gets
-                // at most one per `KEY_PACKAGE_GAP_MS`, and only its newest few are kept.
+                // at most one per `KEY_PACKAGE_GAP_MS`, and only its newest few are kept. An own device
+                // gets many at once, and the oldest goes only after `OWN_KEY_PACKAGE_MS`.
                 let asker = from.installation;
-                let (handed, last) = self
-                    .messages
-                    .mls
-                    .issued
-                    .get(&asker)
-                    .cloned()
-                    .unwrap_or_default();
-                if !handed.is_empty() && now < last.saturating_add(KEY_PACKAGE_GAP_MS) {
+                let own = self.local()?.keys.peer_id() == sender
+                    && self.current_installations(sender).contains(&asker);
+                let mut handed = self.messages.mls.issued.get(&asker).cloned().unwrap_or_default();
+                let (most, again) = if own {
+                    let oldest = handed.front().filter(|_| handed.len() >= KEY_PACKAGES_PER_OWN_DEVICE);
+                    (KEY_PACKAGES_PER_OWN_DEVICE, oldest.map(|(_, at)| at.saturating_add(OWN_KEY_PACKAGE_MS)))
+                } else {
+                    (KEY_PACKAGES_PER_ASKER, handed.back().map(|(_, at)| at.saturating_add(KEY_PACKAGE_GAP_MS)))
+                };
+                if again.is_some_and(|again| now < again) {
                     return Ok(MlsReply::Busy);
                 }
-                let mut handed = handed;
                 let mut replace = Vec::new();
-                while handed.len() >= KEY_PACKAGES_PER_ASKER {
-                    replace.extend(handed.pop_front());
+                while handed.len() >= most {
+                    replace.extend(handed.pop_front().map(|(bytes, _)| bytes));
                 }
                 match self
                     .group_db(NO_CONVERSATION, GroupOp::NewKeyPackage { replace }, request)
                     .await?
                 {
                     GroupReply::KeyPackage(bytes) => {
-                        handed.push_back(bytes.clone());
-                        self.messages.mls.issued.insert(asker, (handed, now));
+                        handed.push_back((bytes.clone(), now));
+                        self.messages.mls.issued.insert(asker, handed);
                         MlsReply::KeyPackage(bytes)
                     }
                     _ => MlsReply::Busy,

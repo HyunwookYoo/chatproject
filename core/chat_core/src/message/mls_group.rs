@@ -41,9 +41,12 @@ pub(crate) const DELIVER_WELCOME: u8 = 2;
 ///
 /// A Welcome that waits has `next_retry_at_ms` ahead of now and no attempt yet, unlike any other row.
 pub(crate) const WELCOME_HOLD_MS: u64 = 8_000;
+/// Each other device of this account may hold this many unused KeyPackages of this one.
+pub(crate) const KEY_PACKAGES_PER_OWN_DEVICE: usize = 32;
 /// This installation keeps at most this many unused KeyPackages (the private keys of the ones
-/// it handed out); beyond that the oldest are deleted.
-pub(crate) const KEY_PACKAGES_TOTAL: usize = 64;
+/// it handed out); beyond that the oldest are deleted. 64 are for contacts, the rest for the 4 other
+/// devices that an account may have.
+pub(crate) const KEY_PACKAGES_TOTAL: usize = 64 + 4 * KEY_PACKAGES_PER_OWN_DEVICE;
 /// Held Commits/Welcomes are capped per conversation and in total; the oldest go first.
 const HOLDS_PER_CONVERSATION: i64 = 32;
 const HOLDS_TOTAL: i64 = 1024;
