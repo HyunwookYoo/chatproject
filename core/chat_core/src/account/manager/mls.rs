@@ -51,7 +51,7 @@ const JOIN_WAIT_MS: u64 = 10_000;
 /// Pause before asking again when no device could help.
 const RETRY_MS: u64 = 2_000;
 /// How long the `Welcome` of whoever added this device may take before it asks another device.
-/// After each `JoinRequest` that brought none it waits twice as long, up to `WELCOME_WAIT_MAX_MS`.
+/// After each question that brought none it waits twice as long, up to `WELCOME_WAIT_MAX_MS`.
 const WELCOME_WAIT_MS: u64 = 30_000;
 const WELCOME_WAIT_MAX_MS: u64 = 300_000;
 /// Pause between two lookups of one account for the holds waiting on it.
@@ -148,8 +148,23 @@ struct Outside {
     peer: PeerId,
     /// When it asks who has the group (scheduler time).
     ask_at: u64,
-    /// How many `JoinRequest`s it sent.
+    /// How often it asked.
     asks: u32,
+    /// The last time, nobody said that they have the group.
+    nobody: bool,
+}
+
+impl Outside {
+    fn new(peer: PeerId, ask_at: u64) -> Self {
+        Self { peer, ask_at, asks: 0, nobody: false }
+    }
+    /// It asked at `now`, and asks again after a pause if it is still without the group then.
+    fn asked(&mut self, now: u64, nobody: bool) {
+        self.asks = self.asks.saturating_add(1);
+        let wait = WELCOME_WAIT_MS << self.asks.min(4);
+        self.ask_at = now.saturating_add(wait.min(WELCOME_WAIT_MAX_MS));
+        self.nobody = nobody;
+    }
 }
 
 /// First-Commit hashes that a device told, each for one Welcome from it. That device may have another group
@@ -1741,9 +1756,7 @@ impl Manager {
                 .phases
                 .insert(conversation, Phase::Joining { since });
             if let Some(outside) = self.messages.mls.outside.get_mut(&conversation) {
-                outside.asks = outside.asks.saturating_add(1);
-                let wait = WELCOME_WAIT_MS << outside.asks.min(4);
-                outside.ask_at = since.saturating_add(wait.min(WELCOME_WAIT_MAX_MS));
+                outside.asked(since, false);
             }
             let body = MlsFrame::JoinRequest {
                 conversation,
@@ -1754,10 +1767,12 @@ impl Manager {
             self.launch(&session, body, Task::Join { conversation }, request);
             return Ok(());
         }
-        // Nobody has a group. If there is nothing to seal, whatever comes next says whether to ask
-        // once more.
+        // Nobody has a group, or the answer got lost. If there is nothing to seal, it asks again later.
         if !self.messages.mls.wanted.contains_key(&conversation) {
-            self.messages.mls.outside.remove(&conversation);
+            let now = self.schedule_now();
+            if let Some(outside) = self.messages.mls.outside.get_mut(&conversation) {
+                outside.asked(now, true);
+            }
             return Ok(());
         }
         // Collect KeyPackages from every device that answered and create it.
@@ -2378,11 +2393,12 @@ impl Manager {
             // It may have taken out a device that a text waits for.
             Outcome::Ack => self.seal_waiting(conversation, request).await,
             // A Welcome that does not open here, as its KeyPackage is gone. Its sender takes this device
-            // for a member and sends no other, so this device asks for one.
+            // for a member and sends no other, so this device asks for one. More of them do not make it
+            // ask sooner.
             Outcome::Failed { class: CLASS_OTHER, epoch: 0 }
                 if matches!(self.group_epoch(conversation, request).await, Ok(None)) =>
             {
-                let since = Outside { peer, ask_at: self.schedule_now(), asks: 0 };
+                let since = Outside::new(peer, self.schedule_now());
                 self.messages.mls.outside.entry(conversation).or_insert(since);
             }
             Outcome::Failed { .. } | Outcome::Removed | Outcome::Later => {}
@@ -3884,8 +3900,12 @@ impl Manager {
                 // A log may be older than this device, and may bring the `Welcome` further on.
                 if outside && matches!(via, Via::Direct(_)) {
                     let ask_at = self.schedule_now().saturating_add(WELCOME_WAIT_MS);
-                    let since = Outside { peer, ask_at, asks: 0 };
-                    self.messages.mls.outside.entry(conversation).or_insert(since);
+                    let outside = self.messages.mls.outside.entry(conversation);
+                    let outside = outside.or_insert(Outside::new(peer, ask_at));
+                    // Its sender has the group, so the pause of a question to others does not count.
+                    if outside.nobody {
+                        *outside = Outside::new(peer, ask_at.min(outside.ask_at));
+                    }
                 }
                 Ok(answer(Some(reply)))
             }

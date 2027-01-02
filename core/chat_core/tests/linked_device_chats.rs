@@ -92,6 +92,83 @@ async fn a_phone_that_cannot_use_its_welcome_gets_another() {
     settle!([&pc, &phone], agreed(&phone, &pc, chats[0].0).await);
 }
 
+/// How often `from` asked `to` for its group.
+async fn questions(from: &Fixture, to: &Fixture) -> usize {
+    let sent = from.account.mls_test_sent_frames_to(installation(to).await).await.unwrap();
+    sent.iter().filter(|op| *op == "group_query").count()
+}
+
+/// As above, and the connection breaks while the phone asks for another way in.
+#[tokio::test]
+async fn a_phone_asks_again_when_nobody_answered() {
+    let (pc, phone, chats) = linked(1).await;
+    let (conv, id) = (chats[0].0, installation(&pc).await);
+    until!(welcomes(&pc).await == 1);
+    let keys = "DELETE FROM mls_kv WHERE scope=zeroblob(32)";
+    phone.account.storage_test_fixture().sql(keys).await.unwrap();
+    let before = questions(&phone, &pc).await;
+    pc.clock.advance_monotonic_ms(8_000);
+    // The phone learns which group the Welcome is for. From then on no answer comes over this connection.
+    until!(questions(&phone, &pc).await > before);
+    phone.account.mls_test_exchange(id, MlsFrame::GroupQuery { conversation: conv }).await.unwrap();
+    phone.account.mailbox_test_mute(id).await.unwrap();
+    let before = questions(&phone, &pc).await;
+    settle!([&pc], welcomes(&pc).await == 0 && questions(&phone, &pc).await > before);
+    phone.account.mls_test_close_session(id).await.unwrap();
+
+    let start = phone.clock.monotonic_ms();
+    settle!([&pc, &phone], agreed(&phone, &pc, conv).await);
+    let took = phone.clock.monotonic_ms() - start;
+    assert!(took < 120_000, "it took {took} ms");
+}
+
+/// `contact` makes a new group and sends `phone` a Welcome that does not open. `phone` asks once which group
+/// it is for. What it asks after that waits for an answer until `mls_test_hold_answers(false)`.
+async fn useless_welcome(contact: &Fixture, phone: &Fixture, conversation: ConversationId, member: &[u8]) {
+    let (to, sender_install) = (installation(phone).await, installation(contact).await);
+    let store = contact.account.storage_test_fixture().messages().await.unwrap();
+    store.mls_drop_group(conversation).await.unwrap();
+    let group = store.mls_create_group(conversation, phone.peer, vec![member.to_vec()], NOW * 1000).await.unwrap();
+    let welcome = MlsFrame::Welcome { conversation, welcome: group.welcome, sender_install };
+    until!({
+        phone.account.mls_test_hold_answers(false).await.unwrap();
+        phone.account.mls_test_hold_answers(true).await.unwrap();
+        contact.account.mls_test_exchange(to, welcome.clone()).await.unwrap() != MlsReply::Busy
+    });
+}
+
+/// A contact sends one Welcome after the other that does not open. That does not make the device ask more
+/// often who has the group, and it gets in when it asks again.
+#[tokio::test]
+async fn many_useless_welcomes_do_not_make_a_device_ask_more() {
+    let (phone, contact, _net, conv) = setup_without_intros(&[B1]).await;
+    contact.account.mls_test_hold_delivery(true).await.unwrap();
+    let store = phone.account.storage_test_fixture();
+    let member = store.messages().await.unwrap().mls_key_package().await.unwrap();
+    store.sql("DELETE FROM mls_kv WHERE scope=zeroblob(32)").await.unwrap();
+
+    // The connection breaks while the device asks, and after that nobody has the group.
+    useless_welcome(&contact, &phone, conv, &member).await;
+    until!(questions(&phone, &contact).await == 2);
+    let groups = contact.account.storage_test_fixture().messages().await.unwrap();
+    groups.mls_drop_group(conv).await.unwrap();
+    phone.account.mls_test_close_session(installation(&contact).await).await.unwrap();
+    phone.account.mls_test_hold_answers(false).await.unwrap();
+    phone.account.connect_account(contact.peer).await.unwrap();
+    pass(&[&phone, &contact], 100).await;
+    let before = questions(&phone, &contact).await;
+    assert!((3..=4).contains(&before), "{before}");
+
+    for _ in 0..10 {
+        useless_welcome(&contact, &phone, conv, &member).await;
+        phone.account.mls_test_hold_answers(false).await.unwrap();
+        pass(&[&phone, &contact], 1).await;
+    }
+    assert_eq!(questions(&phone, &contact).await, before + 10);
+    contact.account.mls_test_hold_delivery(false).await.unwrap();
+    settle!([&phone, &contact], agreed(&phone, &contact, conv).await);
+}
+
 /// On a slow link the way into the chat is there before the log of the PC. The phone does not know the
 /// contact's devices yet, and finds them without the log.
 #[tokio::test]
