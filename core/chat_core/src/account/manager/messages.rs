@@ -931,7 +931,11 @@ impl Manager {
                 self.services.clock.wall_ms(),
             ),
         };
+        let to = if let MessageDbOp::Enqueue(peer, ..) = &op { Some(*peer) } else { None };
         let reply = self.message_db(op, request).await?;
+        if let (Some(peer), MessageDbReply::Message(text)) = (to, &reply) {
+            self.seal_written(text.key, peer, request).await;
+        }
         if let Some(conversation) = retried {
             self.retry_group_now(conversation);
         }
@@ -952,6 +956,21 @@ impl Manager {
             }
             _ => unreachable!(),
         })
+    }
+    /// My other devices get a text from this device's log, and it is there once it is sealed. So it is sealed
+    /// when it is written: an attempt may have to wait for the contact. What cannot be sealed yet, without a
+    /// group or before a revoked device is out of it, is left to an attempt.
+    async fn seal_written(&mut self, key: MessageKey, peer: PeerId, request: Request) {
+        if self.message_contact(peer).is_err()
+            || !self.local_authorized()
+            || self.place_cursors(request).await.is_err()
+            || self.messages.mailbox.devices.as_ref().is_none_or(Vec::is_empty)
+        {
+            return;
+        }
+        let wall = self.services.clock.wall_ms();
+        let seal = || MessageDbOp::Seal(key, wall);
+        let _ = self.seal_in_group(key.conversation, peer, seal, request).await;
     }
     pub(super) fn message_repo(&self) -> Result<MessageRepo, CoreError> {
         Ok(MessageRepo::new(self.store.clone(), self.local()?))

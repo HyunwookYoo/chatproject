@@ -205,17 +205,17 @@ impl Stream {
         }
     }
 
-    /// The sender's message `n`, queued through the product API (not sealed yet).
+    /// The sender's message `n`, queued and not sealed yet. The product API would seal it at once.
     async fn queue_text(&mut self, devices: &[Fixture], from: usize, n: u64) -> MessageKey {
         let mut id = [0; 16];
         id[..8].copy_from_slice(&n.to_be_bytes());
         id[8] = from as u8;
         let to = recipients(from)[0];
         let body = format!("resilience message {n} from device {from}");
-        let view = devices[from]
-            .account
-            .messages()
-            .send_text(devices[to].peer, MessageId(id), body.clone())
+        let fixture = devices[from].account.storage_test_fixture();
+        let queue = fixture.messages().await.unwrap();
+        let view = queue
+            .enqueue(devices[to].peer, MessageId(id), body.clone(), NOW * 1000)
             .await
             .unwrap();
         self.sent.push(Sent {

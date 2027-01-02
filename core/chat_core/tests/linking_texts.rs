@@ -112,6 +112,62 @@ async fn while_the_new_device_waits_and_the_old_one_restarts() {
     texts_of_the_link_come(Misses::All, true).await;
 }
 
+/// The contact is off while A1 links a device. Each of the `old` devices writes before A1 has taken the
+/// list. Every device of mine shows all of it while the contact is still off, and the contact gets it once.
+async fn with_the_contact_off(old: &[u8]) {
+    let (mine, b1, net, conv) = accounts(old, &[B1]).await;
+    let all: Vec<&Fixture> = mine.iter().collect();
+    off(&b1, &all).await;
+    let new = approve(&mine[0], &net, Misses::NewList).await;
+    let mut keys = Vec::new();
+    for (n, f) in mine.iter().enumerate() {
+        keys.push(send(f, &b1, 20 + n as u8, "in between").await.key);
+    }
+    assert_eq!(mine[0].view().await.devices.len(), old.len(), "the old device has the new list already");
+    net.misses.store(false, Ordering::SeqCst);
+    link(&new, &mine[0]).await;
+    new.account.mailbox_sync_now().await.unwrap();
+    let all: Vec<&Fixture> = mine.iter().chain([&new]).collect();
+    // A list with a new device is a question on the other old ones. Until the person answers it they give
+    // nothing, and what they tried to send is held.
+    for (other, key) in mine.iter().zip(&keys).skip(1) {
+        confirms_the_list(other).await;
+        other.account.messages().retry_send(*key).await.unwrap();
+    }
+    settle!(all.iter().copied(), {
+        let mut shown = true;
+        for f in &all {
+            for key in &keys {
+                shown = shown && has(f, *key).await;
+            }
+        }
+        shown
+    });
+    online(&b1).await;
+    for f in &all {
+        link(f, &b1).await;
+    }
+    let everyone: Vec<&Fixture> = all.iter().copied().chain([&b1]).collect();
+    settle!(everyone.iter().copied(), {
+        let mut there = true;
+        for (f, key) in mine.iter().zip(&keys) {
+            there = there && has(&b1, *key).await && delivery(f, *key).await == DeliveryState::Delivered;
+        }
+        there
+    });
+    assert_eq!(page(&b1, conv).await.len(), keys.len());
+}
+
+#[tokio::test]
+async fn while_the_contact_is_off() {
+    with_the_contact_off(&[A1]).await;
+}
+
+#[tokio::test]
+async fn while_the_contact_is_off_and_two_devices_write() {
+    with_the_contact_off(&[A1, A2]).await;
+}
+
 /// A2 revokes the new device before A1, which linked it, has found the list with it.
 #[tokio::test]
 async fn a_device_revoked_before_its_link_is_finished_gets_no_text() {
