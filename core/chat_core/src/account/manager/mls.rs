@@ -5,7 +5,8 @@
 //!   new KeyPackage and waits for the Welcome; otherwise it collects KeyPackages from those
 //!   devices and creates the group.
 //! * A device that gets a message of a group it is not in waits 30 s for the Welcome of whoever
-//!   added it, and then asks for the group in the same way (`poll_outside`, M9 spec 16).
+//!   added it, and then asks for the group in the same way (`poll_outside`, M9 spec 16). One whose
+//!   Welcome does not open asks at once.
 //! * `sync_members` keeps the group in step with both accounts' device lists: one own Commit at
 //!   a time, queued in `mls_delivery` for every other member installation (and a Welcome for
 //!   every added one) until each of them acknowledges it.
@@ -142,7 +143,7 @@ enum Phase {
 }
 
 /// A conversation from which something came that this device cannot open, as it has no group there:
-/// somebody added it, and the `Welcome` is not here yet.
+/// somebody added it, and the `Welcome` is not here yet, or was of no use.
 struct Outside {
     peer: PeerId,
     /// When it asks who has the group (scheduler time).
@@ -2376,6 +2377,14 @@ impl Manager {
             Outcome::Held(_) => self.messages.mls.no_holds_since = None,
             // It may have taken out a device that a text waits for.
             Outcome::Ack => self.seal_waiting(conversation, request).await,
+            // A Welcome that does not open here, as its KeyPackage is gone. Its sender takes this device
+            // for a member and sends no other, so this device asks for one.
+            Outcome::Failed { class: CLASS_OTHER, epoch: 0 }
+                if matches!(self.group_epoch(conversation, request).await, Ok(None)) =>
+            {
+                let since = Outside { peer, ask_at: self.schedule_now(), asks: 0 };
+                self.messages.mls.outside.entry(conversation).or_insert(since);
+            }
             Outcome::Failed { .. } | Outcome::Removed | Outcome::Later => {}
         }
     }

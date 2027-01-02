@@ -76,6 +76,17 @@ async fn a_new_phone_is_let_into_every_chat_at_once() {
     });
 }
 
+/// The phone lost what it needs to open the way into the chat. It gets in all the same, and nobody has to
+/// write for that.
+#[tokio::test]
+async fn a_phone_that_cannot_use_its_welcome_gets_another() {
+    let (pc, phone, chats) = linked(1).await;
+    until!(welcomes(&pc).await == 1);
+    let keys = "DELETE FROM mls_kv WHERE scope=zeroblob(32)";
+    phone.account.storage_test_fixture().sql(keys).await.unwrap();
+    settle!([&pc, &phone], agreed(&phone, &pc, chats[0].0).await);
+}
+
 /// How many KeyPackages `of` gives to `asker`, which asks `times` times in a row.
 async fn given(asker: &Fixture, of: &Fixture, times: usize) -> usize {
     let id = installation(of).await;
